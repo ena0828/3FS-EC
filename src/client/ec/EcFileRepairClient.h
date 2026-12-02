@@ -23,6 +23,7 @@ class EcFileRepairClient final {
                                                              Uuid expectedNamespace);
   // Opt-in observations describe this call only, never historical journal totals.
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
+  EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow);
   EcTreeRepairOutcome query(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   // Explicit close aborts a still-Planned operation. Published repair remains
   // published even if an unreachable original source keeps real T2 debt open.
@@ -40,8 +41,10 @@ class EcFileRepairClient final {
         executor_(1) {}
   Result<Void> check(const EcTreeRepairJournal &, EcStripeControl) const;
   void request(meta::EcFileRepairReq &, const EcTreeRepairRun &, Uuid) const;
-  EcTreeRepairOutcome execute(EcTreeRepairJournal &, EcStripeControl, uint8_t action, bool collectMetrics);
+  EcTreeRepairOutcome execute(EcTreeRepairJournal &, EcStripeControl, uint8_t action, bool collectMetrics,
+                              uint32_t healthyCopyWindow = 1);
   CoTryTask<Void> transfer(meta::EcFileRepairAccess, const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
+                          uint32_t healthyCopyWindow,
                           std::optional<storage::EcHelperDirectDelegation> direct = std::nullopt);
   CoTryTask<Void> copyOne(const meta::EcV2AllocationBinding &,
                           const meta::EcV2AllocationBinding &,

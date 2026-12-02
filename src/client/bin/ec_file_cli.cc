@@ -80,6 +80,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_delivery, "");
   CONFIG_ITEM(repair_source_order, "");
   CONFIG_ITEM(repair_window_decimal, "");
+  CONFIG_ITEM(repair_copy_window, uint32_t{1});
   CONFIG_ITEM(repair_metrics, false);
   CONFIG_ITEM(storage_transport, "tcp");
   CONFIG_ITEM(read_quorum_first, false);
@@ -167,6 +168,7 @@ int execute(int argc, char **argv) {
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
+                 "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"
                  "Resume/query/close use only original run_dir; no repair_delivery override.\n"
                  "Published and source-released are separate; close-repair-debt cancels an unfinished repair.\n"
                  "Mode4 truncate: mode4-truncate/resume-truncate/query-truncate/close-truncate-debt.\n"

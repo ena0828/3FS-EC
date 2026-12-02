@@ -5,6 +5,7 @@
 #include <set>
 
 #include "EcBlockRead.h"
+#include "detail/EcHealthyCopy.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 
@@ -181,7 +182,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
   CO_RETURN_ON_ERROR(sr);
   auto tr = route(*mgmtd_, t.endpoint());
   CO_RETURN_ON_ERROR(tr);
-  // One bounded fragment at a time; no twelve-fragment resident copy array.
+  // Each admitted slot verifies one bounded fragment before staging its copy.
   std::string data;
   data.reserve(s.fragment.integrity.wholeLength);
   for (uint32_t b = 0; b < s.fragment.integrity.blockCount; ++b) {
@@ -274,6 +275,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
 }
 CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const EcTreeRepairRun &r, EcStripeControl c,
                                            EcRepairObservation *observation,
+                                           uint32_t healthyCopyWindow,
                                            std::optional<EcHelperDirectDelegation> direct) {
   if ((r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value())
     co_return makeError(StatusCode::kTokenMismatch);
@@ -317,19 +319,24 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
   }
   // The selected erasures use the requested real strategy; surviving fragments
   // are separately copied into fresh allocations. This is deliberately visible.
-  for (size_t n = 0; n < 12; ++n)
-    if (!(r.intent.replacementMask & (uint16_t{1} << n))) {
-      EcRepairObservation::Scope copied(observation, EcRepairPoint::HealthyCopy);
-      CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation));
-      copied.success();
-    }
-  co_return Void{};
+  co_return co_await detail::copyHealthyShards(r.intent.replacementMask, healthyCopyWindow,
+      [&](size_t n) -> CoTryTask<Void> {
+        EcRepairObservation::Scope copied(observation, EcRepairPoint::HealthyCopy);
+        CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation));
+        copied.success();
+        co_return Void{};
+      });
 }
 EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
                                                EcStripeControl c,
                                                uint8_t action,
-                                               bool collectMetrics) {
+                                               bool collectMetrics,
+                                               uint32_t healthyCopyWindow) {
   EcTreeRepairOutcome out;
+  if (healthyCopyWindow == 0 || healthyCopyWindow > detail::kMaxHealthyCopyWindow) {
+    out.failure.emplace(StatusCode::kInvalidArg);
+    return out;
+  }
   std::optional<EcRepairObservation> observation;
   if (collectMetrics) observation.emplace();
   auto *metrics = observation ? &*observation : nullptr;
@@ -458,7 +465,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         ok = validateEcHelperDirectDelegation(**plan, *direct, 0);
         if (!ok) return fail(std::move(ok.error()));
       }
-      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, std::move(direct)));
+      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, std::move(direct)));
       if (!moved) return fail(std::move(moved.error()));
       state.dataComplete = true;
       ok = observeResult(metrics, EcRepairPoint::Journal, [&] { return j.append(state); });
@@ -482,6 +489,10 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
 }
 EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics) {
   return execute(j, c, 1, collectMetrics);
+}
+EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics,
+                                              uint32_t healthyCopyWindow) {
+  return execute(j, c, 1, collectMetrics, healthyCopyWindow);
 }
 EcTreeRepairOutcome EcFileRepairClient::query(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics) {
   return execute(j, c, 0, collectMetrics);

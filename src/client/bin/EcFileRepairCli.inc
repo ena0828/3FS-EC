@@ -37,6 +37,7 @@ const char *repairModeName(meta::EcFileRepairMode mode) {
 }
 int executeMode4Repair(const Config &cfg, const std::string &command) {
   const bool fresh = command == "mode4-repair";
+  const bool transfers = fresh || command == "mode4-resume-repair";
   std::unique_ptr<EcTreeRepairJournal> journal;
   std::unique_ptr<EcFilePwriteJournal> session;
   EcTreeRepairOutcome result;
@@ -81,6 +82,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["source_order"] = folly::dynamic::array();
       for (auto index : i.selection.sourceOrder) out["source_order"].push_back(unsigned(index));
     }
+    if (transfers && cfg.repair_metrics()) out["requested_healthy_copy_window"] = cfg.repair_copy_window();
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -112,6 +114,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   };
   try {
     if (!isMode4RepairCommand(command)) return fail(Status(StatusCode::kInvalidArg), 2);
+    if (transfers && (cfg.repair_copy_window() == 0 || cfg.repair_copy_window() > 4))
+      return fail(Status(StatusCode::kInvalidArg, "repair_copy_window must be 1..4"), 2);
     if (cfg.run_dir().empty() || !std::filesystem::path(cfg.run_dir()).is_absolute())
       return fail(Status(StatusCode::kInvalidArg, "repair requires an explicit absolute run_dir"), 2);
     if (!cfg.inode_decimal().empty() || !cfg.incarnation().empty() || !cfg.birth().empty() ||
@@ -241,7 +245,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     auto client = std::move(*connected);
     result = command == "mode4-query-repair"        ? client->query(*journal, control(cfg), cfg.repair_metrics())
              : command == "mode4-close-repair-debt" ? client->closeDebt(*journal, control(cfg), cfg.repair_metrics())
-                                                    : client->repair(*journal, control(cfg), cfg.repair_metrics());
+                                                    : client->repair(*journal, control(cfg), cfg.repair_metrics(),
+                                                                     cfg.repair_copy_window());
     emit();
     if (result.failure) {
       std::cerr << "repair unconfirmed: " << result.failure->describe() << "; retain the original run and IDs\n";
