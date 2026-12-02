@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "cluster_id": "kv_ec_compact",
+  "root": "/data/ec-labs/compact01",
+  "port_base": 24000,
+  "user_uid": 1000,
+  "user_gid": 1000,
+  "control": "ctl",
+  "client": "ctl",
+  "transport": "tcp",
+  "hosts": [
+    {
+      "name": "ctl",
+      "ssh": "ubuntu@ctl",
+      "ip": "10.77.0.10",
+      "domain": "host-ctl",
+      "slots": []
+    },
+    {
+      "name": "store-a",
+      "ssh": "ubuntu@store-a",
+      "ip": "10.77.0.11",
+      "domain": "host-a",
+      "slots": [
+        0,
+        2,
+        4,
+        6,
+        8,
+        10,
+        12
+      ]
+    },
+    {
+      "name": "store-b",
+      "ssh": "ubuntu@store-b",
+      "ip": "10.77.0.12",
+      "domain": "host-b",
+      "slots": [
+        1,
+        3,
+        5,
+        7,
+        9,
+        11,
+        13
+      ]
+    }
+  ]
+}

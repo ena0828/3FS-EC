@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "cluster_id": "kv_ec_physical",
+  "root": "/data/ec-labs/physical01",
+  "port_base": 24000,
+  "user_uid": 1000,
+  "user_gid": 1000,
+  "control": "ctl",
+  "client": "client",
+  "transport": "tcp",
+  "hosts": [
+    {
+      "name": "ctl",
+      "ssh": "ubuntu@ctl",
+      "ip": "10.77.0.10",
+      "domain": "host-ctl",
+      "slots": []
+    },
+    {
+      "name": "client",
+      "ssh": "ubuntu@client",
+      "ip": "10.77.0.11",
+      "domain": "host-client",
+      "slots": []
+    },
+    {
+      "name": "store1",
+      "ssh": "ubuntu@store1",
+      "ip": "10.77.0.21",
+      "domain": "host-store1",
+      "slots": [
+        0
+      ]
+    },
+    {
+      "name": "store2",
+      "ssh": "ubuntu@store2",
+      "ip": "10.77.0.22",
+      "domain": "host-store2",
+      "slots": [
+        1
+      ]
+    },
+    {
+      "name": "store3",
+      "ssh": "ubuntu@store3",
+      "ip": "10.77.0.23",
+      "domain": "host-store3",
+      "slots": [
+        2
+      ]
+    },
+    {
+      "name": "store4",
+      "ssh": "ubuntu@store4",
+      "ip": "10.77.0.24",
+      "domain": "host-store4",
+      "slots": [
+        3
+      ]
+    },
+    {
+      "name": "store5",
+      "ssh": "ubuntu@store5",
+      "ip": "10.77.0.25",
+      "domain": "host-store5",
+      "slots": [
+        4
+      ]
+    },
+    {
+      "name": "store6",
+      "ssh": "ubuntu@store6",
+      "ip": "10.77.0.26",
+      "domain": "host-store6",
+      "slots": [
+        5
+      ]
+    },
+    {
+      "name": "store7",
+      "ssh": "ubuntu@store7",
+      "ip": "10.77.0.27",
+      "domain": "host-store7",
+      "slots": [
+        6
+      ]
+    },
+    {
+      "name": "store8",
+      "ssh": "ubuntu@store8",
+      "ip": "10.77.0.28",
+      "domain": "host-store8",
+      "slots": [
+        7
+      ]
+    },
+    {
+      "name": "store9",
+      "ssh": "ubuntu@store9",
+      "ip": "10.77.0.29",
+      "domain": "host-store9",
+      "slots": [
+        8
+      ]
+    },
+    {
+      "name": "store10",
+      "ssh": "ubuntu@store10",
+      "ip": "10.77.0.30",
+      "domain": "host-store10",
+      "slots": [
+        9
+      ]
+    },
+    {
+      "name": "store11",
+      "ssh": "ubuntu@store11",
+      "ip": "10.77.0.31",
+      "domain": "host-store11",
+      "slots": [
+        10
+      ]
+    },
+    {
+      "name": "store12",
+      "ssh": "ubuntu@store12",
+      "ip": "10.77.0.32",
+      "domain": "host-store12",
+      "slots": [
+        11
+      ]
+    },
+    {
+      "name": "store13",
+      "ssh": "ubuntu@store13",
+      "ip": "10.77.0.33",
+      "domain": "host-store13",
+      "slots": [
+        12
+      ]
+    },
+    {
+      "name": "store14",
+      "ssh": "ubuntu@store14",
+      "ip": "10.77.0.34",
+      "domain": "host-store14",
+      "slots": [
+        13
+      ]
+    }
+  ]
+}
