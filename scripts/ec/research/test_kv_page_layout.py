@@ -1,9 +1,13 @@
 """Regressions for tensor reordering and context-specific page identity."""
 import unittest
 from hashlib import sha256
+import json
+from pathlib import Path
 from struct import pack
+from tempfile import TemporaryDirectory
 
 from kv_page_layout import PAGE_BYTES, PAGE_TOKENS, PLANES, ROW_BYTES, TOKENS, layout, unpack
+from kv_page_objects import materialize
 
 
 class CachePages(unittest.TestCase):
@@ -34,6 +38,24 @@ class CachePages(unittest.TestCase):
         for digest, domain in [(self.model, "site-b"), (sha256(b"other").digest(), "site-a")]:
             second = layout(self.data, self.ids, digest, domain)[0]
             self.assertTrue(set(first[0]).isdisjoint(second[0]))
+
+    def test_materialized_files_include_the_partial_final_group(self):
+        with TemporaryDirectory() as temp:
+            dest = Path(temp) / "files"
+            materialize(self.data, self.ids, b"weights", "site-a", dest)
+            manifest = json.loads((dest / "manifest.json").read_bytes())
+            self.assertEqual(manifest["model_sha256"], self.model.hex())
+            pages = {row["keys"][0]: (dest / row["file"]).read_bytes() for row in manifest["objects"]
+                     if row["layout"] == "separate"}
+            self.assertEqual(unpack(manifest["sequence_pages"], pages), self.data)
+            groups = [r for r in manifest["objects"] if r["layout"] == "groups_of_four"]
+            self.assertEqual([g["logical_bytes"] for g in groups], [4 * PAGE_BYTES, 3 * PAGE_BYTES])
+            for group in groups:
+                expected = b"".join(pages[k] for k in group["keys"])
+                self.assertEqual((dest / group["file"]).read_bytes(), expected)
+                self.assertEqual(sha256(expected).hexdigest(), group["sha256"])
+            with self.assertRaises(FileExistsError):
+                materialize(self.data, self.ids, b"weights", "site-a", dest)
 
     def test_divergent_bytes_under_identical_prefix(self):
         changed = bytearray(self.data)
