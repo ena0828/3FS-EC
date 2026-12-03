@@ -65,6 +65,12 @@ class Planner:
         self.boundary = now_ns
         self.inflight = None
 
+    def _expected_depths(self, mixture, healthy):
+        first = math.fsum(prob for path, prob in mixture.items() if path and path[0] in healthy)
+        second = math.fsum(prob for path, prob in mixture.items()
+                           if len(path)==2 and path[0] in healthy and path[1] in healthy)
+        return first, second
+
     def decide(self, now_ns):
         if self.inflight is not None or type(now_ns) is not int or now_ns != self.boundary or len(self.completed)==4:
             raise ValueError("a decision requires a start or positive completion")
@@ -79,9 +85,9 @@ class Planner:
             value = 0.0
             for file in order[:-1]:
                 healthy.add(file)
-                value += math.fsum(prob for p,prob in mixture.items() if p and p[0] in healthy)
-                value += math.fsum(prob for p,prob in mixture.items()
-                                   if len(p)==2 and p[0] in healthy and p[1] in healthy)
+                first, second = self._expected_depths(mixture, healthy)
+                value += first
+                value += second
             scores[order] = value
         best = max(scores.values())
         # permutations() yields the historical ranking first among ties.
