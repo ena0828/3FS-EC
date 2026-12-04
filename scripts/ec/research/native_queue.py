@@ -63,15 +63,7 @@ def open_queue(database, config):
         for job in jobs.values():
             for attr in ("inode_decimal", "stripe_decimal"):
                 _uint64(job["expect"][attr])
-            source = job.get("source")
-            if not isinstance(source, dict) or set(source) != set(_SOURCE):
-                raise ValueError("register the source revision of each stripe")
-            for key_name in _SOURCE[:2]:
-                _uint64(source[key_name])
-            for key_name in _SOURCE[2:]:
-                digest = source[key_name]
-                if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-                    raise ValueError("expected a SHA-256 digest from the native allocation export")
+            _validate_source(job.get("source"))
     if len({tuple(j["expect"][k] for k in key) for j in jobs.values()}) != len(jobs):
         raise ValueError("duplicate native repair target")
     _new_planner(normalized)
@@ -89,6 +81,8 @@ def open_queue(database, config):
                 if stripe_policy:
                     db.execute("""CREATE TABLE IF NOT EXISTS stripe_inputs (
                         file INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, binding TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS supersessions (
+                        file INTEGER PRIMARY KEY, evidence TEXT NOT NULL)""")
                 db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?)", (body,))
             if db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0] != body:
                 raise ValueError("dispatch configuration differs from its durable registration")
@@ -127,7 +121,18 @@ def _binding(job, result):
     return binding
 
 
-def _verify_source(job, binding, manifest):
+def _validate_source(source):
+    if not isinstance(source, dict) or set(source) != set(_SOURCE):
+        raise ValueError("incomplete source stripe identity")
+    for key in _SOURCE[:2]:
+        _uint64(source[key])
+    for key in _SOURCE[2:]:
+        digest = source[key]
+        if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("expected a SHA-256 digest from the native allocation export")
+
+
+def _snapshot_source(job, binding, manifest):
     """Join the pinned allocation export to the SDK journal at the same immutable tree root."""
     expected = job["expect"]
     if (type(manifest) is not dict or type(manifest.get("schema")) is not int or manifest["schema"] != 1
@@ -144,8 +149,33 @@ def _verify_source(job, binding, manifest):
     slots = [s for s in manifest.get("slots", []) if s.get("stripe_decimal") == stripe]
     rows = [r for r in manifest.get("revisions", []) if r.get("stripe_decimal") == stripe]
     if (len(slots) != 1 or slots[0].get("kind") != "data"
-            or slots[0].get("revision_decimal") != job["source"]["revision_decimal"]
-            or len(rows) != 1 or {k: rows[0].get(k) for k in _SOURCE} != job["source"]):
+            or len(rows) != 1 or slots[0].get("revision_decimal") != rows[0].get("revision_decimal")):
+        raise ValueError("missing or inconsistent native source stripe")
+    source = {k: rows[0].get(k) for k in _SOURCE}
+    _validate_source(source)
+    return source
+
+
+def _verify_supersession(job, evidence):
+    if not isinstance(evidence, (tuple, list)) or len(evidence) != 2:
+        raise ValueError("expected a native Missing query and a pinned allocation snapshot")
+    result, snapshot = evidence
+    if (not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] != 1
+            or result.get("command") != "mode4-query-repair" or result.get("state") != "Missing"
+            or result.get("revalidated") is not True or result.get("observed") is not False
+            or result.get("published") is not False or "failure" not in result or result["failure"] is not None):
+        raise ValueError("only a revalidated Missing operation can retire an unbound reservation")
+    current = _snapshot_source(job, _binding(job, result), snapshot)
+    old = job["source"]
+    if (int(current["revision_decimal"]) <= int(old["revision_decimal"])
+            or int(current["generation_decimal"]) < int(old["generation_decimal"])
+            or (current["generation_decimal"] == old["generation_decimal"]
+                and current["content_sha256"] != old["content_sha256"])):
+        raise ValueError("expected a newer, consistent revision of the same source stripe")
+
+
+def _verify_source(job, binding, manifest):
+    if _snapshot_source(job, binding, manifest) != job["source"]:
         raise ValueError("registered source stripe revision or allocation set changed")
 
 
@@ -156,8 +186,8 @@ class NativeQueue:
 
     def restore(self):
         planner = _new_planner(self.config)
-        rows = self.db.execute("SELECT file, outcome, observed_ns, arrivals FROM actions ORDER BY ordinal")
-        for file, outcome, now, arrivals in rows:
+        rows = self.db.execute("SELECT file,outcome,observed_ns,arrivals,operation,child FROM actions ORDER BY ordinal")
+        for file, outcome, now, arrivals, operation, child in rows:
             if planner.decide(planner.boundary)["selected"] != file:
                 raise ValueError("durable action disagrees with the registered policy")
             if outcome is not None:
@@ -167,6 +197,12 @@ class NativeQueue:
                     planner.complete(file, now)
                 elif outcome == "Aborted":
                     planner.fail(file, now)
+                elif outcome == "Superseded" and self.config.get("policy") == _STRIPES:
+                    proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
+                    if proof is None or operation is not None or child is not None or self._saved_binding(file) is not None:
+                        raise ValueError("invalid retirement of an unbound repair")
+                    _verify_supersession(self.config["jobs"][str(file)], json.loads(proof[0]))
+                    planner.supersede(file, now)
                 else:
                     raise ValueError("unknown durable native outcome")
         return planner
@@ -190,18 +226,49 @@ class NativeQueue:
             if recover_prepared is None:
                 return ("unbound", file)
             return self._prepare(file, recover_prepared, recovering=True)
-        if len(planner.completed) == len(planner.reference):
-            return ("finished", None)
+        retired = len(planner.superseded) if stripes else 0
+        resolved = len(planner.completed) + retired
+        if resolved == len(planner.reference):
+            return ("finished-with-superseded" if retired else "finished", None)
         if stripes and prepare is None:
             raise ValueError("a new stripe needs a native journal preparation callback")
         file = planner.decide(planner.boundary)["selected"]
         with self.db:
-            self.db.execute("INSERT INTO actions(file,ordinal) VALUES (?,?)", (file,len(planner.completed)))
+            self.db.execute("INSERT INTO actions(file,ordinal) VALUES (?,?)", (file, resolved))
         return self._prepare(file, prepare, recovering=False) if stripes else ("dispatch", file)
 
     def _saved_binding(self, file):
         row = self.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
         return None if row is None else json.loads(row[0])
+
+    def supersede_unbound(self, inspect, clock, arrivals):
+        """Retire an unsubmitted reservation after a newer immutable stripe revision is observed.
+
+        inspect(candidate, job) queries the registered journal and returns that
+        receipt and the active range export at its captured root. This only
+        discharges work for the old revision; a replacement has its own lifecycle.
+        """
+        planner = self.restore()
+        file = planner.inflight
+        if self.config.get("policy") != _STRIPES or file is None or self._saved_binding(file) is not None:
+            raise ValueError("only an unbound stripe reservation can be superseded")
+        job = self.config["jobs"][str(file)]
+        evidence = inspect(file, json.loads(encode(job)))
+        if evidence is None:
+            return "unknown"
+        _verify_supersession(job, evidence)
+        now = clock()
+        events = list(arrivals(planner.boundary, now))
+        for ns, path in events:
+            planner.observe(ns, path)
+        planner.supersede(file, now)
+        with self.db:
+            cursor = self.db.execute("""UPDATE actions SET outcome='Superseded',observed_ns=?,arrivals=?
+                WHERE file=? AND outcome IS NULL AND operation IS NULL AND child IS NULL""", (now, encode(events), file))
+            if cursor.rowcount != 1:
+                raise ValueError("reservation is no longer unsubmitted")
+            self.db.execute("INSERT INTO supersessions(file,evidence) VALUES (?,?)", (file, encode(evidence)))
+        return "Superseded"
 
     def _prepare(self, file, callback, *, recovering):
         job = self.config["jobs"][str(file)]
@@ -221,10 +288,13 @@ class NativeQueue:
         binding = _binding(job, result)
         _verify_source(job, binding, manifest)
         with self.db:
+            cursor = self.db.execute("""UPDATE actions SET operation=?,child=?
+                WHERE file=? AND outcome IS NULL AND operation IS NULL AND child IS NULL""",
+                                     (binding["operation"], binding["child"], file))
+            if cursor.rowcount != 1:
+                raise ValueError("reservation is no longer unsubmitted")
             self.db.execute("INSERT INTO stripe_inputs VALUES (?,?,?)",
                             (file, binding["operation"], encode(binding)))
-            self.db.execute("UPDATE actions SET operation=?,child=? WHERE file=?",
-                            (binding["operation"], binding["child"], file))
         return ("dispatch", file)
 
     def reconcile(self, query, clock, arrivals):

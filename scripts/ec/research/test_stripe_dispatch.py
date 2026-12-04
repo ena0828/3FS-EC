@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from uuid import UUID
@@ -139,3 +140,124 @@ class StripeDispatchTest(unittest.TestCase):
         with self.assertRaises(ValueError), open_queue(self.path, cfg):
             pass
         self.assertFalse(self.path.exists())
+
+    def newer(self, i, *, revision="80", generation="2", content="c", state="Missing"):
+        manifest = self.manifest(i)
+        manifest["slots"][0]["revision_decimal"] = revision
+        manifest["revisions"][0].update(revision_decimal=revision, generation_decimal=generation,
+                                        content_sha256=content*64)
+        return self.receipt(i, state), manifest
+
+    def test_retirement_requires_a_matched_newer_source_and_no_grant(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(lambda *_: None)
+            clock = lambda: 5
+            empty = lambda *_: []
+            for evidence in (self.prepared(i, self.cfg["jobs"][str(i)]), self.newer((i+1) % 8),
+                             self.newer(i, state="Published"), self.newer(i, state="Planned"),
+                             self.newer(i, revision="1"), self.newer(i, generation="0"),
+                             self.newer(i, generation="1"), self.newer(i, revision="00080"),
+                             self.newer(i, content="z")):
+                with self.assertRaises(ValueError):
+                    q.supersede_unbound(lambda *_: evidence, clock, empty)
+            receipt, snap = self.newer(i)
+            for key, value in (("failure", {}), ("published", True), ("revalidated", False), ("schema", True)):
+                with self.assertRaises(ValueError):
+                    q.supersede_unbound(lambda *_: (dict(receipt, **{key: value}), snap), clock, empty)
+            for altered in (dict(snap, slots=[]), dict(snap, slots=snap["slots"]*2),
+                            dict(snap, revisions=snap["revisions"]*2), dict(snap, root={}), dict(snap, session="old")):
+                with self.assertRaises(ValueError):
+                    q.supersede_unbound(lambda *_: (receipt, altered), clock, empty)
+            self.assertEqual(q.supersede_unbound(lambda *_: None, clock, empty), "unknown")
+            with self.assertRaises(ValueError):
+                q.supersede_unbound(lambda *_: (receipt, snap), clock, lambda a,b: [(b, [])])
+            self.assertEqual(q.next_action(), ("unbound", i))
+            self.assertEqual(q.restore().superseded, [])
+            self.assertEqual(q.next_action(recover_prepared=self.prepared), ("dispatch", i))
+            with self.assertRaises(ValueError):
+                q.supersede_unbound(lambda *_: (receipt, snap), clock, empty)
+            self.assertEqual(q.next_action(), ("query", i))
+
+    def test_new_generation_and_same_generation_relocation_both_retire_only_old_work(self):
+        retired, published = [], []
+        for ordinal in range(8):
+            with open_queue(self.path, self.cfg) as q:
+                self.assertEqual(q.restore().superseded, retired)
+                self.assertEqual(q.restore().completed, published)
+                clock = lambda: ordinal+1
+                if ordinal < 2:
+                    _, i = q.next_action(lambda *_: None)
+                    # Rewriting identical bytes can advance both counters. A repair
+                    # preserves generation and bytes while advancing the revision.
+                    proof = self.newer(i, generation=str(2-ordinal), content="a")
+                    self.assertEqual(q.supersede_unbound(lambda *_: proof, clock, lambda *_: [(ordinal, [])]),
+                                     "Superseded")
+                    with self.assertRaises(ValueError):
+                        q.supersede_unbound(lambda *_: proof, clock, lambda *_: [])
+                    retired.append(i)
+                else:
+                    _, i = q.next_action(self.prepared)
+                    self.assertNotIn(i, retired)
+                    q.reconcile(lambda _: self.receipt(i, "Published"), clock, lambda *_: [])
+                    published.append(i)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("finished-with-superseded", None))
+            self.assertEqual((q.restore().completed, q.restore().superseded), (published, retired))
+            self.assertEqual(q.restore().observations, 2)
+            with q.db:
+                q.db.execute("DELETE FROM supersessions WHERE file=?", (retired[0],))
+            with self.assertRaises(ValueError):
+                q.restore()
+
+    def test_retired_ancestor_does_not_grant_readability_in_any_scenario(self):
+        self.cfg.update(paths=[[]] + [list(range(i+1)) for i in range(8)],
+                        scenarios=[0, 1], prior=[[list(range(8)), 1000]])
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(lambda *_: None), ("unbound", 0))
+            q.supersede_unbound(lambda *_: self.newer(0), lambda: 1, lambda *_: [])
+            action = q.restore().decide(1)
+            self.assertEqual(action["order"], list(range(1, 8)))
+            self.assertEqual((action["confirmed"], action["lower"], action["upper"]), (0, 0, 0))
+            self.assertEqual(action["terms"], [])
+
+    def test_late_preparation_cannot_revive_retired_reservation(self):
+        with open_queue(self.path, self.cfg) as q:
+            def delayed(i, job):
+                prepared = self.prepared(i, job)
+                q.supersede_unbound(lambda *_: self.newer(i), lambda: 1, lambda *_: [])
+                return prepared
+            with self.assertRaisesRegex(ValueError, "no longer unsubmitted"):
+                q.next_action(delayed)
+            self.assertEqual(q.restore().superseded, [7])
+            self.assertIsNone(q.db.execute("SELECT operation FROM stripe_inputs").fetchone())
+            for column in ("operation", "child"):
+                with self.subTest(column=column):
+                    q.db.execute(f"UPDATE actions SET {column}='unexpected'")
+                    with self.assertRaisesRegex(ValueError, "invalid retirement"):
+                        q.restore()
+                    q.db.rollback()
+
+    def test_binding_during_inspection_blocks_retirement(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(lambda *_: None)
+            def delayed(file, _job):
+                self.assertEqual(q.next_action(recover_prepared=self.prepared), ("dispatch", file))
+                return self.newer(file)
+            with self.assertRaisesRegex(ValueError, "no longer unsubmitted"):
+                q.supersede_unbound(delayed, lambda: 1, lambda *_: [])
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertIsNone(q.db.execute("SELECT file FROM supersessions").fetchone())
+
+    def test_evidence_write_failure_rolls_back_terminal_observation(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(lambda *_: None)
+            q.db.execute("""CREATE TEMP TRIGGER stop_insert BEFORE INSERT ON supersessions
+                BEGIN SELECT RAISE(ABORT, 'evidence write interrupted'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                q.supersede_unbound(lambda *_: self.newer(i), lambda: 2, lambda *_: [(1, [])])
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("unbound", i))
+            self.assertEqual(q.restore().observations, 0)
+            self.assertEqual(q.supersede_unbound(lambda *_: self.newer(i), lambda: 2, lambda *_: [(1, [])]),
+                             "Superseded")
+            self.assertEqual(q.restore().observations, 1)

@@ -55,6 +55,7 @@ class StripePlanner:
         self.last_observation = None
         self.inflight = None
         self.completed = []
+        self.superseded = []
         self.failed_file = None
 
     def _path(self, raw):
@@ -65,18 +66,27 @@ class StripePlanner:
 
     def decide(self, now_ns):
         if (not _timestamp(now_ns) or now_ns != self.boundary or self.inflight is not None
-                or self.failed_file is not None or len(self.completed) == len(self.reference)):
+                or self.failed_file is not None or len(self.completed) + len(self.superseded) == len(self.reference)):
             raise ValueError("dispatch requires the initial boundary or a confirmed publication")
         # The past contributes 16 pseudo-requests distributed using add-half
         # smoothing. Each newly observed request then contributes one unit.
         demand = {p: 16 * (2 * self.history[p] + 1) + self.since_fault[p] * self.prior_den
                   for p in self.paths}
+        if self.superseded:
+            # A later revision invalidates this batch's prefix at the first old
+            # stripe, even in scenarios that could initially read that stripe.
+            usable = Counter()
+            for path, weight in demand.items():
+                length = next((i for i, stripe in enumerate(path) if stripe in self.superseded), len(path))
+                usable[path[:length]] += weight
+            demand = usable
         terms = requirements(demand, self.scenarios, len(self.reference))
         confirmed = sum(1 << i for i in self.completed)
-        plan = self.queue.solve(terms, confirmed=confirmed)
+        retired = sum(1 << i for i in self.superseded)
+        plan = self.queue.solve(terms, confirmed=confirmed | retired)
         self.inflight = plan["order"][0]
         return dict(**plan, selected=self.inflight, now_ns=now_ns, confirmed=confirmed,
-                    completed=self.completed.copy(), historical_requests=self.history_size,
+                    completed=self.completed.copy(), superseded=self.superseded.copy(), historical_requests=self.history_size,
                     observations=self.observations, last_observation_ns=self.last_observation,
                     terms=sorted(terms.items()),
                     prediction_den=(16 + self.observations) * self.prior_den * len(self.scenarios))
@@ -108,3 +118,7 @@ class StripePlanner:
     def fail(self, stripe, now_ns):
         self._receipt(stripe, now_ns)
         self.failed_file = stripe
+
+    def supersede(self, stripe, now_ns):
+        self._receipt(stripe, now_ns)
+        self.superseded.append(stripe)
