@@ -261,3 +261,16 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual(q.supersede_unbound(lambda *_: self.newer(i), lambda: 2, lambda *_: [(1, [])]),
                              "Superseded")
             self.assertEqual(q.restore().observations, 1)
+
+    def test_delayed_observation_preserves_first_commit_and_its_arrivals(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            def delayed(_run):
+                q.reconcile(lambda _: self.receipt(i, "Published"), lambda: 2, lambda *_: [(1, [i])])
+                q.next_action(self.prepared)
+                return self.receipt(i, "Planned")
+            with self.assertRaisesRegex(ValueError, "already resolved"):
+                q.reconcile(delayed, lambda: 4, lambda *_: [])
+            current = q.restore()
+            self.assertEqual((current.completed, current.boundary, current.observations), ([i], 2, 1))
+            self.assertIsNotNone(current.inflight)

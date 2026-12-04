@@ -344,17 +344,21 @@ class NativeQueue:
                 raise ValueError("published stripe lacks a native output drain observation")
             if not result["output_drained"]:
                 return "awaiting-output"
+        outcome = now = events_json = None
+        if state != "Planned":
+            now = clock()
+            events = list(arrivals(planner.boundary, now))
+            for ns, path in events:
+                planner.observe(ns, path)
+            if state == "Published":
+                planner.complete(file,now)
+            else:
+                planner.fail(file,now)
+            outcome, events_json = state, encode(events)
         with self.db:
-            self.db.execute("UPDATE actions SET operation=?,child=? WHERE file=?", (operation,child,file))
-            if state != "Planned":
-                now = clock()
-                events = list(arrivals(planner.boundary, now))
-                for ns, path in events:
-                    planner.observe(ns, path)
-                if state == "Published":
-                    planner.complete(file,now)
-                else:
-                    planner.fail(file,now)
-                self.db.execute("UPDATE actions SET outcome=?,observed_ns=?,arrivals=? WHERE file=?",
-                                (state,now,encode(events),file))
+            cursor = self.db.execute("""UPDATE actions SET operation=?,child=?,outcome=?,observed_ns=?,arrivals=?
+                WHERE file=? AND outcome IS NULL AND ((operation IS NULL AND child IS NULL) OR (operation=? AND child=?))""",
+                                     (operation, child, outcome, now, events_json, file, operation, child))
+            if cursor.rowcount != 1:
+                raise ValueError("repair already resolved or operation changed")
         return state
