@@ -1,4 +1,4 @@
-"""Single-host dispatch journal for a four-file repair plan on a local POSIX filesystem."""
+"""Serialize native repair submissions and checkpoint verified observations on one POSIX host."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -8,13 +8,19 @@ import sqlite3
 from uuid import UUID
 
 if __package__:
+    from .stripe_planner import StripePlanner
     from .timed_risk_planner import TimedRiskPlanner
 else:
+    from stripe_planner import StripePlanner
     from timed_risk_planner import TimedRiskPlanner
 
 
 _OBJECT = ("cluster", "client_namespace", "inode_decimal", "incarnation", "session")
 _GEOMETRY = ("stripe_decimal", "replacement_mask_decimal", "source_order", "strategy", "window", "delivery")
+_IDS = ("operation", "child", "plan", "source_pin")
+_ROOT = ("captured_root", "captured_sequence_decimal", "captured_epoch_decimal")
+_SOURCE = ("revision_decimal", "generation_decimal", "content_sha256", "endpoint_set_sha256")
+_STRIPES = "bounded-stripes-v1"
 
 
 def encode(value):
@@ -22,6 +28,8 @@ def encode(value):
 
 
 def _new_planner(cfg):
+    if cfg.get("policy") == _STRIPES:
+        return StripePlanner(cfg)
     return TimedRiskPlanner(cfg["reference"], {tuple(p): n for p, n in cfg["prior"]},
                             start_ns=cfg["start_ns"], scenarios=cfg["scenarios"],
                             repair_ns={int(k): v for k, v in cfg["repair_ns"].items()})
@@ -38,16 +46,34 @@ def open_queue(database, config):
     if normalized["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
         raise ValueError("clock epoch changed; reconcile the domain before resuming")
     jobs = normalized["jobs"]
-    if len(jobs) != 4 or {str(i) for i in normalized["reference"]} != set(jobs):
-        raise ValueError("expected the four registered native jobs")
+    stripe_policy = normalized.get("policy") == _STRIPES
+    if "policy" in normalized and not stripe_policy:
+        raise ValueError("unknown registered dispatch policy")
+    if (not stripe_policy and len(jobs) != 4) or {str(i) for i in normalized["reference"]} != set(jobs):
+        raise ValueError("registered candidate identifiers do not match the policy")
     for job in jobs.values():
         if (not Path(job["run_dir"]).is_absolute() or ".." in Path(job["run_dir"]).parts
                 or set(job["expect"]) != set(_OBJECT + _GEOMETRY)):
             raise ValueError("incomplete journal or native binding")
     if len({str(Path(j["run_dir"])) for j in jobs.values()}) != len(jobs):
         raise ValueError("each repair needs an exclusive SDK journal")
-    if len({tuple(j["expect"][k] for k in ("cluster","inode_decimal","incarnation")) for j in jobs.values()}) != len(jobs):
-        raise ValueError("candidate files must be distinct")
+    key = ("cluster", "inode_decimal", "incarnation")
+    if stripe_policy:
+        key += ("stripe_decimal",)
+        for job in jobs.values():
+            for attr in ("inode_decimal", "stripe_decimal"):
+                _uint64(job["expect"][attr])
+            source = job.get("source")
+            if not isinstance(source, dict) or set(source) != set(_SOURCE):
+                raise ValueError("register the source revision of each stripe")
+            for key_name in _SOURCE[:2]:
+                _uint64(source[key_name])
+            for key_name in _SOURCE[2:]:
+                digest = source[key_name]
+                if type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                    raise ValueError("expected a SHA-256 digest from the native allocation export")
+    if len({tuple(j["expect"][k] for k in key) for j in jobs.values()}) != len(jobs):
+        raise ValueError("duplicate native repair target")
     _new_planner(normalized)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
@@ -60,6 +86,9 @@ def open_queue(database, config):
                 db.execute("""CREATE TABLE IF NOT EXISTS actions (
                     file INTEGER PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, operation TEXT, child TEXT,
                     outcome TEXT, observed_ns INTEGER, arrivals TEXT)""")
+                if stripe_policy:
+                    db.execute("""CREATE TABLE IF NOT EXISTS stripe_inputs (
+                        file INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, binding TEXT NOT NULL)""")
                 db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?)", (body,))
             if db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0] != body:
                 raise ValueError("dispatch configuration differs from its durable registration")
@@ -75,6 +104,49 @@ def open_queue(database, config):
             db.close()
     finally:
         os.close(fd)
+
+
+def _uint64(value):
+    if (type(value) is not str or not 1 <= len(value) <= 20 or not value.isascii()
+            or not value.isdecimal() or str(int(value)) != value or int(value) >= 1 << 64):
+        raise ValueError("expected canonical unsigned 64-bit decimal")
+
+
+def _binding(job, result):
+    if any(encode(result.get(k)) != encode(v) for k, v in job["expect"].items()):
+        raise ValueError("native observation does not match the dispatched object or stripe geometry")
+    binding = {k: result.get(k) for k in _IDS + _ROOT}
+    for key in _IDS + ("captured_root",):
+        value = binding[key]
+        if type(value) is not str or str(UUID(value)) != value or not UUID(value).int:
+            raise ValueError("invalid native identity in " + key)
+    if len({binding[k] for k in _IDS}) != len(_IDS):
+        raise ValueError("native repair identifiers must be distinct")
+    for key in _ROOT[1:]:
+        _uint64(binding[key])
+    return binding
+
+
+def _verify_source(job, binding, manifest):
+    """Join the pinned allocation export to the SDK journal at the same immutable tree root."""
+    expected = job["expect"]
+    if (type(manifest) is not dict or type(manifest.get("schema")) is not int or manifest["schema"] != 1
+            or manifest.get("kind") != "ec_tree_read_allocations" or manifest.get("scope") != "captured_read_snapshot"
+            or manifest.get("cluster") != expected["cluster"] or manifest.get("session") != expected["session"]
+            or manifest.get("owner", {}).get("client_namespace") != expected["client_namespace"]
+            or manifest.get("object") != {k: expected[k] for k in ("inode_decimal", "incarnation")}
+            or manifest.get("journal", {}).get("snapshot_state") != "active"):
+        raise ValueError("expected the active read snapshot from the registered native session")
+    root = manifest.get("root", {})
+    if [root.get(k) for k in ("node", "sequence_decimal", "epoch_decimal")] != [binding[k] for k in _ROOT]:
+        raise ValueError("allocation snapshot and repair journal name different file roots")
+    stripe = expected["stripe_decimal"]
+    slots = [s for s in manifest.get("slots", []) if s.get("stripe_decimal") == stripe]
+    rows = [r for r in manifest.get("revisions", []) if r.get("stripe_decimal") == stripe]
+    if (len(slots) != 1 or slots[0].get("kind") != "data"
+            or slots[0].get("revision_decimal") != job["source"]["revision_decimal"]
+            or len(rows) != 1 or {k: rows[0].get(k) for k in _SOURCE} != job["source"]):
+        raise ValueError("registered source stripe revision or allocation set changed")
 
 
 class NativeQueue:
@@ -99,18 +171,60 @@ class NativeQueue:
                     raise ValueError("unknown durable native outcome")
         return planner
 
-    def next_action(self):
-        """Only the first call for a new intent grants permission for a fresh native repair."""
+    def next_action(self, prepare=None, recover_prepared=None):
+        """Reserve before preparing. Stripe dispatch grants permission to resume only the bound SDK run.
+
+        prepare(candidate, job) returns (native preparation, pinned allocation export)
+        at the same file root, without submitting a repair.
+        After interruption, recover_prepared can query the original directory or prepare it
+        if never created. A terminal or Planned operation cannot be adopted retroactively.
+        """
         planner = self.restore()
         if planner.failed_file is not None:
             return ("aborted", planner.failed_file)
-        if planner.inflight is not None:
-            return ("query", planner.inflight)
+        stripes = self.config.get("policy") == _STRIPES
+        file = planner.inflight
+        if file is not None:
+            if not stripes or self._saved_binding(file) is not None:
+                return ("query", file)
+            if recover_prepared is None:
+                return ("unbound", file)
+            return self._prepare(file, recover_prepared, recovering=True)
         if len(planner.completed) == len(planner.reference):
             return ("finished", None)
+        if stripes and prepare is None:
+            raise ValueError("a new stripe needs a native journal preparation callback")
         file = planner.decide(planner.boundary)["selected"]
         with self.db:
             self.db.execute("INSERT INTO actions(file,ordinal) VALUES (?,?)", (file,len(planner.completed)))
+        return self._prepare(file, prepare, recovering=False) if stripes else ("dispatch", file)
+
+    def _saved_binding(self, file):
+        row = self.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    def _prepare(self, file, callback, *, recovering):
+        job = self.config["jobs"][str(file)]
+        evidence = callback(file, json.loads(encode(job)))
+        if evidence is None:
+            return ("unbound", file)
+        if not isinstance(evidence, (tuple, list)) or len(evidence) != 2:
+            raise ValueError("provide the SDK receipt and the original allocation export")
+        result, manifest = evidence
+        query = recovering and result.get("command") == "mode4-query-repair"
+        if (type(result.get("schema")) is not int or result["schema"] != 1
+                or (not query and result.get("command") != "mode4-prepare-repair")
+                or result.get("revalidated") is not query or result.get("observed") is not False
+                or result.get("published") is not False or result.get("state") != "Missing"
+                or "failure" not in result or result["failure"] is not None):
+            raise ValueError("expected an unused native repair journal")
+        binding = _binding(job, result)
+        _verify_source(job, binding, manifest)
+        with self.db:
+            self.db.execute("INSERT INTO stripe_inputs VALUES (?,?,?)",
+                            (file, binding["operation"], encode(binding)))
+            self.db.execute("UPDATE actions SET operation=?,child=? WHERE file=?",
+                            (binding["operation"], binding["child"], file))
         return ("dispatch", file)
 
     def reconcile(self, query, clock, arrivals):
@@ -125,14 +239,24 @@ class NativeQueue:
         if file is None:
             raise ValueError("no dispatched repair to reconcile")
         job = self.config["jobs"][str(file)]
+        stripes = self.config.get("policy") == _STRIPES
+        saved_binding = self._saved_binding(file) if stripes else None
+        if stripes and saved_binding is None:
+            raise ValueError("cannot confirm a stripe before binding the original journal")
         result = query(job["run_dir"])
         if result is None:
             return "unknown"
         if (type(result.get("schema")) is not int or result["schema"] != 1
                 or result.get("command") != "mode4-query-repair"):
             raise ValueError("expected a version-1 native repair query")
-        if ("failure" not in result or result["failure"] is not None
-                or result.get("observed") is not True or result.get("revalidated") is not True):
+        if "failure" not in result or result["failure"] is not None or result.get("revalidated") is not True:
+            return "unknown"
+        if stripes and _binding(job, result) != saved_binding:
+            raise ValueError("native query does not match the prepared operation and captured root")
+        if (stripes and result.get("observed") is False and result.get("state") == "Missing"
+                and result.get("published") is False):
+            return "Missing"
+        if result.get("observed") is not True:
             return "unknown"
         if any(encode(result.get(k)) != encode(v) for k,v in job["expect"].items()):
             raise ValueError("native observation does not match the dispatched file or repair geometry")
@@ -145,6 +269,11 @@ class NativeQueue:
         state = result["state"]
         if state not in ("Published","Aborted","Planned") or result.get("published") is not (state == "Published"):
             raise ValueError("inconsistent native repair state")
+        if stripes and state == "Published":
+            if type(result.get("output_drained")) is not bool:
+                raise ValueError("published stripe lacks a native output drain observation")
+            if not result["output_drained"]:
+                return "awaiting-output"
         with self.db:
             self.db.execute("UPDATE actions SET operation=?,child=? WHERE file=?", (operation,child,file))
             if state != "Planned":
