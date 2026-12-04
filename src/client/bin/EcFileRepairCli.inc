@@ -1,8 +1,8 @@
 // Included after Config and the shared CLI parsers. Existing mode4 command
 // dispatch stays unchanged; this facade owns only explicit repair commands.
 bool isMode4RepairCommand(std::string_view command) {
-  return command == "mode4-repair" || command == "mode4-resume-repair" || command == "mode4-query-repair" ||
-         command == "mode4-close-repair-debt";
+  return command == "mode4-repair" || command == "mode4-prepare-repair" || command == "mode4-resume-repair" ||
+         command == "mode4-query-repair" || command == "mode4-close-repair-debt";
 }
 Result<std::array<uint8_t, 10>> repairSources(std::string_view text, uint16_t mask) {
   std::array<uint8_t, 10> out{};
@@ -36,8 +36,9 @@ const char *repairModeName(meta::EcFileRepairMode mode) {
   return "invalid";
 }
 int executeMode4Repair(const Config &cfg, const std::string &command) {
-  const bool fresh = command == "mode4-repair";
-  const bool transfers = fresh || command == "mode4-resume-repair";
+  const bool prepareOnly = command == "mode4-prepare-repair";
+  const bool fresh = command == "mode4-repair" || prepareOnly;
+  const bool transfers = command == "mode4-repair" || command == "mode4-resume-repair";
   std::unique_ptr<EcTreeRepairJournal> journal;
   std::unique_ptr<EcFilePwriteJournal> session;
   EcTreeRepairOutcome result;
@@ -238,6 +239,11 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto created = EcTreeRepairJournal::create(cfg.run_dir(), std::move(*record));
       if (!created) return fail(std::move(created.error()));
       journal = std::move(*created);
+      // The scheduler can persist these IDs before allowing the first repair RPC.
+      if (prepareOnly) {
+        emit();
+        return 0;
+      }
       session.reset();
     }
     auto connected = EcFileRepairClient::connect(metadata, storage, mgmtd, credentials, ns);
