@@ -5,6 +5,7 @@
 #include "detail/EcStripeClientCore.h"
 #include "detail/EcStripeReadAssembly.h"
 #include "fbs/meta/EcRequestDigest.h"
+#include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::client::ec::detail {
@@ -118,8 +119,10 @@ struct BlockWork {
     std::lock_guard lock(mutex);
     return error.has_value();
   }
-  void fail(Status value) {
+  bool onlyQuorumFailures = true;
+  void fail(Status value, bool unavailableQuorum = false) {
     std::lock_guard lock(mutex);
+    onlyQuorumFailures &= unavailableQuorum;
     if (!error) error = std::move(value);
   }
 };
@@ -134,7 +137,12 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   CO_RETURN_ON_ERROR(handle);
   folly::CancellationCallback cancelled(work->session->stop.getToken(), [&handle] { handle->cancel(); });
   auto selected = co_await handle->takeReady();
-  CO_RETURN_ON_ERROR(selected);
+  if (!selected) {
+    // The selector aggregates rejected candidates into this error only when
+    // fewer than ten validated replies can still arrive.
+    work->fail(selected.error(), selected.error().code() == StorageClientCode::kChecksumMismatch);
+    co_return Void{};
+  }
   CO_RETURN_ON_ERROR(work->core->active(work->session->control));
   if (work->session->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   const uint32_t shardBytes = work->pinned.manifest.fragments[0].integrity.wholeLength;
@@ -158,6 +166,57 @@ CoTask<void> blockOwned(std::shared_ptr<BlockWork> work, uint32_t block) {
   } catch (...) {
     work->fail(Status(StatusCode::kIOError));
   }
+}
+
+// In format v1 the systematic data slots after ceil(logicalLength/shardBytes)
+// consist entirely of padding. Each such slot supplies a known equation,
+// without a Storage response. The remaining rows of this MDS code are
+// independent after restricting them to the unknown systematic slots.
+CoTryTask<void> readShortStripe(EcBlockReadTransport &transport,
+                                const meta::EcV2PinnedRead &pinned,
+                                const std::array<storage::EcCapabilityV2, 12> &grants,
+                                const std::array<storage::VersionedChainId, 12> &routes,
+                                const EcReadControl &control,
+                                std::string &logical) {
+  const auto &manifest = pinned.manifest;
+  const uint32_t width = manifest.fragments[0].integrity.wholeLength;
+  const size_t unknown = 1 + (manifest.logicalLength - 1) / width;
+  for (uint32_t block = 0; block < manifest.fragments[0].integrity.blockCount; ++block) {
+    auto input = makeEcBlockReadInput(pinned, grants, routes, block);
+    CO_RETURN_ON_ERROR(input);
+    const uint32_t length = manifest.fragments[0].integrity.blocks[block].validLength;
+    const std::string zeros(length, '\0');
+    std::array<storage::EcCodecShardView, 10> rows{};
+    std::array<std::string, 10> received;
+    size_t used = 0;
+    for (size_t slot = unknown; slot < 10; ++slot) {
+      const auto &fragment = manifest.fragments[slot];
+      CO_RETURN_ON_ERROR(storage::verifyEcIntegrityBlock(fragment.identity, fragment.integrity, block, zeros));
+      rows[used++] = {static_cast<uint16_t>(slot), zeros};
+    }
+    for (uint16_t slot = 0; slot < 12 && used < rows.size(); ++slot) {
+      if (slot >= unknown && slot < 10) continue;
+      if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+      if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+      const auto &request = input->requests[slot];
+      auto result = co_await transport.read(request, control);
+      if (!result) {
+        const auto code = result.error().code();
+        if (code == StatusCode::kDataCorruption || code == StorageClientCode::kChecksumMismatch ||
+            code == StorageClientCode::kProtocolMismatch || code == StorageClientCode::kNotInitialized || code == StorageClientCode::kRoutingError ||
+            code == StorageClientCode::kTimeout || code == RPCCode::kConnectFailed || code == RPCCode::kSendFailed)
+          continue;
+        co_return makeError(result.error());
+      }
+      if (!storage::validateEcReadBlockV2(*result, request)) continue;
+      received[used] = std::move(result->payload.data);
+      rows[used] = {slot, received[used]};
+      ++used;
+    }
+    if (used < rows.size()) co_return makeError(StatusCode::kIOError, "insufficient independent rows for shortened EC stripe");
+    CO_RETURN_ON_ERROR(assembleEcReadBlock(rows, width, block * storage::kEcIntegrityBlockBytes, length, logical));
+  }
+  co_return Void{};
 }
 
 CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core,
@@ -212,20 +271,27 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       (2 * storage::kEcIntegrityMaxBlocks + 12 * core->limits.readBlocks) * storage::kEcIntegrityBlockBytes;
   bounds.maxOperationTime = core->limits.maxOperationTime;
   auto options = foregroundEcReadOptions(failures, state->control.deadline, state->control.readQuorumFirst);
-  reader = std::make_unique<EcBlockRead>(std::make_shared<RoutedReadTransport>(
-                                           core->storage, std::move(failures), state->control.transport),
-                                         core->executor,
-                                         bounds);
   EcStripeReadOutput output;
   output.pinned = pinned;
   output.contentSha256 = acquired->contentSha256;
   output.logicalData.resize(pinned.manifest.logicalLength);
-  auto work = std::make_shared<BlockWork>(core, state, *reader, pinned, std::move(grants), routes, options, output.logicalData);
+  auto transport = std::make_shared<RoutedReadTransport>(core->storage, std::move(failures), state->control.transport);
+  const auto width = pinned.manifest.fragments[0].integrity.wholeLength;
+  reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds);
+  auto work = std::make_shared<BlockWork>(core, state, *reader, pinned, grants, routes, options, output.logicalData);
   std::vector<CoTask<void>> tasks;
   tasks.reserve(blocks);
   for (uint32_t block = 0; block != blocks; ++block) tasks.push_back(blockOwned(work, block));
   co_await folly::coro::collectAllWindowed(std::move(tasks), core->limits.readBlocks);
-  if (work->error) co_return makeError(*work->error);
+  if (work->error) {
+    if (!work->onlyQuorumFailures || pinned.manifest.logicalLength > uint64_t(width) * 9)
+      co_return makeError(*work->error);
+    work.reset();
+    co_await reader->close();
+    reader.reset();
+    CO_RETURN_ON_ERROR(co_await readShortStripe(*transport, pinned, grants, routes,
+                                                {state->control.deadline, state->stop.getToken()}, output.logicalData));
+  }
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   std::array<std::string_view, 10> data{};
