@@ -56,11 +56,14 @@ class Planner:
         self.observations += 1
         self.last_observation = ns
 
-    def complete(self, file_id, now_ns):
+    def _check_completion(self, file_id, now_ns):
         if self.inflight is None or type(file_id) is not int or file_id != self.inflight or type(now_ns) is not int:
             raise ValueError("completion does not match the in-flight file")
         if now_ns <= self.boundary or (self.last_observation is not None and now_ns <= self.last_observation):
             raise ValueError("completion must follow all observations in its half-open interval")
+
+    def complete(self, file_id, now_ns):
+        self._check_completion(file_id, now_ns)
         self.completed.append(file_id)
         self.boundary = now_ns
         self.inflight = None
@@ -71,6 +74,16 @@ class Planner:
                            if len(path)==2 and path[0] in healthy and path[1] in healthy)
         return first, second
 
+    def _score_order(self, mixture, order):
+        healthy = set(self.completed)
+        value = 0.0
+        for file in order[:-1]:
+            healthy.add(file)
+            first, second = self._expected_depths(mixture, healthy)
+            value += first
+            value += second
+        return value
+
     def decide(self, now_ns):
         if self.inflight is not None or type(now_ns) is not int or now_ns != self.boundary or len(self.completed)==4:
             raise ValueError("a decision requires a start or positive completion")
@@ -79,16 +92,7 @@ class Planner:
         weight = 1/(1+x) if self.log_odds >= 0 else x/(1+x)
         mixture = {p:(1-weight)*self.baseline[p]+weight*self._adaptive(p) for p in self.paths}
         remaining = [f for f in self.reference if f not in self.completed]
-        scores = {}
-        for order in permutations(remaining):
-            healthy = set(self.completed)
-            value = 0.0
-            for file in order[:-1]:
-                healthy.add(file)
-                first, second = self._expected_depths(mixture, healthy)
-                value += first
-                value += second
-            scores[order] = value
+        scores = {order:self._score_order(mixture, order) for order in permutations(remaining)}
         best = max(scores.values())
         # permutations() yields the historical ranking first among ties.
         order = next(p for p,s in scores.items() if best-s <= 1e-12)
