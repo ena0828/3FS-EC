@@ -1558,7 +1558,7 @@ void hf3fs_open(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
       }
       fi->direct_io = 1;
       fi->keep_cache = 0;
-      auto handle = std::make_unique<FileHandle>(FileHandle{ptr, true, Uuid::zero(), {}, opened->handle});
+      auto handle = std::make_unique<FileHandle>(FileHandle{ptr, true, Uuid::zero(), {}, opened->handle, userInfo.gid});
       fi->fh = reinterpret_cast<uintptr_t>(handle.get());
       const int rc = fuse_reply_open(req, fi);
       replied = true;
@@ -2055,11 +2055,13 @@ void hf3fs_release(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
   }
 
   if (isEcFile(ptr->inode)) {
-    if (d.ecFiles && reinterpret_cast<FileHandle *>(fi->fh)->ecFile) {
+    const auto &handle = *reinterpret_cast<FileHandle *>(fi->fh);
+    if (d.ecFiles && handle.ecFile) {
       try {
-        auto user = UserInfo(Uid(fuse_req_ctx(req)->uid), Gid(fuse_req_ctx(req)->gid), d.fuseToken);
-        auto done =
-            folly::coro::blockingWait(d.ecFiles->release(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, user));
+        // Linux sends FUSE_RELEASE without caller credentials. Close the session
+        // under the identity bound to this kernel handle at open or create.
+        auto user = UserInfo(handle.ecFile->owner.uid, handle.ecOpenerGid, d.fuseToken);
+        auto done = folly::coro::blockingWait(d.ecFiles->release(*handle.ecFile, user));
         if (!done) {
           observeEcCallbackFailure("release", "close", done.error().code());
           handle_error(req, done);
@@ -2229,7 +2231,7 @@ void hf3fs_create(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t m
       }
       fi->direct_io = 1;
       fi->keep_cache = 0;
-      auto handle = std::make_unique<FileHandle>(FileHandle{ptr, true, Uuid::zero(), {}, opened->handle});
+      auto handle = std::make_unique<FileHandle>(FileHandle{ptr, true, Uuid::zero(), {}, opened->handle, userInfo.gid});
       fi->fh = reinterpret_cast<uintptr_t>(handle.get());
       const int rc = fuse_reply_create(req, &e, fi);
       replied = true;

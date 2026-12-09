@@ -158,6 +158,7 @@ struct FileHandle {
   Uuid sessionId;
   std::optional<client::ec::EcReadHandle> ecRead;
   std::optional<EcMountHandle> ecFile;
+  flat::Gid ecOpenerGid{};
 
   /* FileHandle(std::shared_ptr<RcInode> rcinode, bool oDirect, Uuid sessionId) */
   /*       : rcinode(rcinode), */
