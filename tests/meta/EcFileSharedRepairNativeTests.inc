@@ -152,6 +152,17 @@ TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndR
     auto journal = EcTreeRepairJournal::create(std::filesystem::path(traces_.path().string()) /
                                               fmt::format("gc-repair-{}", step), *run);
     ASSERT_OK(journal);
+    auto begin = request<BeginEcFileRepairReq>();
+    begin.intent = run->intent;
+    begin.uuid = run->intent.request;
+    ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+    auto prepare = request<PrepareEcSharedFileRepairReq>();
+    prepare.uuid = run->prepareRequest;
+    prepare.intent = run->intent;
+    auto prepared = blockingWait(metaClient_->prepareEcSharedFileRepair(prepare));
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->access);
+    ASSERT_FALSE(prepared->access->secondWrite);
     auto result = (*client)->repair(**journal, ctl());
     ASSERT_FALSE(result.failure) << (result.failure ? result.failure->describe() : "");
     ASSERT_TRUE(result.progress.record && result.progress.record->state == EcFileRepairState::Published);
@@ -167,6 +178,24 @@ TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndR
     auto manifest = blockingWait(EcCatalog::getManifest(*raw, object, 0, result.progress.record->child.targetRevision));
     ASSERT_OK(manifest);
     revisions[step + 1] = manifest->manifest;
+    raw.reset();
+    if (step == 0) {
+      // Reopen the same physical targets and replay the actual original Meta
+      // grant. All independent identity, clock and content bindings still hold.
+      const auto &fragment = revisions[1].fragments[0];
+      ASSERT_TRUE(serde::equals(prepared->access->plan.targets[0].identity, fragment.identity));
+      EcV2AllocationBinding allocation;
+      allocation.fragment = fragment;
+      storage::EcBeginStageV2Req oldRequest;
+      oldRequest.request = access(allocation);
+      oldRequest.grant = prepared->access->firstWrite;
+      ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+      const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+      ASSERT_LE(oldRequest.grant.claims.issuedAtSeconds, now);
+      ASSERT_GT(oldRequest.grant.claims.expiresAtSeconds, now);
+      ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(oldRequest, control())), StatusCode::kTokenStale);
+    }
   }
   const auto &inherited = revisions[0].fragments[2].identity;
   const auto &replacement = revisions[1].fragments[0].identity;
