@@ -118,7 +118,7 @@ class Adapter:
                     self.confirm_failure = False
                     return {**row, 'status_code': 4085, 'outcome': 'unknown'}
                 o = self.observations[f['identity']['child']]
-                self.resolutions[rid] = {'identity': copy.deepcopy(row['identity']), 'resolutionId': rid,
+                self.resolutions[rid] = {'version': 1, 'identity': copy.deepcopy(row['identity']), 'resolutionId': rid,
                     'confirmingClientNamespace': self.namespace, 'candidates': o['candidates'],
                     'candidateReservationsReleaseEligible': True, 'collected': False,
                     'physicalReclamationConfirmed': False, 'issuanceSequence': o['issuanceSequence'],
@@ -392,6 +392,28 @@ class OutputReservationTests(unittest.TestCase):
                          ['NoIssuanceAfterClose', 'NeverBoundAfterClose', 'Published_retained'])
         self.assertEqual(result['candidate_count'], 36); self.assertEqual(result['eligible_candidate_count'], 24)
         self.assertFalse(any(c['eligible'] for c in result['children'][2]['candidates']))
+
+    def invalid_resolution(self, **changes):
+        item = self.identities[0]
+        self.adapter.observations[item['child']] = observation(item, bound=False, seq='7')
+        original = self.adapter.response
+
+        def changed(op):
+            row = original(op)
+            if row.get('resolution'):
+                row['resolution'].update(changes)
+            return row
+
+        self.adapter.response = changed
+        with self.assertRaises(m.gc.CheckError):
+            self.run_classifier()
+        self.assertFalse((self.folder / 'completion.json').exists())
+
+    def test_terminal_issuance_cannot_be_reclassified_as_never_issued(self):
+        self.invalid_resolution(issuanceSequence='0', kind='NoIssuanceAfterClose')
+
+    def test_resolution_requires_supported_schema(self):
+        self.invalid_resolution(version=True)
 
     def test_missing_ecfe_never_becomes_resolution_or_empty_success(self):
         self.adapter.observations.clear()

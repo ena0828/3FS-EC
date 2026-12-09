@@ -500,7 +500,8 @@ class Classifier:
                 self.require_missing_resolution_query(query)
                 result = self.perform(confirm)
             r = result['value'].get('resolution')
-            require(type(r) is dict and same(r.get('identity'), dto_identity(identity)) and
+            require(type(r) is dict and type(r.get('version')) is int and r['version'] == 1 and
+                    same(r.get('identity'), dto_identity(identity)) and
                     r.get('resolutionId') == resolution and same(r.get('candidates'), value['candidates']) and
                     r.get('candidateReservationsReleaseEligible') is True and r.get('collected') is False and
                     r.get('physicalReclamationConfirmed') is False and
@@ -508,6 +509,7 @@ class Classifier:
                     result['value'].get('metadata_resolution_only') is True, 'Resolution differs from exact candidate set')
             gc.uid(r.get('confirmingClientNamespace'))
             seq = gc.decimal(r.get('issuanceSequence'))
+            require(seq == gc.decimal(value.get('issuanceSequence')), 'Resolution issuance differs from terminal observation')
             require(type(r.get('kind')) is str and
                     r['kind'] == ('NoIssuanceAfterClose' if seq == '0' else 'NeverBoundAfterClose'),
                     'Resolution kind differs')
