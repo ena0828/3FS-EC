@@ -355,7 +355,9 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   using StorageClientInMem::StorageClientInMem;
   storage::EcCodec::Shards shards;
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
-  std::atomic<unsigned> transportMask{0};
+  std::atomic<unsigned> transportMask{0}, payloadBytes{0};
+  uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
+  std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
   CoTryTask<storage::EcReadBlockResultV2> readEcBlockV2Controlled(storage::EcReadBlockV2Req wire,
                                                                   storage::client::EcRequestControl control) override {
     transportMask.fetch_or(control.transport == EcStorageTransportPolicy::TcpOnly ? 1u :
@@ -367,7 +369,11 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     mask.fetch_or(1u << req.identity.shard);
     // Two actual candidate errors require parity, rather than returning ten
     // unconstrained data buffers directly to the range client.
-    if (req.identity.shard < 2) co_return makeError(StorageClientCode::kChunkNotFound);
+    if (requireFullDeadline && control.deadline < *requireFullDeadline)
+      co_return makeError(StorageClientCode::kTimeout);
+    const auto bit = 1u << req.identity.shard;
+    if (staleMask & bit) co_return makeError(StatusCode::kTokenStale);
+    if (missingMask & bit) co_return makeError(StorageClientCode::kChunkNotFound);
     storage::EcReadBlockResultV2 rsp;
     rsp.receipt.identity = req.identity;
     rsp.receipt.operationId = req.operationId;
@@ -381,6 +387,8 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     rsp.blockIndex = wire.blockIndex;
     rsp.payload.data = shards[req.identity.shard].substr(size_t(wire.blockIndex) * storage::kEcIntegrityBlockBytes,
                                                          req.integrity.blocks[wire.blockIndex].validLength);
+    if (corruptMask & bit) rsp.payload.data[0] ^= 1;
+    payloadBytes.fetch_add(rsp.payload.data.size());
     co_return rsp;
   }
 };
@@ -422,8 +430,8 @@ class TestEcTreeReadClient : public ::testing::Test {
     client_ = std::move(*connected);
   }
   EcStripeControl control() { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
-  void create(uint64_t offset, uint64_t length, uint64_t eof) {
-    auto run = prepareEcTreeRead(session_, "tree-client-test", 8, offset, length);
+  void create(uint64_t offset, uint64_t length, uint64_t eof, uint32_t width = 8) {
+    auto run = prepareEcTreeRead(session_, "tree-client-test", width, offset, length);
     ASSERT_OK(run);
     path_ = std::filesystem::path(temporary_.path().string()) / "range";
     auto opened = EcTreeReadJournal::create(path_, *run);
@@ -431,10 +439,10 @@ class TestEcTreeReadClient : public ::testing::Test {
     journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*opened));
     calls_->record = zeroRecord(*run, eof);
   }
-  void installData() {
+  void installData(std::string logical = "0123456789abcdefXYZ") {
     ASSERT_EQ(calls_->record.stripeCount, 1);
-    const std::string logical = "0123456789abcdefXYZ";
-    auto encoded = storage::EcCodec::encode(logical, 8);
+    const auto width = calls_->record.shardBytes;
+    auto encoded = storage::EcCodec::encode(logical, width);
     ASSERT_OK(encoded);
     storage_->shards = std::move(*encoded);
     auto &r = calls_->record;
@@ -506,7 +514,7 @@ class TestEcTreeReadClient : public ::testing::Test {
       c.nodeId = node.app.nodeId;
       c.chainId = target.chainId;
       c.targetId = target.targetId;
-      c.expectedLength = 8;
+      c.expectedLength = width;
       c.expectedCrc32c = f.integrity.wholeCrc32c;
       auto digest = storage::digestEcIntegrityV2(f.identity, f.integrity);
       ASSERT_OK(digest);
@@ -618,6 +626,136 @@ TEST_F(TestEcTreeReadClient, DataUsesNativeQuorumParityAndZeroFillsLogicalTail) 
   ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kTokenStale);
   EXPECT_EQ(storage_->calls, count);
   EXPECT_EQ(calls_->oldRelease, 0);
+}
+
+TEST_F(TestEcTreeReadClient, SmallUnalignedRangeReadsOnlyTwoIntersectingAuthenticatedBlocks) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t width = block + 13;
+  const uint32_t offset = width - 4;
+  const uint32_t length = 10;
+  std::string input(10 * width, '\0');
+  for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<char>((i * 17 + i / 97) % 251);
+  create(offset, length, input.size(), width);
+  installData(input);
+  storage_->missingMask = 0;
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            std::string_view(input).substr(offset, length));
+  EXPECT_EQ(storage_->mask.load(), 3u);
+  EXPECT_EQ(storage_->calls.load(), 2u);
+  EXPECT_EQ(storage_->payloadBytes.load(), 13u + block);
+  EXPECT_EQ(read->storageBlockCalls, 2u);
+  EXPECT_EQ(read->verifiedPayloadBytes, 13u + block);
+  EXPECT_EQ(read->wholeStripesVerified, 0u);
+  EXPECT_EQ(read->fallbackStripes, 0u);
+
+  // Read the identical durable range with the established whole-stripe path.
+  auto selected = control();
+  selected.verifyWholeStripe = true;
+  auto full = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(full);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(full->data.bytes().data()), full->data.size()),
+            std::string_view(input).substr(offset, length));
+  EXPECT_EQ(full->wholeStripesVerified, 1u);
+  EXPECT_EQ(full->fallbackStripes, 0u);
+  EXPECT_GE(full->storageBlockCalls, 20u);
+  EXPECT_GE(full->verifiedPayloadBytes, 10u * width);
+  EXPECT_EQ(storage_->calls.load(), 2 + full->storageBlockCalls);
+  EXPECT_EQ(storage_->payloadBytes.load(), 13 + block + full->verifiedPayloadBytes);
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, selected)));
+}
+
+TEST_F(TestEcTreeReadClient, ReadCrossesIntegrityBoundaryAndZeroFillsPastLogicalTail) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t width = 2 * block;
+  std::string input(block + 1, 'a');
+  input.back() = 'b';
+  create(block - 1, 6, width, width);
+  installData(input);
+  storage_->missingMask = 0;
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            std::string_view("ab\0\0\0\0", 6));
+  EXPECT_EQ(storage_->mask.load(), 1u);
+  EXPECT_EQ(read->storageBlockCalls, 2u);
+  EXPECT_EQ(read->verifiedPayloadBytes, 2u * block);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, FewerThanTenVerifiedFragmentsReturnNoPartialOutput) {
+  create(7, 4, 19);
+  installData();
+  storage_->missingMask = 3;
+  storage_->corruptMask = 4;
+  ASSERT_FALSE(blockingWait(client_->readTree(journal_, control())));
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, CorruptIntersectingPayloadFallsBackOnSamePinBeforePublishingBytes) {
+  create(9, 3, 19);
+  installData();
+  storage_->missingMask = 1;
+  storage_->corruptMask = 2;
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), "9ab");
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  EXPECT_EQ(read->fallbackStripes, 1u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->refresh, 1u);
+  EXPECT_EQ(calls_->oldAcquire, 0u);
+  EXPECT_EQ(storage_->mask.load() & (3u << 10), 3u << 10);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, DirectAttemptUsesAnEarlierDeadlineAndQuorumKeepsCallerDeadline) {
+  create(9, 3, 19);
+  installData();
+  storage_->missingMask = 0;
+  const auto selected = control();
+  storage_->requireFullDeadline = selected.deadline;
+  auto read = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), "9ab");
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  EXPECT_EQ(read->fallbackStripes, 1u);
+  EXPECT_GE(read->storageBlockCalls, 11u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, StaleReadOrInvalidUntouchedGrantReturnsNoBytes) {
+  create(9, 3, 19);
+  installData();
+  storage_->missingMask = 0;
+  storage_->staleMask = 2;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kTokenStale);
+  EXPECT_EQ(storage_->calls.load(), 1u);
+  EXPECT_EQ(storage_->mask.load(), 2u);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  storage_->staleMask = 0;
+  calls_->data->readGrants[11]->claims.scopeId = Uuid::random();
+  ASSERT_FALSE(blockingWait(client_->readTree(journal_, control())));
+  EXPECT_EQ(storage_->calls.load(), 1u);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+}
+
+TEST_F(TestEcTreeReadClient, ExtentInDataSlotsLogicalHoleReturnsZerosWithoutStorageReads) {
+  create(25, 16, 60);
+  installData();
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->data.size(), 16u);
+  EXPECT_TRUE(std::all_of(read->data.bytes().begin(), read->data.bytes().end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_EQ(calls_->refresh, 1u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+  EXPECT_EQ(read->verifiedPayloadBytes, 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
 TEST_F(TestEcTreeReadClient, ReleasedReadExportPreservesTwelveIdentitiesAndJournalBytes) {

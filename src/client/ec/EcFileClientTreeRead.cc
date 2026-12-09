@@ -3,6 +3,7 @@
 #include <folly/CancellationToken.h>
 
 #include "detail/EcFileClientCore.h"
+#include "detail/EcPinnedReadRange.h"
 
 namespace hf3fs::client::ec::detail {
 namespace {
@@ -155,10 +156,19 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       break;
     }
     const auto &pin = j->record().intent.selection.pins[i];
+    if (refresh->read->manifest.fragments[0].integrity.wholeLength != j->record().shardBytes) {
+      error.emplace(StatusCode::kDataCorruption, "pinned fragment width differs from tree stripe geometry");
+      break;
+    }
+    auto range = std::make_shared<EcPinnedReadRange>();
+    range->offset = slice.offsetInStripe;
+    const auto logicalLength = entry.slot.logicalLength;
+    range->length = slice.offsetInStripe >= logicalLength
+                        ? 0 : std::min<uint64_t>(slice.length, logicalLength - slice.offsetInStripe);
     auto session = stripe->startPinnedRead(
         {j->record().session.object, pin.stripe, pin.pin, j->record().refreshRequests[i], j->record().releaseRequest},
         std::move(*refresh->read),
-        control);
+        control, range);
     if (!session) {
       error = std::move(session.error());
       break;
@@ -167,15 +177,12 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       auto part = co_await session->takeReady();
       if (!part)
         error = std::move(part.error());
-      else if (!same(part->pinned.snapshot, *entry.snapshot) || part->logicalData.size() != entry.slot.logicalLength ||
+      else if (!same(part->pinned.snapshot, *entry.snapshot) || part->logicalData.size() != range->length ||
                part->contentSha256 != entry.slot.contentSha256)
         error.emplace(StatusCode::kDataCorruption, "decoded stripe differs from fixed tree slot");
       else {
-        const auto available =
-            slice.offsetInStripe < part->logicalData.size() ? part->logicalData.size() - slice.offsetInStripe : 0;
-        const auto bytes = std::min<size_t>(slice.length, available);
-        if (bytes)
-          std::memcpy(output.data.bytes().data() + copied, part->logicalData.data() + slice.offsetInStripe, bytes);
+        if (range->length)
+          std::memcpy(output.data.bytes().data() + copied, part->logicalData.data(), range->length);
         // Data's logical tail through the captured stripe/EOF is a hole.
         copied += slice.length;
       }
@@ -186,6 +193,10 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     }
     if (error) session->cancel();
     co_await folly::coro::co_withCancellation(CancellationToken{}, session->waitLocalCleanup());
+    output.storageBlockCalls += range->storageCalls.load(std::memory_order_relaxed);
+    output.verifiedPayloadBytes += range->verifiedPayloadBytes.load(std::memory_order_relaxed);
+    output.wholeStripesVerified += range->verifiedWholeStripe;
+    output.fallbackStripes += range->fellBack;
   }
   if (!error && copied != output.data.size()) error.emplace(StatusCode::kDataCorruption);
   if (!error) {

@@ -177,8 +177,9 @@ Result<EcStripeReadSession> EcStripeClient::startRead(EcStripePinIds request, Ec
 }
 Result<EcStripeReadSession> EcStripeClient::startPinnedRead(EcStripePinIds request,
                                                             meta::AcquireEcReadV2Rsp read,
-                                                            EcStripeControl control) {
-  return core_->startRead(std::move(request), control, std::move(read));
+                                                            EcStripeControl control,
+                                                            std::shared_ptr<detail::EcPinnedReadRange> range) {
+  return core_->startRead(std::move(request), control, std::move(read), std::move(range));
 }
 CoTryTask<meta::ReleaseEcReadV2Rsp> EcStripeClient::release(EcStripeReadSession &session, EcStripeControl control) {
   auto state = session.state_;

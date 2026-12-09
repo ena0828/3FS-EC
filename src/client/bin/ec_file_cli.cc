@@ -84,6 +84,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_metrics, false);
   CONFIG_ITEM(storage_transport, "tcp");
   CONFIG_ITEM(read_quorum_first, false);
+  CONFIG_ITEM(verify_whole_stripe, false);
   CONFIG_OBJ(ib_devices, net::IBDevice::Config);
   CONFIG_ITEM(deadline_seconds, uint32_t{300});
   CONFIG_ITEM(worker_threads, uint32_t{4});
@@ -131,7 +132,7 @@ Result<std::string> tokenFile(const std::string &path) {
 
 EcStripeControl control(const Config &c) {
   return {std::chrono::steady_clock::now() + std::chrono::seconds(c.deadline_seconds()),
-          {}, *parseEcStorageTransport(c.storage_transport()), c.read_quorum_first()};
+          {}, *parseEcStorageTransport(c.storage_transport()), c.read_quorum_first(), c.verify_whole_stripe()};
 }
 void printProgress(const EcFileRunJournal &j) {
   if (j.latest()) {
