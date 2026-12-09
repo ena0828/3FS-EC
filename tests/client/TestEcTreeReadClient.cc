@@ -664,6 +664,36 @@ TEST_F(TestEcTreeReadClient, SmallUnalignedRangeReadsOnlyTwoIntersectingAuthenti
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, selected)));
 }
 
+TEST_F(TestEcTreeReadClient, ReadCrossesIntegrityBoundaryAndZeroFillsPastLogicalTail) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t width = 2 * block;
+  std::string input(block + 1, 'a');
+  input.back() = 'b';
+  create(block - 1, 6, width, width);
+  installData(input);
+  storage_->missingMask = 0;
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            std::string_view("ab\0\0\0\0", 6));
+  EXPECT_EQ(storage_->mask.load(), 1u);
+  EXPECT_EQ(read->storageBlockCalls, 2u);
+  EXPECT_EQ(read->verifiedPayloadBytes, 2u * block);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, FewerThanTenVerifiedFragmentsReturnNoPartialOutput) {
+  create(7, 4, 19);
+  installData();
+  storage_->missingMask = 3;
+  storage_->corruptMask = 4;
+  ASSERT_FALSE(blockingWait(client_->readTree(journal_, control())));
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
 TEST_F(TestEcTreeReadClient, CorruptIntersectingPayloadFallsBackOnSamePinBeforePublishingBytes) {
   create(9, 3, 19);
   installData();
