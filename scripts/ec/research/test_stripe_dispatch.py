@@ -22,7 +22,8 @@ class StripeDispatchTest(unittest.TestCase):
                         reference=candidates, repair_ns={str(i): 1 for i in candidates}, scenarios=[0], start_ns=0,
                         paths=[[]] + [[i] for i in candidates], prior=[[[7], 15]], jobs={})
         for i in candidates:
-            expect = dict(cluster="example", client_namespace="ns", inode_decimal="88", incarnation="v", session="s",
+            expect = dict(cluster="example", client_namespace=str(UUID(int=101)), inode_decimal="88",
+                          incarnation=str(UUID(int=102)), session=str(UUID(int=103)),
                           stripe_decimal=str(i), replacement_mask_decimal="2049", source_order=list(range(1, 11)),
                           strategy="pipeline", delivery="return", window=2)
             source = dict(revision_decimal=str(i+1), generation_decimal="1", content_sha256="a"*64,
@@ -154,7 +155,8 @@ class StripeDispatchTest(unittest.TestCase):
 
     def accepted_snapshots(self, i):
         old = self.manifest(i)
-        old["root"]["visible_length_decimal"] = "8192"
+        old["root"]["visible_length_decimal"] = str(8 * 10 * 4096)
+        old["owner"]["uid_decimal"] = "1000"
         old.update(range=str(UUID(int=910)), birth=str(UUID(int=911)), shard_bytes=4096)
         new = deepcopy(old)
         new["range"] = str(UUID(int=912))
@@ -171,6 +173,58 @@ class StripeDispatchTest(unittest.TestCase):
     def accepted_query(self, i, state="Planned", drained=False, released=False):
         return dict(self.receipt(i, state), output_drained=drained, source_released=released,
                     all_cleanup_complete=drained and released)
+
+    def test_invalid_full_export_cannot_be_bound_or_dispatched(self):
+        cases = [
+            (None, "birth", str(UUID(int=0))), (None, "range", None),
+            (None, "range", "not-a-uuid"), (None, "shard_bytes", 0),
+            (None, "shard_bytes", True), (None, "shard_bytes", "4096"),
+            (None, "shard_bytes", (1 << 20) + 1),
+            ("owner", "uid_decimal", "01000"), ("owner", "uid_decimal", str(1 << 32)),
+            ("root", "visible_length_decimal", "00"), ("root", "visible_length_decimal", str(1 << 64)),
+            ("root", "visible_length_decimal", str(7 * 10 * 4096)),
+            ("row", "logical_length_decimal", "0"), ("row", "logical_length_decimal", "40961"),
+            ("alloc", "allocation", str(UUID(int=0))), ("row", "allocations", None),
+        ]
+        with open_queue(self.path, self.cfg) as q:
+            for section, key, value in cases:
+                def malformed(i, job):
+                    snap, _ = self.accepted_snapshots(i)
+                    row = snap["revisions"][0]
+                    target = {None: snap, "owner": snap["owner"], "root": snap["root"],
+                              "row": row, "alloc": row["allocations"][0]}[section]
+                    if value is None and key == "range":
+                        del target[key]
+                    else:
+                        target[key] = value
+                    return self.record(i, job), snap
+                with self.subTest(section=section, key=key, value=value), self.assertRaises(ValueError):
+                    q.next_action(malformed, malformed)
+                self.assertEqual(q.next_action(), ("unbound", 7))
+                self.assertEqual(q.db.execute("SELECT COUNT(*) FROM stripe_inputs").fetchone(), (0,))
+            def incomplete_native(i, job):
+                snap, _ = self.accepted_snapshots(i)
+                snap["metadata_observation_only"] = True
+                del snap["revisions"][0]["allocations"]
+                return self.record(i, job), snap
+            with self.assertRaises(ValueError):
+                q.next_action(recover_prepared=incomplete_native)
+            self.assertEqual(q.next_action(recover_prepared=lambda i, job:
+                             (self.record(i, job), self.accepted_snapshots(i)[0])), ("dispatch", 7))
+
+    def test_invalid_historical_full_export_cannot_be_replaced_by_an_archive(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+            raw, = q.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (i,)).fetchone()
+            entry = json.loads(raw)
+            entry["source_snapshot"]["range"] = str(UUID(int=0))
+            with q.db:
+                q.db.execute("UPDATE stripe_inputs SET binding=? WHERE file=?", (json.dumps(entry), i))
+        with open_queue(self.path, self.cfg) as q:
+            with self.assertRaises(ValueError):
+                q.begin_accepted_close(lambda _: self.accepted_query(i), lambda *_: self.accepted_snapshots(i))
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.db.execute("SELECT COUNT(*) FROM accepted_closures").fetchone(), (0,))
 
     def test_reopen_uses_original_allocations_saved_at_binding(self):
         def prepare(i, job):
