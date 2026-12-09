@@ -205,6 +205,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
               ? (record.identity.endpoints.count < 12 || record.identity.endpoints.count > 22)
               : record.identity.endpoints.count != 12)
         co_return makeError(StatusCode::kDataCorruption);
+      bool probeSpans = true;
       for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
         if (record.observations[i]) continue;
         RMW_TRY(ready(control));
@@ -217,13 +218,24 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         RMW_TRY(ack);
         RMW_TRY(verifyEcScopeControlAck(*s->controlKey, *ack, *request));
         if (ack->claims.state != EcScopeControlState::Drained) co_return makeError(StorageClientCode::kResourceBusy);
-        auto ackRaw = s->db->createReadWriteTransaction();
-        if (!ackRaw) co_return makeError(StatusCode::kKVStoreNotFound);
-        EcFileTreeTxnBudget ackTx(*ackRaw, EcFileTreeTxnBudget::Profile::Rmw);
-        auto persisted =
-            co_await EcFileExecutionCatalog::recordAck(ackTx, owner, object, child, i, *s->controlKey, *request, *ack);
-        RMW_TRY(persisted);
-        RMW_TRY(co_await ackTx.commit());
+        for (const bool prefetch : {probeSpans, false}) {
+          auto ackRaw = s->db->createReadWriteTransaction();
+          if (!ackRaw) co_return makeError(StatusCode::kKVStoreNotFound);
+          EcFileTreeTxnBudget ackTx(*ackRaw, EcFileTreeTxnBudget::Profile::Rmw);
+          using Reads = EcFileExecutionCatalog::AckReads;
+          auto persisted = co_await EcFileExecutionCatalog::recordAck(
+              ackTx, owner, object, child, i, *s->controlKey, *request, *ack, prefetch ? Reads::BoundedSpan : Reads::Points);
+          // History in the probed span may have consumed the transaction's
+          // byte budget. Discard the uncommitted attempt and persist the same
+          // authenticated response with point reads, without another revoke.
+          if (!persisted && prefetch && ackTx.poisoned() && persisted.error().code() == StatusCode::kInvalidArg) {
+            probeSpans = false;
+            continue;
+          }
+          RMW_TRY(persisted);
+          RMW_TRY(co_await ackTx.commit());
+          break;
+        }
       }
     }
     RMW_TRY(ready(control));
