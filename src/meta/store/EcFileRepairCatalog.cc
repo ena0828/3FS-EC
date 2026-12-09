@@ -1,4 +1,6 @@
 #include "EcFileRepairCatalog.h"
+#include "EcSharedRepairCatalog.h"
+#include "EcTerminalEvidence.h"
 
 #include <algorithm>
 #include <limits>
@@ -162,6 +164,7 @@ CoTryTask<EcFileChildRecord> EcFileRepairCatalog::executionChild(Tx &t,
 CoTryTask<Void> EcFileRepairCatalog::requireExecutable(Tx &t, const EcOwner &o, const EcObjectRef &f, const Uuid &id) {
   auto r = co_await byChild(t, o, f, id);
   CO_RETURN_ON_ERROR(r);
+  if (r->intent.version != 1) co_return makeError(StatusCode::kTokenMismatch, "W1 requires a W1 repair intent");
   auto current = co_await requireCurrentSource(t, *r);
   CO_RETURN_ON_ERROR(current);
   co_return Void{};
@@ -349,8 +352,8 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
     Tx &t, const EcFileRepairRecord &repair, const EcTreeBirth &birth, std::array<EcRepairLayoutProposal, 2> proposals,
-    bool retained) {
-  if (repair.state == EcFileRepairState::Published)
+    bool retained, EcV2AllocationBindings *sources) {
+  if (repair.state == EcFileRepairState::Published && !sources)
     co_return makeError(StatusCode::kDataCorruption, "planning-only layout cannot have a publication");
   const auto &c = repair.child;
   const auto &object = repair.intent.object;
@@ -358,6 +361,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   const auto &id = repair.intent.child;
   auto source = co_await EcTreeSourcePinCatalog::query(t, pin(c));
   CO_RETURN_ON_ERROR(source);
+  if (sources) *sources = source->allocations;
   if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
   EcFileRepairLayout layout;
   layout.replacementMask = repair.intent.replacementMask;
@@ -444,7 +448,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
 bool EcFileRepairCatalog::hasSharedLayoutTag(std::string_view bytes) { return bytes.starts_with(kSharedLayoutTag); }
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
-    Tx &t, const EcFileRepairRecord &repair, std::string_view raw) {
+    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, EcV2AllocationBindings *sources) {
   if (!hasSharedLayoutTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "child already uses W1");
   raw.remove_prefix(kSharedLayoutTag.size());
   SharedRepairChoice stored;
@@ -454,7 +458,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
     co_return makeError(StatusCode::kDataCorruption, "invalid permanent repair choice");
   auto birth = co_await EcFileTreeCatalog::getBirth(t, repair.intent.object);
   CO_RETURN_ON_ERROR(birth);
-  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true);
+  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, sources);
   CO_RETURN_ON_ERROR(layout);
   if (layout->digest != stored.digest) co_return makeError(StatusCode::kDataCorruption, "repair choice digest changed");
   co_return layout;
@@ -474,6 +478,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::chooseSharedLayout(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id, std::array<EcRepairLayoutProposal, 2> proposals) {
   auto repair = co_await byChild(t, owner, object, id);
   CO_RETURN_ON_ERROR(repair);
+  if (repair->intent.version != 1) co_return makeError(StatusCode::kTokenMismatch, "planning-only choice requires v1");
   auto key = idKey(KeyPrefix::EcFileExecution, object, id);
   auto prior = co_await t.get(key);
   CO_RETURN_ON_ERROR(prior);
@@ -551,4 +556,5 @@ CoTryTask<std::shared_ptr<const storage::EcRepairPlan>> EcFileRepairCatalog::rep
     result.operationEndpoints[n] = execution->record.endpoints.endpoints[n].controlEndpoint();
   co_return storage::EcRepairPlan::create(std::move(result));
 }
+#include "detail/EcSharedRepairCatalog.inc"
 }  // namespace hf3fs::meta::server

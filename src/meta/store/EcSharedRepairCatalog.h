@@ -1,0 +1,54 @@
+#pragma once
+
+#include "EcFileRepairCatalog.h"
+
+namespace hf3fs::meta::server {
+enum class EcSharedRepairState : uint8_t { Issued = 1, Closing, Drained, Published, Aborted };
+
+struct EcSharedRepairObservation {
+  EcFileRepairRecord repair;
+  EcFileRepairLayout layout;
+  EcV2AllocationBindings sources;
+  EcManifest manifest;
+  EcSharedRepairState state = EcSharedRepairState::Issued;
+  uint64_t issuanceSequence = 0;
+  Uuid authority{};
+  EcV2OperationEndpoints endpoints;
+  std::optional<EcV2DrainRecord> drain;
+  std::shared_ptr<const storage::EcRepairPlan> plan;
+
+ private:
+  friend class EcSharedRepairCatalog;
+  std::string selection_;
+};
+
+class EcSharedRepairCatalog {
+ public:
+  using Tx = EcFileTreeTxnBudget;
+  static bool hasTag(std::string_view);
+  static CoTryTask<EcSharedRepairObservation> get(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
+  static CoTryTask<EcSharedRepairObservation> reserveIssuance(Tx &, const EcOwner &, const EcObjectRef &,
+                                                             const Uuid &child, const Uuid &authority,
+                                                             const std::array<EcRepairLayoutProposal, 2> &);
+  static CoTryTask<EcV2DrainRecord> startCancelClosing(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                      const Uuid &authority, const Uuid &revocation);
+  static CoTryTask<EcV2DrainRecord> recordAck(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, size_t,
+                                              const storage::EcScopeControlKey &, const storage::EcScopeControlRequest &,
+                                              const storage::EcScopeControlAck &);
+  static CoTryTask<EcV2DrainRecord> recordRetirement(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                    size_t, const storage::EcScopeControlKey &);
+  static CoTryTask<EcSharedRepairObservation> finishDrain(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                         const storage::EcScopeControlKey &);
+
+ private:
+  friend class EcSharedRepairPublicationVerifier;
+  friend class EcFileRepairCatalog;
+  static CoTryTask<EcV2DrainRecord> startPublishClosing(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                        const EcManifest &, const storage::EcSha256 &, const Uuid &authority,
+                                                        const Uuid &revocation);
+  static CoTryTask<Void> finishPublished(Tx &, const EcSharedRepairObservation &, const EcTreeRoot &);
+  static CoTryTask<Void> save(Tx &, const EcSharedRepairObservation &);
+  static CoTryTask<EcSharedRepairObservation> read(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                  bool installing);
+};
+}  // namespace hf3fs::meta::server
