@@ -6,6 +6,7 @@
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/storage/EcRequestControl.h"
 #include "fbs/storage/EcHelperDeadline.h"
+#include "fbs/storage/EcSharedRepairRights.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -18,20 +19,23 @@ Result<Void> binding(const EcRepairPlan &plan,
                      const EcRepairFragment &fragment,
                      const EcFragmentAccessV2 &request,
                      const EcCapabilityV2 &grant,
-                     uint16_t rights) {
+                     uint16_t rights,
+                     EcGrantScope scope,
+                     const Uuid &scopeId,
+                     bool exactRights) {
   CHECK_RESULT(integrityDigest, digestEcIntegrityV2(fragment.identity, fragment.integrity));
   const auto &claims = grant.claims;
   if (request.version != kEcGrantVersionV2 || !serde::equals(request.identity, fragment.identity) ||
       request.operationId != fragment.operationId || request.vChainId.chainId != fragment.endpoint.chainId ||
       request.targetId != fragment.endpoint.targetId || request.integrity != fragment.integrity ||
-      claims.version != kEcGrantVersionV2 || (claims.rights & rights) != rights ||
+      claims.version != kEcGrantVersionV2 || (claims.rights & rights) != rights || (exactRights && claims.rights != rights) ||
       !serde::equals(claims.identity, fragment.identity) || claims.fragmentOperationId != fragment.operationId ||
       claims.chainId != fragment.endpoint.chainId || claims.targetId != fragment.endpoint.targetId ||
       claims.nodeId != fragment.endpoint.nodeId || claims.engineUuid != fragment.endpoint.engineUuid ||
       claims.targetIncarnation != fragment.endpoint.targetIncarnation ||
       claims.expectedLength != fragment.integrity.wholeLength ||
       claims.expectedCrc32c != fragment.integrity.wholeCrc32c || claims.integrityDigest != integrityDigest ||
-      claims.scopeKind != EcGrantScope::WriteOperation || claims.scopeId != plan.input().operationId ||
+      claims.scopeKind != scope || claims.scopeId != scopeId ||
       claims.scopeObject != fragment.identity.object || claims.ownerUid != plan.input().ownerUid ||
       claims.clientNamespace != plan.input().clientNamespace) {
     return makeError(StatusCode::kInvalidArg, "native repair grant/request differs from fixed operation plan");
@@ -80,6 +84,23 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
     EcRepairObservation *observation,
     std::optional<EcHelperDirectDelegation> direct,
     EcStorageTransportPolicy transport) {
+  return createChecked(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
+                       std::move(direct), transport, std::nullopt);
+}
+
+Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createPinned(
+    Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+    Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport) {
+  if (sourcePin.is_nil() || !plan || sourcePin == plan->input().operationId)
+    return makeError(StatusCode::kInvalidArg, "shared repair requires a distinct fixed source pin");
+  return createChecked(std::move(plan), std::move(client), std::move(bindings), std::nullopt, observation,
+                       std::nullopt, transport, sourcePin);
+}
+
+Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createChecked(
+    Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+    std::optional<std::array<EcHelperCapability, 10>> helpers, EcRepairObservation *observation,
+    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport, std::optional<Uuid> sourcePin) {
   RETURN_ON_ERROR(validateEcStorageTransport(transport));
   if (!plan || !client) return makeError(StatusCode::kInvalidArg, "native repair requires plan and StorageClient");
   for (size_t i = 0; i != 10; ++i) {
@@ -87,7 +108,9 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
                             plan->input().sources[i],
                             bindings.sources[i].request,
                             bindings.sources[i].grant,
-                            uint16_t(EcGrantRightV2::ReadBlock)));
+                            uint16_t(EcGrantRightV2::ReadBlock),
+                            sourcePin ? EcGrantScope::ReadPin : EcGrantScope::WriteOperation,
+                            sourcePin.value_or(plan->input().operationId), sourcePin.has_value()));
     const auto &source = plan->input().sources[i];
     RETURN_ON_ERROR(makeEcReadBlockRequest({source.identity, source.operationId, source.endpoint, source.integrity},
                                            bindings.sources[i].grant,
@@ -99,9 +122,8 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
                             plan->input().targets[i],
                             bindings.targets[i].request,
                             bindings.targets[i].grant,
-                            uint16_t(EcGrantRightV2::Begin) | uint16_t(EcGrantRightV2::Append) |
-                                uint16_t(EcGrantRightV2::Query) | uint16_t(EcGrantRightV2::Reconcile) |
-                                uint16_t(EcGrantRightV2::Seal)));
+                            kEcSharedRepairTargetRights, EcGrantScope::WriteOperation,
+                            plan->input().operationId, sourcePin.has_value()));
   }
   if (direct) {
     if (!helpers) return makeError(StatusCode::kInvalidArg, "direct delivery requires native helper capabilities");

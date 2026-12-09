@@ -32,6 +32,9 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       EcRepairObservation *observation = nullptr,
       std::optional<storage::EcHelperDirectDelegation> direct = std::nullopt,
       EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly);
+  static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
+      Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+      Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport);
   bool supportsHelperChain() const override { return helpers_.has_value(); }
   bool supportsHelperDirect() const override { return helpers_.has_value() && direct_.has_value(); }
   CoTryTask<void> begin(Plan, uint8_t target, EcRepairControl) override;
@@ -42,6 +45,10 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   CoTryTask<void> helperDirectBlock(Plan, uint32_t block, EcRepairControl) override;
 
  private:
+  static Result<std::shared_ptr<NativeEcRepairTransport>> createChecked(
+      Plan, std::shared_ptr<storage::client::StorageClient>, EcRepairNativeBindings,
+      std::optional<std::array<storage::EcHelperCapability, 10>>, EcRepairObservation *,
+      std::optional<storage::EcHelperDirectDelegation>, EcStorageTransportPolicy, std::optional<Uuid> sourcePin);
   NativeEcRepairTransport(Plan plan,
                           std::shared_ptr<storage::client::StorageClient> client,
                           EcRepairNativeBindings bindings,
