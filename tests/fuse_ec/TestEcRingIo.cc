@@ -65,7 +65,7 @@ class RingMount {
 struct RingJob {
   RingMount mount;
   meta::Inode inode{};
-  flat::UserInfo user{flat::Uid(123), flat::Gid(321), {}};
+  flat::UserInfo user{flat::Uid(123), flat::Gid(321)};
   unsigned maintenance = 0, observed = 0;
   std::optional<uint64_t> length;
   std::array<uint8_t, 8> buffer{};
