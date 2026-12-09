@@ -455,6 +455,11 @@ class DropPublishMetaService : public MetaSerdeService {
 
 struct ControlFailure {
   std::mutex mutex;
+  Uuid publicationChild = Uuid::zero();
+  bool damageReadReply = false;
+  bool damageSealReplies = false;
+  uint16_t completedReads = 0;
+  uint16_t completedSeals = 0;
   Uuid scope = Uuid::zero();
   bool fail = false;
   size_t actualRevokes = 0;
@@ -484,6 +489,31 @@ class ControlFailureStorageService : public storage::StorageService {
   ControlFailureStorageService(storage::StorageOperator &op, ControlFailure &fault)
       : StorageService(op),
         fault_(fault) {}
+  CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
+    auto response = co_await StorageService::readEcBlockV2(ctx, req);
+    if (response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      const auto shard = req.request.identity.shard;
+      if (req.request.operationId == fault_.publicationChild && shard < 12) {
+        fault_.completedReads |= uint16_t(1u << shard);
+        if (fault_.damageReadReply && shard == 1) ++response->result->blockIndex;
+      }
+    }
+    co_return response;
+  }
+  CoTryTask<storage::EcSealStageV2Rsp> sealEcStageV2(serde::CallContext &ctx, const storage::EcSealStageV2Req &req) {
+    auto response = co_await StorageService::sealEcStageV2(ctx, req);
+    if (response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      const auto shard = req.request.identity.shard;
+      if (req.request.operationId == fault_.publicationChild && shard < 12) {
+        fault_.completedSeals |= uint16_t(1u << shard);
+        if (fault_.damageSealReplies && shard == 4) response->result = makeError(StatusCode::kDataCorruption);
+        if (fault_.damageSealReplies && shard == 5) response->result->operationId = Uuid::zero();
+      }
+    }
+    co_return response;
+  }
   CoTryTask<storage::EcScopeControlRsp> revokeEcScope(serde::CallContext &ctx,
                                                       const storage::EcScopeControlRequest &req) {
     auto response = co_await storage::StorageService::revokeEcScope(ctx, req);
