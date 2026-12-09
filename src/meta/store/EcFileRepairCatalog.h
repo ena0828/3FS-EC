@@ -54,5 +54,8 @@ class EcFileRepairCatalog {
                                                                             const EcOwner &,
                                                                             const EcObjectRef &,
                                                                             const Uuid &child);
+
+ private:
+  static CoTryTask<EcTreeBirth> requireCurrentSource(Tx &, const EcFileRepairRecord &);
 };
 }  // namespace hf3fs::meta::server

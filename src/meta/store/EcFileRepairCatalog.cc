@@ -72,7 +72,8 @@ CoTryTask<EcFileRepairRecord> required(Tx &t, const EcOwner &o, const EcObjectRe
 CoTryTask<Void> save(Tx &t, const EcFileRepairRecord &r) {
   co_return co_await store(t, idKey(KeyPrefix::EcFileRepair, r.intent.object, r.intent.operation), r);
 }
-CoTryTask<EcTreeBirth> requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
+}  // namespace
+CoTryTask<EcTreeBirth> EcFileRepairCatalog::requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
   const auto &f = r.intent.object;
   if (r.state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
   auto session = co_await EcFileSessionCatalog::require(t, f, r.intent.session, r.intent.owner, 3, true);
@@ -89,7 +90,6 @@ CoTryTask<EcTreeBirth> requireCurrentSource(Tx &t, const EcFileRepairRecord &r) 
     co_return makeError(StatusCode::kTokenStale, "repair source or structural epoch changed");
   co_return context->birth();
 }
-}  // namespace
 CoTryTask<std::optional<EcFileRepairRecord>> EcFileRepairCatalog::query(Tx &t,
                                                                         const EcOwner &o,
                                                                         const EcObjectRef &f,
