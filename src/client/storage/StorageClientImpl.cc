@@ -30,6 +30,12 @@ namespace hf3fs::storage::client {
 
 namespace {
 using EcTransportPolicy = EcRequestControl::TransportPolicy;
+// One sleeping Append retains at most one 64 KiB integrity block. Share the
+// 2 MiB payload bound across methods and clients without taking I/O permits.
+Semaphore &grantActivationWaiters() {
+  static Semaphore waiters{32, 32};
+  return waiters;
+}
 
 void logGcTransportFailure(const char *protocol, const char *phase, const EcGcCertificate &certificate,
                            unsigned action, status_code_t code) noexcept {
@@ -2930,7 +2936,10 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
                                                       MethodType methodType,
                                                       bool durable,
                                                       const EcRequestControl *control,
-                                                      bool *wasDispatched) {
+                                                      EcStageAttempt *attempt) {
+  EcStageAttempt local;
+  if (!attempt) attempt = &local;
+  *attempt = {};
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   const auto &req = wire.request;
   CO_RETURN_ON_ERROR(req.identity.validate());
@@ -2995,9 +3004,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     CO_RETURN_ON_ERROR(checkControl());
     context.requestTimeout = Duration(remaining);
   }
-  bool localDispatched = false;
-  auto *dispatched = wasDispatched ? wasDispatched : &localDispatched;
-  *dispatched = false;
+  auto *dispatched = &attempt->dispatched;
   auto response = co_await callMessengerMethod<WireReq, Response, Method>(
       durable ? getStorageMessengerForUpdates() : messenger_, context, *node, request, 0, dispatched, true,
       control && control->transport == EcTransportPolicy::TcpOnly,
@@ -3015,6 +3022,13 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   if (!matchesEcMessageTag(response->tag, request.request.tag)) {
     Status error(StorageClientCode::kProtocolMismatch, "V2 response tag differs from this call");
     co_return makeError(durable ? ecSealOutcomeUnknown(error) : error);
+  }
+  if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+    // Only a matching application reply proves that this attempt never entered
+    // admission. A lost reply or transport timeout retains its original status.
+    *dispatched = false;
+    attempt->grantNotActive = true;
+    co_return makeError(StatusCode::kAuthenticationFail, "V2 grant is not yet active");
   }
   CO_RETURN_ON_ERROR(response->result);
   auto valid = [&]() -> Result<Void> {
@@ -3045,10 +3059,25 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
   if (!isExplicitEcTransportPolicy(control.transport)) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 data calls require an explicit TCP-only or RDMA-only policy");
   }
-  bool dispatched = false;
+  EcStageAttempt attempt;
   const auto interrupted = [&](status_code_t code) -> Status {
     Status status(code);
-    return durable && dispatched ? ecSealOutcomeUnknown(status) : status;
+    return durable && attempt.dispatched ? ecSealOutcomeUnknown(status) : status;
+  };
+  const auto execute = [&]() -> CoTryTask<Response> {
+    auto first = co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &attempt);
+    if (!attempt.grantNotActive) co_return first;
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    constexpr auto tick = std::chrono::seconds(1);
+    if (control.deadline - std::chrono::steady_clock::now() <= tick) co_return makeError(StorageClientCode::kTimeout);
+    // Per-server and global request permits were released when the first call
+    // finished. The second attempt uses the same signed operation and deadline.
+    {
+      SemaphoreGuard waiting(grantActivationWaiters());
+      if (!waiting.tryWait()) co_return first;
+      co_await folly::coro::sleep(tick);
+    }
+    co_return co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &attempt);
   };
   try {
     // Folly timeout requests cancellation and then awaits its child. Once the
@@ -3056,7 +3085,7 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
     // owned request alive until an actual reply or finite network timer.
     co_return co_await folly::coro::co_withCancellation(
         control.cancellation,
-        folly::coro::timeout(stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &dispatched),
+        folly::coro::timeout(execute(),
                              std::chrono::ceil<std::chrono::microseconds>(control.deadline - now)));
   } catch (const folly::FutureTimeout &) {
     co_return makeError(interrupted(StorageClientCode::kTimeout));

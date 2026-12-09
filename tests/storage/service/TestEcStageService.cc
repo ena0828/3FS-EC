@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
+#include <functional>
 #include <fcntl.h>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Baton.h>
@@ -16,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <thread>
 
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/NativeEcRepairTransport.h"
@@ -211,6 +213,7 @@ struct StageReplyDropState {
   std::optional<uint8_t> helperDelayPosition;
   std::shared_ptr<ReadDelay> delayedHelper;
   std::vector<std::shared_ptr<ReadDelay>> delayedBegins;
+  std::function<void(const EcBeginStageV2Req &, EcStageV2Rsp &, serde::CallContext &)> observeBegin;
   size_t beginCalls = 0;
   size_t queryCalls = 0;
   size_t reconcileCalls = 0;
@@ -409,9 +412,10 @@ class StageReplyDropStorageService : public StorageService {
     }
     auto result = co_await StorageService::beginEcStageV2(ctx, request);
     std::shared_ptr<StageReplyDropState::ReadDelay> delay;
-    if (result && result->result) {
+    if (result) {
       std::lock_guard lock(fault_.mutex);
-      if (!fault_.delayedBegins.empty()) {
+      if (fault_.observeBegin) fault_.observeBegin(request, *result, ctx);
+      if (result->result && !fault_.delayedBegins.empty()) {
         delay = fault_.delayedBegins.front();
         fault_.delayedBegins.erase(fault_.delayedBegins.begin());
       }
@@ -2358,6 +2362,7 @@ TEST_F(TestEcStageService, BlockQuorumReadyPrecedesRealTcpLateCleanup) {
   EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0);
 }
 
+#include "EcStageClockNativeTests.inc"
 #include "EcRmwNativeTests.inc"
 
 }  // namespace

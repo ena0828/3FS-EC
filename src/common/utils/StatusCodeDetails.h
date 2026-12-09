@@ -190,6 +190,7 @@ STORAGE_STATUS(ChunkETagMismatch, 4083)
 STORAGE_STATUS(ChunkAlreadyExists, 4084)
 STORAGE_STATUS(EcSealOutcomeUnknown, 4085)
 STORAGE_STATUS(EcFragmentNotSealed, 4086)
+STORAGE_STATUS(EcGrantAwaitingActivation, 4087)
 STORAGE_STATUS(ChannelIsLocked, 4090)
 STORAGE_STATUS(ChunkIsLocked, 4091)
 
