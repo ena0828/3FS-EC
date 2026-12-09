@@ -9,6 +9,11 @@
 namespace hf3fs::client::ec {
 using namespace detail;
 namespace {
+constexpr size_t kMaxClusterBytes = 1024;
+// JSON escaping may use six bytes per input byte. The fixed keys, version
+// and 32 hexadecimal namespace digits need fewer than 128 additional bytes.
+constexpr size_t kMaxNamespaceJsonBytes = 6 * kMaxClusterBytes + 128;
+
 Result<Void> validLimits(const EcReadSpool::Limits &limits) {
   if (!limits.maximumRetainedRuns || limits.maximumRetainedRuns > 1024 || !limits.maximumOutstandingRuns ||
       limits.maximumOutstandingRuns > limits.maximumRetainedRuns ||
@@ -60,7 +65,7 @@ Result<std::shared_ptr<EcReadSpool>> EcReadSpool::load(const std::filesystem::pa
     RETURN_ON_ERROR(validLimits(limits));
     if (!path.is_absolute() || path.filename().empty() || path.filename() == "." || path.filename() == ".." ||
         path != path.lexically_normal() || path.native().find('\0') != std::string::npos || cluster.empty() ||
-        cluster.size() > 1024 || cluster.find('\0') != std::string::npos)
+        cluster.size() > kMaxClusterBytes || cluster.find('\0') != std::string::npos)
       return makeError(StatusCode::kInvalidArg, "spool requires explicit normalized absolute path and cluster");
     SpoolFd parent(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (parent.value < 0) return makeError(spoolIo("open EC read spool parent").error());
@@ -89,7 +94,7 @@ Result<std::shared_ptr<EcReadSpool>> EcReadSpool::load(const std::filesystem::pa
       RETURN_ON_ERROR(value->writeNew("namespace.json", identityJson(value->cluster_, value->namespace_)));
       RETURN_ON_ERROR(value->writeNew("sequence.json", counterJson(1)));
     } else {
-      CHECK_RESULT(identityText, value->read("namespace.json", 4096));
+      CHECK_RESULT(identityText, value->read("namespace.json", kMaxNamespaceJsonBytes));
       const auto identity = folly::parseJson(identityText);
       if (!identity.isObject() || identity.size() != 3 || !identity.count("version") || !identity.count("cluster") ||
           !identity.count("client_namespace") || !identity["version"].isString() ||
