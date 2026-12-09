@@ -344,6 +344,57 @@ TEST_F(TestEcNativeRepairService, HelperDirectW1W2W4WriteOriginalTargetsWithSmal
                               "each handler small response; original target Seal/readback; not full-wire accounting");
 }
 
+TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuccessor) {
+  auto made = EcHelperRuntime::create(config_.forward_client(), std::move(helperKey_));
+  ASSERT_OK(made);
+  auto &runtime = **made;
+  const std::string key(33, 'a'), other(33, 'b');
+  for (const auto &k : {key, other}) {
+    ASSERT_OK(runtime.enterBlock(k, 1, 4));
+    ASSERT_OK(runtime.enterBlock(k, 2, 4));
+  }
+  ASSERT_OK(runtime.enterBlock(key, 4, 4));
+  ASSERT_ERROR(runtime.enterBlock(key, 2, 4), StorageClientCode::kResourceBusy);
+  // A notice arriving with the target Query in flight is remembered once.
+  runtime.notifySuccessor(key, 0);
+  EXPECT_FALSE(runtime.watchPredecessor(key, 1));
+  runtime.notifySuccessor(key, 0);
+  auto spent = runtime.watchPredecessor(key, 1);
+  ASSERT_TRUE(spent);
+  EXPECT_FALSE(spent->canBeCancelled());
+  auto later = runtime.watchPredecessor(key, 2);
+  auto unrelated = runtime.watchPredecessor(other, 1);
+  ASSERT_TRUE(later && unrelated);
+  EXPECT_FALSE(later->isCancellationRequested());
+  EXPECT_FALSE(unrelated->isCancellationRequested());
+
+  // A callback may execute inline and reacquire the same window mutex.
+  bool callback = false;
+  folly::CancellationCallback observe(*later, [&] {
+    auto next = runtime.watchPredecessor(key, 2);
+    callback = next.has_value() && !next->canBeCancelled();
+  });
+  runtime.notifySuccessor(key, 1);
+  EXPECT_TRUE(callback);
+  EXPECT_FALSE(unrelated->isCancellationRequested());
+
+  // A new owner of block one receives a fresh token, even when a waiter
+  // from its previous admission still holds the old token.
+  runtime.leaveBlock(other, 2);
+  runtime.notifySuccessor(other, 0);
+  ASSERT_OK(runtime.enterBlock(other, 2, 4));
+  auto fresh = runtime.watchPredecessor(other, 1);
+  ASSERT_TRUE(fresh && fresh->canBeCancelled());
+  runtime.notifySuccessor(other, 0);
+  EXPECT_TRUE(fresh->isCancellationRequested());
+  EXPECT_FALSE(unrelated->isCancellationRequested());
+  runtime.leaveBlock(key, 4);
+  for (const auto &k : {key, other}) {
+    runtime.leaveBlock(k, 2);
+    runtime.leaveBlock(k, 1);
+  }
+}
+
 TEST_F(TestEcNativeRepairService, HelperDirectReverseArrivalWaitsForDurablePrefixAcrossWindows) {
   // Each live direct chain awaits one local Read, target Query or Append at a
   // time. Four chains need four data permits on this colocated host; upstream
@@ -396,6 +447,52 @@ TEST_F(TestEcNativeRepairService, HelperDirectReverseArrivalWaitsForDurablePrefi
     }
     ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
   }
+}
+
+TEST_F(TestEcNativeRepairService, PartialPredecessorDoesNotReleaseTheOtherTarget) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 2);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto high = directRequest(*value, 1);
+  ASSERT_OK(high);
+  auto waiter = std::async(std::launch::async, [&] {
+    return blockingWait(client_->executeEcHelperDirect(*high, control()));
+  });
+  SCOPE_EXIT { if (waiter.valid()) waiter.wait(); };
+  ASSERT_TRUE(replyDrop_.waitDirect([](const auto &trace) { return trace.zeroPrefixQueries >= 2; }));
+  auto first = directRequest(*value, 0, 1);
+  ASSERT_OK(first);
+  ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*first, control())));
+  auto queried = directTrace().zeroPrefixQueries;
+  ASSERT_TRUE(replyDrop_.waitDirect([&](const auto &trace) { return trace.zeroPrefixQueries > queried; }));
+  const auto trace = directTrace();
+  ASSERT_EQ(trace.appendAttempts.size(), 1u);
+  EXPECT_EQ(trace.appendAttempts.front().first, value->plan->input().targets[0].endpoint.targetId);
+  EXPECT_EQ(trace.appendAttempts.front().second, 0u);
+  auto second = directRequest(*value, 0, 2);
+  ASSERT_OK(second);
+  ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*second, control())));
+  ASSERT_OK(waiter.get());
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
+TEST_F(TestEcNativeRepairService, MissingPrefixStopsOnTheWireDeadlineBeforePollExhaustion) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 2);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto high = directRequest(*value, 1);
+  ASSERT_OK(high);
+  using namespace std::chrono;
+  const auto started = steady_clock::now();
+  high->deadlineUnixMillis = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count() + 800;
+  ASSERT_ERROR(blockingWait(client_->executeEcHelperDirect(*high, control())), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_TRUE(replyDrop_.waitDirect([](const auto &trace) { return trace.entered == trace.finished; }));
+  EXPECT_LT(steady_clock::now() - started, seconds(2)); // The 64-round backoff alone takes over 2.9 seconds.
+  const auto trace = directTrace();
+  EXPECT_GT(trace.zeroPrefixQueries, 0u);
+  EXPECT_TRUE(trace.appendAttempts.empty());
 }
 
 TEST_F(TestEcNativeRepairService, HelperDirectLostSecondAppendReplyReconcilesOriginalAllocations) {

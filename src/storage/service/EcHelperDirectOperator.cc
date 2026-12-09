@@ -262,8 +262,18 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         }
         CO_RETURN_ON_ERROR(check());
         if (round == 63) break;
-        co_await folly::coro::sleep(std::min(std::chrono::milliseconds(50),
-                                            std::chrono::milliseconds(5 * (round + 1))));
+        const auto backoff = std::chrono::milliseconds(std::min<uint32_t>(50, 5 * (round + 1)));
+        // A hint arriving during Query is retained for this admitted block.
+        // It can shorten one wait, and never authorizes an Append.
+        const auto wake = plan->input().maxBlocksInFlight > 1 ? ecHelpers_->watchPredecessor(windowKey, block)
+                                                              : std::optional<CancellationToken>(std::in_place);
+        const auto remaining = deadline - EcHelperDeadline::Clock::now();
+        if (remaining <= EcHelperDeadline::Clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
+        if (wake) {
+          const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::min<EcHelperDeadline::Clock::duration>(backoff, remaining));
+          co_await folly::coro::co_withCancellation(*wake, folly::coro::sleepReturnEarlyOnCancel(delay));
+        }
         CO_RETURN_ON_ERROR(check());
       }
       if (!ready) co_return makeError(StorageClientCode::kTimeout, "direct helper prefix wait exhausted");
@@ -295,6 +305,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       auto finished = ec_helper_direct_detail::finish(*ecHelpers_->key, *plan, request, packet,
                                                        std::move(appended), ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(finished);
+      if (plan->input().maxBlocksInFlight > 1) ecHelpers_->notifySuccessor(windowKey, block);
       result = std::move(*finished);
     }
     CO_RETURN_ON_ERROR(verifyEcHelperDirectResult(*ecHelpers_->key, *plan, request, result, ecAuthorizationNow_()));
