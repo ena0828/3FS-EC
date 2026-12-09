@@ -1237,6 +1237,51 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
   }
 }
 
+TEST_F(TestEcFileTree, SharedRepairChoiceAndAbortConflictInBothCommitOrders) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  for (const bool choiceFirst : {false, true}) {
+    Fixture f;
+    EcFileRepairIntent i;
+    detail::EcTreeTestMetadata original;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, i, original));
+    auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+    ASSERT_OK(run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }));
+    std::array<EcRepairLayoutProposal, 2> p{};
+    p[0].allocation = Uuid::random();
+    p[0].endpoint = {
+        {storage::ChainId(300), storage::TargetId(400), flat::NodeId(19)}, Uuid::random(), Uuid::random()};
+    auto choose = [&](Tx &t) { return EcFileRepairCatalog::chooseSharedLayout(t, i.owner, i.object, i.child, p); };
+    auto abort = [&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); };
+    auto a = f.engine->createReadWriteTransaction(), b = f.engine->createReadWriteTransaction();
+    Tx select(*a, Tx::Profile::Repair), cancel(*b, Tx::Profile::Repair);
+    auto planned = blockingWait(choose(select));
+    ASSERT_OK(planned);
+    auto aborted = blockingWait(abort(cancel));
+    ASSERT_OK(aborted);
+    ASSERT_OK(blockingWait((choiceFirst ? select : cancel).commit()));
+    ASSERT_ERROR(blockingWait((choiceFirst ? cancel : select).commit()), TransactionCode::kConflict);
+    ASSERT_OK(run(abort));
+    auto recovered = run(choose);
+    auto key = ec_tree_detail::allocationKey(kv::KeyPrefix::EcFileExecutionAllocation,
+                                             planned->allocations[0].fragment.identity);
+    ASSERT_OK(key);
+    auto claim = run([&](Tx &t) { return ec_tree_detail::load<EcFileExecutionAllocation>(t, *key); });
+    ASSERT_OK(claim);
+    if (choiceFirst) {
+      ASSERT_OK(recovered);
+      EXPECT_EQ(recovered->digest, planned->digest);
+      EXPECT_EQ(recovered->activeNewAllocations, 0);
+      ASSERT_TRUE(*claim);
+      EXPECT_FALSE((**claim).active);
+    } else {
+      ASSERT_ERROR(recovered, StatusCode::kTokenStale);
+      EXPECT_FALSE(*claim);
+      auto lookup = run([&](Tx &t) { return EcFileRepairCatalog::getSharedLayout(t, i.owner, i.object, i.child); });
+      ASSERT_ERROR(lookup, MetaCode::kNotFound);
+    }
+  }
+}
+
 TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommitResponse) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   for (int scenario = 0; scenario < 3; ++scenario) {
