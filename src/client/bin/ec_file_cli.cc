@@ -77,6 +77,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_stripe_decimal, "");
   CONFIG_ITEM(repair_mask_decimal, "");
   CONFIG_ITEM(repair_mode, "");
+  CONFIG_ITEM(repair_layout, "");
   CONFIG_ITEM(repair_delivery, "");
   CONFIG_ITEM(repair_source_order, "");
   CONFIG_ITEM(repair_window_decimal, "");
@@ -170,6 +171,7 @@ int execute(int argc, char **argv) {
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
+                 "Optional repair_layout=full|shared (default full). Shared repairs support central and pipeline.\n"
                  "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"
                  "Resume/query/close use only original run_dir; no repair_delivery override.\n"
                  "Published and source-released are separate; close-repair-debt cancels an unfinished repair.\n"

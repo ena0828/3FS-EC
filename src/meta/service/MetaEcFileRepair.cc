@@ -431,4 +431,62 @@ CoTryTask<EcFileRepairRsp> MetaOperator::closeEcFileRepairDebt(CloseEcFileRepair
   CO_RETURN_ON_ERROR(co_await closeDebt(*kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_)));
   co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
 }
+CoTryTask<PrepareEcSharedFileRepairRsp> MetaOperator::prepareEcSharedFileRepair(PrepareEcSharedFileRepairReq req) {
+  CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
+  const auto owner = ownerOf(req);
+  req.intent.owner = owner;
+  CO_RETURN_ON_ERROR(req.valid());
+  if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
+  const auto &i = req.intent;
+  auto inspect = [&](Tx &tx) -> CoTryTask<PrepareEcSharedFileRepairRsp> {
+    auto state = co_await observe(tx, req);
+    CO_RETURN_ON_ERROR(state);
+    if (!state->progress.record) co_return makeError(MetaCode::kNotFound);
+    if (state->progress.record->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
+    PrepareEcSharedFileRepairRsp out;
+    out.requestId = req.uuid;
+    out.progress = std::move(state->progress);
+    co_return out;
+  };
+  std::array<EcRepairLayoutProposal, 2> proposals{};
+  auto before = co_await transaction<PrepareEcSharedFileRepairRsp>(*kvEngine_, [&](Tx &tx) -> CoTryTask<PrepareEcSharedFileRepairRsp> {
+    auto state = co_await inspect(tx);
+    CO_RETURN_ON_ERROR(state);
+    if (state->progress.record->state != EcFileRepairState::Planned || state->progress.outputClosing) co_return state;
+    auto prior = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
+    CO_RETURN_ON_ERROR(prior);
+    if (!*prior) {
+      // The Meta-configured pool is indexed by shard. A reopened choice
+      // retains its recorded physical instances even after the pool changes.
+      auto pool = ecV2Coordinator_->pool(i.replacementMask);
+      CO_RETURN_ON_ERROR(pool);
+      size_t n = 0;
+      for (size_t shard = 0; shard < pool->size(); ++shard) {
+        if (i.replacementMask & (1u << shard)) {
+          auto &proposal = proposals[n++];
+          proposal.allocation = Uuid::random();
+          proposal.endpoint = (*pool)[shard];
+        }
+      }
+    }
+    co_return state;
+  });
+  CO_RETURN_ON_ERROR(before);
+  if (before->progress.record->state != EcFileRepairState::Planned || before->progress.outputClosing) co_return before;
+  auto issued = co_await ecRmwIssuer_->issueSharedRepair(i.object, owner, i.child, proposals);
+  CO_RETURN_ON_ERROR(issued);
+  const auto &plan = issued->observed.plan->input();
+  if (issued->writes.size() != plan.targetCount || !plan.targetCount || plan.targetCount > 2)
+    co_return makeError(StatusCode::kDataCorruption);
+  auto result = co_await transaction<PrepareEcSharedFileRepairRsp>(*kvEngine_, inspect);
+  CO_RETURN_ON_ERROR(result);
+  if (result->progress.record->state == EcFileRepairState::Planned && !result->progress.outputClosing) {
+    auto &out = result->access.emplace();
+    out.plan = plan;
+    out.sourceReads = std::move(issued->reads);
+    out.firstWrite = std::move(issued->writes[0]);
+    if (plan.targetCount == 2) out.secondWrite = std::move(issued->writes[1]);
+  }
+  co_return result;
+}
 }  // namespace hf3fs::meta::server

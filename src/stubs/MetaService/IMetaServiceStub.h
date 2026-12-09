@@ -98,6 +98,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(resolveEcFragmentRetired, ResolveEcFragmentRetiredReq, EcRetiredAdminRsp);
   IMETA_STUB_METHOD(closeEcFileRepairDebt, CloseEcFileRepairDebtReq, EcFileRepairRsp);
 
+  IMETA_STUB_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
 #undef IMETA_STUB_METHOD
 };
 

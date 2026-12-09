@@ -46,6 +46,8 @@ class EcFileRepairClient final {
   CoTryTask<Void> transfer(meta::EcFileRepairAccess, const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
                           uint32_t healthyCopyWindow,
                           std::optional<storage::EcHelperDirectDelegation> direct = std::nullopt);
+  CoTryTask<EcRepairSealed> transferShared(meta::EcSharedFileRepairAccess, const meta::EcFileRepairRecord &,
+                                           EcStripeControl, EcRepairObservation *);
   CoTryTask<Void> copyOne(const meta::EcV2AllocationBinding &,
                           const meta::EcV2AllocationBinding &,
                           storage::EcCapabilityV2,

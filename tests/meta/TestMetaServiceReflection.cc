@@ -13,10 +13,10 @@ namespace {
 using VoidMethods = refl::Helper::FieldInfoList<MetaSerde<>>;
 using BoundMethods = refl::Helper::FieldInfoList<MetaSerde<server::MetaSerdeService>>;
 using WrappedMethods = refl::Helper::FieldInfoList<server::MetaSerdeService>;
-static_assert(std::tuple_size_v<VoidMethods> == 79);
-static_assert(std::tuple_size_v<BoundMethods> == 79);
+static_assert(std::tuple_size_v<VoidMethods> == 80);
+static_assert(std::tuple_size_v<BoundMethods> == 80);
 static_assert(std::is_same_v<BoundMethods, WrappedMethods>);
-static_assert(serde::MaxMethodId<VoidMethods> == 79);
+static_assert(serde::MaxMethodId<VoidMethods> == 80);
 static_assert(MetaSerde<>::testRpcMethodId == 50);
 static_assert(MetaSerde<>::bindEcRmwOutputMethodId == 52);
 static_assert(MetaSerde<>::closeEcFileRepairDebtMethodId == 67);
@@ -33,9 +33,10 @@ static_assert(MetaSerde<>::queryEcFragmentAbsentMethodId == 76);
 static_assert(MetaSerde<>::confirmEcUnreservedRepairMethodId == 77);
 static_assert(MetaSerde<>::queryEcUnreservedRepairMethodId == 78);
 static_assert(MetaSerde<>::resolveEcFragmentRetiredMethodId == 79);
+static_assert(MetaSerde<>::prepareEcSharedFileRepairMethodId == 80);
 
 // Expected wire mapping, independent of declaration order.
-constexpr std::array<std::string_view, 79> kNamesByWireId{
+constexpr std::array<std::string_view, 80> kNamesByWireId{
     "statFs",                       // 1
     "stat",                         // 2
     "create",                       // 3
@@ -115,6 +116,7 @@ constexpr std::array<std::string_view, 79> kNamesByWireId{
     "confirmEcUnreservedRepair",     // 77
     "queryEcUnreservedRepair",       // 78
     "resolveEcFragmentRetired",      // 79
+    "prepareEcSharedFileRepair",     // 80
 };
 template <class... M>
 consteval bool exactWireMap(std::tuple<M...> *) {

@@ -1378,6 +1378,8 @@ struct AdvanceEcFileRepairReq : EcFileRepairReq {
     RETURN_ON_ERROR(EcFileRepairReq::valid());
     if (action != EcFileRepairAdvance::Prepare && action != EcFileRepairAdvance::Publish)
       return INVALID("unknown repair action");
+    if (action == EcFileRepairAdvance::Prepare && intent.version == kEcSharedFileRepairVersion)
+      return INVALID("shared repair requires prepareEcSharedFileRepair");
     if (action == EcFileRepairAdvance::Prepare && intent.mode == EcFileRepairMode::HelperChainDirect)
       return INVALID("direct repair requires prepareEcFileRepairDirect");
     return VALID;
@@ -1388,6 +1390,14 @@ struct PrepareEcFileRepairDirectReq : EcFileRepairReq {
   Result<Void> valid() const {
     RETURN_ON_ERROR(EcFileRepairReq::valid());
     if (intent.mode != EcFileRepairMode::HelperChainDirect) return INVALID("direct repair mode required");
+    return VALID;
+  }
+};
+struct PrepareEcSharedFileRepairReq : EcFileRepairReq {
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(EcFileRepairReq::valid());
+    if (intent.version != kEcSharedFileRepairVersion) return INVALID("shared file repair intent required");
     return VALID;
   }
 };
@@ -1414,6 +1424,11 @@ struct EcFileRepairDirectRsp : RspBase {
   SERDE_STRUCT_FIELD(requestId, Uuid::zero());
   SERDE_STRUCT_FIELD(progress, EcFileRepairProgress{});
   SERDE_STRUCT_FIELD(access, (std::optional<EcFileRepairDirectAccess>{}));
+};
+struct PrepareEcSharedFileRepairRsp : RspBase {
+  SERDE_STRUCT_FIELD(requestId, Uuid::zero());
+  SERDE_STRUCT_FIELD(progress, EcFileRepairProgress{});
+  SERDE_STRUCT_FIELD(access, (std::optional<EcSharedFileRepairAccess>{}));
 };
 
 struct TestRpcReq : ReqBase {
@@ -1540,6 +1555,7 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(testRpc, 50, TestRpcReq, TestRpcRsp);
   META_SERVICE_METHOD(bindEcRmwOutput, 52, BindEcRmwOutputReq, BindEcRmwOutputRsp);
 
+  META_SERVICE_METHOD(prepareEcSharedFileRepair, 80, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
 #undef META_SERVICE_METHOD
 
  private:

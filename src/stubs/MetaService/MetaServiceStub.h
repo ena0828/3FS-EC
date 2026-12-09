@@ -95,6 +95,7 @@ class MetaServiceStub : public IMetaServiceStub {
   META_STUB_METHOD(resolveEcFragmentRetired, ResolveEcFragmentRetiredReq, EcRetiredAdminRsp);
   META_STUB_METHOD(closeEcFileRepairDebt, CloseEcFileRepairDebtReq, EcFileRepairRsp);
 
+  META_STUB_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
 #undef META_STUB_METHOD
 
  private:

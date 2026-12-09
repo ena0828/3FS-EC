@@ -19,6 +19,12 @@ struct EcFileRepairDirectAccess {
   SERDE_STRUCT_FIELD(base, EcFileRepairAccess{});
   SERDE_STRUCT_FIELD(delegation, storage::EcHelperDirectDelegation{});
 };
+struct EcSharedFileRepairAccess {
+  SERDE_STRUCT_FIELD(plan, storage::EcRepairPlanInput{});
+  SERDE_STRUCT_FIELD(sourceReads, (std::array<storage::EcCapabilityV2, 10>{}));
+  SERDE_STRUCT_FIELD(firstWrite, storage::EcCapabilityV2{});
+  SERDE_STRUCT_FIELD(secondWrite, (std::optional<storage::EcCapabilityV2>{}));
+};
 struct EcFileRepairProgress {
   SERDE_STRUCT_FIELD(record, (std::optional<EcFileRepairRecord>{}));
   SERDE_STRUCT_FIELD(outputDrained, false);
