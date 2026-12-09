@@ -225,9 +225,12 @@ TEST(TestEcAuthorization, RightsAndClockBoundariesDoNotAuthorizeGcOrDelete) {
   ASSERT_OK(grant);
   ASSERT_OK(verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued));
   ASSERT_OK(verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued + 299));
-  ASSERT_ERROR(verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued - 1), StatusCode::kAuthenticationFail);
-  ASSERT_ERROR(verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued + 300),
-               StatusCode::kAuthenticationFail);
+  auto early = verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued - 1);
+  ASSERT_ERROR(early, StatusCode::kAuthenticationFail);
+  ASSERT_NE(early.error().message().find("not yet valid"), std::string::npos);
+  auto expired = verifyEcGrant(key, *grant, original, EcGrantRight::Read, kIssued + 300);
+  ASSERT_ERROR(expired, StatusCode::kAuthenticationFail);
+  ASSERT_NE(expired.error().message().find("has expired"), std::string::npos);
   ASSERT_ERROR(verifyEcGrant(key, *grant, original, EcGrantRight::Create, kIssued), StatusCode::kAuthenticationFail);
   ASSERT_ERROR(verifyEcGrant(key, *grant, original, EcGrantRight::Reconcile, kIssued), StatusCode::kAuthenticationFail);
   ASSERT_ERROR(verifyEcGrant(key, *grant, original, static_cast<EcGrantRight>(8), kIssued), StatusCode::kInvalidArg);

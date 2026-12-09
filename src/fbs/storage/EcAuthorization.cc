@@ -61,8 +61,11 @@ Result<Void> validateClaims(const EcGrantClaims &claims, uint64_t maxTtlSeconds)
 }
 
 Result<Void> checkTime(const EcGrantClaims &claims, uint64_t nowSeconds) {
-  if (nowSeconds < claims.issuedAtSeconds || nowSeconds >= claims.expiresAtSeconds) {
-    return makeError(StatusCode::kAuthenticationFail, "EC grant is not currently valid");
+  if (nowSeconds < claims.issuedAtSeconds) {
+    return makeError(StatusCode::kAuthenticationFail, "EC grant is not yet valid at the sampled time");
+  }
+  if (nowSeconds >= claims.expiresAtSeconds) {
+    return makeError(StatusCode::kAuthenticationFail, "EC grant has expired at the sampled time");
   }
   return Void{};
 }

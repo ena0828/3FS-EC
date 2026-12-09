@@ -76,8 +76,11 @@ Result<Void> validateClaims(const EcGrantClaimsV2 &claims, uint64_t maxTtlSecond
 }
 
 Result<Void> checkTime(const EcGrantClaimsV2 &claims, uint64_t nowSeconds) {
-  if (nowSeconds < claims.issuedAtSeconds || nowSeconds >= claims.expiresAtSeconds) {
-    return makeError(StatusCode::kAuthenticationFail, "V2 EC grant is not currently valid");
+  if (nowSeconds < claims.issuedAtSeconds) {
+    return makeError(StatusCode::kAuthenticationFail, "V2 EC grant is not yet valid at the sampled time");
+  }
+  if (nowSeconds >= claims.expiresAtSeconds) {
+    return makeError(StatusCode::kAuthenticationFail, "V2 EC grant has expired at the sampled time");
   }
   return Void{};
 }

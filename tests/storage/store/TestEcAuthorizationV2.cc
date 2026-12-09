@@ -244,10 +244,24 @@ TEST_F(TestEcAuthorizationV2, LifetimesRejectExpirationFutureAndOverflowWithoutF
   auto grant = signEcGrantV2(key, claims, kIssued, 600);
   ASSERT_OK(grant);
   ASSERT_OK(verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, kIssued + 599));
-  ASSERT_ERROR(verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, kIssued - 1),
-               StatusCode::kAuthenticationFail);
-  ASSERT_ERROR(verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, kIssued + 600),
-               StatusCode::kAuthenticationFail);
+  // A verifier 50 ms behind the issuer receives the same signed grant at
+  // different times. Only the first check lands in the preceding Unix second.
+  const uint64_t issueMs = kIssued * 1000 + 20;
+  auto checkAfterMs = [&](uint64_t elapsedMs) {
+    return verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, (issueMs + elapsedMs - 50) / 1000);
+  };
+  auto early = checkAfterMs(5);
+  ASSERT_ERROR(early, StatusCode::kAuthenticationFail);
+  ASSERT_NE(early.error().message().find("not yet valid"), std::string::npos);
+  ASSERT_OK(checkAfterMs(35));
+  auto expired = verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, kIssued + 600);
+  ASSERT_ERROR(expired, StatusCode::kAuthenticationFail);
+  ASSERT_NE(expired.error().message().find("has expired"), std::string::npos);
+  auto different = claims;
+  different.targetIncarnation = uuid(1);
+  auto wrongTarget = verifyEcGrantV2(key, *grant, different, EcGrantRightV2::ReadBlock, kIssued - 1);
+  ASSERT_ERROR(wrongTarget, StatusCode::kAuthenticationFail);
+  ASSERT_NE(wrongTarget.error().message().find("does not authorize"), std::string::npos);
   ASSERT_ERROR(verifyEcGrantV2(key, *grant, claims, EcGrantRightV2::ReadBlock, kIssued, 599), StatusCode::kInvalidArg);
   ASSERT_ERROR(signEcGrantV2(key, claims, kIssued), StatusCode::kInvalidArg);
   for (uint64_t ttl : {uint64_t(0), uint64_t(3601)}) {
