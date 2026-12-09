@@ -201,6 +201,52 @@ TEST_F(TestEcFileOutputResolution, PublicationChecksLogicalBoundariesParityAndCa
     for (size_t i = 0; i < 12; ++i) outputs.reservation.grants[i] = bound->writes[i];
     ASSERT_NO_FATAL_FAILURE(writeFragments(outputs));
     accepted.action = EcFileAdvanceAction::Publish;
+    // Worker writes are complete. Corrupt only the verifier's real RPC replies.
+    if (fault == Fault::None && length == kShardBytes) {
+      auto verifyBound = [&] {
+        auto state = observe();
+        ASSERT_OK(state);
+        EXPECT_EQ(state->record.state, EcFileExecutionState::Bound);
+        EXPECT_FALSE(state->record.drain);
+        auto query = request<QueryEcFilePwriteReq>();
+        query.object = accepted.object;
+        query.operation = accepted.operation;
+        query.session = accepted.session;
+        auto current = blockingWait(metaClient_->queryEcFilePwrite(query));
+        ASSERT_OK(current);
+        ASSERT_TRUE(current->progress.parent);
+        EXPECT_EQ(current->progress.parent->confirmedPrefix, 0);
+      };
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.publicationChild = accepted.child;
+        controlFault_.damageReadReply = true;
+      }
+      auto badRead = blockingWait(metaClient_->advanceEcFilePwrite(accepted));
+      ASSERT_ERROR(badRead, StorageClientCode::kProtocolMismatch);
+      ASSERT_NO_FATAL_FAILURE(verifyBound());
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(controlFault_.completedReads, 0x00f);
+        EXPECT_EQ(controlFault_.completedSeals, 0);
+        controlFault_.damageReadReply = false;
+        controlFault_.damageSealReplies = true;
+        controlFault_.completedReads = 0;
+      }
+      auto uncertain = blockingWait(metaClient_->advanceEcFilePwrite(accepted));
+      ASSERT_ERROR(uncertain, StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_NO_FATAL_FAILURE(verifyBound());
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(controlFault_.completedReads, 0xfff);
+        EXPECT_EQ(controlFault_.completedSeals, 0x0ff);
+        controlFault_.damageSealReplies = false;
+        controlFault_.publicationChild = Uuid::zero();
+      }
+      // The failed attempt reached eight durable seals. Reopen all target engines
+      // and replay the same child against persistent bytes and the original binding.
+      ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+    }
     auto published = blockingWait(metaClient_->advanceEcFilePwrite(accepted));
     if (fault == Fault::None) {
       ASSERT_OK(published);

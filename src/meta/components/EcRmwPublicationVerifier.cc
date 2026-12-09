@@ -1,6 +1,7 @@
 #include "EcRmwPublicationVerifier.h"
 
 #include <folly/ScopeGuard.h>
+#include <folly/experimental/coro/Collect.h>
 
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
@@ -10,6 +11,35 @@ namespace hf3fs::meta::server {
 namespace {
 using namespace storage;
 using Control = storage::client::EcRequestControl;
+
+// A batch joins before admitting more shards or returning to the catalog.
+// Read and seal use separate batches, on opposite sides of the whole-codeword check.
+template <typename Operation>
+CoTryTask<Void> forEachShard(Operation operation) {
+  constexpr size_t window = 4;
+  constexpr size_t shards = std::tuple_size_v<EcCodec::Shards>;
+  for (size_t first = 0; first < shards; first += window) {
+    std::vector<CoTryTask<Void>> batch;
+    const size_t end = std::min(first + window, shards);
+    batch.reserve(end - first);
+    for (size_t i = first; i < end; ++i) batch.push_back(operation(i));
+    auto results = co_await folly::coro::co_withCancellation(
+        CancellationToken{}, folly::coro::collectAllTryRange(std::move(batch)));
+    // An ambiguous seal or a throwing RPC must survive a peer's definite failure.
+    // The enclosing verifier classifies exceptions according to the dispatch boundary.
+    for (auto &item : results) {
+      auto &result = item.value();
+      if (!result && result.error().code() == StorageCode::kEcSealOutcomeUnknown)
+        co_return makeError(std::move(result.error()));
+    }
+    for (auto &item : results) {
+      auto &result = item.value();
+      if (!result) co_return makeError(std::move(result.error()));
+    }
+  }
+  co_return Void{};
+}
+
 Result<Void> ready(const Control &c) {
   if (!storage::client::isExplicitEcTransportPolicy(c.transport) ||
       c.deadline == std::chrono::steady_clock::time_point::max())
@@ -37,8 +67,8 @@ struct EcRmwPublicationVerifier::State {
   // One verification, charged as a whole 64MiB application reservation.
   // Before logical allocation: 12*S C++ bytes + bridge/Rust input and
   // verification codeword copies (at most 3 additional 12*S buffers).
-  // After verify returns: 12*S bytes; the digest borrows the data shards. S<=1MiB; requests
-  // are sequential <=64KiB blocks. This is not an allocator/RSS guarantee.
+  // After verify returns: 12*S bytes; the digest borrows the data shards.
+  // S<=1MiB. At most four read RPCs hold a <=64KiB block apiece.
   std::atomic_flag active{};
 };
 Result<std::shared_ptr<EcRmwPublicationVerifier>> EcRmwPublicationVerifier::create(
@@ -77,7 +107,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
   RMW_TRY(ready(control));
   if (s->active.test_and_set()) co_return makeError(StorageClientCode::kResourceBusy);
   auto release = folly::makeGuard([&] { s->active.clear(); });
-  bool irreversible = false;
+  std::atomic<bool> irreversible{false};
   try {
     auto raw = s->db->createReadWriteTransaction();
     if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
@@ -100,7 +130,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       manifest.logicalLength = p.targetLogicalLength;
       EcCodec::Shards bytes;
       std::array<EcCodecShardView, 12> views;
-      for (size_t i = 0; i < 12; ++i) {
+      auto readShard = [&](size_t i) -> CoTryTask<Void> {
         const auto &a = (*observed.record.allocations)[i];
         manifest.fragments[i] = a.fragment;
         bytes[i].reserve(p.shardBytes);
@@ -121,7 +151,9 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         RMW_TRY(integrity);
         if (*integrity != a.fragment.integrity) co_return makeError(StatusCode::kDataCorruption);
         views[i] = {uint16_t(i), bytes[i]};
-      }
+        co_return Void{};
+      };
+      RMW_TRY(co_await forEachShard(readShard));
       RMW_TRY(EcCodec::verify(views, p.targetLogicalLength, p.shardBytes));
       std::array<std::string_view, 10> logical;
       for (size_t i = 0; i < logical.size(); ++i) logical[i] = bytes[i];
@@ -129,7 +161,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       RMW_TRY(hash);
       if (*hash != observed.record.contentSha256) co_return makeError(StatusCode::kDataCorruption);
       // Seal actual twelve immutable bindings, never trust the worker receipts.
-      for (size_t i = 0; i < 12; ++i) {
+      auto sealShard = [&](size_t i) -> CoTryTask<Void> {
         RMW_TRY(ready(control));
         const auto &a = (*observed.record.allocations)[i];
         auto route = s->config.route(a.endpoint());
@@ -141,7 +173,9 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         auto sealed = co_await s->storage->sealEcStageV2Controlled(req, control);
         RMW_TRY(sealed);
         RMW_TRY(validateEcReceiptV2(*sealed, req.request, req.grant.claims));
-      }
+        co_return Void{};
+      };
+      RMW_TRY(co_await forEachShard(sealShard));
       RMW_TRY(ready(control));
       auto closingRaw = s->db->createReadWriteTransaction();
       if (!closingRaw) co_return makeError(StatusCode::kKVStoreNotFound);
