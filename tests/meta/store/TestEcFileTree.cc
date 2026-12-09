@@ -79,7 +79,7 @@ struct EcFileTreeTestAccess {
         CO_RETURN_ON_ERROR(immutable);
         if (!same(*immutable, binding))
           co_return makeError(StatusCode::kTokenMismatch, "inherited allocation or origin changed");
-        auto prior = co_await require<EcFragmentRefRecord>(txn, *refKey);
+        auto prior = co_await EcCatalog::getFragmentRef(txn, binding.fragment.identity);
         CO_RETURN_ON_ERROR(prior);
         ref = std::move(*prior);
         CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(ref, binding.fragment));
