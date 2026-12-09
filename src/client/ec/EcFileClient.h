@@ -18,6 +18,8 @@ struct EcFileReadOutput {
 struct EcFileTreeReadOutput {
   meta::EcTreeReadRecord snapshot;
   EcFilePayload data;
+  uint32_t storageBlockCalls = 0, verifiedPayloadBytes = 0;
+  uint16_t wholeStripesVerified = 0, fallbackStripes = 0;
 };
 struct EcFileAppendOutcome {
   // Historical, locally persisted observations remain visible on any tail

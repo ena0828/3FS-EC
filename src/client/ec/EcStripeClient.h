@@ -13,6 +13,8 @@ struct EcStripeControl {
   CancellationToken cancellation;
   EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly;
   bool readQuorumFirst = false;
+  // Verify the whole logical SHA even when a tree read requests only a subrange.
+  bool verifyWholeStripe = false;
 };
 
 // All IDs are supplied and persisted by the caller. Request UUIDs are separate
@@ -82,6 +84,7 @@ struct EcStripeMutationOutcome {
 namespace detail {
 struct EcStripeClientCore;
 struct EcStripeClientReadState;
+struct EcPinnedReadRange;
 struct EcFileClientCore;
 }  // namespace detail
 
@@ -174,7 +177,8 @@ class EcStripeClient {
   friend struct detail::EcFileClientCore;
   // Data transport only for an already acquired tree-range pin. No Meta34 or
   // Meta36 call belongs to this session; its range owner uses Meta55 for T2.
-  Result<EcStripeReadSession> startPinnedRead(EcStripePinIds, meta::AcquireEcReadV2Rsp, EcStripeControl);
+  Result<EcStripeReadSession> startPinnedRead(EcStripePinIds, meta::AcquireEcReadV2Rsp, EcStripeControl,
+                                             std::shared_ptr<detail::EcPinnedReadRange>);
   explicit EcStripeClient(std::shared_ptr<detail::EcStripeClientCore>);
   std::shared_ptr<detail::EcStripeClientCore> core_;
 };

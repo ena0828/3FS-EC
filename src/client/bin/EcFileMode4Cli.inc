@@ -404,6 +404,8 @@ int executeMode4(const Config &cfg, const std::string &command) {
     if (!saved) return fail(saved.error());
     folly::dynamic o =
         folly::dynamic::object("data_ready", true)("readable_length_decimal", std::to_string(data->data.size()))(
+            "storage_block_calls", data->storageBlockCalls)("verified_payload_bytes", data->verifiedPayloadBytes)(
+            "whole_stripes_verified", data->wholeStripesVerified)("fallback_stripes", data->fallbackStripes)(
             "all_cleanup_complete",
             false)("range", tree->record().intent.range.toHexString())("error_code", 0);
     std::cout << folly::toJson(o) << '\n';
