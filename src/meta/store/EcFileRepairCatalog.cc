@@ -8,8 +8,8 @@
 #include "EcFileDataInstaller.h"
 #include "EcFileExecutionCatalog.h"
 #include "EcFileTruncateCatalog.h"
-#include "EcV2LifecycleUtils.h"
 #include "EcTargetRetirementCatalog.h"
+#include "EcV2LifecycleUtils.h"
 #include "detail/EcExecutionPlacement.h"
 #include "detail/EcFileMutationKeys.h"
 #include "detail/EcManifestReferences.h"
@@ -72,6 +72,23 @@ CoTryTask<EcFileRepairRecord> required(Tx &t, const EcOwner &o, const EcObjectRe
 CoTryTask<Void> save(Tx &t, const EcFileRepairRecord &r) {
   co_return co_await store(t, idKey(KeyPrefix::EcFileRepair, r.intent.object, r.intent.operation), r);
 }
+CoTryTask<EcTreeBirth> requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
+  const auto &f = r.intent.object;
+  if (r.state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
+  auto session = co_await EcFileSessionCatalog::require(t, f, r.intent.session, r.intent.owner, 3, true);
+  CO_RETURN_ON_ERROR(session);
+  CO_RETURN_ON_ERROR(co_await EcFileAppendCatalog::requireMutationOpen(t, f, Uuid::zero()));
+  CO_RETURN_ON_ERROR(co_await EcFileTruncateCatalog::requireMutationOpen(t, f));
+  auto context = co_await EcFileTreeCatalog::open(t, f);
+  CO_RETURN_ON_ERROR(context);
+  auto root = co_await EcFileTreeCatalog::getRoot(*context);
+  CO_RETURN_ON_ERROR(root);
+  auto slot = co_await EcFileTreeCatalog::lookup(*context, r.intent.stripe);
+  CO_RETURN_ON_ERROR(slot);
+  if (root->epoch != r.child.epoch || root->visibleLength != r.child.lengthAtPlan || !same(*slot, r.child.source))
+    co_return makeError(StatusCode::kTokenStale, "repair source or structural epoch changed");
+  co_return context->birth();
+}
 }  // namespace
 CoTryTask<std::optional<EcFileRepairRecord>> EcFileRepairCatalog::query(Tx &t,
                                                                         const EcOwner &o,
@@ -122,19 +139,8 @@ CoTryTask<EcFileChildRecord> EcFileRepairCatalog::executionChild(Tx &t,
 CoTryTask<Void> EcFileRepairCatalog::requireExecutable(Tx &t, const EcOwner &o, const EcObjectRef &f, const Uuid &id) {
   auto r = co_await byChild(t, o, f, id);
   CO_RETURN_ON_ERROR(r);
-  if (r->state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
-  auto session = co_await EcFileSessionCatalog::require(t, f, r->intent.session, o, 3, true);
-  CO_RETURN_ON_ERROR(session);
-  CO_RETURN_ON_ERROR(co_await EcFileAppendCatalog::requireMutationOpen(t, f, Uuid::zero()));
-  CO_RETURN_ON_ERROR(co_await EcFileTruncateCatalog::requireMutationOpen(t, f));
-  auto context = co_await EcFileTreeCatalog::open(t, f);
-  CO_RETURN_ON_ERROR(context);
-  auto root = co_await EcFileTreeCatalog::getRoot(*context);
-  CO_RETURN_ON_ERROR(root);
-  auto slot = co_await EcFileTreeCatalog::lookup(*context, r->intent.stripe);
-  CO_RETURN_ON_ERROR(slot);
-  if (root->epoch != r->child.epoch || root->visibleLength != r->child.lengthAtPlan || !same(*slot, r->child.source))
-    co_return makeError(StatusCode::kTokenStale, "repair source or structural epoch changed");
+  auto current = co_await requireCurrentSource(t, *r);
+  CO_RETURN_ON_ERROR(current);
   co_return Void{};
 }
 CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::begin(Tx &t, const EcFileRepairIntent &i) {
@@ -294,7 +300,8 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id, std::array<EcRepairLayoutProposal, 2> proposals) {
   auto repair = co_await byChild(t, owner, object, id);
   CO_RETURN_ON_ERROR(repair);
-  CO_RETURN_ON_ERROR(co_await requireExecutable(t, owner, object, id));
+  auto birth = co_await requireCurrentSource(t, *repair);
+  CO_RETURN_ON_ERROR(birth);
   auto previous = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, id));
   CO_RETURN_ON_ERROR(previous);
   if (*previous) co_return makeError(StatusCode::kTokenStale, "repair already has a fixed execution plan");
@@ -302,9 +309,6 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
   auto source = co_await EcTreeSourcePinCatalog::query(t, pin(c));
   CO_RETURN_ON_ERROR(source);
   if (source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
-  auto birth = co_await EcFileTreeCatalog::getBirth(t, object);
-  CO_RETURN_ON_ERROR(birth);
-
   EcFileRepairLayout layout;
   layout.replacementMask = repair->intent.replacementMask;
   auto manifest = source->manifest;
@@ -362,6 +366,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
   // repair. Commit to all twelve source and output origins independently.
   std::string encoded("3FS-MODE4-REPAIR-LAYOUT-v1");
   encoded.append(c.birth.asStringView());
+  encoded.push_back(birth->allowColocated ? char{1} : char{0});
   encoded.append(serde::serialize(repair->intent));
   for (const auto *hash : std::array<const storage::EcSha256 *, 5>{&layout.source.manifestDigest,
                                                                   &layout.source.bindingsDigest,

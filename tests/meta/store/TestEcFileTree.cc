@@ -1197,6 +1197,14 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
     auto ref = f.run([&](Tx &t) { return EcCatalog::getFragmentRef(t, original.manifest.fragments[11].identity); });
     ASSERT_OK(ref);
     EXPECT_EQ(ref->references, 1u);
+    EcFileExecutionCatalog::TrustedPool legacy;
+    for (size_t j = 0; j < legacy.size(); ++j)
+      legacy[j] = {{storage::ChainId(500 + j), storage::TargetId(600 + j), flat::NodeId(29)},
+                   Uuid::random(), Uuid::random()};
+    ASSERT_OK(f.runProfile([&](Tx &t) {
+      return EcFileExecutionCatalog::reserveExecution(t, i.owner, i.object, i.child, legacy, 0, EcFileExecutionOwner::Repair);
+    }, Tx::Profile::Repair));
+    ASSERT_ERROR(preview(proposals), StatusCode::kTokenStale);
     ASSERT_OK(f.runProfile([&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); },
                            Tx::Profile::Repair));
     ASSERT_ERROR(preview(proposals), StatusCode::kTokenStale);
