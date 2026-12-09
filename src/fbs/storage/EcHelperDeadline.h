@@ -18,6 +18,8 @@ struct EcHelperDeadline {
   Clock::time_point receivedAt;
   Clock::time_point localDeadline;
   uint64_t localWallDeadline;
+  Clock::time_point wallSampledBy;
+  uint64_t receivedWall;
 
   static uint64_t wallMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -34,23 +36,43 @@ struct EcHelperDeadline {
   }
 
   static std::optional<EcHelperDeadline> fromSamples(uint64_t wire, uint32_t uncertaintyMs,
-                                                      Clock::time_point arrival, uint64_t wall) {
+                                                      Clock::time_point arrival, uint64_t wall,
+                                                      Clock::time_point sampledBy) {
     if (wire <= uncertaintyMs) return std::nullopt;
     const uint64_t end = wire - uncertaintyMs;
-    if (end <= wall || end - wall > kMaximumMillis) return std::nullopt;
-    return EcHelperDeadline{arrival, arrival + std::chrono::milliseconds(end - wall), end};
+    if (sampledBy < arrival || end <= wall || end - wall > kMaximumMillis) return std::nullopt;
+    return EcHelperDeadline{arrival, arrival + std::chrono::milliseconds(end - wall), end, sampledBy, wall};
+  }
+
+  static std::optional<EcHelperDeadline> fromSamples(uint64_t wire, uint32_t uncertaintyMs,
+                                                      Clock::time_point arrival, uint64_t wall) {
+    return fromSamples(wire, uncertaintyMs, arrival, wall, arrival);
   }
 
   static std::optional<EcHelperDeadline> receive(uint64_t wire, uint32_t uncertaintyMs) {
     // Capture the monotonic anchor before the wall sample and executor enqueue.
     const auto arrival = Clock::now();
-    return fromSamples(wire, uncertaintyMs, arrival, wallMillis());
+    const auto wall = wallMillis();
+    return fromSamples(wire, uncertaintyMs, arrival, wall, Clock::now());
   }
 
   bool expired(Clock::time_point now, uint64_t wall) const {
     return now >= localDeadline || wall >= localWallDeadline;
   }
   bool expired() const { return expired(Clock::now(), wallMillis()); }
+
+  // An unchanged wire deadline must not regain a whole millisecond during
+  // local processing. Use the inner pair of monotonic samples so preemption
+  // between either pair of clock reads cannot look like a wall-clock step.
+  bool canForward(Clock::time_point beforeWall, uint64_t wall) const {
+    if (expired(beforeWall, wall) || beforeWall < wallSampledBy || wall < receivedWall) return false;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(beforeWall - wallSampledBy);
+    return static_cast<uint64_t>(elapsed.count()) <= wall - receivedWall;
+  }
+  bool canForward() const {
+    const auto beforeWall = Clock::now();
+    return canForward(beforeWall, wallMillis());
+  }
 };
 
 }  // namespace hf3fs::storage

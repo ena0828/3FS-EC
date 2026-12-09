@@ -227,6 +227,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       options.requireRdma = transportType == net::Address::RDMA;
       // Request and ticket stay on this coroutine frame until the selected transport Waiter
       // returns. Timeout can leave a downstream server running; Meta drains it.
+      if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
       auto response = co_await ecHelpers_->messenger.executeEcHelper(*address, request, &options);
       CO_RETURN_ON_ERROR(response);
       CO_RETURN_ON_ERROR(response->result);
