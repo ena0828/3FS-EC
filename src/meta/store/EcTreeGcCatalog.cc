@@ -1,8 +1,10 @@
 #include "EcTreeGcCatalog.h"
 #include "EcTerminalEvidence.h"
+#include "EcSharedRepairCatalog.h"
 
 #include <limits>
 #include <memory>
+#include <variant>
 #include <openssl/evp.h>
 
 #include "EcFileExecutionCatalog.h"
@@ -16,6 +18,27 @@
 #include "detail/EcManifestReferences.h"
 
 namespace hf3fs::meta::server {
+// Read the allocation creator's execution from this transaction. Historical
+// W1 claims retain their exact origin encoding and require no extra ECFE read.
+class EcGcExecutionReader {
+ public:
+  using Execution = std::variant<EcFileExecutionObservation, EcSharedRepairObservation>;
+  static CoTryTask<Execution> read(EcFileTreeTxnBudget &tx, const EcV2AllocationBinding &allocation) {
+    const auto &object = allocation.object;
+    const auto &child = allocation.fragment.operation;
+    auto raw = co_await tx.get(ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, object, child));
+    CO_RETURN_ON_ERROR(raw);
+    if (!*raw) co_return makeError(StatusCode::kDataCorruption, "GC allocation lost its origin execution");
+    if (EcSharedRepairCatalog::hasTag(**raw)) {
+      auto shared = co_await EcSharedRepairCatalog::get(tx, allocation.writer, object, child);
+      CO_RETURN_ON_ERROR(shared);
+      co_return Execution{std::move(*shared)};
+    }
+    auto full = co_await EcFileExecutionCatalog::decodeStoredExecution(tx, allocation.writer, object, child, false, **raw);
+    CO_RETURN_ON_ERROR(full);
+    co_return Execution{std::move(*full)};
+  }
+};
 namespace {
 using namespace ec_tree_detail;
 using kv::KeyPrefix;
@@ -147,9 +170,73 @@ CoTryTask<storage::EcSha256> executionOrigin(TreeTxn &t, const EcFileExecutionRe
   co_return digest(r.drain->version == kEcV2LifecycleVersion ? "3FS-TREE-GC-EXECUTION-v2"
                                                           : "3FS-TREE-GC-EXECUTION-v3", r);
 }
+struct TerminalOrigin {
+  State state;
+  uint64_t stripe;
+  uint64_t revision;
+  storage::EcSha256 digest;
+  EcV2DrainRecord drain;
+};
+struct SharedOriginEvidence {
+  SERDE_STRUCT_FIELD(layout, storage::EcSha256{});
+  SERDE_STRUCT_FIELD(plan, storage::EcSha256{});
+  SERDE_STRUCT_FIELD(issuance, uint64_t{});
+  SERDE_STRUCT_FIELD(drain, EcV2DrainRecord{});
+};
+CoTryTask<TerminalOrigin> terminalOrigin(TreeTxn &tx, const EcV2AllocationBinding &a, bool requireFence) {
+  auto execution = co_await EcGcExecutionReader::read(tx, a);
+  CO_RETURN_ON_ERROR(execution);
+  const auto shard = a.fragment.identity.shard;
+  const auto &object = a.object;
+  if (auto *s = std::get_if<EcSharedRepairObservation>(&*execution)) {
+    const bool published = s->state == EcSharedRepairState::Published;
+    if ((!published && s->state != EcSharedRepairState::Aborted) || !s->drain ||
+        !(s->layout.replacementMask & (uint16_t{1} << shard)) || !same(s->layout.allocations[shard], a))
+      co_return makeError(StatusCode::kTokenStale, "shared repair is not the terminal creator of this allocation");
+    if (!published && s->repair.child.state != EcFileChildState::Fenced)
+      co_return makeError(StatusCode::kDataCorruption, "aborted shared repair lost its typed fence");
+    SharedOriginEvidence proof;
+    proof.layout = s->layout.digest;
+    proof.plan = s->plan->digest();
+    proof.issuance = s->issuanceSequence;
+    proof.drain = *s->drain;
+    auto hash = digest("3FS-TREE-GC-SHARED-REPAIR-v1", proof);
+    CO_RETURN_ON_ERROR(hash);
+    co_return TerminalOrigin{published ? State::Published : State::Aborted, s->repair.child.stripe,
+                             s->repair.child.targetRevision, *hash, std::move(*s->drain)};
+  }
+  auto &r = std::get<EcFileExecutionObservation>(*execution).record;
+  if ((r.state != State::Published && r.state != State::Aborted) || !r.allocations || !r.drain ||
+      !same((*r.allocations)[shard], a))
+    co_return makeError(StatusCode::kTokenStale, "original bound execution has not completed exact candidate T2");
+  if (requireFence && r.state == State::Aborted) {
+    // The V1 G2 history gate does not itself require an explicit typed fence.
+    // Absence qualification adds this check without changing old G2 semantics.
+    std::optional<EcFileChildRecord> typed;
+    if (r.ownerKind == EcFileExecutionOwner::Repair) {
+      auto child = co_await EcFileRepairCatalog::executionChild(tx, r.child.owner, object, r.child.intent.child);
+      CO_RETURN_ON_ERROR(child);
+      typed = std::move(*child);
+    } else if (r.ownerKind == EcFileExecutionOwner::TruncateTail) {
+      auto child = co_await EcFileTruncateCatalog::executionChild(tx, r.child.owner, object, r.child.intent.child);
+      CO_RETURN_ON_ERROR(child);
+      typed = std::move(*child);
+    } else if (r.ownerKind == EcFileExecutionOwner::Pwrite) {
+      auto child = co_await EcFileMutationCatalog::queryChild(tx, object, r.child.intent.child, r.child.owner);
+      CO_RETURN_ON_ERROR(child);
+      typed = std::move(*child);
+    }
+    if (!typed || typed->state != EcFileChildState::Fenced)
+      co_return makeError(StatusCode::kDataCorruption, "absence requires the actual original typed abort fence");
+  }
+  auto hash = co_await executionOrigin(tx, r);
+  CO_RETURN_ON_ERROR(hash);
+  co_return TerminalOrigin{r.state, r.child.stripe, r.child.targetRevision, *hash, std::move(*r.drain)};
+}
 CoTryTask<std::pair<TreeEligibility, EcV2DrainRecord>> eligible(TreeTxn &t,
                                                                 const EcObjectRef &o,
-                                                                const storage::EcFragmentIdentity &i) {
+                                                                const storage::EcFragmentIdentity &i,
+                                                                bool requireFence = false) {
   CO_RETURN_ON_ERROR(i.validate());
   if (i.object != o.incarnation) co_return makeError(StatusCode::kTokenMismatch);
   auto birth = co_await EcFileTreeCatalog::getBirth(t, o);
@@ -162,19 +249,13 @@ CoTryTask<std::pair<TreeEligibility, EcV2DrainRecord>> eligible(TreeTxn &t,
   if (a->object != o || !same(a->fragment.identity, i) || a->fragment.operation.is_nil())
     co_return makeError(StatusCode::kDataCorruption, "GC exact bound identity differs");
   CO_RETURN_ON_ERROR(storage::validateEcIntegrity(i, a->fragment.integrity));
-  auto execution = co_await EcFileExecutionCatalog::get(t, a->writer, o, a->fragment.operation);
-  CO_RETURN_ON_ERROR(execution);
-  const auto &r = execution->record;
-  if ((r.state != State::Published && r.state != State::Aborted) || !r.allocations || !r.drain ||
-      !same((*r.allocations)[i.shard], *a))
-    co_return makeError(StatusCode::kTokenStale, "original bound execution has not completed exact candidate T2");
+  auto origin = co_await terminalOrigin(t, *a, requireFence);
+  CO_RETURN_ON_ERROR(origin);
   TreeEligibility e;
   e.birth = *birth;
   e.allocation = *a;
-  e.executionState = r.state;
-  auto ed = co_await executionOrigin(t, r);
-  CO_RETURN_ON_ERROR(ed);
-  e.executionDigest = *ed;
+  e.executionState = origin->state;
+  e.executionDigest = origin->digest;
   auto sk = allocationKey(KeyPrefix::EcTreeSourceAllocation, i);
   CO_RETURN_ON_ERROR(sk);
   auto source = co_await load<EcTreeSourceAllocationRecord>(t, *sk);
@@ -200,23 +281,23 @@ CoTryTask<std::pair<TreeEligibility, EcV2DrainRecord>> eligible(TreeTxn &t,
     CO_RETURN_ON_ERROR(ref);
     if (!same(ref->fragment, a->fragment) || ref->references || !ref->owner.is_nil() || !ref->gcCandidate)
       co_return makeError(StatusCode::kTokenStale, "historical manifest still references allocation");
-  } else if (r.state != State::Aborted) {
+  } else if (origin->state != State::Aborted) {
     co_return makeError(StatusCode::kDataCorruption, "published allocation lost reference history");
   }
-  if (r.state == State::Published) {
-    if (!e.tree || !r.drain->verifiedManifest) co_return makeError(StatusCode::kDataCorruption);
-    auto m = co_await EcCatalog::getManifest(t, o, r.child.stripe, r.child.targetRevision);
+  if (origin->state == State::Published) {
+    if (!e.tree || !origin->drain.verifiedManifest) co_return makeError(StatusCode::kDataCorruption);
+    auto m = co_await EcCatalog::getManifest(t, o, origin->stripe, origin->revision);
     CO_RETURN_ON_ERROR(m);
     auto compact = co_await require<EcTreeManifestHolds>(
         t,
-        manifestKey(KeyPrefix::EcTreeManifest, o, r.child.stripe, r.child.targetRevision));
+        manifestKey(KeyPrefix::EcTreeManifest, o, origin->stripe, origin->revision));
     CO_RETURN_ON_ERROR(compact);
     if (!m->retired || !m->referencesReleased || m->pins || !compact->retired || compact->treeHolds ||
-        compact->object != o || !same(m->manifest, *r.drain->verifiedManifest) ||
+        compact->object != o || !same(m->manifest, *origin->drain.verifiedManifest) ||
         !same(compact->identities[i.shard], i))
       co_return makeError(StatusCode::kTokenStale, "mode4 origin manifest has not been explicitly retired");
   }
-  co_return std::pair{std::move(e), *r.drain};
+  co_return std::pair{std::move(e), std::move(origin->drain)};
 }
 Result<EcGcClaim> project(const TreeEligibility &e, const EcV2DrainRecord &drain, const Uuid &id) {
   if (id.is_nil()) return makeError(StatusCode::kInvalidArg);
@@ -255,11 +336,9 @@ CoTryTask<bool> EcTreeGcCatalog::isTree(kv::IReadWriteTransaction &t, const EcOb
     co_return makeError(StatusCode::kDataCorruption);
   co_return (**value).mode == 4;
 }
-CoTryTask<std::optional<EcGcClaim>> EcTreeGcCatalog::getClaim(kv::IReadWriteTransaction &raw,
-                                                              const EcObjectRef &o,
-                                                              const storage::EcFragmentIdentity &i) {
-  EcGcTxnScope scope(raw);
-  auto &t = scope.transaction();
+namespace {
+CoTryTask<std::optional<EcGcClaim>> loadClaim(TreeTxn &t, const EcObjectRef &o, const storage::EcFragmentIdentity &i,
+                                            const Uuid &expectedId, EcV2DrainRecord *closure) {
   CO_RETURN_ON_ERROR(i.validate());
   if (i.object != o.incarnation) co_return makeError(StatusCode::kTokenMismatch);
   CO_RETURN_ON_ERROR(co_await EcFileTreeCatalog::getBirth(t, o));
@@ -278,14 +357,24 @@ CoTryTask<std::optional<EcGcClaim>> EcTreeGcCatalog::getClaim(kv::IReadWriteTran
   EcGcClaim claim;
   if (!serde::deserialize(claim, **bytes) || claim.version != 2 || !*proof || !same(claim, (**proof).claim))
     co_return makeError(StatusCode::kDataCorruption, "invalid G2 permanent claim/evidence pair");
-  auto actual = co_await eligible(t, o, i);
+  if (closure && claim.claimId != expectedId) co_return makeError(StatusCode::kTokenMismatch);
+  auto actual = co_await eligible(t, o, i, closure != nullptr);
   CO_RETURN_ON_ERROR(actual);
   if (!same(actual->first, (**proof).eligibility))
     co_return makeError(StatusCode::kDataCorruption, "G2 eligibility changed");
   auto expected = project(actual->first, actual->second, claim.claimId);
   CO_RETURN_ON_ERROR(expected);
   if (!same(*expected, claim)) co_return makeError(StatusCode::kDataCorruption, "G2 claim projection changed");
+  if (closure) *closure = std::move(actual->second);
   co_return std::optional<EcGcClaim>{std::move(claim)};
+}
+}  // namespace
+CoTryTask<std::optional<EcGcClaim>> EcTreeGcCatalog::getClaim(kv::IReadWriteTransaction &raw,
+                                                              const EcObjectRef &o,
+                                                              const storage::EcFragmentIdentity &i) {
+  EcGcTxnScope scope(raw);
+  auto &t = scope.transaction();
+  co_return co_await loadClaim(t, o, i, Uuid::zero(), nullptr);
 }
 CoTryTask<EcGcClaim> EcTreeGcCatalog::claim(kv::IReadWriteTransaction &raw,
                                             const EcObjectRef &o,
@@ -330,60 +419,33 @@ CoTryTask<EcGcBoundClosure> EcTreeGcCatalog::closureForClaim(
   if (claimId.is_nil()) co_return makeError(StatusCode::kInvalidArg);
   EcGcTxnScope scope(raw);
   auto &tx = scope.transaction();
-  auto loaded = co_await getClaim(tx, object, identity);
+  EcV2DrainRecord drain;
+  auto loaded = co_await loadClaim(tx, object, identity, claimId, &drain);
   CO_RETURN_ON_ERROR(loaded);
   if (!*loaded) co_return makeError(StatusCode::kTokenStale, "no committed G2 claim for absence observation");
   const auto &claim = **loaded;
-  if (claim.claimId != claimId) co_return makeError(StatusCode::kTokenMismatch);
-  auto execution = co_await EcFileExecutionCatalog::get(tx, claim.allocation.writer, object,
-                                                       claim.allocation.fragment.operation);
-  CO_RETURN_ON_ERROR(execution);
-  const auto &r = execution->record;
-  if (!r.drain || !r.allocations) co_return makeError(StatusCode::kDataCorruption);
-  if (r.state == State::Aborted) {
-    // The V1 G2 history gate does not itself require an explicit typed fence.
-    // Absence qualification adds this check without changing old G2 semantics.
-    std::optional<EcFileChildRecord> typed;
-    if (r.ownerKind == EcFileExecutionOwner::Repair) {
-      auto child = co_await EcFileRepairCatalog::executionChild(tx, r.child.owner, object, r.child.intent.child);
-      CO_RETURN_ON_ERROR(child);
-      typed = std::move(*child);
-    } else if (r.ownerKind == EcFileExecutionOwner::TruncateTail) {
-      auto child = co_await EcFileTruncateCatalog::executionChild(tx, r.child.owner, object, r.child.intent.child);
-      CO_RETURN_ON_ERROR(child);
-      typed = std::move(*child);
-    } else if (r.ownerKind == EcFileExecutionOwner::Pwrite) {
-      auto child = co_await EcFileMutationCatalog::queryChild(tx, object, r.child.intent.child, r.child.owner);
-      CO_RETURN_ON_ERROR(child);
-      typed = std::move(*child);
-    }
-    if (!typed || typed->state != EcFileChildState::Fenced)
-      co_return makeError(StatusCode::kDataCorruption, "absence requires the actual original typed abort fence");
-  } else if (r.state != State::Published) {
-    co_return makeError(StatusCode::kTokenStale, "absence requires an original terminal execution");
-  }
-  CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(tx, *r.drain, control,
-      r.state == State::Published ? EcTerminalPurpose::Publication : EcTerminalPurpose::FencedAbort));
-  auto origin = digest(r.drain->version == kEcV2LifecycleVersion ? "3FS-TREE-GC-ORIGIN-T2-v2"
-                                                               : "3FS-TREE-GC-ORIGIN-T2-v3", *r.drain);
+  CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(tx, drain, control,
+      drain.state == EcV2DrainState::Published ? EcTerminalPurpose::Publication : EcTerminalPurpose::FencedAbort));
+  auto origin = digest(drain.version == kEcV2LifecycleVersion ? "3FS-TREE-GC-ORIGIN-T2-v2"
+                                                               : "3FS-TREE-GC-ORIGIN-T2-v3", drain);
   CO_RETURN_ON_ERROR(origin);
   if (*origin != claim.originDrainEvidence)
     co_return makeError(StatusCode::kDataCorruption, "absence origin differs from permanent G2 claim");
   const auto endpoint = claim.allocation.endpoint();
   std::optional<uint16_t> index;
-  for (uint16_t n = 0; n < r.drain->identity.endpoints.count; ++n) {
-    if (r.drain->identity.endpoints.endpoints[n] != endpoint) continue;
+  for (uint16_t n = 0; n < drain.identity.endpoints.count; ++n) {
+    if (drain.identity.endpoints.endpoints[n] != endpoint) continue;
     if (index) co_return makeError(StatusCode::kDataCorruption, "ambiguous original closure endpoint");
     index = n;
   }
   if (!index) co_return makeError(StatusCode::kDataCorruption, "original closure omitted claimed endpoint");
-  EcGcBoundClosure out{claim, *r.drain, *index, std::nullopt};
-  if (r.drain->retirements[*index]) {
+  EcGcBoundClosure out{claim, drain, *index, std::nullopt};
+  if (drain.retirements[*index]) {
     auto retired = co_await EcTargetRetirementCatalog::getVerifiedCompletion(tx, endpoint,
-        r.drain->identity.clusterAuthority, *r.drain->retirements[*index], control);
+        drain.identity.clusterAuthority, *drain.retirements[*index], control);
     CO_RETURN_ON_ERROR(retired);
     out.retirement = std::move(*retired);
-  } else if (!r.drain->observations[*index]) {
+  } else if (!drain.observations[*index]) {
     co_return makeError(StatusCode::kDataCorruption, "local closure has no original terminal exchange");
   }
   co_return out;

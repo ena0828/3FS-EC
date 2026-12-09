@@ -289,12 +289,17 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationR
   auto raw = co_await txn.get(key(object, child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(StatusCode::kDataCorruption, "missing execution record");
-  if (EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
+  co_return co_await decodeStoredExecution(txn, owner, object, child, prefetch, **raw);
+}
+
+CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecution(
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, std::string_view bytes) {
+  if (EcFileRepairCatalog::hasSharedLayoutTag(bytes)) {
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
     co_return makeError(StatusCode::kTokenMismatch, "shared repair choice cannot enter W1 execution");
   }
-  auto r = decodeTreeRecord<EcFileExecutionRecord>(**raw);
+  auto r = decodeTreeRecord<EcFileExecutionRecord>(bytes);
   CO_RETURN_ON_ERROR(r);
   auto current = co_await loadChild(txn, owner, object, child, r->ownerKind);
   CO_RETURN_ON_ERROR(current);

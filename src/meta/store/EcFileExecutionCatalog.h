@@ -115,6 +115,9 @@ class EcFileExecutionCatalog {
   friend class EcRmwPublicationVerifier;
   static CoTryTask<EcFileExecutionObservation> getWithAllocationReads(
       Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch);
+  friend class EcGcExecutionReader;
+  static CoTryTask<EcFileExecutionObservation> decodeStoredExecution(
+      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, std::string_view bytes);
   friend class EcFileDataInstaller;
   friend class EcFileTruncateCatalog;
   friend class EcFileRepairCatalog;
