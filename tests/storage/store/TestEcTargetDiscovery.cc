@@ -99,6 +99,9 @@ TEST(TestEcTargetDiscovery, IndependentRequestAndObservationCanonicalMacGolden) 
   EXPECT_EQ(hex(ec_target_discovery_detail::Codec::encode(observed.claims)),
             "33465345434452310001d13adb88afc08c5cd7e5127160c19946d1f7a8ecf0fc105044abd7b94291053e1020304001020304112233"
             "445566778815161718191a1b1c1d1e1f2021222324292a2b2c2d2e2f3031323334353637380002000000006553f101");
+  auto beforeObservation = verifyEcTargetDiscoveryObservation(**key, observed, *request, issued);
+  ASSERT_ERROR(beforeObservation, StatusCode::kAuthenticationFail);
+  ASSERT_NE(beforeObservation.error().message().find("later than the verifier clock"), std::string::npos);
   ASSERT_OK(verifyEcTargetDiscoveryObservation(**key, observed, *request, issued + 1));
   auto different = *request;
   different.claims.nonce.data[0] ^= 1;

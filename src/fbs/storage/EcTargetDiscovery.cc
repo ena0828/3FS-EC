@@ -194,9 +194,12 @@ Result<Void> Codec::verifyObservation(const EcScopeControlKey &key,
   const auto &v = value.claims;
   const auto &r = request.claims;
   if (!Crypto::constantTimeEqual(signature, value.signature_) || v.requestDigest != requestDigest ||
-      v.endpoint.nodeId != r.nodeId || v.endpoint.chainId != r.chainId || v.endpoint.targetId != r.targetId ||
-      v.observedAtSeconds < r.issuedAtSeconds || v.observedAtSeconds >= r.expiresAtSeconds || v.observedAtSeconds > now)
+      v.endpoint.nodeId != r.nodeId || v.endpoint.chainId != r.chainId || v.endpoint.targetId != r.targetId)
     return makeError(StatusCode::kAuthenticationFail, "EC discovery observation does not bind this live request");
+  if (v.observedAtSeconds < r.issuedAtSeconds || v.observedAtSeconds >= r.expiresAtSeconds)
+    return makeError(StatusCode::kAuthenticationFail, "EC discovery observation falls outside the request lifetime");
+  if (v.observedAtSeconds > now)
+    return makeError(StatusCode::kAuthenticationFail, "EC discovery observation is later than the verifier clock");
   return Void{};
 }
 }  // namespace ec_target_discovery_detail
