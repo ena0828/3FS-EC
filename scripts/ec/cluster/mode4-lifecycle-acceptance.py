@@ -375,8 +375,16 @@ class Lifecycle:
             probe = module(self.scripts / "mode4-mount-acceptance.py", "mode4_posix_recipe")
             final = probe.expected()[1]
             details = posix_receipt(rows, phase, self.posix_file, len(final), hashlib.sha256(final).hexdigest())
+            # VFS does not propagate RELEASE errors to close(2). Check while
+            # the mount is still live, before shutdown can retry the cleanup.
+            active = self.h.absolute(str(self.state / "active-sessions"), True)
+            deadline = time.monotonic() + self.args.ready_timeout
+            while any(active.iterdir()):
+                self.guard()
+                require(time.monotonic() < deadline, "POSIX close left an active EC session before unmount")
+                time.sleep(0.05)
             record = {"kind": kind, "phase": phase, "state": "confirmed", "receipt": str(path),
-                      "receipt_sha256": self.h.digest(path), **details}
+                      "receipt_sha256": self.h.digest(path), "active_sessions_after_close": 0, **details}
         else:
             output = self.work / ("usrbio-" + phase)
             argv = [sys.executable, "-B", self.scripts / "mode4-usrbio-acceptance.py", phase,
