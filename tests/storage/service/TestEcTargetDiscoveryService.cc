@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/storage/service/EcAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -38,6 +40,21 @@ Uuid fromBytes(const std::array<uint8_t, 16> &bytes) {
 class TestEcTargetDiscoveryService : public ::testing::Test {
  protected:
   virtual bool enableDiscovery() const { return true; }
+  std::atomic<int> storageOffset{0};
+  std::atomic<uint64_t> frozenSecond{0};
+  void checkAdjacentClock(int offset) {
+    storageOffset.store(offset);
+    auto intent = claims();
+    auto request = signEcTargetDiscovery(*key, intent, intent.issuedAtSeconds);
+    ASSERT_OK(request);
+    auto observed = blockingWait(storageClient->getEcTargetIdentityControlled(*request, key, control()));
+    ASSERT_OK(observed);
+    ASSERT_OK(verifyEcTargetDiscoveryObservation(*key, *observed, *request, now()));
+    EXPECT_EQ(observed->claims.endpoint.targetIncarnation, fromBytes(identity.incarnation));
+    EXPECT_GE(observed->claims.observedAtSeconds, intent.issuedAtSeconds);
+    EXPECT_LE(observed->claims.observedAtSeconds, now());
+  }
+
   void SetUp() override {
     struct statfs fs {};
     ASSERT_EQ(::statfs(directory.path().c_str(), &fs), 0);
@@ -85,6 +102,10 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
     smallDiscoveryClient(config.client());
     smallDiscoveryClient(config.forward_client());
     components = std::make_unique<Components>(config);
+    StorageEcAuthorizationTestAccess::clock(components->storageOperator, [this] {
+      const auto fixed = frozenSecond.load();
+      return fixed ? fixed : static_cast<uint64_t>(static_cast<int64_t>(now()) + storageOffset.load());
+    });
     components->appInfo.nodeId = nodeId;
     ASSERT_OK(components->storageTargets.load(loader));
     ASSERT_OK(components->storageOperator.init(1));
@@ -216,6 +237,26 @@ TEST_F(TestEcTargetDiscoveryDisabled, ServerNeverFallsBackWhenControlAuthorityIs
   ASSERT_ERROR(blockingWait(storageClient->getEcTargetIdentityControlled(*request, key, control())),
                StatusCode::kAuthenticationFail);
 }
+TEST_F(TestEcTargetDiscoveryService, StorageOneTickBehindUsesTheOriginalRequest) {
+  checkAdjacentClock(-1);
+}
+
+TEST_F(TestEcTargetDiscoveryService, StorageOneTickAheadReturnsACurrentObservation) {
+  checkAdjacentClock(1);
+}
+
+TEST_F(TestEcTargetDiscoveryService, FrozenOrDistantClockCannotGrantDiscovery) {
+  auto intent = claims();
+  auto request = signEcTargetDiscovery(*key, intent, intent.issuedAtSeconds);
+  ASSERT_OK(request);
+  frozenSecond.store(intent.issuedAtSeconds - 1);
+  ASSERT_ERROR(blockingWait(storageClient->getEcTargetIdentityControlled(*request, key, control())),
+               StatusCode::kAuthenticationFail);
+  frozenSecond.store(intent.issuedAtSeconds + 12);
+  ASSERT_ERROR(blockingWait(storageClient->getEcTargetIdentityControlled(*request, key, control())),
+               StatusCode::kAuthenticationFail);
+}
+
 TEST_F(TestEcTargetDiscoveryService, ActualLoadedInstanceCanBeDiscoveredWithoutServingRoute) {
   auto request = signEcTargetDiscovery(*key, claims(), now());
   ASSERT_OK(request);

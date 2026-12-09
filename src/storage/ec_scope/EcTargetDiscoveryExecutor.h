@@ -26,6 +26,7 @@ class EcTargetDiscoveryExecutor final {
   CoTryTask<EcTargetDiscoveryObservation> execute(EcTargetDiscoveryRequest request,
                                                   std::shared_ptr<StorageTarget> target);
   Result<Void> validateRequest(const EcTargetDiscoveryRequest &request) const;
+  CoTryTask<Void> awaitValidRequest(const EcTargetDiscoveryRequest &request);
   void stopAndJoin();
 
  private:

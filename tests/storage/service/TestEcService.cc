@@ -17,15 +17,9 @@
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/storage/service/EcAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
-
-// A private, local-only clock seam makes admission/worker/completion expiry
-// tests deterministic without sleeping or introducing a configurable bypass.
-class StorageEcAuthorizationTestAccess {
- public:
-  static void clock(StorageOperator &op, std::function<uint64_t()> now) { op.ecAuthorizationNow_ = std::move(now); }
-};
 
 namespace {
 
