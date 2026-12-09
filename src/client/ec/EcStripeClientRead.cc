@@ -202,6 +202,11 @@ CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
                        range.length > manifest.logicalLength - range.offset))
     co_return makeError(StatusCode::kDataCorruption, "range exceeds pinned logical length");
   output.resize(range.length);
+  // A stalled systematic target must leave time for the existing degraded
+  // reader. All windows share this deadline, including jobs still queued.
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= state.control.deadline) co_return makeError(StorageClientCode::kTimeout);
+  const auto directDeadline = now + (state.control.deadline - now) / 2;
   std::vector<CoTryTask<Void>> tasks;
   for (uint32_t copied = 0; copied < range.length;) {
     const auto cursor = range.offset + copied;
@@ -213,7 +218,7 @@ CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
     const auto length = std::min(range.length - copied, bytes - skip);
     tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, skip,
                                    std::span<char>(output).subspan(copied, length),
-                                   {state.control.deadline, state.stop.getToken()}));
+                                   {directDeadline, state.stop.getToken()}));
     copied += length;
   }
   bool healthy = true;

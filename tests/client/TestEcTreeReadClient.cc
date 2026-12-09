@@ -357,6 +357,7 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
   std::atomic<unsigned> transportMask{0}, payloadBytes{0};
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
+  std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
   CoTryTask<storage::EcReadBlockResultV2> readEcBlockV2Controlled(storage::EcReadBlockV2Req wire,
                                                                   storage::client::EcRequestControl control) override {
     transportMask.fetch_or(control.transport == EcStorageTransportPolicy::TcpOnly ? 1u :
@@ -368,6 +369,8 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     mask.fetch_or(1u << req.identity.shard);
     // Two actual candidate errors require parity, rather than returning ten
     // unconstrained data buffers directly to the range client.
+    if (requireFullDeadline && control.deadline < *requireFullDeadline)
+      co_return makeError(StorageClientCode::kTimeout);
     const auto bit = 1u << req.identity.shard;
     if (staleMask & bit) co_return makeError(StatusCode::kTokenStale);
     if (missingMask & bit) co_return makeError(StorageClientCode::kChunkNotFound);
@@ -708,6 +711,21 @@ TEST_F(TestEcTreeReadClient, CorruptIntersectingPayloadFallsBackOnSamePinBeforeP
   EXPECT_EQ(calls_->refresh, 1u);
   EXPECT_EQ(calls_->oldAcquire, 0u);
   EXPECT_EQ(storage_->mask.load() & (3u << 10), 3u << 10);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, DirectAttemptUsesAnEarlierDeadlineAndQuorumKeepsCallerDeadline) {
+  create(9, 3, 19);
+  installData();
+  storage_->missingMask = 0;
+  const auto selected = control();
+  storage_->requireFullDeadline = selected.deadline;
+  auto read = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), "9ab");
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  EXPECT_EQ(read->fallbackStripes, 1u);
+  EXPECT_GE(read->storageBlockCalls, 11u);
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
