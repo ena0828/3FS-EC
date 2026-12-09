@@ -2,6 +2,7 @@
 
 #include <folly/ScopeGuard.h>
 
+#include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
 
@@ -36,7 +37,7 @@ struct EcRmwPublicationVerifier::State {
   // One verification, charged as a whole 64MiB application reservation.
   // Before logical allocation: 12*S C++ bytes + bridge/Rust input and
   // verification codeword copies (at most 3 additional 12*S buffers).
-  // After verify returns: 12*S bytes + <=10*S logical. S<=1MiB; requests
+  // After verify returns: 12*S bytes; the digest borrows the data shards. S<=1MiB; requests
   // are sequential <=64KiB blocks. This is not an allocator/RSS guarantee.
   std::atomic_flag active{};
 };
@@ -122,11 +123,9 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         views[i] = {uint16_t(i), bytes[i]};
       }
       RMW_TRY(EcCodec::verify(views, p.targetLogicalLength, p.shardBytes));
-      std::string logical;
-      logical.reserve(p.targetLogicalLength);
-      for (size_t i = 0; i < 10 && logical.size() < p.targetLogicalLength; ++i)
-        logical.append(bytes[i].data(), std::min<size_t>(bytes[i].size(), p.targetLogicalLength - logical.size()));
-      auto hash = ec_rmw_detail::sha256(logical);
+      std::array<std::string_view, 10> logical;
+      for (size_t i = 0; i < logical.size(); ++i) logical[i] = bytes[i];
+      auto hash = computeEcLogicalSha256(logical, p.targetLogicalLength);
       RMW_TRY(hash);
       if (*hash != observed.record.contentSha256) co_return makeError(StatusCode::kDataCorruption);
       // Seal actual twelve immutable bindings, never trust the worker receipts.

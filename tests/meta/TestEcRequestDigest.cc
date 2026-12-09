@@ -17,6 +17,9 @@ TEST(TestEcRequestDigest, CanonicalGoldenAndIntentBinding) {
   data[0] = "abc";
   auto content = computeEcLogicalSha256(data, 3);
   ASSERT_OK(content);
+  // Publication hashes data in shard order and stops before the tail padding.
+  std::array<std::string_view, 10> padded = {"ab", "cZ", "ZZ"};
+  ASSERT_RESULT_EQ(*content, computeEcLogicalSha256(padded, 3));
   ASSERT_EQ(serde::SerdeMethod<storage::EcSha256>::serdeToReadable(*content),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   auto request = computeEcRequestDigest(intent, 4, *content);
