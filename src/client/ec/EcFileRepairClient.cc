@@ -158,6 +158,7 @@ Result<std::unique_ptr<EcFileRepairClient>> EcFileRepairClient::connect(
   }
 }
 Result<Void> EcFileRepairClient::check(const EcTreeRepairJournal &j, EcStripeControl c) const {
+  if (j.readOnly()) return makeError(StatusCode::kInvalidArg, "inspection cannot issue repair RPCs");
   RETURN_ON_ERROR(j.record().validate());
   const auto &o = j.record().intent.owner;
   if (j.poisoned() || o.client != meta_->clientId().uuid || o.uid != user_.uid)

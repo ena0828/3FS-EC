@@ -72,6 +72,7 @@
 #include "storage/service/Components.h"
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
+#include "tests/client/EcLegacyRepairJournalFixture.h"
 #include "tests/fdb/SetupFDB.h"
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/meta/EcNativeTxnObservation.h"

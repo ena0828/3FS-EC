@@ -42,14 +42,45 @@ Result<Void> EcTreeRepairRun::validate() const {
     if (!ids.insert(u).second) return bad();
   return Void{};
 }
+bool EcTreeRepairState::sameObservation(const EcTreeRepairState &old) const {
+  return issued == old.issued && dataComplete == old.dataComplete && same(progress, old.progress);
+}
+
+Result<Void> EcTreeRepairState::checkAdvance(const EcTreeRepairState &old) const {
+  // Meta reports Closing and Drained as outputClosing. The terminal clears
+  // that flag but retains outputDrained; comparing the raw flag would reject
+  // a legitimate publication or abort.
+  const auto outputPhase = [](const meta::EcFileRepairProgress &p) {
+    return p.outputDrained ? (p.outputClosing ? 2 : 3) : (p.outputClosing ? 1 : 0);
+  };
+  const auto phase = outputPhase(progress), before = outputPhase(old.progress);
+  if (phase < before) return bad();
+  if (old.progress.record && old.progress.record->child.publishedRoot &&
+      (!progress.record || !same(old.progress.record->child.publishedRoot, progress.record->child.publishedRoot)))
+    return bad();
+  const auto terminal = [](const meta::EcFileRepairProgress &p) {
+    return p.record && p.record->state != meta::EcFileRepairState::Planned;
+  };
+  // validate() enforces the immutable child and the direction of each of the
+  // other facts. At least one of the eight available transitions must occur.
+  if (issued == old.issued && progress.record.has_value() == old.progress.record.has_value() &&
+      dataComplete == old.dataComplete && terminal(progress) == terminal(old.progress) && phase == before &&
+      progress.sourceReleased == old.progress.sourceReleased)
+    return bad();
+  return Void{};
+}
+
 Result<Void> EcTreeRepairState::validate(const EcTreeRepairRun &r, const EcTreeRepairState *old) const {
   RETURN_ON_ERROR(r.validate());
   const auto &p = progress;
-  if (version != 1 || sequence >= 4096 || (dataComplete && !issued) ||
+  if (version != (sequence < kLegacyCapacity ? 1 : 2) || sequence >= kMaximumStates || (dataComplete && !issued) ||
       (old && (sequence != old->sequence + 1 || (old->issued && !issued) || (old->dataComplete && !dataComplete) ||
                (old->progress.record && !p.record) || (old->progress.outputDrained && !p.outputDrained) ||
                (old->progress.sourceReleased && !p.sourceReleased))))
     return bad();
+  // Legacy files may include repeated observations. Only the extension was
+  // written under the strictly advancing protocol.
+  if (version == 2 && old) RETURN_ON_ERROR(checkAdvance(*old));
   if (!p.record) {
     if (p.outputDrained || p.sourceReleased || p.outputClosing || dataComplete) return bad();
     return Void{};

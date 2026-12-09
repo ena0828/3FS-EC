@@ -27,6 +27,12 @@ struct EcTreeRepairState {
   SERDE_STRUCT_FIELD(progress, meta::EcFileRepairProgress{});
 
  public:
+  static constexpr uint64_t kLegacyCapacity = 4096;
+  // One change each for issuance, record discovery, data completion, the
+  // logical terminal, source release, and at most three output transitions.
+  static constexpr uint64_t kMaximumStates = kLegacyCapacity + 8;
+  bool sameObservation(const EcTreeRepairState &) const;
+  Result<Void> checkAdvance(const EcTreeRepairState &previous) const;
   Result<Void> validate(const EcTreeRepairRun &, const EcTreeRepairState *previous = nullptr) const;
 };
 Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &,
@@ -53,6 +59,7 @@ class EcTreeRepairJournal {
   const EcTreeRepairRun &record() const { return record_; }
   const std::optional<EcTreeRepairState> &latest() const { return latest_; }
   bool poisoned() const { return poisoned_; }
+  bool readOnly() const { return readOnly_; }
   // Exact bytes retained only by inspectExisting; never serialize them to a public archive.
   std::string_view inspectionRecordBytes() const { return inspectionRecordBytes_; }
   std::string_view inspectionLatestStateBytes() const { return inspectionLatestStateBytes_; }
