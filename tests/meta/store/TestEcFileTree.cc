@@ -1073,6 +1073,13 @@ void prepareRepairFixture(Fixture &f, uint16_t mask, EcFileRepairIntent &intent,
   ASSERT_OK(f.initialize(true));
   auto metadata = f.metadata();
   ASSERT_OK(metadata);
+  if (!f.birth.allowColocated) {
+    for (size_t n = 0; n < metadata->allocations.size(); ++n) {
+      auto &fragment = metadata->manifest.fragments[n];
+      fragment.placement.node = flat::NodeId(100 + n);
+      metadata->allocations[n].fragment = fragment;
+    }
+  }
   for (const auto &fragment : metadata->manifest.fragments) EXPECT_EQ(fragment.integrity.blockCount, 16);
   auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
   ASSERT_OK(slot);
@@ -1134,6 +1141,7 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   for (uint16_t mask : {1, 3}) {
     Fixture f;
+    f.birth.allowColocated = mask != 1;
     EcFileRepairIntent i;
     detail::EcTreeTestMetadata original;
     ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, mask, i, original));
@@ -1153,6 +1161,10 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
     auto layout = preview(proposals);
     ASSERT_OK(layout);
     EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    const auto prefix = "shared_layout_" + std::to_string(missing) + "_";
+    RecordProperty(prefix + "key_operations", std::to_string(f.lastUsage.keyOperations));
+    RecordProperty(prefix + "read_bytes", std::to_string(f.lastUsage.readBytes));
+    RecordProperty(prefix + "mutation_bytes", std::to_string(f.lastUsage.mutationBytes));
     ASSERT_EQ(layout->replacementMask, mask);
     EXPECT_NE(layout->digest, storage::EcSha256{});
     EXPECT_EQ(layout->target.slot.revision, accepted->child.targetRevision);
@@ -1180,6 +1192,14 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
     auto collision = proposals;
     collision[0].endpoint.placement.chain = original.allocations[11].fragment.placement.chain;
     ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    collision = proposals;
+    collision[0].endpoint.placement.target = original.allocations[11].fragment.placement.target;
+    ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    if (!f.birth.allowColocated) {
+      collision = proposals;
+      collision[0].endpoint.placement.node = original.allocations[11].fragment.placement.node;
+      ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    }
     collision = proposals;
     collision[0].allocation = original.allocations[11].fragment.identity.allocation;
     ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
