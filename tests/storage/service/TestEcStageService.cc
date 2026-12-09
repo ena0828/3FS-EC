@@ -37,12 +37,9 @@
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/meta/EcPendingWriteFault.h"
 #include "tests/storage/EcRmwTestAccess.h"
+#include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
-class StorageEcStageAuthorizationTestAccess {
- public:
-  static void clock(StorageOperator &op, std::function<uint64_t()> now) { op.ecAuthorizationNow_ = std::move(now); }
-};
 namespace {
 using folly::coro::blockingWait;
 void smallThreadPool(net::ThreadPoolGroup::Config &config) {

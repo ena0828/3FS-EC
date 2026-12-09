@@ -1,0 +1,246 @@
+class TestEcRmwGrantClock : public TestEcFileNativeWrite {
+ protected:
+  using Mode = detail::EcRmwClockFault::Mode;
+  bool enableRmwClockFault() const override { return true; }
+  void modes(Mode install, Mode bind) {
+    auto &clock = *controlFault_.rmwClock;
+    std::lock_guard lock(clock.mutex);
+    clock.installMode = install;
+    clock.bindMode = bind;
+    clock.until = {};
+  }
+  Result<OpenEcFileSessionRsp> openFile() {
+    auto open = request<OpenEcFileSessionReq>();
+    open.createNew = true;
+    open.path = PathAt(parent_, "rmw-clock");
+    open.shardBytes = kShardBytes;
+    open.session = Uuid::random();
+    open.rights = kEcSessionWrite;
+    open.perm = Permission{0600};
+    return blockingWait(metaClient_->openEcFileSession(open));
+  }
+  void counters(size_t installs, size_t data, size_t binds, size_t begins) {
+    const auto &probe = controlFault_.rmwClock;
+    std::lock_guard lock(probe->mutex);
+    EXPECT_EQ(probe->installs, installs);
+    EXPECT_EQ(probe->dataInstalls, data);
+    EXPECT_EQ(probe->binds, binds);
+    EXPECT_EQ(probe->begins, begins);
+    RecordProperty("storage_install_rpcs", std::to_string(probe->installs));
+    RecordProperty("data_install_rpcs", std::to_string(probe->dataInstalls));
+    RecordProperty("successful_meta_binds", std::to_string(probe->binds));
+    RecordProperty("storage_begin_rpcs", std::to_string(probe->begins));
+    if (probe->bindMode != Mode::Normal) EXPECT_GT(probe->bindIssued, probe->installIssued);
+  }
+  void checkNoPublication(const AdvanceEcFilePwriteReq &accepted, bool bound) {
+    auto query = request<QueryEcFilePwriteReq>();
+    query.object = accepted.object;
+    query.session = accepted.session;
+    query.operation = accepted.operation;
+    query.child = accepted.child;
+    auto observed = blockingWait(metaClient_->queryEcFilePwrite(query));
+    ASSERT_OK(observed);
+    ASSERT_TRUE(observed->progress.parent && observed->progress.child);
+    EXPECT_EQ(observed->progress.parent->confirmedPrefix, 0);
+    EXPECT_EQ(observed->progress.child->state, EcFileChildState::Planned);
+    auto output = observeFileOutput(accepted.object, accepted.operation, accepted.child, EcFileOutputOwner::Pwrite);
+    ASSERT_OK(output);
+    EXPECT_EQ(output->observation.state, bound ? EcFileOutputState::Bound : EcFileOutputState::Reserved);
+    ASSERT_EQ(output->observation.allocations.has_value(), bound);
+    if (!bound) return;
+    for (const auto &a : *output->observation.allocations) {
+      ASSERT_ERROR(observeStage(a, storage::EcStageOperation::Query), StorageCode::kChunkMetadataNotFound);
+    }
+    RecordProperty("absent_bound_stage_records", "12");
+  }
+  void deniedInstall(Mode mode, AdvanceEcFilePwriteReq &accepted) {
+    auto opened = openFile();
+    ASSERT_OK(opened);
+    modes(mode, Mode::Normal);
+    ASSERT_NO_FATAL_FAILURE(acceptPatch(*opened, 0, bytes(257, 61), accepted));
+    ASSERT_ERROR(blockingWait(metaClient_->advanceEcFilePwrite(accepted)), StatusCode::kAuthenticationFail);
+    ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, false));
+  }
+};
+
+TEST_F(TestEcRmwGrantClock, ZeroThenDataActivateAtInstallAndAtOutputBind) {
+  auto opened = openFile();
+  ASSERT_OK(opened);
+  modes(Mode::CatchUp, Mode::CatchUp);
+  AdvanceEcFilePwriteReq zero, data;
+  auto logical = bytes(8199, 123);
+  const auto patch = bytes(257, 137);
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, logical, false, zero));
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 17, patch, false, data));
+  ASSERT_NO_FATAL_FAILURE(counters(2, 1, 2, 24));
+  logical.replace(17, patch.size(), patch);
+  auto expected = storage::EcCodec::encode(logical, kShardBytes);
+  ASSERT_OK(expected);
+  auto output = observeFileOutput(data.object, data.operation, data.child, EcFileOutputOwner::Pwrite);
+  ASSERT_OK(output);
+  ASSERT_TRUE(output->observation.allocations);
+  for (const auto &a : *output->observation.allocations) {
+    auto block = observeStage(a, storage::EcStageOperation::ReadBlock);
+    ASSERT_OK(block);
+    ASSERT_EQ(block->data, (*expected)[a.fragment.identity.shard]);
+  }
+}
+
+TEST_F(TestEcRmwGrantClock, FrozenBindingLeavesBoundRecordTwelveAbsentStagesAndZeroPrefix) {
+  auto opened = openFile();
+  ASSERT_OK(opened);
+  modes(Mode::Normal, Mode::Frozen);
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(257, 61), false, accepted, false, false,
+                                    StatusCode::kAuthenticationFail));
+  ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, true));
+  ASSERT_NO_FATAL_FAILURE(counters(1, 0, 1, 0));
+}
+
+TEST_F(TestEcRmwGrantClock, InstallRefusesFrozenDistantInvalidAndShortBudgetAndRechecksDurableRevocation) {
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(deniedInstall(Mode::Frozen, accepted));
+  auto &probe = *controlFault_.rmwClock;
+  storage::EcRmwInstallReq original;
+  {
+    std::lock_guard lock(probe.mutex);
+    ASSERT_TRUE(probe.captured);
+    original = *probe.captured;
+  }
+  net::Client::Config config;
+  smallClient(config);
+  auto rpc = std::make_shared<storage::client::EcRmwTransport>(config);
+  ASSERT_OK(rpc->start());
+  auto stopped = folly::makeGuard([&] { rpc->stopAndJoin(); });
+  EcV2PhysicalEndpoint endpoint;
+  endpoint.placement.node = original.grant.claims.worker.nodeId;
+  const auto address = workerAddressFor(endpoint);
+  auto install = [&](storage::EcRmwInstallReq req) { return blockingWait(rpc->install(address, std::move(req), control())); };
+  modes(Mode::Distant, Mode::Normal);
+  ASSERT_ERROR(install(original), StatusCode::kAuthenticationFail);
+  modes(Mode::Frozen, Mode::Normal);
+  auto invalid = original;
+  invalid.grant.claims.grantId = Uuid::random();
+  ASSERT_ERROR(install(std::move(invalid)), StatusCode::kAuthenticationFail);
+  auto shortDeadline = original;
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  shortDeadline.deadlineUnixMillis = ms + 350;
+  ASSERT_ERROR(install(std::move(shortDeadline)), StorageClientCode::kTimeout);
+  auto pair = blockingWait(folly::coro::collectAll(rpc->install(address, original, control()),
+                                                   rpc->install(address, original, control())));
+  auto &[a, b] = pair;
+  ASSERT_FALSE(a);
+  ASSERT_FALSE(b);
+  const std::set<status_code_t> pairErrors{a.error().code(), b.error().code()};
+  EXPECT_EQ(pairErrors, (std::set<status_code_t>{StatusCode::kAuthenticationFail, StorageClientCode::kResourceBusy}));
+  ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, false));
+
+  modes(Mode::Normal, Mode::Normal);
+  auto cleanup = accepted;
+  cleanup.action = EcFileAdvanceAction::CleanupChild;
+  cleanup.outputRevocation = Uuid::random();
+  cleanup.sourceRevocation = Uuid::random();
+  auto drained = blockingWait(metaClient_->advanceEcFilePwrite(cleanup));
+  ASSERT_OK(drained);
+  ASSERT_TRUE(drained->progress.outputDrained);
+  modes(Mode::CatchUp, Mode::Normal);
+  ASSERT_ERROR(install(original), StatusCode::kTokenStale);
+  ASSERT_NO_FATAL_FAILURE(counters(7, 0, 0, 0));
+}
+
+TEST_F(TestEcRmwGrantClock, ConcurrentCleanupDuringOutputActivationStopsAllCandidateWrites) {
+  auto opened = openFile();
+  ASSERT_OK(opened);
+  modes(Mode::Normal, Mode::CatchUp);
+  const auto payload = bytes(257, 61);
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(acceptPatch(*opened, 0, payload, accepted));
+  auto cleanup = accepted;
+  cleanup.action = EcFileAdvanceAction::CleanupChild;
+  cleanup.outputRevocation = Uuid::random();
+  cleanup.sourceRevocation = Uuid::random();
+  auto running = std::async(std::launch::async, [&] {
+    runAcceptedPatch(payload, false, accepted, false, false, StatusCode::kTokenStale);
+    return std::chrono::steady_clock::now();
+  });
+  auto &probe = *controlFault_.rmwClock;
+  bool bound = false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < until) {
+    {
+      std::lock_guard lock(probe.mutex);
+      // The real revoke RPC has its own signed control grant. Send it only
+      // after that grant can be admitted, while the RMW timer is pending.
+      bound = probe.binds == 1 && std::chrono::steady_clock::now() >= probe.until;
+    }
+    if (bound) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_TRUE(bound);
+  ASSERT_ERROR(blockingWait(metaClient_->advanceEcFilePwrite(cleanup)), StorageClientCode::kResourceBusy);
+  const auto workerFinished = running.get();
+  auto drained = blockingWait(metaClient_->advanceEcFilePwrite(cleanup));
+  ASSERT_OK(drained);
+  ASSERT_TRUE(drained->progress.outputDrained);
+  ASSERT_EQ(drained->progress.parent->confirmedPrefix, 0);
+  ASSERT_EQ(drained->progress.child->state, EcFileChildState::Fenced);
+  {
+    std::lock_guard lock(probe.mutex);
+    ASSERT_TRUE(probe.workerRevoke);
+    ASSERT_EQ(probe.pendingRevoke, cleanup.outputRevocation);
+    ASSERT_EQ(probe.drainedRevoke, cleanup.outputRevocation);
+    ASSERT_GT(probe.pendingInflight, 0);
+    RecordProperty("pending_durable_inflight", std::to_string(probe.pendingInflight));
+    const auto elapsed = [&](const auto t) {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(t - probe.boundAt).count();
+    };
+    ASSERT_GE(elapsed(*probe.workerRevoke), 700);
+    ASSERT_LT(elapsed(*probe.workerRevoke), 1000);
+    ASSERT_GE(elapsed(workerFinished), 1000);
+    RecordProperty("worker_revoke_ms_after_real_bind", std::to_string(elapsed(*probe.workerRevoke)));
+    RecordProperty("worker_finish_ms_after_real_bind", std::to_string(elapsed(workerFinished)));
+  }
+  ASSERT_NO_FATAL_FAILURE(counters(1, 0, 1, 0));
+}
+
+TEST_F(TestEcRmwGrantClock, StopAndJoinTracksInstallerBeforeItsJobLease) {
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(deniedInstall(Mode::Frozen, accepted));
+  auto &probe = *controlFault_.rmwClock;
+  storage::EcRmwInstallReq original;
+  {
+    std::lock_guard lock(probe.mutex);
+    ASSERT_TRUE(probe.captured);
+    original = *probe.captured;
+  }
+  modes(Mode::CatchUp, Mode::Normal);
+  net::Client::Config config;
+  smallClient(config);
+  auto rpc = std::make_shared<storage::client::EcRmwTransport>(config);
+  ASSERT_OK(rpc->start());
+  auto stopped = folly::makeGuard([&] { rpc->stopAndJoin(); });
+  EcV2PhysicalEndpoint endpoint;
+  endpoint.placement.node = original.grant.claims.worker.nodeId;
+  const auto address = workerAddressFor(endpoint);
+  auto install = [&] { return blockingWait(rpc->install(address, original, control())); };
+  auto first = std::async(std::launch::async, install);
+  bool entered = false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < until) {
+    {
+      std::lock_guard lock(probe.mutex);
+      entered = probe.installs == 2;
+    }
+    if (entered) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_TRUE(entered);
+  // This genuine contender's rejection witnesses that an installer owns the
+  // bounded wait slot before asking the real StorageOperator to stop.
+  ASSERT_ERROR(install(), StorageClientCode::kResourceBusy);
+  ASSERT_OK(components_->storageOperator.stopAndJoin());
+  storageInitialized_ = false;
+  ASSERT_ERROR(first.get(), StorageClientCode::kResourceBusy);
+  ASSERT_NO_FATAL_FAILURE(counters(3, 0, 0, 0));
+}

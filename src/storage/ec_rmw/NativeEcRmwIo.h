@@ -24,6 +24,8 @@ class NativeEcRmwIo final : public EcRmwIo {
  public:
   using Clock = std::function<uint64_t()>;
   using Route = std::function<Result<VersionedChainId>(const EcScopeEndpoint &)>;
+  static Result<Void> validateSourceGrants(const EcRmwPlan &, const EcCapabilityKey &,
+                                           const std::array<EcCapabilityV2, 12> &, const Clock &);
   // This is an internal runtime constructor, not a wire/Meta authorization
   // factory. freshLocalFence must check the actual map/route/target identity;
   // all captured owners outlive the job via the runtime's owned stop/join.
@@ -53,7 +55,6 @@ class NativeEcRmwIo final : public EcRmwIo {
  private:
   NativeEcRmwIo() = default;
   Status preserve(uint8_t, Status);
-  EcGrantBindingV2 expected(const EcRepairFragment &, EcGrantScope, const Uuid &) const;
   // Declared first so reservations remain until buffers, credentials, target,
   // ticket and owned transport references have been destroyed.
   std::shared_ptr<EcRmwJobLease> lease_;

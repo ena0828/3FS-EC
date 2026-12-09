@@ -2,6 +2,8 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/WithCancellation.h>
 
+#include "common/utils/SemaphoreGuard.h"
+#include "storage/ec_rmw/EcRmwActivation.h"
 #include "storage/ec_rmw/NativeEcRmwOutputBinder.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
@@ -143,11 +145,42 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
   auto plan = std::move(*planResult);
   if ((plan->input().sourceKind == EcRmwSourceKind::Data) != req.reads.has_value())
     co_return makeError(StatusCode::kAuthenticationFail);
+  client::EcRequestControl control;
+  control.transport = policy;
+  control.deadline = received + std::chrono::milliseconds(req.deadlineUnixMillis - wall);
+  std::shared_ptr<EcWorkerSession> activationSession;
+  const auto sampled = ecAuthorizationNow_();
+  const auto startsNext = [sampled](const auto &grant) {
+    return ec_rmw_detail::nextGrantTick(grant.claims.issuedAtSeconds, sampled);
+  };
+  if (plan->worker().nodeId == components_.appInfo.nodeId &&
+      (startsNext(req.grant) || (req.reads && std::any_of(req.reads->begin(), req.reads->end(), startsNext)))) {
+    // Authenticated start times may reserve a short wait, never a worker or
+    // scope ticket. The normal admission path below checks the real target.
+    const auto next = [sampled] { return sampled + 1; };
+    constexpr auto needed = uint16_t(EcRmwRight::Install) | uint16_t(EcRmwRight::Execute) | uint16_t(EcRmwRight::Observe);
+    if ((req.grant.claims.rights & needed) == needed &&
+        EcRmwAuthorization::verify(*ecRmwKey_, req.grant, plan, plan->worker(), ecRmwAuthority_,
+                                   EcRmwRight::Install, next()) &&
+        (!req.reads || NativeEcRmwIo::validateSourceGrants(*plan, *components_.getEcCapabilityKey(), *req.reads,
+                                                           next))) {
+      auto tracking = ecRmwResources_->trackInstall();
+      CO_RETURN_ON_ERROR(tracking);
+      activationSession = std::move(*tracking);
+      static Semaphore waiters{1, 1};
+      SemaphoreGuard waiting(waiters);
+      if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
+      CO_RETURN_ON_ERROR(co_await ec_rmw_detail::waitOneGrantTick(control));
+      if (ecAuthorizationNow_() <= sampled) co_return makeError(StatusCode::kAuthenticationFail);
+      if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
+    }
+  }
   auto prepare = ecRmw_->prepareInstall(plan, req.grant, policy);
   CO_RETURN_ON_ERROR(prepare);
   if (!*prepare) co_return rmwStatus(ecRmw_->query(plan->input().planId, req.grant));
   auto lease = ecRmwResources_->acquire();
   CO_RETURN_ON_ERROR(lease);
+  activationSession.reset();  // The job lease now prevents teardown.
   auto version = rmwRoute(*ecRmwMgmtd_, plan->worker());
   CO_RETURN_ON_ERROR(version);
   auto selected = ecTarget(*version, plan->worker().targetId, false);
@@ -162,9 +195,6 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
                                target->targetId,
                                rmwUuid(identity.engine),
                                rmwUuid(identity.incarnation)};
-  client::EcRequestControl control;
-  control.transport = policy;
-  control.deadline = received + std::chrono::milliseconds(req.deadlineUnixMillis - wall);
   const auto validate = [this, target, identity, actual, plan, grant = req.grant, control]() -> Result<Void> {
     if (config_.read_only()) return makeError(StatusCode::kReadOnlyMode);
     if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);

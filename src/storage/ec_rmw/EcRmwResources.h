@@ -27,6 +27,9 @@ class EcRmwResources final : public std::enable_shared_from_this<EcRmwResources>
  public:
   static std::shared_ptr<EcRmwResources> create() { return std::shared_ptr<EcRmwResources>(new EcRmwResources); }
   Result<std::shared_ptr<EcRmwJobLease>> acquire();
+  // Tracks a suspended authenticated installation across service shutdown.
+  // No job permit or payload reservation is taken by this lifetime guard.
+  Result<std::shared_ptr<EcWorkerSession>> trackInstall() { return sessions_->acquire(); }
   // Outside network/worker executors. Never call while holding an own lease.
   void closeAndWait() { sessions_->closeAndWait(); }
 
