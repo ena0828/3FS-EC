@@ -30,7 +30,12 @@ def encode(value):
 def _new_planner(cfg):
     if cfg.get("policy") == _STRIPES:
         return StripePlanner(cfg)
-    return TimedRiskPlanner(cfg["reference"], {tuple(p): n for p, n in cfg["prior"]},
+    prior = {tuple(p): n for p, n in cfg["prior"]}
+    if len(prior) != len(cfg["prior"]):
+        raise ValueError("duplicate historical path in durable registration")
+    if set(cfg["repair_ns"]) != {str(f) for f in cfg["reference"]}:
+        raise ValueError("expected one canonical duration key per registered file")
+    return TimedRiskPlanner(cfg["reference"], prior,
                             start_ns=cfg["start_ns"], scenarios=cfg["scenarios"],
                             repair_ns={int(k): v for k, v in cfg["repair_ns"].items()})
 

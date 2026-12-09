@@ -28,6 +28,15 @@ class QueueTest(unittest.TestCase):
                     published=state=="Published", failure=None, operation=str(UUID(int=file+10)),
                     child=str(UUID(int=file+30)))
 
+    def test_registration_rejects_ambiguous_costs_and_duplicate_prior_rows(self):
+        for key, value in (("prior", [[[0, 1], 2], [[0, 1], 0]]),
+                           ("repair_ns", self.cfg["repair_ns"] | {"00": 99})):
+            path = self.db.with_name(key + ".db")
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError), open_queue(path, self.cfg | {key: value}):
+                    pass
+                self.assertFalse(path.exists())
+
     def test_restart_unknown_and_real_binding(self):
         with open_queue(self.db,self.cfg) as q:
             action, file = q.next_action()
