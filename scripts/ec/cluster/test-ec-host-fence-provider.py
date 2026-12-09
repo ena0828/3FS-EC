@@ -8,11 +8,13 @@ import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import stat
 import struct
 import tempfile
+from unittest.mock import patch
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -96,6 +98,22 @@ class StateProvider(m.Provider):
 
 
 class HostFenceProvider(unittest.TestCase):
+    def test_file_digest_preserves_existing_evidence_encoding(self):
+        path = self.root / 'packaged-input'
+        contents = bytes(range(256)) * 8193
+        path.write_bytes(contents)
+        self.assertEqual(m.file_sha(path), m.sha(contents))
+
+    def test_json_input_is_bounded_before_decoding(self):
+        class Input(io.BytesIO):
+            def read(self, n=-1):
+                self.requested = n
+                return super().read(n)
+        data = Input(b' ' * (m.MAX_JSON + 2))
+        with patch.object(Path, 'open', return_value=data), self.assertRaisesRegex(m.ProviderError, 'bound exceeded'):
+            m.read_json(self.root / 'oversize.json')
+        self.assertEqual(data.requested, m.MAX_JSON + 1)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

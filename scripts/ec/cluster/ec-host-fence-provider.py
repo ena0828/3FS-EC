@@ -124,10 +124,16 @@ def no_duplicates(pairs):
 
 
 def read_json(path):
-    raw = Path(path).read_bytes()
+    with Path(path).open('rb') as stream:
+        raw = stream.read(MAX_JSON + 1)
     require(len(raw) <= MAX_JSON, 'JSON bound exceeded')
     return json.loads(raw, object_pairs_hook=no_duplicates,
                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Nonfinite JSON')))
+
+
+def file_sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def atomic_json(path, value):
@@ -311,7 +317,7 @@ class Linux:
                 require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o6000,
                         'Packaged inputs must be regular without set-ID bits')
                 files[str(path)] = {'identity': stat_identity(info), 'bytes': info.st_size,
-                                    'mode': stat.S_IMODE(info.st_mode), 'sha256': sha(path.read_bytes())}
+                                    'mode': stat.S_IMODE(info.st_mode), 'sha256': file_sha(path)}
                 require(len(files) <= 512, 'Packaged input inventory bound exceeded')
         require(str(binary) in files, 'Missing original binary')
         for name in spec['argv'][2::2]:
@@ -345,7 +351,7 @@ class Linux:
             path = safe_path(name)
             info = self.trusted(path, role_uid=spec['uid'] if name in inputs['role_keys'] else None)
             require({'identity': stat_identity(info), 'bytes': info.st_size,
-                     'mode': stat.S_IMODE(info.st_mode), 'sha256': sha(path.read_bytes())} == expected,
+                     'mode': stat.S_IMODE(info.st_mode), 'sha256': file_sha(path)} == expected,
                     'Enrolled immutable input changed')
 
     def live(self, record):
@@ -356,7 +362,7 @@ class Linux:
         require(int(status[status.rindex(')') + 2:].split()[19]) == launch['start_ticks'], 'Original process changed')
         group = self.cgroup(record['spec']['provider_id'], record['spec']['enrollment_id'])
         require(pid in [int(x) for x in (group / 'cgroup.procs').read_text().split()], 'Original process escaped domain')
-        require(sha(Path('/proc', str(pid), 'exe').read_bytes()) ==
+        require(file_sha(Path('/proc', str(pid), 'exe')) ==
                 record['inputs']['files'][record['spec']['argv'][0]]['sha256'], 'Original executable differs')
         after = Path('/proc', str(pid), 'stat').read_text()
         require(int(after[after.rindex(')') + 2:].split()[19]) == launch['start_ticks'],
@@ -475,7 +481,7 @@ class Linux:
         self.check_inputs(record)
         require(marker.read_bytes() == marker_bytes and physical.read_bytes() == physical_bytes,
                 'Actual physical target changed during identity observation')
-        artifacts = {str(path): {'bytes': path.stat().st_size, 'sha256': sha(path.read_bytes())}
+        artifacts = {str(path): {'bytes': path.stat().st_size, 'sha256': file_sha(path)}
                      for path in sorted(folder.iterdir())}
         return {'identity': actual, 'routing': before, 'physical_path': str(physical),
                 'physical_sha256': sha(physical_bytes), 'artifacts': artifacts}
@@ -595,8 +601,9 @@ class Provider:
                 'discovery': bound['discovery']})), 'Persisted resource/identity binding changed')
         for path, original in bound['discovery']['artifacts'].items():
             self.kernel.trusted(Path(path), private=True)
-            raw = Path(path).read_bytes()
-            require({'bytes': len(raw), 'sha256': sha(raw)} == original, 'Original binding probe evidence changed')
+            observed = Path(path)
+            require({'bytes': observed.stat().st_size, 'sha256': file_sha(observed)} == original,
+                    'Original binding probe evidence changed')
         for key in ('provider_id', 'enrollment_id', 'resource_generation', 'binding_digest'):
             require(intent[key] == bound[key], 'External Meta binding differs')
         require(intent['authority'] == bound['identity']['authority'] and
