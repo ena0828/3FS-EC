@@ -358,10 +358,11 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
   for (auto &p : phys.physical) p.reset();
   phys.map.release().reset();
   phys.targets.reset();
-  phys.targets = std::make_unique<StorageTargets>(phys.config, phys.map);
-  ASSERT_OK(phys.targets->load(phys.cpu));
+  storage::AtomicallyTargetMap reopenedMap;
+  StorageTargets reopenedTargets(phys.config, reopenedMap);
+  ASSERT_OK(reopenedTargets.load(phys.cpu));
   for (size_t n = 0; n < outputs.size(); ++n) {
-    auto found = phys.map.getByTargetId(storage::TargetId(400+n));
+    auto found = reopenedMap.getByTargetId(storage::TargetId(400+n));
     ASSERT_OK(found);
     auto state = (*found)->storageTarget->ecScopeState();
     ASSERT_OK(state);
@@ -369,6 +370,7 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
     ASSERT_ERROR(state->first->prepare(bindings[n]), StatusCode::kTokenStale);
     ASSERT_ERROR(state->first->tryAdmit(bindings[n]), StatusCode::kTokenStale);
   }
+  reopenedMap.release().reset();
 }
 TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
