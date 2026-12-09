@@ -133,6 +133,55 @@ struct SourcePinTargetFixture {
     control = std::move(*executor);
   }
 };
+TEST_F(TestEcFileTree, AbortedSharedRepairRetainsItsChoiceAfterTwelveStorageRevocations) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  SourcePinTargetFixture physical;
+  detail::EcTreeTestMetadata original;
+  EcFileRepairIntent i;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, i, original, [&](auto &m) { physical.initialize(m); }));
+  auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+  ASSERT_OK(run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }));
+  std::array<EcRepairLayoutProposal, 2> proposals{};
+  proposals[0].allocation = Uuid::random();
+  proposals[0].endpoint = {
+      {storage::ChainId(300), storage::TargetId(400), flat::NodeId(19)}, Uuid::random(), Uuid::random()};
+  auto selected =
+      run([&](Tx &t) { return EcFileRepairCatalog::chooseSharedLayout(t, i.owner, i.object, i.child, proposals); });
+  ASSERT_OK(selected);
+  auto abort = [&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); };
+  ASSERT_OK(run(abort));
+  auto source = run([&](Tx &t) {
+    return require<EcTreeSourcePinRecord>(t, idKey(kv::KeyPrefix::EcTreeSourcePin, i.object, i.sourcePin));
+  });
+  ASSERT_OK(source);
+  ASSERT_EQ(source->state, EcTreeSourcePinState::Active);
+  const auto &intent = source->intent;
+  const auto revocation = Uuid::random();
+  auto closing =
+      run([&](Tx &t) { return SourcePins::startClosing(t, intent, physical.authority, revocation); });
+  ASSERT_OK(closing);
+  auto finish = [&](Tx &t) { return SourcePins::finishRelease(t, intent, *physical.key); };
+  for (size_t s = 0; s < physical.physical.size(); ++s) {
+    auto req =
+        EcV2DrainCatalog::makeRequest(*closing, s, storage::EcScopeControlAction::Revoke, *physical.key, 1700000000);
+    ASSERT_OK(req);
+    auto ack = blockingWait(physical.control->execute(storage::EcScopeControlAction::Revoke, *req, physical.physical[s]));
+    ASSERT_OK(ack);
+    if (s == 11) ASSERT_ERROR(run(finish), StatusCode::kTokenStale);
+    ASSERT_OK(run([&](Tx &t) { return SourcePins::recordAck(t, intent, s, *physical.key, *req, *ack); }));
+  }
+  auto released = run(finish);
+  ASSERT_OK(released);
+  EXPECT_EQ(released->state, EcTreeSourcePinState::Released);
+  ASSERT_ERROR(run([&](Tx &t) { return SourcePins::reserveIssuance(t, intent); }), StatusCode::kTokenStale);
+  auto recovered = run([&](Tx &t) { return EcFileRepairCatalog::getSharedLayout(t, i.owner, i.object, i.child); });
+  ASSERT_OK(recovered);
+  EXPECT_EQ(recovered->digest, selected->digest);
+  EXPECT_EQ(recovered->activeNewAllocations, 0);
+  ASSERT_OK(run(abort));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+}
 TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;

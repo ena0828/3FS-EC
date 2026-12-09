@@ -94,6 +94,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
   META_SERVICE_METHOD(closeEcFileRepairDebt, CloseEcFileRepairDebtReq, EcFileRepairRsp);
 
   META_SERVICE_METHOD(bindEcRmwOutput, BindEcRmwOutputReq, BindEcRmwOutputRsp);
+  META_SERVICE_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
 #undef META_SERVICE_METHOD
 
  private:

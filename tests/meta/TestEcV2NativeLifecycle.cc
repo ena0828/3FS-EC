@@ -1520,6 +1520,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 #include "EcFileRepairNativeTests.inc"
 #include "EcGcAbsentNativeTests.inc"
 #include "EcFileHelperDirectNativeTests.inc"
+#include "EcFileSharedRepairNativeTests.inc"
 #include "EcFileRepairPendingNativeTests.inc"
 #include "EcFileAppendNativeTests.inc"
 #include "EcFileTruncateNativeTests.inc"

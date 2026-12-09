@@ -46,7 +46,8 @@ int executeMode4Namespace(const Config &cfg, const std::string &command) {
     if (!cfg.inode_decimal().empty() || !cfg.incarnation().empty() || !cfg.birth().empty() ||
         !cfg.offset_decimal().empty() || !cfg.length_decimal().empty() || !cfg.input_file().empty() ||
         !cfg.output_file().empty() || !cfg.repair_stripe_decimal().empty() || !cfg.repair_mask_decimal().empty() ||
-        !cfg.repair_mode().empty() || !cfg.repair_delivery().empty() || !cfg.repair_source_order().empty() ||
+        !cfg.repair_mode().empty() || !cfg.repair_layout().empty() || !cfg.repair_delivery().empty() ||
+        !cfg.repair_source_order().empty() ||
         !cfg.repair_window_decimal().empty() || cfg.repair_metrics())
       return fail(Status(StatusCode::kInvalidArg, "unlink accepts no data, extent or object identity overrides"), 2);
     std::string cluster = cfg.cluster_id();

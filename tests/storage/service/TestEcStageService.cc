@@ -23,6 +23,7 @@
 #include "client/storage/EcRpcObservation.h"
 #include "client/storage/StorageMessenger.h"
 #include "common/net/Server.h"
+#include "fbs/storage/EcSharedRepairRights.h"
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
@@ -1311,7 +1312,7 @@ class TestEcNativeRepairService : public TestEcStageService {
   Result<EcCapabilityV2> token(const EcRepairFragment &fragment,
                                const EcRepairPlanInput &plan,
                                uint16_t rights,
-                               Uuid scope) {
+                              Uuid scope, EcGrantScope kind = EcGrantScope::WriteOperation) {
     EcGrantClaimsV2 claims;
     claims.engineUuid = fragment.endpoint.engineUuid;
     claims.targetIncarnation = fragment.endpoint.targetIncarnation;
@@ -1327,7 +1328,7 @@ class TestEcNativeRepairService : public TestEcStageService {
     claims.ownerUid = plan.ownerUid;
     claims.clientNamespace = plan.clientNamespace;
     claims.scopeObject = fragment.identity.object;
-    claims.scopeKind = EcGrantScope::WriteOperation;
+    claims.scopeKind = kind;
     claims.scopeId = scope;
     claims.rights = rights;
     claims.grantId = Uuid::random();
@@ -1519,6 +1520,58 @@ class TestEcNativeRepairService : public TestEcStageService {
 
 #include "EcHelperDirectNativeTests.inc"
 #include "EcHelperTransportNativeTests.inc"
+
+TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) {
+  using namespace hf3fs::client::ec;
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const auto &missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    for (auto mode : {EcRepairMode::CentralSerial, EcRepairMode::ClientPipeline}) {
+      auto value = prepare(missing);
+      ASSERT_OK(value);
+      auto bindings = value->bindings;
+      const auto pin = Uuid::random();
+      const auto &input = value->plan->input();
+      for (size_t i = 0; i < input.sources.size(); ++i) {
+        auto read = token(input.sources[i], input, uint16_t(EcGrantRightV2::ReadBlock), pin, EcGrantScope::ReadPin);
+        ASSERT_OK(read);
+        bindings.sources[i].grant = std::move(*read);
+      }
+      const auto make = [&](const EcRepairNativeBindings &fixed, Uuid expected, EcRepairObservation *observation) {
+        return NativeEcRepairTransport::createPinned(value->plan, client_, fixed, expected, observation,
+                                                     EcStorageTransportPolicy::TcpOnly);
+      };
+      ASSERT_ERROR(make(bindings, pin, nullptr), StatusCode::kInvalidArg);  // Original all-rights write grants.
+      std::array<uint64_t, 2> before{};
+      for (size_t i = 0; i < input.targetCount; ++i) {
+        auto write = token(input.targets[i], input, kEcSharedRepairTargetRights, input.operationId);
+        ASSERT_OK(write);
+        bindings.targets[i].grant = std::move(*write);
+        auto bytes = committedBytes(input.targets[i]);
+        ASSERT_OK(bytes);
+        before[i] = *bytes;
+      }
+      ASSERT_ERROR(make(bindings, Uuid::random(), nullptr), StatusCode::kInvalidArg);
+      auto crossed = bindings;
+      crossed.sources[0].grant = value->bindings.sources[0].grant;
+      ASSERT_ERROR(make(crossed, pin, nullptr), StatusCode::kInvalidArg);
+
+      EcRepairObservation observation;
+      auto transport = make(bindings, pin, &observation);
+      ASSERT_OK(transport);
+      EXPECT_FALSE((*transport)->supportsHelperChain());
+      const auto ctl = control();
+      auto recovered = blockingWait(EcRepairPipeline::run(value->plan, *transport, mode,
+                                                           {ctl.deadline, ctl.cancellation}, executor, &observation));
+      ASSERT_OK(recovered);
+      const auto rpc = observation.snapshot().storageRpc;
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Read).entered, 10u * value->plan->blockCount());
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Append).entered, missing.size() * value->plan->blockCount());
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Seal).entered, missing.size());
+      ASSERT_NO_FATAL_FAILURE(reopenStorage());
+      ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *recovered, before));
+    }
+  }
+}
 
 TEST_F(TestEcNativeRepairService, ThreeNativeStrategiesRepairSingleAndDoubleTargetsThroughTcp) {
   using namespace hf3fs::client::ec;

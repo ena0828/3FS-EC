@@ -1,5 +1,8 @@
 #include "EcFileRepairCatalog.h"
+#include "EcSharedRepairCatalog.h"
+#include "EcTerminalEvidence.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "EcCatalog.h"
@@ -7,8 +10,11 @@
 #include "EcFileDataInstaller.h"
 #include "EcFileExecutionCatalog.h"
 #include "EcFileTruncateCatalog.h"
+#include "EcTargetRetirementCatalog.h"
 #include "EcV2LifecycleUtils.h"
+#include "detail/EcExecutionPlacement.h"
 #include "detail/EcFileMutationKeys.h"
+#include "detail/EcManifestReferences.h"
 #include "fbs/meta/EcRequestDigest.h"
 
 namespace hf3fs::meta::server {
@@ -16,6 +22,29 @@ namespace {
 using Tx = EcFileTreeTxnBudget;
 using namespace ec_file_mutation_detail;
 using kv::KeyPrefix;
+// A compact union tag at ECFE. Existing W1 binaries unconditionally read this
+// key and require a decodable version-1 EcFileExecutionRecord before issuance.
+constexpr std::string_view kSharedLayoutTag = "3FS-EC-REPAIR-CHOICE-v1:";
+struct SharedRepairChoice {
+  SERDE_STRUCT_FIELD(version, uint16_t{1});
+  SERDE_STRUCT_FIELD(object, EcObjectRef{});
+  SERDE_STRUCT_FIELD(child, Uuid::zero());
+  SERDE_STRUCT_FIELD(mask, uint16_t{});
+  SERDE_STRUCT_FIELD(first, EcRepairLayoutProposal{});
+  SERDE_STRUCT_FIELD(second, EcRepairLayoutProposal{});
+  SERDE_STRUCT_FIELD(digest, storage::EcSha256{});
+};
+EcFileExecutionAllocation heldOutput(const EcFileRepairRecord &r, const EcV2AllocationBinding &a, bool active) {
+  EcFileExecutionAllocation hold;
+  hold.object = r.intent.object;
+  hold.child = r.intent.child;
+  hold.allocation.identity = a.fragment.identity;
+  hold.allocation.operation = r.intent.child;
+  hold.allocation.endpoint = a.endpoint();
+  hold.allocation.writer = r.intent.owner;
+  hold.active = active;
+  return hold;
+}
 EcTreeSourcePinIntent pin(const EcFileChildRecord &c) {
   EcTreeSourcePinIntent p;
   p.object = c.intent.object;
@@ -69,6 +98,23 @@ CoTryTask<Void> save(Tx &t, const EcFileRepairRecord &r) {
   co_return co_await store(t, idKey(KeyPrefix::EcFileRepair, r.intent.object, r.intent.operation), r);
 }
 }  // namespace
+CoTryTask<EcTreeBirth> EcFileRepairCatalog::requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
+  const auto &f = r.intent.object;
+  if (r.state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
+  auto session = co_await EcFileSessionCatalog::require(t, f, r.intent.session, r.intent.owner, 3, true);
+  CO_RETURN_ON_ERROR(session);
+  CO_RETURN_ON_ERROR(co_await EcFileAppendCatalog::requireMutationOpen(t, f, Uuid::zero()));
+  CO_RETURN_ON_ERROR(co_await EcFileTruncateCatalog::requireMutationOpen(t, f));
+  auto context = co_await EcFileTreeCatalog::open(t, f);
+  CO_RETURN_ON_ERROR(context);
+  auto root = co_await EcFileTreeCatalog::getRoot(*context);
+  CO_RETURN_ON_ERROR(root);
+  auto slot = co_await EcFileTreeCatalog::lookup(*context, r.intent.stripe);
+  CO_RETURN_ON_ERROR(slot);
+  if (root->epoch != r.child.epoch || root->visibleLength != r.child.lengthAtPlan || !same(*slot, r.child.source))
+    co_return makeError(StatusCode::kTokenStale, "repair source or structural epoch changed");
+  co_return context->birth();
+}
 CoTryTask<std::optional<EcFileRepairRecord>> EcFileRepairCatalog::query(Tx &t,
                                                                         const EcOwner &o,
                                                                         const EcObjectRef &f,
@@ -118,19 +164,9 @@ CoTryTask<EcFileChildRecord> EcFileRepairCatalog::executionChild(Tx &t,
 CoTryTask<Void> EcFileRepairCatalog::requireExecutable(Tx &t, const EcOwner &o, const EcObjectRef &f, const Uuid &id) {
   auto r = co_await byChild(t, o, f, id);
   CO_RETURN_ON_ERROR(r);
-  if (r->state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
-  auto session = co_await EcFileSessionCatalog::require(t, f, r->intent.session, o, 3, true);
-  CO_RETURN_ON_ERROR(session);
-  CO_RETURN_ON_ERROR(co_await EcFileAppendCatalog::requireMutationOpen(t, f, Uuid::zero()));
-  CO_RETURN_ON_ERROR(co_await EcFileTruncateCatalog::requireMutationOpen(t, f));
-  auto context = co_await EcFileTreeCatalog::open(t, f);
-  CO_RETURN_ON_ERROR(context);
-  auto root = co_await EcFileTreeCatalog::getRoot(*context);
-  CO_RETURN_ON_ERROR(root);
-  auto slot = co_await EcFileTreeCatalog::lookup(*context, r->intent.stripe);
-  CO_RETURN_ON_ERROR(slot);
-  if (root->epoch != r->child.epoch || root->visibleLength != r->child.lengthAtPlan || !same(*slot, r->child.source))
-    co_return makeError(StatusCode::kTokenStale, "repair source or structural epoch changed");
+  if (r->intent.version != 1) co_return makeError(StatusCode::kTokenMismatch, "W1 requires a W1 repair intent");
+  auto current = co_await requireCurrentSource(t, *r);
+  CO_RETURN_ON_ERROR(current);
   co_return Void{};
 }
 CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::begin(Tx &t, const EcFileRepairIntent &i) {
@@ -224,7 +260,23 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::abort(Tx &t,
                                                          const Uuid &id) {
   auto r = co_await required(t, o, f, id);
   CO_RETURN_ON_ERROR(r);
-  if (r->state != EcFileRepairState::Planned) co_return r;
+  if (r->state == EcFileRepairState::Published) co_return r;
+  auto choice = co_await t.get(idKey(KeyPrefix::EcFileExecution, f, r->intent.child));
+  CO_RETURN_ON_ERROR(choice);
+  if (*choice && hasSharedLayoutTag(**choice)) {
+    auto layout = co_await recoverSharedLayout(t, *r, **choice);
+    CO_RETURN_ON_ERROR(layout);
+    for (size_t i = 0; layout->activeNewAllocations && i < layout->allocations.size(); ++i) {
+      if (!(layout->replacementMask & (uint16_t{1} << i))) continue;
+      const auto &a = layout->allocations[i];
+      auto key = allocationKey(KeyPrefix::EcFileExecutionAllocation, a.fragment.identity);
+      CO_RETURN_ON_ERROR(key);
+      // This particular format cannot issue data grants; revoke no inherited
+      // allocation and keep each new identity permanently unavailable for reuse.
+      CO_RETURN_ON_ERROR(co_await store(t, *key, heldOutput(*r, a, false)));
+    }
+  }
+  if (r->state == EcFileRepairState::Aborted) co_return r;
   r->state = EcFileRepairState::Aborted;
   r->child.state = EcFileChildState::Fenced;
   CO_RETURN_ON_ERROR(co_await save(t, *r));
@@ -286,6 +338,176 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::publish(Tx &t,
   CO_RETURN_ON_ERROR(co_await EcFileSessionCatalog::releaseStructural(t, f, r->intent.session, o, id));
   co_return r;
 }
+CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id, std::array<EcRepairLayoutProposal, 2> proposals) {
+  auto repair = co_await byChild(t, owner, object, id);
+  CO_RETURN_ON_ERROR(repair);
+  auto birth = co_await requireCurrentSource(t, *repair);
+  CO_RETURN_ON_ERROR(birth);
+  auto previous = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, id));
+  CO_RETURN_ON_ERROR(previous);
+  if (*previous) co_return makeError(StatusCode::kTokenStale, "repair already has a fixed execution plan");
+  co_return co_await composeSharedLayout(t, *repair, *birth, std::move(proposals), false);
+}
+
+CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
+    Tx &t, const EcFileRepairRecord &repair, const EcTreeBirth &birth, std::array<EcRepairLayoutProposal, 2> proposals,
+    bool retained, EcV2AllocationBindings *sources) {
+  if (repair.state == EcFileRepairState::Published && !sources)
+    co_return makeError(StatusCode::kDataCorruption, "planning-only layout cannot have a publication");
+  const auto &c = repair.child;
+  const auto &object = repair.intent.object;
+  const auto &owner = repair.intent.owner;
+  const auto &id = repair.intent.child;
+  auto source = co_await EcTreeSourcePinCatalog::query(t, pin(c));
+  CO_RETURN_ON_ERROR(source);
+  if (sources) *sources = source->allocations;
+  if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
+  EcFileRepairLayout layout;
+  layout.replacementMask = repair.intent.replacementMask;
+  auto manifest = source->manifest;
+  manifest.revision = c.targetRevision;
+  layout.allocations = source->allocations;
+  ec_execution_detail::PlacementDomains domains;
+  size_t used = 0;
+  for (size_t i = 0; i < layout.allocations.size(); ++i) {
+    auto &a = layout.allocations[i];
+    if (layout.replacementMask & (uint16_t{1} << i)) {
+      if (used == proposals.size()) co_return makeError(StatusCode::kDataCorruption);
+      const auto &next = proposals[used++];
+      if (next.allocation.is_nil() || (used == 2 && proposals[0].allocation == next.allocation) ||
+          std::any_of(source->allocations.begin(), source->allocations.end(), [&](const auto &original) {
+            return original.fragment.identity.allocation == next.allocation;
+          }))
+        co_return makeError(StatusCode::kInvalidArg, "replacement allocation must be fresh");
+      a.fragment.identity.allocation = next.allocation;
+      a.fragment.placement = next.endpoint.placement;
+      a.fragment.operation = id;
+      a.writer = owner;
+      a.engineUuid = next.endpoint.engineUuid;
+      a.targetIncarnation = next.endpoint.targetIncarnation;
+      CO_RETURN_ON_ERROR(storage::validateEcIntegrity(a.fragment.identity, a.fragment.integrity));
+      if (retained) {
+        auto key = allocationKey(KeyPrefix::EcFileExecutionAllocation, a.fragment.identity);
+        CO_RETURN_ON_ERROR(key);
+        auto hold = co_await require<EcFileExecutionAllocation>(t, *key);
+        CO_RETURN_ON_ERROR(hold);
+        if (!same(*hold, heldOutput(repair, a, hold->active)) ||
+            (repair.state == EcFileRepairState::Planned && !hold->active))
+          co_return makeError(StatusCode::kDataCorruption, "selected repair allocation lost its exact reservation");
+        if (hold->active) ++layout.activeNewAllocations;
+      } else {
+        CO_RETURN_ON_ERROR(co_await ec_execution_detail::requireFresh(t, a.fragment.identity));
+      }
+      manifest.fragments[i] = a.fragment;
+    } else if (!retained) {
+      auto ref = co_await EcCatalog::getFragmentRef(t, a.fragment.identity);
+      CO_RETURN_ON_ERROR(ref);
+      CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(*ref, a.fragment));  // On a local copy only.
+      auto claimKey = allocationKey(KeyPrefix::EcGcClaim, a.fragment.identity);
+      CO_RETURN_ON_ERROR(claimKey);
+      auto claim = co_await t.get(*claimKey);
+      CO_RETURN_ON_ERROR(claim);
+      if (*claim) co_return makeError(StatusCode::kTokenStale, "claimed allocation cannot be inherited");
+    }
+    CO_RETURN_ON_ERROR(domains.add(a.endpoint(), birth.allowColocated));
+    if (!retained) CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, a.endpoint()));
+  }
+  if (!used || (used == 1 && (!proposals[1].allocation.is_nil() || proposals[1].endpoint != EcV2PhysicalEndpoint{})))
+    co_return makeError(StatusCode::kInvalidArg, "unused repair proposal is nonempty");
+  auto before = EcFileTreeCatalog::commitment(object, source->manifest, source->allocations, c.source.contentSha256);
+  CO_RETURN_ON_ERROR(before);
+  auto history = co_await require<EcTreeManifestHolds>(
+      t, manifestKey(KeyPrefix::EcTreeManifest, object, c.stripe, c.source.revision));
+  CO_RETURN_ON_ERROR(history);
+  if (!same(history->slot, c.source) || (!retained && (!history->treeHolds || history->retired)) ||
+      before->manifestDigest != history->manifestDigest || before->bindingsDigest != history->bindingsDigest)
+    co_return makeError(StatusCode::kDataCorruption, "source pin differs from the installed manifest commitment");
+  auto after = EcFileTreeCatalog::commitment(object, manifest, layout.allocations, c.source.contentSha256);
+  CO_RETURN_ON_ERROR(after);
+  layout.source = std::move(*before);
+  layout.target = std::move(*after);
+  // The helper plan omits the eleventh healthy shard in a one-fragment
+  // repair. Commit to all twelve source and output origins independently.
+  std::string encoded("3FS-MODE4-REPAIR-LAYOUT-v1");
+  encoded.append(c.birth.asStringView());
+  encoded.push_back(birth.allowColocated ? char{1} : char{0});
+  encoded.append(serde::serialize(repair.intent));
+  for (const auto *hash : std::array<const storage::EcSha256 *, 5>{&layout.source.manifestDigest,
+                                                                  &layout.source.bindingsDigest,
+                                                                  &layout.target.manifestDigest,
+                                                                  &layout.target.bindingsDigest,
+                                                                  &c.source.contentSha256})
+    encoded.append(reinterpret_cast<const char *>(hash->data()), hash->size());
+  auto digest = storage::ec_rmw_detail::sha256(encoded);
+  CO_RETURN_ON_ERROR(digest);
+  layout.digest = *digest;
+  co_return layout;
+}
+
+bool EcFileRepairCatalog::hasSharedLayoutTag(std::string_view bytes) { return bytes.starts_with(kSharedLayoutTag); }
+
+CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
+    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, EcV2AllocationBindings *sources) {
+  if (!hasSharedLayoutTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "child already uses W1");
+  raw.remove_prefix(kSharedLayoutTag.size());
+  SharedRepairChoice stored;
+  if (raw.size() > 1024 || !serde::deserialize(stored, raw) || serde::serialize(stored) != raw ||
+      stored.version != 1 || stored.object != repair.intent.object || stored.child != repair.intent.child ||
+      stored.mask != repair.intent.replacementMask)
+    co_return makeError(StatusCode::kDataCorruption, "invalid permanent repair choice");
+  auto birth = co_await EcFileTreeCatalog::getBirth(t, repair.intent.object);
+  CO_RETURN_ON_ERROR(birth);
+  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, sources);
+  CO_RETURN_ON_ERROR(layout);
+  if (layout->digest != stored.digest) co_return makeError(StatusCode::kDataCorruption, "repair choice digest changed");
+  co_return layout;
+}
+
+CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::getSharedLayout(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id) {
+  auto repair = co_await byChild(t, owner, object, id);
+  CO_RETURN_ON_ERROR(repair);
+  auto prior = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, id));
+  CO_RETURN_ON_ERROR(prior);
+  if (!*prior) co_return makeError(MetaCode::kNotFound, "repair execution choice is absent");
+  co_return co_await recoverSharedLayout(t, *repair, **prior);
+}
+
+CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::chooseSharedLayout(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id, std::array<EcRepairLayoutProposal, 2> proposals) {
+  auto repair = co_await byChild(t, owner, object, id);
+  CO_RETURN_ON_ERROR(repair);
+  if (repair->intent.version != 1) co_return makeError(StatusCode::kTokenMismatch, "planning-only choice requires v1");
+  auto key = idKey(KeyPrefix::EcFileExecution, object, id);
+  auto prior = co_await t.get(key);
+  CO_RETURN_ON_ERROR(prior);
+  if (*prior) co_return co_await recoverSharedLayout(t, *repair, **prior);
+  auto birth = co_await requireCurrentSource(t, *repair);
+  CO_RETURN_ON_ERROR(birth);
+  auto layout = co_await composeSharedLayout(t, *repair, *birth, proposals, false);
+  CO_RETURN_ON_ERROR(layout);
+  for (size_t i = 0; i < layout->allocations.size(); ++i) {
+    if (!(layout->replacementMask & (uint16_t{1} << i))) continue;
+    const auto &a = layout->allocations[i];
+    auto destination = allocationKey(KeyPrefix::EcFileExecutionAllocation, a.fragment.identity);
+    CO_RETURN_ON_ERROR(destination);
+    CO_RETURN_ON_ERROR(co_await store(t, *destination, heldOutput(*repair, a, true)));
+    ++layout->activeNewAllocations;
+  }
+  SharedRepairChoice choice;
+  choice.object = object;
+  choice.child = id;
+  choice.mask = layout->replacementMask;
+  choice.first = proposals[0];
+  choice.second = proposals[1];
+  choice.digest = layout->digest;
+  std::string encoded(kSharedLayoutTag);
+  encoded.append(serde::serialize(choice));
+  CO_RETURN_ON_ERROR(co_await t.set(key, encoded));
+  co_return layout;
+}
+
 CoTryTask<Void> EcFileRepairCatalog::addHelperEndpoints(Tx &t,
                                                         const EcFileChildRecord &c,
                                                         EcV2OperationEndpoints &set) {
@@ -334,4 +556,5 @@ CoTryTask<std::shared_ptr<const storage::EcRepairPlan>> EcFileRepairCatalog::rep
     result.operationEndpoints[n] = execution->record.endpoints.endpoints[n].controlEndpoint();
   co_return storage::EcRepairPlan::create(std::move(result));
 }
+#include "detail/EcSharedRepairCatalog.inc"
 }  // namespace hf3fs::meta::server

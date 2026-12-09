@@ -106,8 +106,14 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
                                                   const Uuid &scope,
                                                   uint16_t rights,
                                                   uint64_t now) const {
-  EcGrantClaimsV2 c;
   const auto &p = plan.input();
+  return dataGrant(f, EcOwner{p.ownerUid, p.clientNamespace}, p.object, kind, scope, rights, now);
+}
+Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f, const EcOwner &owner,
+                                                  const Uuid &object, EcGrantScope kind, const Uuid &scope,
+                                                  uint16_t rights, uint64_t now) const {
+  if (now > UINT64_MAX - config_.ttlSeconds) return makeError(StatusCode::kInvalidArg);
+  EcGrantClaimsV2 c;
   c.engineUuid = f.endpoint.engineUuid;
   c.targetIncarnation = f.endpoint.targetIncarnation;
   c.identity = f.identity;
@@ -119,9 +125,9 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
   c.expectedCrc32c = f.integrity.wholeCrc32c;
   CHECK_RESULT(digest, digestEcIntegrityV2(f.identity, f.integrity));
   c.integrityDigest = digest;
-  c.ownerUid = p.ownerUid;
-  c.clientNamespace = p.clientNamespace;
-  c.scopeObject = p.object;
+  c.ownerUid = owner.uid;
+  c.clientNamespace = owner.client;
+  c.scopeObject = object;
   c.scopeKind = kind;
   c.scopeId = scope;
   c.rights = rights;
@@ -129,6 +135,61 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
   c.issuedAtSeconds = now;
   c.expiresAtSeconds = now + config_.ttlSeconds;
   return signEcGrantV2(*data_, c, now, config_.ttlSeconds);
+}
+CoTryTask<EcSharedRepairObservation> EcRmwPlanIssuer::reserveShared(EcObjectRef object, EcOwner owner, Uuid child,
+    std::array<EcRepairLayoutProposal, 2> proposals) const {
+  auto inner = db_->createReadWriteTransaction();
+  if (!inner) co_return makeError(StatusCode::kKVStoreNotFound);
+  EcFileTreeTxnBudget tx(*inner, EcFileTreeTxnBudget::Profile::Repair);
+  auto o = co_await EcSharedRepairCatalog::reserveIssuance(tx, owner, object, child, config_.authority, proposals);
+  CO_RETURN_ON_ERROR(o);
+  CO_RETURN_ON_ERROR(co_await tx.commit());
+  co_return std::move(*o);
+}
+CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef object, EcOwner owner, Uuid child,
+    std::array<EcRepairLayoutProposal, 2> proposals) const {
+  auto o = co_await reserveShared(object, owner, child, std::move(proposals));
+  CO_RETURN_ON_ERROR(o);
+  EcSharedRepairAccess out;
+  const auto &p = o->plan->input();
+  const auto now = config_.now();
+  for (size_t n = 0; n < p.sources.size(); ++n) {
+    auto g = dataGrant(p.sources[n], owner, object.incarnation, EcGrantScope::ReadPin, o->repair.intent.sourcePin,
+                       uint16_t(EcGrantRightV2::ReadBlock), now);
+    CO_RETURN_ON_ERROR(g);
+    out.reads[n] = std::move(*g);
+  }
+  constexpr uint16_t rights = uint16_t(EcGrantRightV2::Begin) | uint16_t(EcGrantRightV2::Append) |
+      uint16_t(EcGrantRightV2::Query) | uint16_t(EcGrantRightV2::Reconcile) | uint16_t(EcGrantRightV2::Seal);
+  for (size_t n = 0; n < p.targetCount; ++n) {
+    auto g = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child, rights, now);
+    CO_RETURN_ON_ERROR(g);
+    out.writes.push_back(std::move(*g));
+  }
+  out.observed = std::move(*o);
+  co_return out;
+}
+CoTryTask<EcSharedRepairVerificationAccess> EcRmwPlanIssuer::issueSharedRepairVerification(
+    EcObjectRef object, EcOwner owner, Uuid child) const {
+  // Empty proposals cannot create a new execution. Only a committed v2
+  // selection can acquire verification authority for its exact targets.
+  auto o = co_await reserveShared(object, owner, child, {});
+  CO_RETURN_ON_ERROR(o);
+  EcSharedRepairVerificationAccess out;
+  const auto &p = o->plan->input();
+  const auto now = config_.now();
+  for (size_t n = 0; n < p.targetCount; ++n) {
+    auto read = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
+                          uint16_t(EcGrantRightV2::ReadBlock), now);
+    CO_RETURN_ON_ERROR(read);
+    out.reads.push_back(std::move(*read));
+    auto seal = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
+                          uint16_t(EcGrantRightV2::Seal), now);
+    CO_RETURN_ON_ERROR(seal);
+    out.seals.push_back(std::move(*seal));
+  }
+  out.observed = std::move(*o);
+  co_return out;
 }
 Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation observation, uint16_t directMask) const {
   if (!observation.plan || observation.record.issuanceSequence == 0 ||

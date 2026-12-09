@@ -13,6 +13,7 @@
 #include "common/utils/SerDeser.h"
 #include "detail/EcFileTreeKeys.h"
 #include "detail/EcGcTxnScope.h"
+#include "detail/EcManifestReferences.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -443,10 +444,7 @@ CoTryTask<EcRevisionRetirementRsp> EcTreeGcCatalog::retire(kv::IReadWriteTransac
     for (const auto &f : m.fragments) {
       auto ref = co_await EcCatalog::getFragmentRef(t, f.identity);
       CO_RETURN_ON_ERROR(ref);
-      if (!same(ref->fragment, f) || !ref->references || ref->gcCandidate || !ref->owner.is_nil())
-        co_return makeError(StatusCode::kDataCorruption, "tree retirement reference underflow");
-      --ref->references;
-      ref->gcCandidate = ref->references == 0;
+      CO_RETURN_ON_ERROR(ec_manifest_ref::release(*ref, f));
       auto rk = allocationKey(KeyPrefix::EcFragmentRef, f.identity);
       CO_RETURN_ON_ERROR(rk);
       CO_RETURN_ON_ERROR(co_await store(t, *rk, *ref));

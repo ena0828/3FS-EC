@@ -126,6 +126,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<EcFileRepairRsp> queryEcFileRepair(QueryEcFileRepairReq req);
   CoTryTask<EcFileRepairRsp> advanceEcFileRepair(AdvanceEcFileRepairReq req);
   CoTryTask<EcFileRepairDirectRsp> prepareEcFileRepairDirect(PrepareEcFileRepairDirectReq req);
+  CoTryTask<PrepareEcSharedFileRepairRsp> prepareEcSharedFileRepair(PrepareEcSharedFileRepairReq req);
   CoTryTask<PrepareEcRepairDirectV2Rsp> prepareEcRepairDirectV2(PrepareEcRepairDirectV2Req req);
   CoTryTask<QueryEcFileOutputRsp> queryEcFileOutput(QueryEcFileOutputReq req);
   CoTryTask<ConfirmEcFileOutputResolutionRsp> confirmEcFileOutputResolution(ConfirmEcFileOutputResolutionReq req);

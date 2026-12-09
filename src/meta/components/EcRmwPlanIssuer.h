@@ -2,6 +2,7 @@
 
 #include "common/kv/IKVEngine.h"
 #include "meta/store/EcFileExecutionCatalog.h"
+#include "meta/store/EcSharedRepairCatalog.h"
 
 namespace hf3fs::meta::server {
 // Internal issuance envelope. Never return this from ordinary user methods:
@@ -18,6 +19,16 @@ struct EcRmwIssuedExecution {
   std::optional<std::array<storage::EcCapabilityV2, 2>> repairAppends;
   std::optional<std::array<storage::EcCapabilityV2, 2>> repairQueries;
 };
+struct EcSharedRepairAccess {
+  EcSharedRepairObservation observed;
+  std::array<storage::EcCapabilityV2, 10> reads;
+  std::vector<storage::EcCapabilityV2> writes;
+};
+struct EcSharedRepairVerificationAccess {
+  EcSharedRepairObservation observed;
+  std::vector<storage::EcCapabilityV2> reads;
+  std::vector<storage::EcCapabilityV2> seals;
+};
 class EcRmwPlanIssuer final {
  public:
   struct Config {
@@ -32,6 +43,8 @@ class EcRmwPlanIssuer final {
   // Owns a fresh transaction, including W2 session/parent/child and source-pin
   // issuance conflict writes. No signing occurs after MaybeCommitted/error.
   CoTryTask<EcRmwIssuedExecution> issue(EcObjectRef, EcOwner, Uuid child) const;
+  CoTryTask<EcSharedRepairAccess> issueSharedRepair(EcObjectRef, EcOwner, Uuid child,
+                                                   std::array<EcRepairLayoutProposal, 2>) const;
   // Internal Meta52 worker path: actual RMW Execute MAC AND computed MAC must
   // match the permanent plan; first binding + issuance commit precedes grants.
   CoTryTask<EcRmwIssuedExecution> bind(EcObjectRef,
@@ -41,6 +54,12 @@ class EcRmwPlanIssuer final {
                                        storage::EcRmwComputedCommitment) const;
 
  private:
+  friend class EcSharedRepairPublicationVerifier;
+  CoTryTask<EcSharedRepairVerificationAccess> issueSharedRepairVerification(EcObjectRef, EcOwner, Uuid child) const;
+  CoTryTask<EcSharedRepairObservation> reserveShared(EcObjectRef, EcOwner, Uuid child,
+                                                    std::array<EcRepairLayoutProposal, 2>) const;
+  Result<storage::EcCapabilityV2> dataGrant(const storage::EcRepairFragment &, const EcOwner &, const Uuid &object,
+                                            storage::EcGrantScope, const Uuid &scope, uint16_t, uint64_t) const;
   EcRmwPlanIssuer(Config c,
                   std::shared_ptr<kv::IKVEngine> db,
                   std::shared_ptr<const storage::EcRmwKey> rmw,

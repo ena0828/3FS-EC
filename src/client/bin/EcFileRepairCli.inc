@@ -78,12 +78,14 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["stripe_decimal"] = std::to_string(i.stripe);
       out["replacement_mask_decimal"] = std::to_string(i.replacementMask);
       out["strategy"] = repairModeName(i.mode);
+      out["repair_layout"] = i.version == meta::kEcSharedFileRepairVersion ? "shared" : "full";
       out["delivery"] = i.mode == meta::EcFileRepairMode::HelperChainDirect ? "direct" : "return";
       out["window"] = unsigned(i.selection.maxBlocksInFlight);
       out["source_order"] = folly::dynamic::array();
       for (auto index : i.selection.sourceOrder) out["source_order"].push_back(unsigned(index));
     }
-    if (transfers && cfg.repair_metrics()) out["requested_healthy_copy_window"] = cfg.repair_copy_window();
+    if (transfers && cfg.repair_metrics() && journal && journal->record().intent.version == 1)
+      out["requested_healthy_copy_window"] = cfg.repair_copy_window();
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -158,6 +160,11 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       if (cfg.repair_delivery() == "direct") {
         mode = meta::EcFileRepairMode::HelperChainDirect;
       }
+      if (!cfg.repair_layout().empty() && cfg.repair_layout() != "full" && cfg.repair_layout() != "shared")
+        return fail(Status(StatusCode::kInvalidArg, "repair_layout must be full or shared"), 2);
+      if (cfg.repair_layout() == "shared" &&
+          (mode == meta::EcFileRepairMode::HelperChain || mode == meta::EcFileRepairMode::HelperChainDirect))
+        return fail(Status(StatusCode::kInvalidArg, "shared repair requires central or pipeline mode"), 2);
       auto order = repairSources(cfg.repair_source_order(), mask);
       if (!order) return fail(std::move(order.error()), 2);
       sources = *order;
@@ -176,7 +183,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       // original immutable body, never a partially reconstructed request.
       if (!cfg.session_run_dir().empty() || !cfg.repair_stripe_decimal().empty() ||
           !cfg.repair_mask_decimal().empty() || !cfg.repair_mode().empty() || !cfg.repair_source_order().empty() ||
-          !cfg.repair_window_decimal().empty() || !cfg.repair_delivery().empty())
+          !cfg.repair_window_decimal().empty() || !cfg.repair_delivery().empty() || !cfg.repair_layout().empty())
         return fail(Status(StatusCode::kInvalidArg, "resume/query/close-debt accept only the original repair run"), 2);
       auto old = EcTreeRepairJournal::resume(cfg.run_dir());
       if (!old) return fail(std::move(old.error()));
@@ -236,6 +243,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto record =
           prepareEcTreeRepair(*accepted, *session->latest()->root, cluster, stripe, mask, mode, sources, window);
       if (!record) return fail(std::move(record.error()));
+      if (cfg.repair_layout() == "shared") record->intent.version = meta::kEcSharedFileRepairVersion;
       auto created = EcTreeRepairJournal::create(cfg.run_dir(), std::move(*record));
       if (!created) return fail(std::move(created.error()));
       journal = std::move(*created);
