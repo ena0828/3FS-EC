@@ -501,6 +501,43 @@ TEST(TestEcStripeRunRecord, AppendRejectsNumbersOutsideJournalRepresentationBefo
   EXPECT_EQ((*created)->latest()->sequence, 0);
 }
 
+TEST(TestEcStripeRunRecord, RejectsOversizedEscapedRecordBeforeCreatingRun) {
+  folly::test::TemporaryDirectory temporary;
+  const auto path = std::filesystem::path(temporary.path().string()) / "run";
+  auto initial = record();
+  initial.command.assign(16384, '\1');
+  ASSERT_OK(initial.validate());
+  ASSERT_ERROR(EcStripeRunJournal::create(path, initial), StatusCode::kInvalidFormat);
+  EXPECT_FALSE(std::filesystem::exists(path));
+  ASSERT_OK(EcStripeRunJournal::create(path, record()));
+}
+
+TEST(TestEcStripeRunRecord, EveryAcceptedObservationCanBeReopenedAtTheByteLimit) {
+  folly::test::TemporaryDirectory temporary;
+  const auto path = std::filesystem::path(temporary.path().string()) / "run";
+  auto created = EcStripeRunJournal::create(path, record());
+  ASSERT_OK(created);
+  EcStripeRunObservation observation;
+  ASSERT_OK((*created)->append(observation));
+  const auto fixedSize = std::filesystem::file_size(path / "state-00000000000000000000.json");
+  ASSERT_LT(fixedSize, 65536u);
+  observation.error.assign(65536 - fixedSize, 'x');
+  ASSERT_OK((*created)->append(observation));
+  ASSERT_EQ(std::filesystem::file_size(path / "state-00000000000000000001.json"), 65536u);
+  observation.error.push_back('x');
+  ASSERT_ERROR((*created)->append(observation), StatusCode::kInvalidFormat);
+  observation.error.clear();
+  observation.version = 2;
+  ASSERT_ERROR((*created)->append(observation), StatusCode::kInvalidFormat);
+  ASSERT_FALSE(std::filesystem::exists(path / "state-00000000000000000002.json"));
+  created->reset();
+  auto resumed = EcStripeRunJournal::resume(path);
+  ASSERT_OK(resumed);
+  ASSERT_TRUE((*resumed)->latest());
+  EXPECT_EQ((*resumed)->latest()->sequence, 1u);
+  EXPECT_EQ((*resumed)->latest()->error.size(), 65536u - fixedSize);
+}
+
 TEST(TestEcStripeRunRecord, ExclusiveLockAndResumePreservePermanentIdentity) {
   folly::test::TemporaryDirectory temporary;
   const auto path = std::filesystem::path(temporary.path().string()) / "run";

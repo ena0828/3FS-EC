@@ -7,7 +7,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <folly/json.h>
-#include <limits>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -15,6 +14,8 @@
 
 namespace hf3fs::client::ec {
 namespace {
+constexpr size_t kMaximumJournalBytes = 65536;
+constexpr uint64_t kMaximumStates = 100000;
 // Persistence uses integers for inode/UID, independently of the native
 // diagnostic formatter. InodeId::serdeToReadable() emits a hexadecimal string,
 // whereas its JSON deserializer requires an integer. Preserve the existing
@@ -95,6 +96,8 @@ bool exactJournalNumbers(const folly::dynamic &value, unsigned depth = 0) {
 
 Result<std::string> checkedJournalJson(const auto &value) {
   auto text = journalJson(value);
+  if (text.size() > kMaximumJournalBytes)
+    return makeError(StatusCode::kInvalidFormat, "serialized stripe journal entry exceeds the read limit");
   if (!exactJournalNumbers(folly::parseJson(text)))
     return makeError(StatusCode::kInvalidFormat, "journal integers must be in [0, INT64_MAX]");
   return text;
@@ -256,7 +259,10 @@ Result<std::unique_ptr<EcStripeRunJournal>> EcStripeRunJournal::open(const std::
                                                                      std::optional<EcStripeRunRecord> initial) {
   if (!path.is_absolute() || path.filename().empty())
     return makeError(StatusCode::kInvalidArg, "run directory must be absolute");
+  std::string initialBytes;
   if (initial) {
+    CHECK_RESULT(encoded, checkedJournalJson(*initial));
+    initialBytes = std::move(encoded);
     if (::mkdir(path.c_str(), 0700) != 0)
       return makeError(ioError("create new run directory (must not exist)").error());
     Fd parent(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -280,11 +286,10 @@ Result<std::unique_ptr<EcStripeRunJournal>> EcStripeRunJournal::open(const std::
   auto journal = std::unique_ptr<EcStripeRunJournal>(new EcStripeRunJournal(directory.release(), lock.release(), {}));
   if (initial) {
     journal->record_ = std::move(*initial);
-    CHECK_RESULT(encoded, checkedJournalJson(journal->record_));
-    RETURN_ON_ERROR(journal->writeNew("record.json", encoded));
+    RETURN_ON_ERROR(journal->writeNew("record.json", initialBytes));
     return journal;
   }
-  CHECK_RESULT(text, journal->read("record.json", 65536));
+  CHECK_RESULT(text, journal->read("record.json", kMaximumJournalBytes));
   CHECK_RESULT(record, readJournalJson<EcStripeRunRecord>(text));
   journal->record_ = std::move(record);
   RETURN_ON_ERROR(journal->record_.validate());
@@ -303,7 +308,7 @@ Result<std::unique_ptr<EcStripeRunJournal>> EcStripeRunJournal::open(const std::
       return makeError(StatusCode::kInvalidFormat, "invalid observation name");
     uint64_t sequence;
     const auto parsed = std::from_chars(name.data() + 6, name.data() + 26, sequence);
-    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + 26 || ++count > 100000)
+    if (parsed.ec != std::errc{} || parsed.ptr != name.data() + 26 || ++count > kMaximumStates)
       return makeError(StatusCode::kInvalidFormat, "invalid/excessive journal sequence");
     maximum = std::max(maximum, sequence);
     errno = 0;
@@ -311,12 +316,15 @@ Result<std::unique_ptr<EcStripeRunJournal>> EcStripeRunJournal::open(const std::
   if (errno) return makeError(ioError("scan journal").error());
   if (count) {
     if (maximum != count - 1) return makeError(StatusCode::kInvalidFormat, "journal sequence has a gap");
-    CHECK_RESULT(latest, journal->read(observationName(maximum), 65536));
+    CHECK_RESULT(latest, journal->read(observationName(maximum), kMaximumJournalBytes));
     CHECK_RESULT(observation, readJournalJson<EcStripeRunObservation>(latest));
     if (observation.version != 1 || observation.sequence != maximum)
       return makeError(StatusCode::kInvalidFormat, "observation sequence differs from its filename");
     journal->latest_ = std::move(observation);
   }
+  // writeNew syncs the inode before linking its final name. A previous
+  // attempt may have failed after the link but before the directory sync.
+  if (::fsync(journal->directory_) != 0) return makeError(ioError("reconfirm stripe journal names").error());
   return journal;
 }
 Result<Void> EcStripeRunJournal::writeNew(std::string_view name, std::string_view data) {
@@ -339,7 +347,8 @@ Result<std::string> EcStripeRunJournal::read(std::string_view name, size_t limit
   return readRegular(fd.value, limit);
 }
 Result<Void> EcStripeRunJournal::append(EcStripeRunObservation observation) {
-  if (latest_ && latest_->sequence == std::numeric_limits<uint64_t>::max()) return makeError(StatusCode::kInvalidArg);
+  if (observation.version != 1 || (latest_ && latest_->sequence >= kMaximumStates - 1))
+    return makeError(StatusCode::kInvalidFormat, "unsupported or excessive stripe observation");
   observation.sequence = latest_ ? latest_->sequence + 1 : 0;
   CHECK_RESULT(encoded, checkedJournalJson(observation));
   RETURN_ON_ERROR(writeNew(observationName(observation.sequence), encoded));
