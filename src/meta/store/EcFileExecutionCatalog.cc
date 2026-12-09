@@ -308,9 +308,11 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationR
         const auto &id = r->candidates[i].identity;
         if (id.object != object.incarnation || id.stripe != r->child.stripe ||
             id.generation != r->child.targetGeneration || id.shard != i)
-          co_return makeError(StatusCode::kDataCorruption, "invalid allocation span");
+          co_return Tx::AllocationValues{};
         auto k = allocationKey(prefix, id);
-        CO_RETURN_ON_ERROR(k);
+        // A malformed hint must neither widen the scan nor mask the error
+        // selected by the canonical validation loop below.
+        if (!k) co_return Tx::AllocationValues{};
         keys[i] = std::move(*k);
       }
       co_return co_await txn.prefetchAllocations(keys);

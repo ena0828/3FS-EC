@@ -1163,6 +1163,18 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasured
       ASSERT_OK(untouched);
       ASSERT_TRUE(untouched->record.drain);
       EXPECT_FALSE(untouched->record.drain->observations[n]);
+      const auto executionKey = idKey(kv::KeyPrefix::EcFileExecution, intent.object, intent.child);
+      auto invalid = untouched->record;
+      invalid.candidates.back().identity.shard = 256;
+      ASSERT_OK(f.runProfile([&](Tx &tx) { return store(tx, executionKey, invalid); }));
+      for (auto mode : {EcFileExecutionCatalog::AckReads::Points, EcFileExecutionCatalog::AckReads::BoundedSpan}) {
+        auto check = f.runProfile([&](Tx &tx) {
+          return EcFileExecutionCatalog::recordAck(tx, intent.owner, intent.object, intent.child, n,
+                                                   **control, observation->request, observation->ack, mode);
+        });
+        ASSERT_ERROR(check, StatusCode::kInvalidArg);
+      }
+      ASSERT_OK(f.runProfile([&](Tx &tx) { return store(tx, executionKey, untouched->record); }));
     }
     auto saved = f.runProfile(
         [&](Tx &t) {
