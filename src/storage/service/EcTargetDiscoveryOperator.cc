@@ -11,7 +11,7 @@ CoTryTask<EcTargetDiscoveryRsp> StorageOperator::getEcTargetIdentity(const EcTar
         makeError(StatusCode::kAuthenticationFail, "EC instance discovery requires explicit control authority");
     co_return response;
   }
-  auto valid = ecDiscovery_->validateRequest(request);
+  auto valid = co_await ecDiscovery_->awaitValidRequest(request);
   if (!valid) {
     response.result = makeError(valid.error());
     co_return response;

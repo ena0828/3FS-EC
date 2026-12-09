@@ -3687,7 +3687,26 @@ CoTryTask<EcTargetDiscoveryObservation> StorageClientImpl::getEcTargetIdentityCo
   }
   CO_RETURN_ON_ERROR(response->result);
   CO_RETURN_ON_ERROR(check());
-  CO_RETURN_ON_ERROR(verifyEcTargetDiscoveryObservation(*key, *response->result, request, wall()));
+  const auto received = std::chrono::system_clock::now();
+  const auto second = std::chrono::floor<std::chrono::seconds>(received);
+  const uint64_t sampled = second.time_since_epoch().count();
+  const auto observed = response->result->claims.observedAtSeconds;
+  auto valid = verifyEcTargetDiscoveryObservation(*key, *response->result, request, sampled);
+  if (!valid && sampled >= request.claims.issuedAtSeconds && observed > sampled && observed - sampled == 1) {
+    // Authenticate the complete observation before waiting. Returning it still
+    // requires strict verification with a fresh local clock sample.
+    CO_RETURN_ON_ERROR(verifyEcTargetDiscoveryObservation(*key, *response->result, request, observed));
+    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(second + std::chrono::seconds(1) - received);
+    if (control.deadline - std::chrono::steady_clock::now() <= delay)
+      co_return makeError(StorageClientCode::kTimeout);
+    const auto slept = co_await folly::coro::co_awaitTry(
+        folly::coro::co_withCancellation(control.cancellation, folly::coro::sleep(delay)));
+    CO_RETURN_ON_ERROR(check());
+    if (slept.hasException()) co_return makeError(StatusCode::kIOError, "EC discovery timer failed");
+    valid = verifyEcTargetDiscoveryObservation(*key, *response->result, request, wall());
+  }
+  CO_RETURN_ON_ERROR(valid);
+  CO_RETURN_ON_ERROR(check());
   co_return std::move(*response->result);
 }
 
