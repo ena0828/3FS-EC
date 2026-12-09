@@ -296,6 +296,10 @@ TEST_F(TestEcFileNativeRepair, SharedPublicationNeedsRealReplacementAndCurrentSo
   auto issued = blockingWait(metaClient_->prepareEcSharedFileRepair(prepare));
   ASSERT_OK(issued);
   ASSERT_TRUE(issued->access);
+  // The legacy administrative report encodes twelve newly reserved outputs.
+  // A known shared layout cannot be projected into that schema.
+  auto legacy = observeFileOutput(run->intent.object, run->intent.operation, run->intent.child, EcFileOutputOwner::Repair);
+  ASSERT_ERROR(legacy, StatusCode::kTokenMismatch);
   auto publish = request<AdvanceEcFileRepairReq>();
   publish.intent = run->intent;
   publish.uuid = run->publishRequest;

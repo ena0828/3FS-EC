@@ -7,6 +7,7 @@
 
 #include "EcCatalog.h"
 #include "EcFileRepairCatalog.h"
+#include "EcSharedRepairCatalog.h"
 #include "EcFileTruncateCatalog.h"
 #include "EcV2LifecycleUtils.h"
 #include "detail/EcExecutionPlacement.h"
@@ -294,7 +295,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationR
 
 CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecution(
     Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, std::string_view bytes) {
-  if (EcFileRepairCatalog::hasSharedLayoutTag(bytes)) {
+  if (EcFileRepairCatalog::hasSharedLayoutTag(bytes) || EcSharedRepairCatalog::hasTag(bytes)) {
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
     co_return makeError(StatusCode::kTokenMismatch, "shared repair choice cannot enter W1 execution");
