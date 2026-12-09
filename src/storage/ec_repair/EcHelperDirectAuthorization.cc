@@ -143,6 +143,21 @@ Result<Void> requestTimes(const EcRepairPlan &plan, const EcHelperDirectHopReq &
   }
   return Void{};
 }
+Result<EcSha256> digestContextFields(const EcRepairPlan &plan, const EcHelperDirectHopReq &r) {
+  std::string out("3FSECDC1", 8);
+  integer(out, r.version, 2);
+  hash(out, plan.digest());
+  field(out, r.delegation);
+  for (const auto &grant : r.helpers) field(out, grant);
+  for (const auto &grant : r.reads) field(out, grant);
+  for (auto route : r.sourceRouteVersions) integer(out, route.toUnderType(), 4);
+  for (auto route : r.targetRouteVersions) integer(out, route.toUnderType(), 4);
+  integer(out, r.activeTargetMask, 1);
+  integer(out, r.packet.blockIndex, 4);
+  integer(out, r.deadlineUnixMillis, 8);
+  return sha256(out);
+}
+
 Result<EcSha256> resultDigest(const EcHelperDirectHopResult &r) {
   std::string out("3FSECDR1", 8);
   integer(out, r.version, 2);
@@ -157,9 +172,8 @@ Result<EcSha256> resultDigest(const EcHelperDirectHopResult &r) {
 }
 Result<Void> resultFields(const EcRepairPlan &plan,
                            const EcHelperDirectHopReq &request,
-                           const EcHelperDirectHopResult &result) {
-  RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, request));
-  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+                           const EcHelperDirectHopResult &result,
+                           const EcSha256 &context) {
   if (result.version != kEcHelperDirectVersion || result.planDigest != plan.digest() ||
       result.contextDigest != context || result.blockIndex != request.packet.blockIndex ||
       result.targetCount != plan.input().targetCount || result.activeTargetMask != request.activeTargetMask ||
@@ -266,17 +280,25 @@ Result<Void> validateEcHelperDirectDelegation(const EcRepairPlan &plan,
   return Void{};
 }
 
+namespace {
+// Request validation already checks the delegation's structure and bindings.
+// The signed grant and its current time window are checked on every invocation.
+Result<Void> authenticateDirectGrant(const EcHelperKey &key, const EcHelperDirectGrant &grant, uint64_t now) {
+  RETURN_ON_ERROR(time(grant.claims.issuedAtSeconds, grant.claims.expiresAtSeconds, now));
+  CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(grant.claims)));
+  if (!ec_helper_direct_detail::Access::matches(grant, signature))
+    return makeError(StatusCode::kAuthenticationFail, "direct authority MAC mismatch");
+  return Void{};
+}
+}  // namespace
+
 Result<Void> verifyEcHelperDirectDelegation(const EcHelperKey &key,
                                             const EcRepairPlan &plan,
                                             const EcHelperDirectDelegation &d,
                                             uint32_t block,
                                             uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectDelegation(plan, d, block));
-  RETURN_ON_ERROR(time(d.directGrant.claims.issuedAtSeconds, d.directGrant.claims.expiresAtSeconds, now));
-  CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(d.directGrant.claims)));
-  if (!ec_helper_direct_detail::Access::matches(d.directGrant, signature))
-    return makeError(StatusCode::kAuthenticationFail, "direct authority MAC mismatch");
-  return Void{};
+  return authenticateDirectGrant(key, d.directGrant, now);
 }
 
 Result<Void> validateEcHelperDirectRequest(const EcRepairPlan &plan, const EcHelperDirectHopReq &r) {
@@ -299,18 +321,7 @@ Result<Void> validateEcHelperDirectRequest(const EcRepairPlan &plan, const EcHel
 
 Result<EcSha256> digestEcHelperDirectContext(const EcRepairPlan &plan, const EcHelperDirectHopReq &r) {
   RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, r));
-  std::string out("3FSECDC1", 8);
-  integer(out, r.version, 2);
-  hash(out, plan.digest());
-  field(out, r.delegation);
-  for (const auto &grant : r.helpers) field(out, grant);
-  for (const auto &grant : r.reads) field(out, grant);
-  for (auto route : r.sourceRouteVersions) integer(out, route.toUnderType(), 4);
-  for (auto route : r.targetRouteVersions) integer(out, route.toUnderType(), 4);
-  integer(out, r.activeTargetMask, 1);
-  integer(out, r.packet.blockIndex, 4);
-  integer(out, r.deadlineUnixMillis, 8);
-  return sha256(out);
+  return digestContextFields(plan, r);
 }
 
 Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
@@ -318,7 +329,7 @@ Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
                                              const EcHelperDirectHopReq &r,
                                              uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, r));
-  RETURN_ON_ERROR(verifyEcHelperDirectDelegation(key, plan, r.delegation, r.packet.blockIndex, now));
+  RETURN_ON_ERROR(authenticateDirectGrant(key, r.delegation.directGrant, now));
   RETURN_ON_ERROR(requestTimes(plan, r, now));
   if (!r.packet.nextHelper) {
     if (!ec_helper_direct_detail::Access::empty(r.predecessor))
@@ -330,7 +341,7 @@ Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
       s.recipientPosition != r.packet.nextHelper || s.expiresAtSeconds > expires(plan, r))
     return makeError(StatusCode::kAuthenticationFail, "direct predecessor position or lifetime mismatch");
   RETURN_ON_ERROR(time(s.issuedAtSeconds, s.expiresAtSeconds, now));
-  CHECK_RESULT(context, digestEcHelperDirectContext(plan, r));
+  CHECK_RESULT(context, digestContextFields(plan, r));
   CHECK_RESULT(packet, EcRepairBlockCore::digestPacket(plan, r.packet));
   if (s.contextDigest != context || s.valueDigest != packet)
     return makeError(StatusCode::kAuthenticationFail, "direct predecessor context or packet mismatch");
@@ -343,7 +354,8 @@ Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
 Result<Void> validateEcHelperDirectResult(const EcRepairPlan &plan,
                                          const EcHelperDirectHopReq &request,
                                          const EcHelperDirectHopResult &result) {
-  RETURN_ON_ERROR(resultFields(plan, request, result));
+  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+  RETURN_ON_ERROR(resultFields(plan, request, result, context));
   CHECK_RESULT(digest, resultDigest(result));
   const auto &stamp = result.finalStamp;
   if (stamp.version != kEcHelperDirectVersion || stamp.senderPosition != 9 || stamp.recipientPosition != 255 ||
@@ -362,7 +374,7 @@ Result<Void> verifyEcHelperDirectResult(const EcHelperKey &key,
                                        const EcHelperDirectHopResult &result,
                                        uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectResult(plan, request, result));
-  RETURN_ON_ERROR(verifyEcHelperDirectDelegation(key, plan, request.delegation, request.packet.blockIndex, now));
+  RETURN_ON_ERROR(authenticateDirectGrant(key, request.delegation.directGrant, now));
   RETURN_ON_ERROR(requestTimes(plan, request, now));
   RETURN_ON_ERROR(time(result.finalStamp.issuedAtSeconds, result.finalStamp.expiresAtSeconds, now));
   CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(result.finalStamp, "3FSECDF1")));
@@ -383,7 +395,7 @@ Result<EcHelperDirectStamp> stamp(const EcHelperKey &key,
     return makeError(StatusCode::kInvalidArg, "direct predecessor must advance exactly one non-final helper");
   RETURN_ON_ERROR(EcRepairBlockCore::validate(plan, computed, computed.nextHelper));
   EcHelperDirectStamp result;
-  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+  CHECK_RESULT(context, digestContextFields(plan, request));
   CHECK_RESULT(value, EcRepairBlockCore::digestPacket(plan, computed));
   result.contextDigest = context;
   result.valueDigest = value;
@@ -408,14 +420,14 @@ Result<EcHelperDirectHopResult> finish(const EcHelperKey &key,
   RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, complete));
   EcHelperDirectHopResult result;
   result.planDigest = plan.digest();
-  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+  CHECK_RESULT(context, digestContextFields(plan, request));
   result.contextDigest = context;
   result.blockIndex = request.packet.blockIndex;
   result.targetCount = plan.input().targetCount;
   result.activeTargetMask = request.activeTargetMask;
   result.appendedTargetMask = request.activeTargetMask;
   result.states = std::move(states);
-  RETURN_ON_ERROR(resultFields(plan, request, result));
+  RETURN_ON_ERROR(resultFields(plan, request, result, context));
   auto &stamp = result.finalStamp;
   stamp.contextDigest = context;
   CHECK_RESULT(value, resultDigest(result));
