@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "common/kv/ITransaction.h"
 
 namespace hf3fs::meta::server {
@@ -61,6 +63,11 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   void setReadVersion(int64_t) override;
   CoTryTask<std::optional<String>> snapshotGet(std::string_view) override;
   CoTryTask<std::optional<String>> get(std::string_view) override;
+  using AllocationKeys = std::array<String, 12>;
+  using AllocationValues = std::array<std::optional<String>, 12>;
+  // Opportunistic reads within this transaction. Omitted slots still need a
+  // normal point read. Returned slots already have an exact read conflict.
+  CoTryTask<AllocationValues> prefetchAllocations(const AllocationKeys &keys);
   CoTryTask<GetRangeResult> snapshotGetRange(const KeySelector &, const KeySelector &, int32_t) override;
   CoTryTask<GetRangeResult> getRange(const KeySelector &, const KeySelector &, int32_t) override;
   CoTryTask<void> cancel() override;

@@ -499,6 +499,70 @@ TEST_F(TestEcFileTree, RealFdbSparseRootAndLostCommitReplayKeepAllFixedIds) {
   EXPECT_EQ(after->root, edit.nodeIds[15]);
 }
 
+TEST_F(TestEcFileTree, RealFdbAllocationPrefetchConflictsOnlyOnSelectedKeys) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  ASSERT_OK(f.initialize(true));
+  const std::string prefix = "span/" + Uuid::random().toHexString() + "/";
+  Tx::AllocationKeys wanted;
+  for (size_t i = 0; i < wanted.size(); ++i) wanted[i] = fmt::format("{}{:02}/new", prefix, i);
+  const auto nearby = prefix + "01/old";
+  auto seed = f.engine->createReadWriteTransaction();
+  for (const auto &key : wanted) ASSERT_OK(blockingWait(seed->set(key, key)));
+  ASSERT_OK(blockingWait(seed->set(nearby, "before")));
+  ASSERT_OK(blockingWait(seed->commit()));
+  for (const bool writeSelected : {false, true}) {
+    auto raw = f.engine->createReadWriteTransaction();
+    Tx read(*raw, Tx::Profile::Rmw);
+    auto values = blockingWait(read.prefetchAllocations(wanted));
+    ASSERT_OK(values);
+    for (size_t i = 0; i < wanted.size(); ++i) EXPECT_EQ((*values)[i], wanted[i]);
+    ASSERT_OK(blockingWait(read.set(prefix + "ack", "observed")));
+    auto writer = f.engine->createReadWriteTransaction();
+    ASSERT_OK(blockingWait(writer->set(writeSelected ? wanted.back() : nearby, "after")));
+    ASSERT_OK(blockingWait(writer->commit()));
+    auto committed = blockingWait(read.commit());
+    if (writeSelected) {
+      ASSERT_ERROR(committed, TransactionCode::kConflict);
+    } else {
+      ASSERT_OK(committed);
+    }
+  }
+
+  auto crowd = f.engine->createReadWriteTransaction();
+  const std::string history(512, 'h');
+  for (size_t i = 0; i < 40; ++i) ASSERT_OK(blockingWait(crowd->set(fmt::format("{}00/old{:02}", prefix, i), history)));
+  ASSERT_OK(blockingWait(crowd->commit()));
+  auto raw = f.engine->createReadWriteTransaction();
+  Tx read(*raw, Tx::Profile::Rmw);
+  auto subset = blockingWait(read.prefetchAllocations(wanted));
+  ASSERT_OK(subset);
+  ASSERT_TRUE((*subset)[0]);
+  EXPECT_EQ(std::count_if(subset->begin(), subset->end(), [](const auto &v) { return v.has_value(); }), 1);
+  for (size_t i = 1; i < wanted.size(); ++i) {
+    auto point = blockingWait(read.get(wanted[i]));
+    ASSERT_OK(point);
+    EXPECT_EQ(*point, i + 1 == wanted.size() ? "after" : wanted[i]);
+  }
+  ASSERT_OK(blockingWait(read.set(prefix + "ack", "crowded")));
+  ASSERT_OK(blockingWait(read.commit()));
+  const Tx::Limits small{4096, 128};
+  auto probeRaw = f.engine->createReadWriteTransaction();
+  Tx probe(*probeRaw, small);
+  ASSERT_ERROR(blockingWait(probe.prefetchAllocations(wanted)), StatusCode::kInvalidArg);
+  EXPECT_TRUE(probe.poisoned());
+  ASSERT_ERROR(blockingWait(probe.commit()), StatusCode::kInvalidArg);
+  auto pointsRaw = f.engine->createReadWriteTransaction();
+  Tx points(*pointsRaw, small);
+  for (const auto &k : wanted) {
+    auto value = blockingWait(points.get(k));
+    ASSERT_OK(value);
+    ASSERT_TRUE(*value);
+  }
+  ASSERT_OK(blockingWait(points.set(prefix + "ack", "point-fallback")));
+  ASSERT_OK(blockingWait(points.commit()));
+}
+
 TEST_F(TestEcFileTree, RealFdbCompetingRootsConflictAndNodeTombstonesNeverReborn) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;
@@ -1066,6 +1130,40 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasured
     }
     auto observation = gcBudgetObservation(*closing, n, **control, rawControl);
     ASSERT_OK(observation);
+    if (n == 0) {
+      // Stage a genuine ACK write but change one dependency in another FDB
+      // transaction before commit. Both prefetched and point-read allocations
+      // must install exact conflict ranges on every required key.
+      for (const auto &candidate : bound->record.candidates) {
+        for (auto prefix : {kv::KeyPrefix::EcFileExecutionAllocation, kv::KeyPrefix::EcV2Allocation}) {
+          auto changedKey = allocationKey(prefix, candidate.identity);
+          ASSERT_OK(changedKey);
+          auto original = f.runProfile([&](Tx &tx) { return tx.get(*changedKey); });
+          ASSERT_OK(original);
+          ASSERT_TRUE(*original);
+          const auto stage = [&](Tx &tx) {
+            return EcFileExecutionCatalog::recordAck(tx, intent.owner, intent.object, intent.child, n,
+                                                     **control, observation->request, observation->ack,
+                                                     EcFileExecutionCatalog::AckReads::BoundedSpan);
+          };
+          auto inner = f.engine->createReadWriteTransaction();
+          Tx inFlight(*inner, Tx::Profile::Repair);
+          ASSERT_OK(blockingWait(stage(inFlight)));
+          ASSERT_OK(f.runProfile([&](Tx &tx) { return tx.clear(*changedKey); }));
+          ASSERT_ERROR(blockingWait(inFlight.commit()), TransactionCode::kConflict);
+          ASSERT_ERROR(f.runProfile(stage), StatusCode::kDataCorruption);
+          ASSERT_OK(f.runProfile([&](Tx &tx) { return tx.set(*changedKey, "malformed-allocation"); }));
+          ASSERT_ERROR(f.runProfile(stage), StatusCode::kDataCorruption);
+          ASSERT_OK(f.runProfile([&](Tx &tx) { return tx.set(*changedKey, **original); }));
+        }
+      }
+      auto untouched = f.runProfile([&](Tx &tx) {
+        return EcFileExecutionCatalog::get(tx, intent.owner, intent.object, intent.child);
+      });
+      ASSERT_OK(untouched);
+      ASSERT_TRUE(untouched->record.drain);
+      EXPECT_FALSE(untouched->record.drain->observations[n]);
+    }
     auto saved = f.runProfile(
         [&](Tx &t) {
           return EcFileExecutionCatalog::recordAck(t,

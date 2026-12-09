@@ -94,6 +94,11 @@ class EcFileExecutionCatalog {
                                               const storage::EcScopeControlKey &,
                                               const storage::EcScopeControlRequest &,
                                               const storage::EcScopeControlAck &);
+  enum class AckReads { Points, BoundedSpan };
+  static CoTryTask<EcV2DrainRecord> recordAck(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                              size_t index, const storage::EcScopeControlKey &,
+                                              const storage::EcScopeControlRequest &, const storage::EcScopeControlAck &,
+                                              AckReads);
   static CoTryTask<EcV2DrainRecord> recordRetirement(Tx &, const EcOwner &, const EcObjectRef &,
                                                      const Uuid &child, size_t index,
                                                      const storage::EcScopeControlKey &);
@@ -108,6 +113,8 @@ class EcFileExecutionCatalog {
 
  private:
   friend class EcRmwPublicationVerifier;
+  static CoTryTask<EcFileExecutionObservation> getWithAllocationReads(
+      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch);
   friend class EcFileDataInstaller;
   friend class EcFileTruncateCatalog;
   friend class EcFileRepairCatalog;

@@ -1,6 +1,8 @@
 #include "EcFileTreeTxnBudget.h"
 
+#include <algorithm>
 #include <fmt/format.h>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -143,6 +145,29 @@ CoTryTask<kv::IReadOnlyTransaction::GetRangeResult> EcFileTreeTxnBudget::snapsho
                                                                                           const KeySelector &,
                                                                                           int32_t) {
   co_return makeError(unavailable());
+}
+CoTryTask<EcFileTreeTxnBudget::AllocationValues> EcFileTreeTxnBudget::prefetchAllocations(
+    const AllocationKeys &keys) {
+  AllocationValues values;
+  if (std::adjacent_find(keys.begin(), keys.end(), std::greater_equal<>()) != keys.end()) co_return values;
+  // A repaired generation can contain earlier allocations between these keys.
+  // Bound the probe, charge even unrelated rows, and leave unreturned slots to get().
+  CO_RETURN_ON_ERROR(charge(1, keys.front().size(), 0, 0));
+  CO_RETURN_ON_ERROR(charge(1, keys.back().size(), 0, 0));
+  auto rows = co_await inner_.snapshotGetRange({keys.front(), true}, {keys.back(), true}, 2 * keys.size());
+  if (!rows) {
+    poisoned_ = true;
+    co_return makeError(std::move(rows.error()));
+  }
+  for (auto &row : rows->kvs) {
+    CO_RETURN_ON_ERROR(charge(1, row.key.size(), 0, 0));
+    CO_RETURN_ON_ERROR(charge(0, row.value.size(), 0, 0));
+    const auto found = std::lower_bound(keys.begin(), keys.end(), row.key);
+    if (found == keys.end() || *found != row.key) continue;
+    CO_RETURN_ON_ERROR(co_await addReadConflict(*found));
+    values[found - keys.begin()] = std::move(row.value);
+  }
+  co_return values;
 }
 CoTryTask<kv::IReadOnlyTransaction::GetRangeResult> EcFileTreeTxnBudget::getRange(const KeySelector &begin,
                                                                                   const KeySelector &end,

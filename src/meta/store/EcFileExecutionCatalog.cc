@@ -29,6 +29,16 @@ static_assert(uint8_t(EcFileExecutionOwner::Pwrite) == uint8_t(EcFileOutputOwner
               uint8_t(EcFileExecutionOwner::TruncateTail) == uint8_t(EcFileOutputOwner::TruncateTail) &&
               uint8_t(EcFileExecutionOwner::Repair) == uint8_t(EcFileOutputOwner::Repair));
 using kv::KeyPrefix;
+// Range replies for these two allocation row families use the same size and
+// schema checks as ec_tree_detail::load. Never parse unrelated history rows.
+template <typename T>
+Result<T> decodeAllocationRow(const String &bytes) {
+  if (bytes.size() > (64u << 10)) return makeError(StatusCode::kDataCorruption, "oversized EC tree record");
+  T row;
+  if (!serde::deserialize(row, bytes) || row.version != kEcFileTreeVersion)
+    return makeError(StatusCode::kDataCorruption, "invalid EC tree record");
+  return row;
+}
 CoTryTask<EcFileChildRecord> loadChild(Tx &txn,
                                        const EcOwner &owner,
                                        const EcObjectRef &object,
@@ -271,6 +281,11 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
                                                                   const EcOwner &owner,
                                                                   const EcObjectRef &object,
                                                                   const Uuid &child) {
+  return getWithAllocationReads(txn, owner, object, child, false);
+}
+
+CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationReads(
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch) {
   auto r = co_await require<EcFileExecutionRecord>(txn, key(object, child));
   CO_RETURN_ON_ERROR(r);
   auto current = co_await loadChild(txn, owner, object, child, r->ownerKind);
@@ -285,6 +300,28 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
   CO_RETURN_ON_ERROR(life::setValid(r->endpoints));
   EcV2OperationEndpoints actual;
   const bool active = r->state != State::Published && r->state != State::Aborted;
+  Tx::AllocationValues reservations, bindings;
+  if (prefetch && r->allocations) {
+    auto readSet = [&](KeyPrefix prefix) -> CoTryTask<Tx::AllocationValues> {
+      Tx::AllocationKeys keys;
+      for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &id = r->candidates[i].identity;
+        if (id.object != object.incarnation || id.stripe != r->child.stripe ||
+            id.generation != r->child.targetGeneration || id.shard != i)
+          co_return makeError(StatusCode::kDataCorruption, "invalid allocation span");
+        auto k = allocationKey(prefix, id);
+        CO_RETURN_ON_ERROR(k);
+        keys[i] = std::move(*k);
+      }
+      co_return co_await txn.prefetchAllocations(keys);
+    };
+    auto reserved = co_await readSet(KeyPrefix::EcFileExecutionAllocation);
+    CO_RETURN_ON_ERROR(reserved);
+    reservations = std::move(*reserved);
+    auto permanent = co_await readSet(KeyPrefix::EcV2Allocation);
+    CO_RETURN_ON_ERROR(permanent);
+    bindings = std::move(*permanent);
+  }
   for (size_t i = 0; i < 12; ++i) {
     const auto &s = r->candidates[i];
     CO_RETURN_ON_ERROR(s.identity.validate());
@@ -295,7 +332,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
     CO_RETURN_ON_ERROR(life::addEndpoint(actual, s.endpoint));
     auto k = allocationKey(KeyPrefix::EcFileExecutionAllocation, s.identity);
     CO_RETURN_ON_ERROR(k);
-    auto a = co_await require<EcFileExecutionAllocation>(txn, *k);
+    auto a = reservations[i] ? decodeAllocationRow<EcFileExecutionAllocation>(*reservations[i])
+                             : co_await require<EcFileExecutionAllocation>(txn, *k);
     CO_RETURN_ON_ERROR(a);
     CO_RETURN_ON_ERROR(validAllocation(*a, object, s));
     if (a->active != active)
@@ -308,7 +346,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
       CO_RETURN_ON_ERROR(storage::validateEcIntegrity(s.identity, binding.fragment.integrity));
       auto bk = allocationKey(KeyPrefix::EcV2Allocation, s.identity);
       CO_RETURN_ON_ERROR(bk);
-      auto bound = co_await require<EcV2AllocationBinding>(txn, *bk);
+      auto bound = bindings[i] ? decodeAllocationRow<EcV2AllocationBinding>(*bindings[i])
+                               : co_await require<EcV2AllocationBinding>(txn, *bk);
       CO_RETURN_ON_ERROR(bound);
       if (!same(*bound, binding)) co_return makeError(StatusCode::kDataCorruption, "execution lost permanent binding");
     }
@@ -633,7 +672,14 @@ CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordAck(Tx &txn,
                                                              const storage::EcScopeControlKey &control,
                                                              const storage::EcScopeControlRequest &request,
                                                              const storage::EcScopeControlAck &ack) {
-  auto o = co_await get(txn, owner, object, child);
+  return recordAck(txn, owner, object, child, index, control, request, ack, AckReads::Points);
+}
+
+CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordAck(
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, size_t index,
+    const storage::EcScopeControlKey &control, const storage::EcScopeControlRequest &request,
+    const storage::EcScopeControlAck &ack, AckReads mode) {
+  auto o = co_await getWithAllocationReads(txn, owner, object, child, mode == AckReads::BoundedSpan);
   CO_RETURN_ON_ERROR(o);
   if (!o->record.drain) co_return makeError(StatusCode::kTokenStale);
   auto verified = EcVerifiedDrainAck::verify(control, *o->record.drain, index, request, ack);
