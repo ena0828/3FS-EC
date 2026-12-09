@@ -212,13 +212,48 @@ struct FileOutputArchive {
     return folly::toJson(value);
   }
 };
-auto fileOutputParser() {
-  argparse::ArgumentParser parser("ec-observe-file-output");
+struct SharedRepairOutputArchive {
+  SERDE_STRUCT_FIELD(schema, uint16_t{1});
+  SERDE_STRUCT_FIELD(action, std::string{"observe_shared_repair_outputs"});
+  SERDE_STRUCT_FIELD(phase, std::string{"prepared"});
+  SERDE_STRUCT_FIELD(outcome, std::string{"not_observed"});
+  SERDE_STRUCT_FIELD(client_namespace, Uuid::zero());
+  SERDE_STRUCT_FIELD(request_id, Uuid::zero());
+  SERDE_STRUCT_FIELD(identity, meta::EcFileOutputIdentity{});
+  SERDE_STRUCT_FIELD(observation, (std::optional<meta::EcSharedRepairOutputs>{}));
+  SERDE_STRUCT_FIELD(metadata_observation_only, true);
+  SERDE_STRUCT_FIELD(physical_reclamation_confirmed, false);
+  SERDE_STRUCT_FIELD(status_code, uint32_t{});
+
+ public:
+  std::string archiveJson() const {
+    auto value = folly::parseJson(serde::toJsonString(*this));
+    value["uint64_encoding"] = "unsigned_decimal_strings";
+    value["identity"]["object"]["inode"] = std::to_string(identity.object.inode.u64());
+    if (observation) {
+      auto &j = value["observation"];
+      j["identity"]["object"]["inode"] = std::to_string(observation->identity.object.inode.u64());
+      j["issuanceSequence"] = std::to_string(observation->issuanceSequence);
+      auto fragment = [](auto &json, const storage::EcFragmentIdentity &id) {
+        json["stripe"] = std::to_string(id.stripe);
+        json["generation"] = std::to_string(id.generation);
+      };
+      fragment(j["first"], observation->first);
+      if (observation->second) fragment(j["second"], *observation->second);
+    }
+    return folly::toJson(value);
+  }
+};
+
+auto fileOutputParser(bool shared = false) {
+  argparse::ArgumentParser parser(shared ? "ec-observe-shared-repair-outputs" : "ec-observe-file-output");
   for (const auto *option : {"--inode", "--object-incarnation", "--owner-uid", "--owner-client", "--parent",
-                             "--child", "--owner-kind", "--client-namespace", "--request-id", "--output"})
+                             "--child", "--client-namespace", "--request-id", "--output"})
     parser.add_argument(option).required();
+  if (!shared) parser.add_argument("--owner-kind").required();
   return parser;
 }
+template <class Req, class Archive, auto Method>
 CoTryTask<Dispatcher::OutputTable> handleFileOutput(IEnv &ienv,
                                                    const argparse::ArgumentParser &parser,
                                                    const Dispatcher::Args &args) {
@@ -243,7 +278,7 @@ CoTryTask<Dispatcher::OutputTable> handleFileOutput(IEnv &ienv,
   CO_RETURN_ON_ERROR(clientId);
   CO_RETURN_ON_ERROR(requestId);
   if (*uid > std::numeric_limits<uint32_t>::max()) co_return makeError(StatusCode::kInvalidArg);
-  meta::QueryEcFileOutputReq req;
+  Req req;
   req.user = env.userInfo;
   req.client = ClientId(*clientId);
   req.uuid = *requestId;
@@ -251,13 +286,17 @@ CoTryTask<Dispatcher::OutputTable> handleFileOutput(IEnv &ienv,
   req.identity.owner = {flat::Uid(static_cast<uint32_t>(*uid)), *owner};
   req.identity.parent = *parent;
   req.identity.child = *child;
-  const auto kind = parser.get<std::string>("--owner-kind");
-  if (kind == "pwrite") req.identity.ownerKind = meta::EcFileOutputOwner::Pwrite;
-  else if (kind == "truncate-tail") req.identity.ownerKind = meta::EcFileOutputOwner::TruncateTail;
-  else if (kind == "repair") req.identity.ownerKind = meta::EcFileOutputOwner::Repair;
-  else co_return makeError(StatusCode::kInvalidArg, "owner-kind requires pwrite, truncate-tail or repair");
+  if constexpr (std::is_same_v<Req, meta::QueryEcSharedRepairOutputsReq>) {
+    req.identity.ownerKind = meta::EcFileOutputOwner::Repair;
+  } else {
+    const auto kind = parser.get<std::string>("--owner-kind");
+    if (kind == "pwrite") req.identity.ownerKind = meta::EcFileOutputOwner::Pwrite;
+    else if (kind == "truncate-tail") req.identity.ownerKind = meta::EcFileOutputOwner::TruncateTail;
+    else if (kind == "repair") req.identity.ownerKind = meta::EcFileOutputOwner::Repair;
+    else co_return makeError(StatusCode::kInvalidArg, "owner-kind requires pwrite, truncate-tail or repair");
+  }
   CO_RETURN_ON_ERROR(req.valid());
-  FileOutputArchive archive;
+  Archive archive;
   archive.client_namespace = req.client.uuid;
   archive.request_id = req.uuid;
   archive.identity = req.identity;
@@ -267,12 +306,18 @@ CoTryTask<Dispatcher::OutputTable> handleFileOutput(IEnv &ienv,
     auto client = env.metaClientGetter();
     if (!client || client->clientId().uuid != req.client.uuid)
       co_return makeError(StatusCode::kInvalidArg, "set config.client_uuid to the persisted client-namespace");
-    auto result = co_await folly::coro::co_withCancellation({}, client->queryEcFileOutput(req));
+    auto result = co_await folly::coro::co_withCancellation({}, ((*client).*Method)(req));
     if (result && (result->requestId != req.uuid || result->clientNamespace != req.client.uuid ||
-                   serde::serialize(result->observation.identity) != serde::serialize(req.identity) ||
-                   result->observation.version != 1 || result->observation.physicalReclamationConfirmed ||
-                   result->observation.recordDigest == storage::EcSha256{}))
+                   serde::serialize(result->observation.identity) != serde::serialize(req.identity)))
       result = makeError(StorageClientCode::kProtocolMismatch);
+    if (result) {
+      if constexpr (std::is_same_v<Req, meta::QueryEcSharedRepairOutputsReq>) {
+        if (!result->observation.valid()) result = makeError(StorageClientCode::kProtocolMismatch);
+      } else if (result->observation.version != 1 || result->observation.physicalReclamationConfirmed ||
+                 result->observation.recordDigest == storage::EcSha256{}) {
+        result = makeError(StorageClientCode::kProtocolMismatch);
+      }
+    }
     archive.phase = "result";
     if (result) {
       archive.outcome = "observed";
@@ -663,7 +708,10 @@ CoTryTask<void> registerEcRevisionRetirementHandlers(Dispatcher &dispatcher) {
       handleFileOutputResolution<meta::QueryEcUnreservedRepairReq, &Client::queryEcUnreservedRepair>));
   CO_RETURN_ON_ERROR(co_await dispatcher.registerHandler(
       [] { return fileOutputParser(); },
-      [](IEnv &env, const auto &p, const auto &a) { return handleFileOutput(env, p, a); }));
+      handleFileOutput<meta::QueryEcFileOutputReq, FileOutputArchive, &Client::queryEcFileOutput>));
+  CO_RETURN_ON_ERROR(co_await dispatcher.registerHandler(
+      [] { return fileOutputParser(true); },
+      handleFileOutput<meta::QueryEcSharedRepairOutputsReq, SharedRepairOutputArchive, &Client::queryEcSharedRepairOutputs>));
   CO_RETURN_ON_ERROR(co_await dispatcher.registerHandler(
       [] { return treeParser(); },
       [](IEnv &env, const auto &p, const auto &a) { return handleTree(env, p, a); }));

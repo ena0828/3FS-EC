@@ -1,3 +1,125 @@
+TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepareResponseIsLost) {
+  using namespace hf3fs::client::ec;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "rediscover-shared-output");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 17, 53), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  for (const uint16_t mask : {1u, 2049u}) {
+    SCOPED_TRACE(mask);
+    auto run = prepareEcTreeRepair(opened->session, opened->root, "rediscover-shared", 0, mask,
+                                   EcFileRepairMode::CentralSerial, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    ASSERT_OK(run);
+    run->intent.version = kEcSharedFileRepairVersion;
+    const auto &i = run->intent;
+    auto begin = request<BeginEcFileRepairReq>();
+    begin.intent = i;
+    begin.uuid = i.request;
+    ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+    EcFileOutputIdentity identity;
+    identity.object = i.object;
+    identity.owner = i.owner;
+    identity.parent = i.operation;
+    identity.child = i.child;
+    identity.ownerKind = EcFileOutputOwner::Repair;
+    auto auth = fileOutputRequest(identity);
+    ASSERT_OK(auth);
+    auto query = request<QueryEcSharedRepairOutputsReq>();
+    query.user = auth->user;
+    query.identity = identity;
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)), MetaCode::kNotFound);
+    auto prepare = request<PrepareEcSharedFileRepairReq>();
+    prepare.intent = i;
+    prepare.uuid = run->prepareRequest;
+    // Hold the genuine identities only in the test oracle. The administrative
+    // request above is complete before Prepare and never receives these IDs.
+    std::vector<storage::EcFragmentIdentity> expected;
+    {
+      auto prepared = blockingWait(metaClient_->prepareEcSharedFileRepair(prepare));
+      ASSERT_OK(prepared);
+      ASSERT_TRUE(prepared->access);
+      const auto &p = prepared->access->plan;
+      for (size_t n = 0; n != p.targetCount; ++n) expected.push_back(p.targets[n].identity);
+    }
+    ASSERT_EQ(expected.size(), static_cast<size_t>(std::popcount(mask)));
+    auto ordinary = query;
+    ordinary.user = user_;
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(ordinary)), MetaCode::kNoPermission);
+    auto wrong = query;
+    wrong.identity.parent = Uuid::random();
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(wrong)), StatusCode::kTokenMismatch);
+    wrong = query;
+    wrong.identity.owner.client = Uuid::random();
+    EXPECT_FALSE(blockingWait(metaClient_->queryEcSharedRepairOutputs(wrong)));
+    auto issued = blockingWait(metaClient_->queryEcSharedRepairOutputs(query));
+    ASSERT_OK(issued);
+    EXPECT_EQ(issued->observation.state, EcSharedRepairOutputState::Issued);
+    auto close = request<CloseEcFileRepairDebtReq>();
+    close.intent = i;
+    close.uuid = run->closeRequest;
+    close.outputRevocation = run->outputRevocation;
+    close.sourceRevocation = run->sourceRevocation;
+    ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcFileOutput(*auth)), StatusCode::kTokenMismatch);
+    auto recovered = blockingWait(metaClient_->queryEcSharedRepairOutputs(query));
+    ASSERT_OK(recovered);
+    const auto &observed = recovered->observation;
+    ASSERT_OK(observed.valid());
+    EXPECT_EQ(recovered->requestId, query.uuid);
+    EXPECT_EQ(recovered->clientNamespace, metaClientId_.uuid);
+    EXPECT_TRUE(serde::equals(observed.identity, identity));
+    EXPECT_EQ(observed.state, EcSharedRepairOutputState::Aborted);
+    EXPECT_EQ(observed.planDigest, issued->observation.planDigest);
+    EXPECT_EQ(observed.issuanceSequence, issued->observation.issuanceSequence);
+    EXPECT_EQ(observed.replacementMask, mask);
+    EXPECT_TRUE(serde::equals(observed.first, expected.front()));
+    ASSERT_EQ(observed.second.has_value(), expected.size() == 2);
+    if (observed.second) EXPECT_TRUE(serde::equals(*observed.second, expected.back()));
+    auto replay = blockingWait(metaClient_->queryEcSharedRepairOutputs(query));
+    ASSERT_OK(replay);
+    EXPECT_TRUE(serde::equals(observed, replay->observation));
+  }
+  auto full = prepareEcTreeRepair(opened->session, opened->root, "exclude-full-output", 0, 1,
+                                  EcFileRepairMode::CentralSerial, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  ASSERT_OK(full);
+  auto begin = request<BeginEcFileRepairReq>();
+  begin.intent = full->intent;
+  begin.uuid = full->intent.request;
+  ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+  auto prepare = request<AdvanceEcFileRepairReq>();
+  prepare.intent = full->intent;
+  prepare.uuid = full->prepareRequest;
+  prepare.action = EcFileRepairAdvance::Prepare;
+  ASSERT_OK(blockingWait(metaClient_->advanceEcFileRepair(prepare)));
+  EcFileOutputIdentity legacy{full->intent.object, full->intent.owner, full->intent.operation,
+                              full->intent.child, EcFileOutputOwner::Repair};
+  auto admin = fileOutputRequest(legacy);
+  ASSERT_OK(admin);
+  auto sharedQuery = request<QueryEcSharedRepairOutputsReq>();
+  sharedQuery.user = admin->user;
+  sharedQuery.identity = legacy;
+  ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(sharedQuery)), StatusCode::kTokenMismatch);
+  ASSERT_OK(blockingWait(metaClient_->queryEcFileOutput(*admin)));
+  auto close = request<CloseEcFileRepairDebtReq>();
+  close.intent = full->intent;
+  close.uuid = full->closeRequest;
+  close.outputRevocation = full->outputRevocation;
+  close.sourceRevocation = full->sourceRevocation;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = opened->session.intent.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
+
 TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethod;

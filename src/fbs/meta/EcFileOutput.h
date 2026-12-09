@@ -61,4 +61,39 @@ struct EcFileOutputObservation {
   SERDE_STRUCT_FIELD(outputT2Confirmed, false);
   SERDE_STRUCT_FIELD(physicalReclamationConfirmed, false);
 };
+enum class EcSharedRepairOutputState : uint8_t { Issued = 1, Closing = 2, Drained = 3, Published = 4, Aborted = 5 };
+
+// Grant-free identities for exact G2 lookup; the source allocations and the
+// bearer/retirement proofs used to verify this observation never cross the RPC.
+struct EcSharedRepairOutputs {
+  SERDE_STRUCT_FIELD(version, uint16_t{1});
+  SERDE_STRUCT_FIELD(identity, EcFileOutputIdentity{});
+  SERDE_STRUCT_FIELD(plan, Uuid::zero());
+  SERDE_STRUCT_FIELD(planDigest, storage::EcSha256{});
+  SERDE_STRUCT_FIELD(issuanceSequence, uint64_t{});
+  SERDE_STRUCT_FIELD(state, EcSharedRepairOutputState::Issued);
+  SERDE_STRUCT_FIELD(replacementMask, uint16_t{});
+  SERDE_STRUCT_FIELD(first, storage::EcFragmentIdentity{});
+  SERDE_STRUCT_FIELD(second, (std::optional<storage::EcFragmentIdentity>{}));
+
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(identity.valid());
+    RETURN_ON_ERROR(first.validate());
+    if (version != 1 || identity.ownerKind != EcFileOutputOwner::Repair || plan.is_nil() ||
+        planDigest == storage::EcSha256{} || !issuanceSequence || state < EcSharedRepairOutputState::Issued ||
+        state > EcSharedRepairOutputState::Aborted || first.shard >= 12 || first.object != identity.object.incarnation)
+      return makeError(StatusCode::kInvalidFormat);
+    uint16_t mask = uint16_t{1} << first.shard;
+    if (second) {
+      RETURN_ON_ERROR(second->validate());
+      if (second->shard >= 12 || second->shard <= first.shard || second->allocation == first.allocation ||
+          second->object != first.object || second->stripe != first.stripe || second->generation != first.generation)
+        return makeError(StatusCode::kInvalidFormat);
+      mask |= uint16_t{1} << second->shard;
+    }
+    if (mask != replacementMask) return makeError(StatusCode::kInvalidFormat);
+    return Void{};
+  }
+};
 }  // namespace hf3fs::meta

@@ -97,5 +97,6 @@ class MockMetaService : public serde::ServiceWrapper<MockMetaService, MetaSerde>
 
   META_MOCK_SERVICE_METHOD(bindEcRmwOutput, BindEcRmwOutputReq, BindEcRmwOutputRsp);
   META_MOCK_SERVICE_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  META_MOCK_SERVICE_METHOD(queryEcSharedRepairOutputs, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
 };
 }  // namespace hf3fs::meta
