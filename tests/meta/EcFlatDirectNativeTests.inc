@@ -6,6 +6,29 @@
 class TestEcV2NativeHelperDirect : public TestEcV2NativeHelperPlan {
  protected:
   uint32_t ecAdmissionLimit() const override { return 4; }
+  CoTryTask<Void> advancePeer(const storage::EcReconcileStageV2Req &req, std::string_view shard, bool seal) {
+    auto begun = co_await storageClient_->beginEcStageV2Controlled({req.request, req.grant}, this->control());
+    CO_RETURN_ON_ERROR(begun);
+    CO_RETURN_ON_ERROR(storage::validateEcStageStateV2(*begun, req.request, req.grant.claims));
+    if (begun->state != 1 || begun->revision != 1 || begun->prefixBytes || begun->needsReconcile ||
+        begun->pendingBlock) co_return makeError(StatusCode::kDataCorruption);
+    for (uint32_t i = 0; i < (seal ? req.request.integrity.blockCount : 1u); ++i) {
+      storage::EcAppendStageV2Req append{req.request, i, {}, req.grant};
+      append.payload.data = shard.substr(size_t(i) * storage::kEcIntegrityBlockBytes,
+                                          storage::kEcIntegrityBlockBytes);
+      auto appended = co_await storageClient_->appendEcStageV2Controlled(std::move(append), this->control());
+      CO_RETURN_ON_ERROR(appended);
+      CO_RETURN_ON_ERROR(storage::validateEcStageStateV2(*appended, req.request, req.grant.claims));
+      if (appended->prefixBytes != std::min(shard.size(), size_t(i + 1) * storage::kEcIntegrityBlockBytes) ||
+          appended->pendingBlock || appended->needsReconcile) co_return makeError(StatusCode::kDataCorruption);
+    }
+    if (seal) {
+      auto sealed = co_await storageClient_->sealEcStageV2Controlled({req.request, req.grant}, this->control());
+      CO_RETURN_ON_ERROR(sealed);
+      CO_RETURN_ON_ERROR(storage::validateEcReceiptV2(*sealed, req.request, req.grant.claims));
+    }
+    co_return Void{};
+  }
 };
 TEST_F(TestEcV2NativeHelperDirect, FlatDirectSingleAndDoubleTargetsKeepPermanentDelivery) {
   using namespace hf3fs::client::ec;
@@ -35,8 +58,10 @@ TEST_F(TestEcV2NativeHelperDirect, FlatDirectSingleAndDoubleTargetsKeepPermanent
   auto object = written.observation->object;
   auto previous = written.observation->record.candidate;
   for (uint16_t mask : {uint16_t{1}, uint16_t{3}}) {
-    for (uint8_t window : {uint8_t{1}, uint8_t{2}, uint8_t{4}}) {
-      SCOPED_TRACE(fmt::format("flat_direct mask={} window={}", mask, unsigned(window)));
+    for (auto [window, interleaved] : std::array<std::pair<uint8_t, bool>, 5>{
+             {{1, false}, {2, false}, {4, false}, {2, true}, {4, true}}}) {
+      if (interleaved && mask == 1) continue;
+      SCOPED_TRACE(fmt::format("flat_direct mask={} window={} interleaved={}", mask, unsigned(window), interleaved));
       EcStripeRepair repair;
       repair.object = object;
       repair.expectedRevision = previous.revision;
@@ -54,9 +79,33 @@ TEST_F(TestEcV2NativeHelperDirect, FlatDirectSingleAndDoubleTargetsKeepPermanent
       size_t source = 0;
       for (uint16_t shard = 0; shard != 12 && source != repair.sources.size(); ++shard)
         if (!(mask & (uint16_t{1} << shard))) repair.sources[source++] = shard;
+      // The first repairer has consumed its empty Begin reply when its
+      // Reconcile arrives. Give a second repairer the allocation until it
+      // has durably appended one block (W2) or sealed the whole shard (W4).
+      if (interleaved) {
+        auto encoded = storage::EcCodec::encode(write.logicalData, create.shardBytes);
+        ASSERT_OK(encoded);
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.interleavedRepair = repair.ids.operation;
+        controlFault_.afterInterleave.reset();
+        controlFault_.beforeReconcile = [this, seal = window == 4, shard = std::move((*encoded)[0])]
+            (const storage::EcReconcileStageV2Req &req) { return advancePeer(req, shard, seal); };
+      }
       auto repaired = blockingWait(manager->repair(repair, control()));
       ASSERT_TRUE(repaired.published()) << (repaired.failure ? repaired.failure->describe() : "not published");
       EXPECT_TRUE(repaired.repairDataPhaseEntered);
+      if (interleaved) {
+        std::lock_guard lock(controlFault_.mutex);
+        ASSERT_TRUE(controlFault_.afterInterleave);
+        const auto &seen = *controlFault_.afterInterleave;
+        EXPECT_EQ(seen.receipt.operationId, repair.ids.operation);
+        EXPECT_EQ(seen.receipt.identity.shard, 0);
+        EXPECT_GT(seen.revision, 1);
+        EXPECT_EQ(seen.prefixBytes, window == 4 ? create.shardBytes : storage::kEcIntegrityBlockBytes);
+        EXPECT_EQ(seen.state, window == 4 ? 2 : 1);
+        EXPECT_FALSE(seen.pendingBlock);
+        EXPECT_FALSE(seen.needsReconcile);
+      }
       if (repair.collectMetrics) {
         const uint64_t targets = std::popcount(mask);
         ASSERT_NO_FATAL_FAILURE(expectFlatRepairMetrics(
@@ -187,6 +236,7 @@ TEST_F(TestEcV2NativeHelperDirect, FlatDirectSingleAndDoubleTargetsKeepPermanent
   EXPECT_EQ(manager->snapshot().reservedApplicationBytes, 0);
   RecordProperty("flat_direct_data_admission", 4);
   RecordProperty("flat_direct_targets_windows", "1,2 targets x 1,2,4 blocks in flight; four blocks per shard");
+  RecordProperty("concurrent_reservation", "peer appends the first block or seals shard 0 before the original Reconcile");
   RecordProperty("flat_direct_metrics", "default off plus first-hop-only frames; no client Append or validated output bytes");
   RecordProperty("authority", "Meta71 committed ECRP2/ECVI; independent Append and Query; Storage50 TCP");
 }

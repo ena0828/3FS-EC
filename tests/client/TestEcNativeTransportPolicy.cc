@@ -267,6 +267,22 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
   EXPECT_EQ(client->calls[0].method, "begin");
   EXPECT_EQ(client->calls[1].method, "reconcile");
 
+  // A reply from a different incarnation cannot confirm this reservation,
+  // even when its logical identity and empty prefix otherwise match.
+  client->reconcileReply->receipt.targetIncarnation.data[0] ^= 1;
+  client->calls.clear();
+  ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_EQ(client->calls.size(), 2);
+  EXPECT_EQ(client->calls.back().method, "reconcile");
+  // A confirmed terminal abort is final. The repair adapter cannot reopen it.
+  client->reconcileReply = state;
+  client->reconcileReply->state = 3;
+  client->reconcileReply->revision = 2;
+  client->calls.clear();
+  ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, control)), StatusCode::kInvalidArg);
+  ASSERT_EQ(client->calls.size(), 2);
+  EXPECT_EQ(client->calls.back().method, "reconcile");
+
   // An existing pending write still takes the full recovery path.
   state.revision = 2;
   state.pendingBlock = true;

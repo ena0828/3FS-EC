@@ -117,6 +117,116 @@ class TestEcFileOutputResolution : public TestEcFileNativeWrite {
   }
 };
 
+TEST_F(TestEcFileOutputResolution, PublicationChecksLogicalBoundariesParityAndCanonicalPadding) {
+  // The fixture's worker signs its actual candidate. Every target is separately
+  // bound, written and sealed, including the intentionally inconsistent cases.
+  enum class Fault { None, Parity, Padding, Order };
+  auto dataKey = storage::EcCapabilityKey::loadFile(keyPath_.string());
+  ASSERT_OK(dataKey);
+  ASSERT_TRUE((*dataKey)->fileIdentity());
+  const std::array otherRoles{*(*dataKey)->fileIdentity()};
+  auto rmw = storage::EcRmwKey::loadFile(rmwKeyPath_.string(), otherRoles);
+  ASSERT_OK(rmw);
+  auto key = std::shared_ptr<const storage::EcRmwKey>(std::move(*rmw));
+  const auto now = [] {
+    return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+  };
+  auto issuer = EcRmwPlanIssuer::create({authority_, metaConfig_.ec_rmw_grant_ttl_seconds(), now}, kv_, key,
+                                        std::shared_ptr<const storage::EcCapabilityKey>(std::move(*dataKey)));
+  ASSERT_OK(issuer);
+  for (auto [length, fault] : std::array<std::pair<uint32_t, Fault>, 7>{{
+           {kShardBytes - 1, Fault::None}, {kShardBytes, Fault::None}, {kShardBytes + 1, Fault::None},
+           {10 * kShardBytes, Fault::None}, {kShardBytes, Fault::Parity}, {kShardBytes - 1, Fault::Padding},
+           {10 * kShardBytes, Fault::Order}}}) {
+    SCOPED_TRACE(fmt::format("length={} fault={}", length, int(fault)));
+    auto open = request<OpenEcFileSessionReq>();
+    open.createNew = true;
+    open.path = PathAt(parent_, fmt::format("verified-{}-{}", length, int(fault)));
+    open.shardBytes = kShardBytes;
+    open.session = Uuid::random();
+    open.rights = kEcSessionWrite;
+    open.perm = Permission{0600};
+    auto opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    auto logical = bytes(length, 173);
+    // The fixture's generator repeats before a full 4 KiB shard. Distinguish
+    // their first bytes so a permutation changes the independent commitment.
+    for (size_t offset = 0; offset < length; offset += kShardBytes) logical[offset] = char(offset / kShardBytes);
+    AdvanceEcFilePwriteReq accepted;
+    ASSERT_NO_FATAL_FAILURE(acceptPatch(*opened, 0, logical, accepted));
+    ASSERT_NO_FATAL_FAILURE(reserveWithoutIssuance(accepted));
+    const EcOwner owner{user_.uid, metaClientId_.uuid};
+    // The test supplies the computed bytes itself. Reserve the normal, durable
+    // worker grant without installing a second live upload for the same child.
+    auto planned = blockingWait((*issuer)->issue(accepted.object, owner, accepted.child));
+    ASSERT_OK(planned);
+    const auto observe = [&] {
+      auto tx = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget budget(*tx, EcFileTreeTxnBudget::Profile::Rmw);
+      return blockingWait(EcFileExecutionCatalog::get(budget, owner, accepted.object, accepted.child));
+    };
+    auto original = observe();
+    ASSERT_OK(original);
+    auto candidate = logical;
+    if (fault == Fault::Padding) candidate.push_back('X');
+    if (fault == Fault::Order)
+      std::swap_ranges(candidate.begin(), candidate.begin() + kShardBytes, candidate.begin() + kShardBytes);
+    auto encoded = storage::EcCodec::encode(candidate, kShardBytes);
+    ASSERT_OK(encoded);
+    if (fault == Fault::Parity) (*encoded)[10][0] ^= 1;
+    storage::EcRmwOutputCommitment commitment;
+    commitment.planDigest = original->plan->digest();
+    auto hash = storage::ec_rmw_detail::sha256(logical);
+    ASSERT_OK(hash);
+    commitment.logicalSha256 = *hash;
+    for (size_t i = 0; i < encoded->size(); ++i) {
+      auto descriptor = storage::computeEcIntegrity(original->record.candidates[i].identity, (*encoded)[i]);
+      ASSERT_OK(descriptor);
+      commitment.descriptors[i] = *descriptor;
+    }
+    auto signedOutput = storage::ec_rmw_detail::AuthorizationTestAccess::computed(*key, *original->plan, commitment);
+    ASSERT_OK(signedOutput);
+    BindEcRmwOutputReq bind{accepted.object, owner, accepted.child, planned->client, *signedOutput};
+    auto bound = blockingWait(meta_->bindEcRmwOutput(std::move(bind)));
+    ASSERT_OK(bound);
+    auto issued = observe();
+    ASSERT_OK(issued);
+    ASSERT_EQ(issued->record.state, EcFileExecutionState::Bound);
+    ASSERT_TRUE(issued->record.allocations);
+    Mutation outputs;
+    outputs.begin.replacementMask = 0xfff;
+    outputs.shards = std::move(*encoded);
+    outputs.reservation.allocations = issued->record.allocations;
+    for (size_t i = 0; i < 12; ++i) outputs.reservation.grants[i] = bound->writes[i];
+    ASSERT_NO_FATAL_FAILURE(writeFragments(outputs));
+    accepted.action = EcFileAdvanceAction::Publish;
+    auto published = blockingWait(metaClient_->advanceEcFilePwrite(accepted));
+    if (fault == Fault::None) {
+      ASSERT_OK(published);
+      ASSERT_TRUE(published->progress.parent);
+      EXPECT_EQ(published->progress.parent->confirmedPrefix, length);
+    } else {
+      ASSERT_ERROR(published, StatusCode::kDataCorruption);
+      auto rejected = observe();
+      ASSERT_OK(rejected);
+      EXPECT_EQ(rejected->record.state, EcFileExecutionState::Bound);
+      EXPECT_FALSE(rejected->record.drain);
+      EXPECT_EQ(rejected->record.contentSha256, *hash);
+      auto query = request<QueryEcFilePwriteReq>();
+      query.object = accepted.object;
+      query.operation = accepted.operation;
+      query.session = accepted.session;
+      auto progress = blockingWait(metaClient_->queryEcFilePwrite(query));
+      ASSERT_OK(progress);
+      ASSERT_TRUE(progress->progress.parent);
+      EXPECT_EQ(progress->progress.parent->confirmedPrefix, 0);
+    }
+  }
+  RecordProperty("verified_boundaries", "S-1, S, S+1, 10*S; S=4096");
+  RecordProperty("rejected_candidates", "wrong parity; parity-consistent nonzero padding; reordered data with valid parity");
+}
+
 TEST_F(TestEcFileOutputResolution, UnissuedZeroAndIssuedDataCloseBeforePermanentQualification) {
   std::optional<Uuid> originalResolution;
   for (bool data : {false, true}) {

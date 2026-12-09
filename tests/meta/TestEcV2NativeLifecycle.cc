@@ -10,6 +10,7 @@
 #include <folly/experimental/coro/Collect.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <fstream>
+#include <functional>
 #include <linux/magic.h>
 #include <mutex>
 #include <optional>
@@ -75,6 +76,7 @@
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/meta/EcNativeTxnObservation.h"
 #include "tests/meta/EcPendingWriteFault.h"
+#include "tests/storage/EcRmwTestAccess.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -458,6 +460,9 @@ struct ControlFailure {
   size_t actualRevokes = 0;
   Uuid observedRepair = Uuid::zero();
   std::array<size_t, 12> actualPartialReconciles{};
+  Uuid interleavedRepair = Uuid::zero();
+  std::function<CoTryTask<Void>(const storage::EcReconcileStageV2Req &)> beforeReconcile;
+  std::optional<storage::EcStageStateV2> afterInterleave;
   std::array<uint16_t, 10> actualHelperBlocks{};
   Uuid dropGcCollectReply = Uuid::zero();
   size_t actualGcCollects = 0;
@@ -473,7 +478,7 @@ struct ControlFailure {
 };
 // Only replaces a real, already durable control response with an error. It
 // cannot fabricate a positive ACK, and does not skip the actual revoke.
-// Stage/helper overrides only observe successful real handlers.
+// The staged-repair fixture can run a second writer before real reconciliation.
 class ControlFailureStorageService : public storage::StorageService {
  public:
   ControlFailureStorageService(storage::StorageOperator &op, ControlFailure &fault)
@@ -513,7 +518,18 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcStageV2Rsp> reconcileEcStageV2(serde::CallContext &ctx,
                                                       const storage::EcReconcileStageV2Req &req) {
+    decltype(fault_.beforeReconcile) interleave;
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (req.request.operationId == fault_.interleavedRepair && req.request.identity.shard == 0)
+        interleave.swap(fault_.beforeReconcile);
+    }
+    if (interleave) CO_RETURN_ON_ERROR(co_await interleave(req));
     auto response = co_await storage::StorageService::reconcileEcStageV2(ctx, req);
+    if (interleave && response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      fault_.afterInterleave = *response->result;
+    }
     if (response && response->result && response->result->state == 1 &&
         response->result->prefixBytes == storage::kEcIntegrityBlockBytes && !response->result->needsReconcile) {
       std::lock_guard lock(fault_.mutex);
