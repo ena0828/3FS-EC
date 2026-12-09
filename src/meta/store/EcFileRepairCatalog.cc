@@ -137,9 +137,12 @@ CoTryTask<std::optional<EcFileRepairRecord>> EcFileRepairCatalog::query(Tx &t,
     co_return makeError(MetaCode::kNoPermission, "explicit repair requires accepted READ and WRITE rights");
   if ((**r).state == EcFileRepairState::Planned && session->activeStructural != id)
     co_return makeError(StatusCode::kDataCorruption);
-  auto alias = co_await require<EcFileRepairIntent>(t, aliasKey((**r).intent));
+  // This key stores the canonical *intent*, whose protocol can be newer
+  // than the enclosing version-1 tree record. Ownership and validity were
+  // checked on the typed repair above; only that exact encoding may alias it.
+  auto alias = co_await t.get(aliasKey((**r).intent));
   CO_RETURN_ON_ERROR(alias);
-  if (!same(*alias, (**r).intent)) co_return makeError(StatusCode::kDataCorruption);
+  if (!*alias || std::string_view(**alias) != serde::serialize((**r).intent)) co_return makeError(StatusCode::kDataCorruption);
   co_return r;
 }
 CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::byChild(Tx &t,

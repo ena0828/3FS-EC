@@ -14,6 +14,7 @@
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/meta/EcV2Grants.h"
 #include "fdb/FDBKVEngine.h"
+#include "meta/components/EcRmwPlanIssuer.h"
 #include "meta/store/EcExactGcCatalog.h"
 #include "meta/store/EcTargetRetirementCatalog.h"
 #include "meta/store/EcTerminalEvidence.h"

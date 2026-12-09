@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "meta/store/EcFileRepairCatalog.h"
+#include "fbs/storage/EcSharedRepairRights.h"
 
 namespace hf3fs::meta::server {
 using namespace storage;
@@ -159,10 +160,9 @@ CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef o
     CO_RETURN_ON_ERROR(g);
     out.reads[n] = std::move(*g);
   }
-  constexpr uint16_t rights = uint16_t(EcGrantRightV2::Begin) | uint16_t(EcGrantRightV2::Append) |
-      uint16_t(EcGrantRightV2::Query) | uint16_t(EcGrantRightV2::Reconcile) | uint16_t(EcGrantRightV2::Seal);
   for (size_t n = 0; n < p.targetCount; ++n) {
-    auto g = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child, rights, now);
+    auto g = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
+                       kEcSharedRepairTargetRights, now);
     CO_RETURN_ON_ERROR(g);
     out.writes.push_back(std::move(*g));
   }

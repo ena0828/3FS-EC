@@ -182,6 +182,194 @@ TEST_F(TestEcFileTree, AbortedSharedRepairRetainsItsChoiceAfterTwelveStorageRevo
   ASSERT_OK(run(abort));
   EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
 }
+
+TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasingNewAllocations) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  using namespace storage;
+  Fixture f;
+  SourcePinTargetFixture phys;
+  detail::EcTreeTestMetadata original;
+  EcFileRepairIntent i;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 3, i, original, [&](auto &m) { phys.initialize(m); }));
+  i.version = kEcSharedFileRepairVersion;
+  i.mode = EcFileRepairMode::ClientPipeline;
+  auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+  ASSERT_OK(run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }));
+  const auto dataPath = phys.keys.path() / "data.key";
+  const auto rmwPath = phys.keys.path() / "rmw.key";
+  for (auto &[path, c] : std::array{std::pair{dataPath, 'd'}, std::pair{rmwPath, 'r'}}) {
+    std::ofstream out(path.string(), std::ios::binary);
+    out << std::string(32, c);
+    out.close();
+    ASSERT_TRUE(out.good());
+    ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+  }
+  auto dk = EcCapabilityKey::loadFile(dataPath.string());
+  ASSERT_OK(dk);
+  const std::array roles{*(*dk)->fileIdentity()};
+  auto rk = EcRmwKey::loadFile(rmwPath.string(), roles);
+  ASSERT_OK(rk);
+  auto key = std::shared_ptr<const EcCapabilityKey>(std::move(*dk));
+  std::shared_ptr<kv::IKVEngine> engine(f.engine.get(), [](kv::IKVEngine *) {});
+  auto issuer = EcRmwPlanIssuer::create({phys.authority, 60, [] { return uint64_t{1700000000}; }},
+                                        engine, std::shared_ptr<const EcRmwKey>(std::move(*rk)), key);
+  ASSERT_OK(issuer);
+  std::array<EcRepairLayoutProposal, 2> proposals;
+  std::array<std::shared_ptr<StorageTarget>, 2> outputs;
+  for (size_t n = 0; n < 2; ++n) {
+    storage::CreateTargetReq request;
+    request.chainId = storage::ChainId(300 + n);
+    request.targetId = storage::TargetId(400 + n);
+    request.onlyChunkEngine = true;
+    ASSERT_OK(phys.targets->create(request, true));
+    auto found = phys.map.getByTargetId(request.targetId);
+    ASSERT_OK(found);
+    outputs[n] = (*found)->storageTarget;
+    auto state = outputs[n]->ecScopeState();
+    ASSERT_OK(state);
+    auto &ep = proposals[n].endpoint;
+    ep.placement = {request.chainId, request.targetId, flat::NodeId(9)};
+    std::copy(state->second.engine.begin(), state->second.engine.end(), std::begin(ep.engineUuid.data));
+    std::copy(state->second.incarnation.begin(), state->second.incarnation.end(), std::begin(ep.targetIncarnation.data));
+    proposals[n].allocation = Uuid::random();
+  }
+  EcFileExecutionCatalog::TrustedPool pool{};
+  ASSERT_ERROR(run([&](Tx &t) {
+    return EcFileExecutionCatalog::reserveExecution(t, i.owner, i.object, i.child, pool, 0, EcFileExecutionOwner::Repair);
+  }), StatusCode::kTokenMismatch);
+  ASSERT_ERROR(run([&](Tx &t) { return EcFileRepairCatalog::chooseSharedLayout(t, i.owner, i.object, i.child, proposals); }),
+               StatusCode::kTokenMismatch);
+  auto issue = [&] { return blockingWait((*issuer)->issueSharedRepair(i.object, i.owner, i.child, proposals)); };
+  auto grants = issue();
+  ASSERT_OK(grants);
+  EXPECT_EQ(grants->observed.issuanceSequence, 1);
+  EXPECT_EQ(grants->observed.endpoints.count, 2);
+  EXPECT_EQ(grants->observed.plan->input().operationEndpointCount, 12);
+  ASSERT_EQ(grants->writes.size(), 2);
+  proposals[0].allocation = Uuid::random();
+  auto retry = issue();
+  ASSERT_OK(retry);
+  EXPECT_EQ(retry->observed.issuanceSequence, 2);
+  EXPECT_EQ(retry->observed.layout.digest, grants->observed.layout.digest);
+  for (size_t n = 0; n < 10; ++n) {
+    auto &g = grants->reads[n];
+    EXPECT_TRUE(same(g.claims.identity, original.allocations[i.selection.sourceOrder[n]].fragment.identity));
+    EXPECT_EQ(g.claims.scopeKind, EcGrantScope::ReadPin);
+    EXPECT_EQ(g.claims.scopeId, i.sourcePin);
+    ASSERT_OK(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::ReadBlock, 1700000001));
+    ASSERT_ERROR(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::Begin, 1700000001), StatusCode::kAuthenticationFail);
+  }
+  std::array<EcScopeBinding, 2> bindings;
+  std::array<std::optional<EcScopeTicket>, 2> tickets;
+  for (size_t n = 0; n < outputs.size(); ++n) {
+    const auto &g = grants->writes[n];
+    const auto &a = grants->observed.layout.allocations[n];
+    EXPECT_TRUE(same(g.claims.identity, a.fragment.identity));
+    EXPECT_EQ(g.claims.scopeKind, EcGrantScope::WriteOperation);
+    EXPECT_EQ(g.claims.scopeId, i.child);
+    ASSERT_OK(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::Begin, 1700000001));
+    ASSERT_ERROR(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::ReadBlock, 1700000001), StatusCode::kAuthenticationFail);
+    auto state = outputs[n]->ecScopeState();
+    ASSERT_OK(state);
+    auto &b = bindings[n];
+    b.target = state->second;
+    b.kind = 2;
+    b.owner_uid = g.claims.ownerUid;
+    std::copy(std::begin(g.claims.scopeObject.data), std::end(g.claims.scopeObject.data), b.object.begin());
+    std::copy(std::begin(g.claims.scopeId.data), std::end(g.claims.scopeId.data), b.scope.begin());
+    std::copy(std::begin(g.claims.clientNamespace.data), std::end(g.claims.clientNamespace.data), b.client_namespace.begin());
+    ASSERT_OK(state->first->prepare(b));
+    auto ticket = state->first->tryAdmit(b);
+    ASSERT_OK(ticket);
+    tickets[n].emplace(std::move(*ticket));
+    EcStageRequest begin;
+    begin.operation = EcStageOperation::Begin;
+    begin.identity = a.fragment.identity;
+    begin.operationId = i.child;
+    begin.targetId = a.fragment.placement.target;
+    begin.vChainId = {a.fragment.placement.chain, ChainVer(1)};
+    begin.writerNamespace = i.owner.client;
+    begin.integrity = a.fragment.integrity;
+    ASSERT_OK(outputs[n]->executeEcStage(begin));
+  }
+  const auto revoke = Uuid::random();
+  auto rawIssue = f.engine->createReadWriteTransaction(), rawClose = f.engine->createReadWriteTransaction();
+  Tx concurrentIssue(*rawIssue, Tx::Profile::Repair), concurrentClose(*rawClose, Tx::Profile::Repair);
+  ASSERT_OK(blockingWait(EcSharedRepairCatalog::reserveIssuance(concurrentIssue, i.owner, i.object, i.child, phys.authority, proposals)));
+  auto closing = blockingWait(EcSharedRepairCatalog::startCancelClosing(concurrentClose, i.owner, i.object, i.child, phys.authority, revoke));
+  ASSERT_OK(closing);
+  ASSERT_OK(blockingWait(concurrentClose.commit()));
+  ASSERT_ERROR(blockingWait(concurrentIssue.commit()), TransactionCode::kConflict);
+  ASSERT_ERROR(issue(), StatusCode::kTokenStale);
+  auto finish = [&](Tx &t) { return EcSharedRepairCatalog::finishDrain(t, i.owner, i.object, i.child, *phys.key); };
+  for (size_t n = 0; n < outputs.size(); ++n) {
+    auto request = EcV2DrainCatalog::makeRequest(*closing, n, EcScopeControlAction::Revoke, *phys.key, 1700000000);
+    ASSERT_OK(request);
+    auto ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, outputs[n]));
+    ASSERT_OK(ack);
+    EXPECT_EQ(ack->claims.inflight, 1);
+    auto observe = [&](Tx &t) { return EcSharedRepairCatalog::recordAck(t,i.owner,i.object,i.child,n,*phys.key,*request,*ack); };
+    ASSERT_ERROR(run(observe), StatusCode::kTokenStale);
+    auto state = outputs[n]->ecScopeState();
+    ASSERT_OK(state);
+    ASSERT_ERROR(state->first->tryAdmit(bindings[n]), StatusCode::kTokenStale);
+    tickets[n].reset();
+    ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, outputs[n]));
+    ASSERT_OK(ack);
+    ASSERT_OK(run(observe));
+    if (!n) {
+      ASSERT_ERROR(run(finish), StatusCode::kTokenStale);
+      auto held = run([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t,i.object,grants->writes[0].claims.identity); });
+      ASSERT_ERROR(held, StatusCode::kTokenStale);
+    }
+  }
+  auto done = run(finish);
+  ASSERT_OK(done);
+  ASSERT_EQ(done->state, EcSharedRepairState::Aborted);
+  EXPECT_EQ(done->layout.activeNewAllocations, 0);
+  ASSERT_OK(run(finish));
+  EXPECT_EQ(f.lastUsage.mutationBytes,0);
+  for (const auto &write : grants->writes)
+    ASSERT_OK(run([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t, i.object, write.claims.identity); }));
+  auto pinRecord = run([&](Tx &t) {
+    return require<EcTreeSourcePinRecord>(t, idKey(kv::KeyPrefix::EcTreeSourcePin, i.object, i.sourcePin));
+  });
+  ASSERT_OK(pinRecord);
+  EXPECT_EQ(pinRecord->state, EcTreeSourcePinState::Active);
+  const auto sourceRevocation = Uuid::random();
+  const auto &pinIntent = pinRecord->intent;
+  auto closingSource = run([&](Tx &t) { return SourcePins::startClosing(t, pinIntent, phys.authority, sourceRevocation); });
+  ASSERT_OK(closingSource);
+  for (size_t n = 0; n < 12; ++n) {
+    auto request = EcV2DrainCatalog::makeRequest(*closingSource, n, EcScopeControlAction::Revoke, *phys.key, 1700000000);
+    ASSERT_OK(request);
+    auto ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, phys.physical[n]));
+    ASSERT_OK(ack);
+    ASSERT_OK(run([&](Tx &t) { return SourcePins::recordAck(t, pinIntent, n, *phys.key, *request, *ack); }));
+  }
+  ASSERT_OK(run([&](Tx &t) { return SourcePins::finishRelease(t, pinIntent, *phys.key); }));
+  auto retained = run([&](Tx &t) { return EcSharedRepairCatalog::get(t,i.owner,i.object,i.child); });
+  ASSERT_OK(retained);
+  EXPECT_TRUE(same(retained->drain, done->drain));
+  EXPECT_EQ(retained->layout.digest, done->layout.digest);
+  // Reopen the same persistent target directories. Even with time fixed
+  // inside the original grant lifetime the old output scope cannot re-enter.
+  for (auto &p : outputs) p.reset();
+  for (auto &p : phys.physical) p.reset();
+  phys.map.release().reset();
+  phys.targets.reset();
+  phys.targets = std::make_unique<StorageTargets>(phys.config, phys.map);
+  ASSERT_OK(phys.targets->load(phys.cpu));
+  for (size_t n = 0; n < outputs.size(); ++n) {
+    auto found = phys.map.getByTargetId(storage::TargetId(400+n));
+    ASSERT_OK(found);
+    auto state = (*found)->storageTarget->ecScopeState();
+    ASSERT_OK(state);
+    ASSERT_OK(verifyEcGrantV2(*key, grants->writes[n], grants->writes[n].claims, EcGrantRightV2::Begin, 1700000001));
+    ASSERT_ERROR(state->first->prepare(bindings[n]), StatusCode::kTokenStale);
+    ASSERT_ERROR(state->first->tryAdmit(bindings[n]), StatusCode::kTokenStale);
+  }
+}
 TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;
