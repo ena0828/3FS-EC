@@ -6,6 +6,20 @@
 
 namespace hf3fs::meta::server {
 class EcRmwPublicationProof;
+
+// Metadata planning only. This value cannot issue a bearer, install a
+// manifest or authorize retirement. Revalidate in any later transaction.
+struct EcRepairLayoutProposal {
+  Uuid allocation = Uuid::zero();
+  EcV2PhysicalEndpoint endpoint;
+};
+struct EcFileRepairLayout {
+  uint16_t replacementMask = 0;
+  EcV2AllocationBindings allocations;
+  EcTreeManifestHolds source;
+  EcTreeManifestHolds target;
+  storage::EcSha256 digest{};
+};
 class EcFileRepairCatalog {
  public:
   using Tx = EcFileTreeTxnBudget;
@@ -24,6 +38,14 @@ class EcFileRepairCatalog {
   static CoTryTask<Void> requireExecutable(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
   static CoTryTask<Void> fenceExecution(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
   static CoTryTask<EcFileRepairRecord> byChild(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
+  // Read a current, pinned repair child and compose its optional shared layout
+  // before any W1 reservation. Only Meta supplies the proposed replacement
+  // instances. This internal planning query makes no durable changes.
+  static CoTryTask<EcFileRepairLayout> previewSharedLayout(Tx &,
+                                                           const EcOwner &,
+                                                           const EcObjectRef &,
+                                                           const Uuid &child,
+                                                           std::array<EcRepairLayoutProposal, 2>);
   // Complete authorized operation set, including selected healthy helpers.
   // Source metadata protection still includes all twelve original fragments
   // in its independent exact pin; unreachable originals are not fake-ACKed.

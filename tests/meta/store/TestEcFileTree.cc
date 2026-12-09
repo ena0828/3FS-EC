@@ -1064,9 +1064,7 @@ Result<EcV2DrainObservation> gcBudgetObservation(const EcV2DrainRecord &drain,
   return EcV2DrainObservation{std::move(request), std::move(ack)};
 }
 
-TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasuredBudget) {
-  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
-  Fixture f;
+void prepareRepairFixture(Fixture &f, uint16_t mask, EcFileRepairIntent &intent, detail::EcTreeTestMetadata &original) {
   f.birth.shardBytes = storage::kEcFragmentRpcMaxBytes;
   uint64_t randomInode = 0;
   const auto randomId = Uuid::random();
@@ -1114,7 +1112,6 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasured
     CO_RETURN_ON_ERROR(opened);
     co_return Void{};
   }));
-  EcFileRepairIntent intent;
   intent.object = f.birth.object;
   intent.owner = f.birth.creator;
   intent.session = opening.session;
@@ -1125,11 +1122,93 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasured
   intent.expectedRoot = root->root;
   intent.expectedSequence = root->sequence;
   intent.expectedEpoch = root->epoch;
-  intent.replacementMask = 3;
+  intent.replacementMask = mask;
   intent.selection.planId = Uuid::random();
   intent.selection.maxBlocksInFlight = 4;
   for (size_t n = 0; n < 10; ++n) intent.selection.sourceOrder[n] = uint8_t(n + 2);
   for (auto &id : intent.nodeIds) id = Uuid::random();
+  original = std::move(*metadata);
+}
+
+TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixedFailureDomains) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  for (uint16_t mask : {1, 3}) {
+    Fixture f;
+    EcFileRepairIntent i;
+    detail::EcTreeTestMetadata original;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, mask, i, original));
+    auto accepted = f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }, Tx::Profile::Repair);
+    ASSERT_OK(accepted);
+    std::array<EcRepairLayoutProposal, 2> proposals{};
+    const size_t missing = mask == 1 ? 1 : 2;
+    for (size_t j = 0; j < missing; ++j) {
+      proposals[j].allocation = Uuid::random();
+      proposals[j].endpoint = {{storage::ChainId(300 + j), storage::TargetId(400 + j), flat::NodeId(19)},
+                               Uuid::random(), Uuid::random()};
+    }
+    auto preview = [&](const auto &next) {
+      return f.runProfile([&](Tx &t) { return EcFileRepairCatalog::previewSharedLayout(t, i.owner, i.object, i.child, next); },
+                          Tx::Profile::Repair);
+    };
+    auto layout = preview(proposals);
+    ASSERT_OK(layout);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    ASSERT_EQ(layout->replacementMask, mask);
+    EXPECT_NE(layout->digest, storage::EcSha256{});
+    EXPECT_EQ(layout->target.slot.revision, accepted->child.targetRevision);
+    EXPECT_EQ(layout->target.slot.generation, original.manifest.generation);
+    EXPECT_EQ(layout->target.slot.contentSha256, original.contentSha256);
+    for (size_t j = 0; j < layout->allocations.size(); ++j) {
+      if (j >= missing) {
+        EXPECT_EQ(layout->allocations[j], original.allocations[j]);
+      } else {
+        const auto &a = layout->allocations[j];
+        EXPECT_EQ(a.fragment.identity.allocation, proposals[j].allocation);
+        EXPECT_EQ(a.fragment.operation, i.child);
+        EXPECT_EQ(a.endpoint(), proposals[j].endpoint);
+        EXPECT_EQ(a.fragment.integrity, original.allocations[j].fragment.integrity);
+      }
+    }
+    auto retry = preview(proposals);
+    ASSERT_OK(retry);
+    EXPECT_EQ(retry->digest, layout->digest);
+    auto changed = proposals;
+    changed[0].endpoint.targetIncarnation = Uuid::random();
+    auto changedLayout = preview(changed);
+    ASSERT_OK(changedLayout);
+    EXPECT_NE(changedLayout->digest, layout->digest);
+    auto collision = proposals;
+    collision[0].endpoint.placement.chain = original.allocations[11].fragment.placement.chain;
+    ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    collision = proposals;
+    collision[0].allocation = original.allocations[11].fragment.identity.allocation;
+    ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    collision = proposals;
+    collision[1].allocation = collision[0].allocation;
+    ASSERT_ERROR(preview(collision), StatusCode::kInvalidArg);
+    auto impostor = i.owner;
+    impostor.client = Uuid::random();
+    ASSERT_ERROR(f.runProfile([&](Tx &t) {
+      return EcFileRepairCatalog::previewSharedLayout(t, impostor, i.object, i.child, proposals);
+    }, Tx::Profile::Repair), MetaCode::kNoPermission);
+    auto unchanged = f.root();
+    ASSERT_OK(unchanged);
+    EXPECT_EQ(unchanged->root, i.expectedRoot);
+    auto ref = f.run([&](Tx &t) { return EcCatalog::getFragmentRef(t, original.manifest.fragments[11].identity); });
+    ASSERT_OK(ref);
+    EXPECT_EQ(ref->references, 1u);
+    ASSERT_OK(f.runProfile([&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); },
+                           Tx::Profile::Repair));
+    ASSERT_ERROR(preview(proposals), StatusCode::kTokenStale);
+  }
+}
+
+TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasuredBudget) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  EcFileRepairIntent intent;
+  detail::EcTreeTestMetadata original;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 3, intent, original));
   size_t maximumBytes = 0, maximumKeys = 0, maximumMutationConflict = 0;
   const auto measured = [&] {
     maximumBytes = std::max(maximumBytes, f.lastUsage.totalBytes());

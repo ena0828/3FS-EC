@@ -2,7 +2,6 @@
 #include "meta/store/EcTerminalEvidence.h"
 
 #include <limits>
-#include <set>
 #include <utility>
 #include <openssl/evp.h>
 
@@ -10,6 +9,7 @@
 #include "EcFileRepairCatalog.h"
 #include "EcFileTruncateCatalog.h"
 #include "EcV2LifecycleUtils.h"
+#include "detail/EcExecutionPlacement.h"
 #include "detail/EcFileMutationKeys.h"
 #include "meta/components/EcRmwPublicationProof.h"
 
@@ -380,15 +380,10 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveExecution(T
   r.child = *accepted;
   r.workerIndex = workerIndex;
   r.ownerKind = kind;
-  std::set<storage::ChainId> chains;
-  std::set<storage::TargetId> targets;
-  std::set<flat::NodeId> nodes;
+  ec_execution_detail::PlacementDomains domains;
   for (size_t i = 0; i < 12; ++i) {
     const auto &ep = trustedPool[i];
-    CO_RETURN_ON_ERROR(life::endpointValid(ep));
-    if (!chains.insert(ep.placement.chain).second || !targets.insert(ep.placement.target).second ||
-        (!context->birth().allowColocated && !nodes.insert(ep.placement.node).second))
-      co_return makeError(StatusCode::kInvalidArg, "RMW placement violates fixed distinct fault domains");
+    CO_RETURN_ON_ERROR(domains.add(ep, context->birth().allowColocated));
     auto &s = r.candidates[i];
     s.identity.object = object.incarnation;
     s.identity.stripe = r.child.stripe;
@@ -398,20 +393,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveExecution(T
     s.operation = child;
     s.endpoint = ep;
     s.writer = owner;
-    for (auto prefix : {KeyPrefix::EcFileExecutionAllocation,
-                        KeyPrefix::EcV2Allocation,
-                        KeyPrefix::EcFragmentRef,
-                        KeyPrefix::EcGcClaim,
-                        KeyPrefix::EcGcAllocation,
-                        KeyPrefix::EcTreeAllocationHold,
-                        KeyPrefix::EcTreeSourceAllocation}) {
-      auto k = allocationKey(prefix, s.identity);
-      CO_RETURN_ON_ERROR(k);
-      auto old = co_await txn.get(*k);
-      CO_RETURN_ON_ERROR(old);
-      if (*old)
-        co_return makeError(StatusCode::kTokenDuplicated, "new execution allocation collides with permanent history");
-    }
+    CO_RETURN_ON_ERROR(co_await ec_execution_detail::requireFresh(txn, s.identity));
     auto k = allocationKey(KeyPrefix::EcFileExecutionAllocation, s.identity);
     CO_RETURN_ON_ERROR(k);
     EcFileExecutionAllocation a;
