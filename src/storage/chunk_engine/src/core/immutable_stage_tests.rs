@@ -40,7 +40,7 @@ fn poisoned_stage_slot_preserves_its_reservation_until_reopen() {
     engine.begin(other, &other_spec).unwrap();
     append_all(&engine, other, &other_spec, &bytes);
     assert_ne!(engine.seal(other, &other_spec.stage_id).unwrap().pos, reserved);
-    assert_eq!(engine.lock_registry().unwrap().active, 1);
+    assert_eq!(engine.0.registry.lock().unwrap().active, 1);
     drop(engine);
 
     config.create = false;
@@ -50,7 +50,7 @@ fn poisoned_stage_slot_preserves_its_reservation_until_reopen() {
     assert_eq!(status.prefix_bytes, bytes.len() as u32);
     assert_eq!(engine.seal(key, &request.stage_id).unwrap().pos, reserved);
     assert_eq!(engine.read_sealed_block(key, &request.stage_id, 0).unwrap(), bytes);
-    assert_eq!(engine.lock_registry().unwrap().active, 0);
+    assert_eq!(engine.0.registry.lock().unwrap().active, 0);
 }
 
 #[test]
