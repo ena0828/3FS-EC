@@ -1568,7 +1568,18 @@ TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) 
       EXPECT_EQ(rpc.at(client::EcRpcMethod::Append).entered, missing.size() * value->plan->blockCount());
       EXPECT_EQ(rpc.at(client::EcRpcMethod::Seal).entered, missing.size());
       ASSERT_NO_FATAL_FAILURE(reopenStorage());
-      ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *recovered, before));
+      EcRepairObservation replayObservation;
+      auto fresh = make(bindings, pin, &replayObservation);
+      ASSERT_OK(fresh);
+      const auto again = control();
+      auto replay = blockingWait(EcRepairPipeline::run(value->plan, *fresh, mode,
+                                                        {again.deadline, again.cancellation}, executor, &replayObservation));
+      ASSERT_OK(replay);
+      const auto replayRpc = replayObservation.snapshot().storageRpc;
+      EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Query).entered, missing.size());
+      EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Reconcile).entered, missing.size());
+      EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Append).entered, 0);
+      ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *replay, before));
     }
   }
 }
