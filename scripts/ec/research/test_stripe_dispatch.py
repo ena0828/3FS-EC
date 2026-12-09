@@ -1,11 +1,15 @@
 from copy import deepcopy
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from uuid import UUID
 
 from native_queue import open_queue
+import recover_accepted_repair as controller
 
 
 class StripeDispatchTest(unittest.TestCase):
@@ -147,6 +151,141 @@ class StripeDispatchTest(unittest.TestCase):
         manifest["revisions"][0].update(revision_decimal=revision, generation_decimal=generation,
                                         content_sha256=content*64)
         return self.receipt(i, state), manifest
+
+    def accepted_snapshots(self, i):
+        old = self.manifest(i)
+        old["root"]["visible_length_decimal"] = "8192"
+        old.update(range=str(UUID(int=910)), birth=str(UUID(int=911)), shard_bytes=4096)
+        new = deepcopy(old)
+        new["range"] = str(UUID(int=912))
+        new["root"].update(node=str(UUID(int=913)), sequence_decimal="80")
+        new["slots"][0]["revision_decimal"] = "90"
+        new["revisions"][0].update(revision_decimal="90", generation_decimal="2", content_sha256="c"*64)
+        for manifest, first_id in ((old, 512), (new, 600)):
+            row = manifest["revisions"][0]
+            row["allocations"] = [dict(version=1, object=manifest["object"]["incarnation"], stripe_decimal=str(i),
+                                       generation_decimal=row["generation_decimal"], shard=k,
+                                       allocation=str(UUID(int=first_id+k))) for k in range(12)]
+        return old, new
+
+    def accepted_query(self, i, state="Planned", drained=False, released=False):
+        return dict(self.receipt(i, state), output_drained=drained, source_released=released,
+                    all_cleanup_complete=drained and released)
+
+    def test_accepted_replacement_restarts_after_each_cleanup_phase(self):
+        empty = lambda *_: []
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            query = lambda _: self.accepted_query(i)
+            self.assertEqual(q.reconcile(query, lambda: 1, empty), "Planned")
+            self.assertEqual(q.begin_accepted_close(query, lambda *_: self.accepted_snapshots(i)), "close-debt")
+        for receipt, status in ((None, "unknown"), (self.receipt(i, "Missing"), "unknown"),
+                                (self.accepted_query(i), "close-debt"), (self.accepted_query(i, "Aborted"), "close-debt"),
+                                (self.accepted_query(i, "Aborted", True), "close-debt")):
+            with open_queue(self.path, self.cfg) as q:
+                self.assertEqual(q.next_action(), ("query-close", i))
+                self.assertEqual(q.reconcile(lambda _: receipt, lambda: 1, empty), status)
+                self.assertIsNone(q.db.execute("SELECT outcome FROM actions").fetchone()[0])
+        terminal = self.accepted_query(i, "Aborted", True, True)
+        with open_queue(self.path, self.cfg) as q:
+            with q.db:
+                q.db.execute("""CREATE TRIGGER deny_terminal BEFORE UPDATE OF terminal ON accepted_closures
+                    BEGIN SELECT RAISE(ABORT, 'simulated database failure'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                q.reconcile(lambda _: terminal, lambda: 5, lambda *_: [(3, [i])])
+            self.assertIsNone(q.db.execute("SELECT outcome FROM actions").fetchone()[0])
+            q.db.execute("DROP TRIGGER deny_terminal")
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.reconcile(lambda _: terminal, lambda: 5, lambda *_: [(3, [i])]), "Superseded")
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.restore().superseded, [i])
+            self.assertEqual(q.restore().completed, [])
+            self.assertEqual(q.restore().observations, 1)
+            self.assertNotEqual(q.next_action(self.prepared)[1], i)
+
+    def test_publication_wins_after_accepted_close_decision(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            q.begin_accepted_close(lambda _: self.accepted_query(i), lambda *_: self.accepted_snapshots(i))
+            receipt = self.accepted_query(i, "Published", True)
+            self.assertEqual(q.reconcile(lambda _: receipt, lambda: 2, lambda *_: []), "close-debt")
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query-close", i))
+            receipt = self.accepted_query(i, "Published", True, True)
+            self.assertEqual(q.reconcile(lambda _: receipt, lambda: 3, lambda *_: []), "Published")
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.restore().completed, [i])
+            self.assertEqual(q.restore().superseded, [])
+
+    def test_close_requires_independent_target_revision_and_original_identity(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            old, changed = self.accepted_snapshots(i)
+            planned = self.accepted_query(i)
+            begin = lambda query, a, b: q.begin_accepted_close(lambda _: query, lambda *_: (a, b))
+            neighbour = deepcopy(changed)
+            neighbour["slots"], neighbour["revisions"] = old["slots"], old["revisions"]
+            self.assertEqual(begin(planned, old, neighbour), "unchanged")
+            for query in (None, dict(planned, failure={"code": 66}), self.receipt(i, "Missing")):
+                self.assertEqual(begin(query, old, changed), "unknown")
+            for key in ("operation", "child", "plan", "source_pin", "captured_root", "session", "stripe_decimal"):
+                with self.assertRaises(ValueError):
+                    begin(dict(planned, **{key: str(UUID(int=1000))}), old, changed)
+            for section, key, value in (("root", "visible_length_decimal", "4096"), ("root", "epoch_decimal", "2"),
+                                        ("root", "sequence_decimal", "0"), ("journal", "snapshot_state", "released"),
+                                        ("object", "incarnation", "other"), ("owner", "client_namespace", "other")):
+                invalid = deepcopy(changed)
+                invalid[section][key] = value
+                with self.assertRaises(ValueError):
+                    begin(planned, old, invalid)
+            for invalid in (dict(changed, range=old["range"]), dict(changed, birth=str(UUID(int=1001)))):
+                with self.assertRaises(ValueError):
+                    begin(planned, old, invalid)
+            invalid = deepcopy(changed)
+            invalid["revisions"][0]["allocations"][0]["allocation"] = old["revisions"][0]["allocations"][0]["allocation"]
+            with self.assertRaises(ValueError):
+                begin(planned, old, invalid)
+            with self.assertRaises(OSError):
+                q.begin_accepted_close(lambda _: planned, lambda *_: (_ for _ in ()).throw(OSError("export failed")))
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(begin(planned, old, changed), "close-debt")
+            for result in (dict(self.accepted_query(i, "Aborted", True, True), source_pin=str(UUID(int=1010))),
+                           dict(self.accepted_query(i, "Aborted"), all_cleanup_complete=True)):
+                with self.assertRaises(ValueError):
+                    q.reconcile(lambda _: result, lambda: 3, lambda *_: [])
+            self.assertEqual(q.next_action(), ("query-close", i))
+
+    def test_old_stripe_database_keeps_abort_semantics_without_witness(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            q.db.execute("DROP TABLE accepted_closures")
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.reconcile(lambda _: self.accepted_query(i, "Aborted", True, True), lambda: 1,
+                                         lambda *_: []), "Aborted")
+            self.assertEqual(q.next_action(), ("aborted", i))
+
+    def test_controller_recovers_after_close_reply_and_followup_query_are_lost(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+        inputs = dict(registration=self.cfg, arrivals=[], file_cli="unused", client_config="unused")
+        inputs["original"], inputs["current"] = self.accepted_snapshots(i)
+        args = SimpleNamespace(database=self.path, file=i)
+        for key, data in inputs.items():
+            path = self.path.parent / key
+            path.write_text(json.dumps(data))
+            setattr(args, key, path)
+        planned, terminal = self.accepted_query(i), self.accepted_query(i, "Aborted", True, True)
+        with patch.object(controller, "native", side_effect=[planned, planned, None, None]) as cli:
+            self.assertEqual(controller.recover(args), "unknown")
+            self.assertEqual([call.args[2] for call in cli.call_args_list],
+                             ["mode4-query-repair", "mode4-query-repair", "mode4-close-repair-debt", "mode4-query-repair"])
+            self.assertEqual({call.args[1] for call in cli.call_args_list}, {self.cfg["jobs"][str(i)]["run_dir"]})
+        args.original = args.current = None
+        with patch.object(controller, "native", side_effect=[terminal]) as cli:
+            self.assertEqual(controller.recover(args), "Superseded")
+            self.assertEqual(controller.recover(args), "Superseded")
+            self.assertEqual(cli.call_count, 1)
 
     def test_retirement_requires_a_matched_newer_source_and_no_grant(self):
         with open_queue(self.path, self.cfg) as q:

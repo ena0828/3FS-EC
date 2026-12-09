@@ -88,6 +88,8 @@ def open_queue(database, config):
                         file INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, binding TEXT NOT NULL)""")
                     db.execute("""CREATE TABLE IF NOT EXISTS supersessions (
                         file INTEGER PRIMARY KEY, evidence TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS accepted_closures (
+                        file INTEGER PRIMARY KEY, witness TEXT NOT NULL, terminal TEXT)""")
                 if db.execute("SELECT 1 FROM settings WHERE id=1").fetchone() is None:
                     if db.execute("SELECT 1 FROM actions LIMIT 1").fetchone():
                         raise ValueError("dispatch history has lost its registration")
@@ -200,6 +202,83 @@ def _verify_source(job, binding, manifest):
         raise ValueError("registered source stripe revision or allocation set changed")
 
 
+def _observed_repair(job, binding, result):
+    if (not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] != 1
+            or result.get("command") != "mode4-query-repair" or result.get("revalidated") is not True
+            or "failure" not in result or result["failure"] is not None or result.get("observed") is not True
+            or _binding(job, result) != binding):
+        raise ValueError("expected an independently revalidated query of the original repair")
+    state = result.get("state")
+    flags = [result.get(k) for k in ("output_drained", "source_released", "all_cleanup_complete")]
+    if (state not in ("Planned", "Published", "Aborted") or result.get("published") is not (state == "Published")
+            or any(type(v) is not bool for v in flags) or flags[2] != (flags[0] and flags[1])
+            or (flags[1] and (not flags[0] or state == "Planned"))):
+        raise ValueError("inconsistent native repair terminal or cleanup evidence")
+    return state
+
+
+def _uuid(value):
+    if type(value) is not str or str(UUID(value)) != value or not UUID(value).int:
+        raise ValueError("expected a nonzero canonical UUID")
+    return value
+
+
+def _allocations(job, source, table):
+    stripe = job["expect"]["stripe_decimal"]
+    row, = (r for r in table["revisions"] if r["stripe_decimal"] == stripe)
+    identities = {}
+    for item in row["allocations"]:
+        index = item.get("shard")
+        if (type(index) is not int or index not in range(12) or index in identities
+                or type(item.get("version")) is not int or item["version"] != 1
+                or item.get("object") != job["expect"]["incarnation"] or item.get("stripe_decimal") != stripe
+                or item.get("generation_decimal") != source["generation_decimal"]):
+            raise ValueError("allocation identity differs from the selected data stripe")
+        identities[index] = _uuid(item.get("allocation"))
+    if len(identities) != 12 or len(set(identities.values())) != 12:
+        raise ValueError("expected twelve distinct source allocations")
+    return identities
+
+
+def _source_replaced(job, binding, witness):
+    planned, original, current = witness
+    if _observed_repair(job, binding, planned) != "Planned":
+        raise ValueError("cleanup requires an accepted, unfinished repair")
+    _verify_source(job, binding, original)
+    root = current["root"]
+    _uuid(root["node"])
+    _uint64(root["sequence_decimal"])
+    _uint64(original["root"]["visible_length_decimal"])
+    if (_uuid(original["range"]) == _uuid(current["range"])
+            or _uuid(original["birth"]) != _uuid(current["birth"])
+            or type(original["shard_bytes"]) is not int or original["shard_bytes"] <= 0
+            or type(current["shard_bytes"]) is not int or current["shard_bytes"] != original["shard_bytes"]
+            or current["owner"] != original["owner"]
+            or current["root"]["visible_length_decimal"] != original["root"]["visible_length_decimal"]
+            or root["epoch_decimal"] != binding["captured_epoch_decimal"]
+            or int(root["sequence_decimal"]) < int(binding["captured_sequence_decimal"])
+            or (root["node"] == binding["captured_root"]) !=
+               (root["sequence_decimal"] == binding["captured_sequence_decimal"])):
+        raise ValueError("range identity, file length, structural epoch or root sequence changed inconsistently")
+    new_root = dict(zip(_ROOT, (root["node"], root["sequence_decimal"], root["epoch_decimal"])))
+    observed = _snapshot_source(job, new_root, current)
+    old = job["source"]
+    prior_ids = _allocations(job, old, original)
+    new_ids = _allocations(job, observed, current)
+    if observed == old and prior_ids == new_ids:
+        return False
+    # A repair can change placement at the same content generation. A newer
+    # generation gets fresh fragment identities, even for identical bytes.
+    different_generation = int(observed["generation_decimal"]) > int(old["generation_decimal"])
+    if (root["node"] == binding["captured_root"] or int(observed["revision_decimal"]) <= int(old["revision_decimal"])
+            or int(observed["generation_decimal"]) < int(old["generation_decimal"]) or prior_ids == new_ids
+            or any(value in prior_ids.values() and (different_generation or value != prior_ids[k])
+                   for k, value in new_ids.items())
+            or (not different_generation and observed["content_sha256"] != old["content_sha256"])):
+        raise ValueError("snapshot does not establish replacement of the registered immutable source")
+    return True
+
+
 class NativeQueue:
     def __init__(self, db, config):
         self.db = db
@@ -210,7 +289,7 @@ class NativeQueue:
         stripes = self.config.get("policy") == _STRIPES
         if stripes:
             orphan = self.db.execute("""SELECT file FROM (
-                SELECT file FROM stripe_inputs UNION SELECT file FROM supersessions
+                SELECT file FROM stripe_inputs UNION SELECT file FROM supersessions UNION SELECT file FROM accepted_closures
             ) EXCEPT SELECT file FROM actions LIMIT 1""").fetchone()
             if orphan:
                 raise ValueError("stripe evidence has no durable reservation")
@@ -226,7 +305,19 @@ class NativeQueue:
                 elif (operation, child) != (saved["operation"], saved["child"]):
                     raise ValueError("durable operation differs from the prepared repair")
                 proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
-                if (outcome == "Superseded") != (proof is not None):
+                closure = self.db.execute("SELECT witness,terminal FROM accepted_closures WHERE file=?", (file,)).fetchone()
+                if closure:
+                    job = self.config["jobs"][str(file)]
+                    if (saved is None or proof or not _source_replaced(job, saved, json.loads(closure[0]))
+                            or (outcome is None) != (closure[1] is None)):
+                        raise ValueError("invalid durable close intent or terminal observation")
+                    if closure[1] is not None:
+                        terminal = json.loads(closure[1])
+                        state = _observed_repair(job, saved, terminal)
+                        if (not terminal["all_cleanup_complete"] or
+                                (state, outcome) not in (("Aborted", "Superseded"), ("Published", "Published"))):
+                            raise ValueError("durable decision differs from the terminal repair query")
+                elif (outcome == "Superseded") != (proof is not None):
                     raise ValueError("invalid retirement evidence for durable outcome")
             elif outcome is not None or (operation, child) != (None, None):
                 # A reservation can be unbound. Every observed four-file repair,
@@ -243,9 +334,10 @@ class NativeQueue:
                 elif outcome == "Aborted":
                     planner.fail(file, now)
                 elif outcome == "Superseded" and stripes:
-                    if saved is not None:
-                        raise ValueError("invalid retirement of an unbound repair")
-                    _verify_supersession(self.config["jobs"][str(file)], json.loads(proof[0]))
+                    if not closure:
+                        if saved is not None:
+                            raise ValueError("invalid retirement of an unbound repair")
+                        _verify_supersession(self.config["jobs"][str(file)], json.loads(proof[0]))
                     planner.supersede(file, now)
                 else:
                     raise ValueError("unknown durable native outcome")
@@ -265,6 +357,8 @@ class NativeQueue:
         stripes = self.config.get("policy") == _STRIPES
         file = planner.inflight
         if file is not None:
+            if stripes and self._closing(file):
+                return ("query-close", file)
             if not stripes or self._saved_binding(file) is not None:
                 return ("query", file)
             if recover_prepared is None:
@@ -289,6 +383,45 @@ class NativeQueue:
         if row[0] != binding["operation"]:
             raise ValueError("indexed operation differs from its durable binding")
         return binding
+
+    def _closing(self, file):
+        return self.db.execute("SELECT 1 FROM accepted_closures WHERE file=?", (file,)).fetchone() is not None
+
+    def begin_accepted_close(self, query, snapshots):
+        """Persist the reason before giving permission to close the original SDK run.
+
+        snapshots(file, job) returns active allocation exports taken at preparation
+        and inspection, respectively. Keep the inspection range pinned through
+        this decision. A failed or missing query never authorizes cleanup.
+        """
+        file = self.restore().inflight
+        if self.config.get("policy") != _STRIPES or file is None:
+            raise ValueError("expected an in-flight stripe repair")
+        job = self.config["jobs"][str(file)]
+        binding = self._saved_binding(file)
+        if binding is None or self._closing(file):
+            raise ValueError("expected an original binding without a prior close decision")
+        result = query(job["run_dir"])
+        if result is None or result.get("failure") is not None or result.get("revalidated") is not True:
+            return "unknown"
+        if (result.get("state") == "Missing" and result.get("observed") is False
+                and result.get("published") is False and _binding(job, result) == binding):
+            return "unknown"
+        if _observed_repair(job, binding, result) != "Planned":
+            raise ValueError("repair already terminal; reconcile the original query")
+        pair = snapshots(file, json.loads(encode(job)))
+        if pair is None:
+            return "unknown"
+        witness = (result, *pair)
+        if not _source_replaced(job, binding, witness):
+            return "unchanged"
+        with self.db:
+            cursor = self.db.execute("""INSERT INTO accepted_closures(file,witness)
+                SELECT file,? FROM actions WHERE file=? AND operation=? AND child=? AND outcome IS NULL""",
+                (encode(witness), file, binding["operation"], binding["child"]))
+            if cursor.rowcount != 1:
+                raise ValueError("repair already resolved or binding changed")
+        return "close-debt"
 
     def supersede_unbound(self, inspect, clock, arrivals):
         """Retire an unsubmitted reservation after a newer immutable stripe revision is observed.
@@ -360,6 +493,7 @@ class NativeQueue:
         job = self.config["jobs"][str(file)]
         stripes = self.config.get("policy") == _STRIPES
         saved_binding = self._saved_binding(file) if stripes else None
+        closing = stripes and self._closing(file)
         if stripes and saved_binding is None:
             raise ValueError("cannot confirm a stripe before binding the original journal")
         result = query(job["run_dir"])
@@ -374,7 +508,7 @@ class NativeQueue:
             raise ValueError("native query does not match the prepared operation and captured root")
         if (stripes and result.get("observed") is False and result.get("state") == "Missing"
                 and result.get("published") is False):
-            return "Missing"
+            return "unknown" if closing else "Missing"
         if result.get("observed") is not True:
             return "unknown"
         if any(encode(result.get(k)) != encode(v) for k,v in job["expect"].items()):
@@ -386,6 +520,10 @@ class NativeQueue:
         state = result["state"]
         if state not in ("Published","Aborted","Planned") or result.get("published") is not (state == "Published"):
             raise ValueError("inconsistent native repair state")
+        if closing:
+            _observed_repair(job, saved_binding, result)
+            if state == "Planned" or not result["all_cleanup_complete"]:
+                return "close-debt"
         if stripes and state == "Published":
             if type(result.get("output_drained")) is not bool:
                 raise ValueError("published stripe lacks a native output drain observation")
@@ -399,13 +537,20 @@ class NativeQueue:
                 planner.observe(ns, path)
             if state == "Published":
                 planner.complete(file,now)
+            elif closing:
+                planner.supersede(file,now)
             else:
                 planner.fail(file,now)
-            outcome, events_json = state, encode(events)
+            outcome = "Superseded" if state == "Aborted" and closing else state
+            events_json = encode(events)
         with self.db:
+            if stripes and closing != self._closing(file):
+                raise ValueError("repair close decision changed during observation")
             cursor = self.db.execute("""UPDATE actions SET operation=?,child=?,outcome=?,observed_ns=?,arrivals=?
                 WHERE file=? AND outcome IS NULL AND ((operation IS NULL AND child IS NULL) OR (operation=? AND child=?))""",
                                      (operation, child, outcome, now, events_json, file, operation, child))
             if cursor.rowcount != 1:
                 raise ValueError("repair already resolved or operation changed")
-        return state
+            if closing:
+                self.db.execute("UPDATE accepted_closures SET terminal=? WHERE file=?", (encode(result), file))
+        return outcome or state
