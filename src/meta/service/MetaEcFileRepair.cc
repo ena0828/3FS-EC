@@ -317,6 +317,10 @@ CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepair
   if (before->state == EcFileRepairState::Published)
     co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
   if (req.action == EcFileRepairAdvance::Publish) {
+    if (i.version == kEcSharedFileRepairVersion) {
+      CO_RETURN_ON_ERROR(co_await ecRmwVerifier_->publishSharedRepair(i.object, owner, i.child, controlFor(config_)));
+      co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+    }
     auto proof = co_await ecRmwVerifier_->verify(i.object, owner, i.child, controlFor(config_));
     CO_RETURN_ON_ERROR(proof);
     CO_RETURN_ON_ERROR(co_await transaction<Void>(*kvEngine_, [&](Tx &tx) -> CoTryTask<Void> {

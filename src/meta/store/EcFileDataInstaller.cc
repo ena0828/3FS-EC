@@ -6,6 +6,7 @@
 #include "EcCatalog.h"
 #include "Inode.h"
 #include "detail/EcFileMutationKeys.h"
+#include "detail/EcManifestReferences.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -20,12 +21,18 @@ CoTryTask<EcTreeSlot> EcFileDataInstaller::installValidated(
   if (!validation.validFor(txn))
     co_return makeError(StatusCode::kTokenStale, "manifest validation changed transaction or was consumed");
   const auto &r = validation.record();
-  const auto &object = r.child.intent.object;
   if (r.state != EcFileExecutionState::Drained || !r.drain || !r.drain->verifiedManifest || !r.allocations)
     co_return makeError(StatusCode::kTokenStale, "manifest installation already completed");
-  const auto &m = *r.drain->verifiedManifest;
-  const auto &allocations = *r.allocations;
-  const auto &c = r.child;
+  co_return co_await installManifest(txn, r.child, *r.drain->verifiedManifest, *r.allocations, r.contentSha256, 0);
+}
+
+CoTryTask<EcTreeSlot> EcFileDataInstaller::installManifest(Tx &txn,
+                                                           const EcFileChildRecord &c,
+                                                           const EcManifest &m,
+                                                           const EcV2AllocationBindings &allocations,
+                                                           const storage::EcSha256 &content,
+                                                           uint16_t inheritedMask) {
+  const auto &object = c.intent.object;
   if (m.object != object || m.stripe != c.stripe || m.generation != c.targetGeneration ||
       m.revision != c.targetRevision || m.logicalLength != c.targetLogicalLength)
     co_return makeError(StatusCode::kTokenMismatch);
@@ -50,26 +57,34 @@ CoTryTask<EcTreeSlot> EcFileDataInstaller::installValidated(
     // before activating the fresh manifest; do not add a third read here.
     auto rk = allocationKey(KeyPrefix::EcFragmentRef, f.identity);
     CO_RETURN_ON_ERROR(rk);
-    auto ref = co_await txn.get(*rk);
-    CO_RETURN_ON_ERROR(ref);
-    if (*ref) co_return makeError(StatusCode::kDataCorruption, "fresh candidate already has a fragment reference");
+    auto old = co_await txn.get(*rk);
+    CO_RETURN_ON_ERROR(old);
+    EcFragmentRefRecord next;
+    if (inheritedMask & (uint16_t{1} << i)) {
+      if (!*old) co_return makeError(StatusCode::kDataCorruption, "inherited fragment lost its reference");
+      auto retained = decodeTreeRecord<EcFragmentRefRecord>(**old);
+      CO_RETURN_ON_ERROR(retained);
+      CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(*retained, f));
+      next = std::move(*retained);
+    } else {
+      if (*old) co_return makeError(StatusCode::kDataCorruption, "fresh candidate already has a fragment reference");
+      next.fragment = f;
+      next.references = 1;
+    }
     auto gk = allocationKey(KeyPrefix::EcGcClaim, f.identity);
     CO_RETURN_ON_ERROR(gk);
     auto claim = co_await txn.get(*gk);
     CO_RETURN_ON_ERROR(claim);
     if (*claim) co_return makeError(StatusCode::kTokenStale, "claimed allocation cannot be installed");
-    EcFragmentRefRecord created;
-    created.fragment = f;
-    created.references = 1;
-    CO_RETURN_ON_ERROR(co_await store(txn, *rk, created));
+    CO_RETURN_ON_ERROR(co_await store(txn, *rk, next));
   }
   EcManifestRecord permanent;
   permanent.manifest = m;
   CO_RETURN_ON_ERROR(co_await store(txn, mk, permanent));
-  auto compact = EcFileTreeCatalog::commitment(object, m, allocations, r.contentSha256);
+  auto compact = EcFileTreeCatalog::commitment(object, m, allocations, content);
   CO_RETURN_ON_ERROR(compact);
   CO_RETURN_ON_ERROR(co_await store(txn, ck, *compact));
-  // All callers activate this fresh manifest through replace()/cut() in this
+  // All callers activate this new manifest through replace()/cut() in this
   // same transaction. Its initial treeHolds == 0 makes manifestHold() verify
   // the complete manifest, bindings and fragment refs before adding GC holds.
   // Do not reread the same records here; no caller may commit installation

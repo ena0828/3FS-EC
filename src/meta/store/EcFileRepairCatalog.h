@@ -66,6 +66,12 @@ class EcFileRepairCatalog {
 
  private:
   friend class EcSharedRepairCatalog;
+  friend class EcSharedRepairPublicationVerifier;
+  // Only the data verifier may consume a complete output drain and install its
+  // exact mixed manifest. The source slot, holds and edit are checked at commit.
+  static CoTryTask<EcFileRepairRecord> publishShared(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                                    const storage::EcScopeControlKey &);
+  static CoTryTask<EcTreeRoot> installRoot(Tx &, EcFileRepairRecord &, const EcTreeSlot &);
   static CoTryTask<EcFileRepairLayout> composeSharedLayout(Tx &, const EcFileRepairRecord &, const EcTreeBirth &,
                                                           std::array<EcRepairLayoutProposal, 2>, bool retained,
                                                           EcV2AllocationBindings *sources = nullptr);
