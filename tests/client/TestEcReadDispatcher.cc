@@ -400,14 +400,21 @@ TEST_F(TestEcReadDispatcher, DurableRetirementMarkerResumesPartialLocalDeletionW
   ASSERT_OK(encoded);
   auto digest = detail::readArchiveDigest(*encoded);
   ASSERT_OK(digest);
-  const auto target = path("interrupted-summary.json");
+  auto parent = path("archives");
+  for (size_t i = 0; i != 14; ++i) parent /= std::string(220, '\1');
+  ASSERT_TRUE(std::filesystem::create_directories(parent));
+  const auto target = parent / "interrupted-summary.json";
   const auto save = [](const std::filesystem::path &p, const std::string &text) {
     return saveEcFileReadOutput(p, {reinterpret_cast<const uint8_t *>(text.data()), text.size()});
   };
   ASSERT_OK(save(target, *encoded));
   auto marker = detail::encodeReadRetirementMarker({receipt, target, *digest});
   ASSERT_OK(marker);
-  ASSERT_OK(save(spool_->directory() / detail::readRetirementMarkerName(receipt.sequence), *marker));
+  ASSERT_GT(marker->size(), 16384u);
+  const auto markerPath = spool_->directory() / detail::readRetirementMarkerName(receipt.sequence);
+  ASSERT_OK(save(markerPath, *marker));
+  const auto pending = spool_->directory() / (".pending-" + Uuid::random().toHexString());
+  std::filesystem::create_hard_link(markerPath, pending);
   reopened = makeError(StatusCode::kInterrupted);
   const auto retiring = spool_->directory() / detail::spoolRunName(receipt.sequence, true);
   // Fault-state construction, not a process-kill claim: marker/export durable,
@@ -417,6 +424,7 @@ TEST_F(TestEcReadDispatcher, DurableRetirementMarkerResumesPartialLocalDeletionW
   spool_.reset();
   auto restored = EcReadSpool::open(path("spool"), "dispatch-test", {});
   ASSERT_OK(restored);
+  ASSERT_TRUE(std::filesystem::remove(pending));
   spool_ = std::move(*restored);
   ASSERT_NO_FATAL_FAILURE(connect());
   auto observed = blockingWait(dispatcher_->inspectReceipt(receipt));

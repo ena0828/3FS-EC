@@ -8,7 +8,7 @@ using namespace detail;
 namespace {
 Result<Void> externalArchive(const std::filesystem::path &archive, const std::filesystem::path &spool) {
   if (!archive.is_absolute() || archive != archive.lexically_normal() || archive.filename().empty() ||
-      archive.filename() == "." || archive.filename() == ".." || archive.string().size() > 4096 ||
+      archive.filename() == "." || archive.filename() == ".." || archive.native().size() > kReadSpoolArchivePathBytes ||
       archive.native().find('\0') != std::string::npos)
     return makeError(StatusCode::kInvalidArg, "retirement requires an explicit normalized external archive path");
   std::error_code error;
@@ -108,7 +108,7 @@ Result<storage::EcSha256> EcReadSpool::finishRetirement(const EcReadReceipt &rec
     const auto markerName = readRetirementMarkerName(receipt.sequence);
     CHECK_RESULT(exists, spoolExists(directory_, markerName));
     if (!exists) return makeError(StatusCode::kKVStoreNotFound, "NoRetainedEvidence: retirement marker is absent");
-    CHECK_RESULT(text, read(markerName, 16384));
+    CHECK_RESULT(text, read(markerName, kReadSpoolMarkerBytes));
     CHECK_RESULT(marker, decodeReadRetirementMarker(text));
     if (!sameReadReceipt(marker.receipt, receipt) || marker.archive != archivePath)
       return makeError(StatusCode::kTokenMismatch, "retirement recovery must retain exact receipt and archive path");

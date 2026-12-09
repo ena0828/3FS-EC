@@ -3,6 +3,11 @@
 #include "EcReadSpoolIO.h"
 
 namespace hf3fs::client::ec::detail {
+inline constexpr size_t kReadSpoolArchivePathBytes = 4096;
+// Each pathname byte can occupy six JSON bytes. The remaining fields have
+// fixed names, UUIDs, bounded decimal integers and a hexadecimal SHA-256.
+inline constexpr size_t kReadSpoolMarkerBytes = 6 * kReadSpoolArchivePathBytes + 512;
+
 struct EcReadArchive {
   EcReadReceipt receipt;
   EcFileRunRecord record;

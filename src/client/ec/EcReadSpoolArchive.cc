@@ -117,17 +117,19 @@ Result<EcReadArchive> decodeReadArchive(std::string_view text) {
 Result<std::string> encodeReadRetirementMarker(const EcReadRetirementMarker &marker) {
   if (marker.receipt.clientNamespace.is_nil() || !marker.receipt.sequence || marker.receipt.rangeId.is_nil() ||
       !marker.archive.is_absolute() || marker.archive != marker.archive.lexically_normal() ||
-      marker.archive.string().size() > 4096 || marker.archive.native().find('\0') != std::string::npos ||
+      marker.archive.native().size() > kReadSpoolArchivePathBytes || marker.archive.native().find('\0') != std::string::npos ||
       marker.digest == storage::EcSha256{})
     return makeError(StatusCode::kInvalidArg);
   const folly::dynamic v = folly::dynamic::object("version", "1")("receipt", receiptJson(marker.receipt))(
       "archive",
       marker.archive.string())("sha256", hashHex(marker.digest));
-  return folly::toJson(v);
+  auto text = folly::toJson(v);
+  if (text.size() > kReadSpoolMarkerBytes) return makeError(StatusCode::kInvalidFormat);
+  return text;
 }
 Result<EcReadRetirementMarker> decodeReadRetirementMarker(std::string_view text) {
   try {
-    if (text.size() > 16384) return makeError(StatusCode::kInvalidFormat);
+    if (text.size() > kReadSpoolMarkerBytes) return makeError(StatusCode::kInvalidFormat);
     const auto v = folly::parseJson(folly::StringPiece(text.data(), text.size()));
     if (!v.isObject() || v.size() != 4 || !v.count("version") || !v.count("receipt") || !v.count("archive") ||
         !v.count("sha256") || !v["version"].isString() || v["version"].getString() != "1" || !v["archive"].isString())

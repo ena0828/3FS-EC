@@ -21,4 +21,15 @@ TEST(TestEcReadSpool, ReopensNamespaceWithMaximumEscapedCluster) {
   EXPECT_EQ((*reopened)->cluster(), cluster);
 }
 
+TEST(TestEcReadSpool, ClusterLimitCountsUtf8Bytes) {
+  folly::test::TemporaryDirectory temp;
+  const auto dir = std::filesystem::path(temp.path().string()) / "spool";
+  std::string cluster;
+  for (unsigned i = 0; i != 256; ++i) cluster += "\xf0\x90\x80\x80";
+  ASSERT_EQ(cluster.size(), 1024u);
+  ASSERT_ERROR(EcReadSpool::create(dir, cluster + "x", {}), StatusCode::kInvalidArg);
+  ASSERT_OK(EcReadSpool::create(dir, cluster, {}));
+  ASSERT_OK(EcReadSpool::open(dir, cluster, {}));
+}
+
 }  // namespace hf3fs::client::ec

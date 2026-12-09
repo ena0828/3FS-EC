@@ -17,7 +17,8 @@ Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
     for (const auto &entry : entries) {
       if (!entry.directory && (entry.name == ".lock" || entry.name == "namespace.json" ||
                                entry.name == "sequence.json" || spoolPendingName(entry.name))) {
-        if (entry.bytes > 16384 || (spoolPendingName(entry.name) && ++pending > 32))
+        const bool temporary = spoolPendingName(entry.name);
+        if (entry.bytes > (temporary ? kReadSpoolMarkerBytes : 16384) || (temporary && ++pending > 32))
           return makeError(StatusCode::kInvalidFormat, "excessive spool control files");
         result.logicalFileBytes += entry.bytes;
         continue;
@@ -31,7 +32,7 @@ Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
         groups[sequence].retired = retired;
       } else {
         if (!entry.name.starts_with("retire-") || !entry.name.ends_with(".json") || entry.name.size() != 32 ||
-            entry.bytes > 16384)
+            entry.bytes > kReadSpoolMarkerBytes)
           return makeError(StatusCode::kInvalidFormat, "unrecognized read spool control entry");
         CHECK_RESULT(sequence, spoolRunSequence("run-" + entry.name.substr(7, 20)));
         if (sequence >= nextSequence_ || entry.name != readRetirementMarkerName(sequence))
@@ -53,7 +54,7 @@ Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
       }
       EcReadDebt debt;
       if (!group.marker.empty()) {
-        CHECK_RESULT(text, read(group.marker, 16384));
+        CHECK_RESULT(text, read(group.marker, kReadSpoolMarkerBytes));
         CHECK_RESULT(marker, decodeReadRetirementMarker(text));
         RETURN_ON_ERROR(validReceipt(marker.receipt));
         if (marker.receipt.sequence != sequence) return makeError(StatusCode::kTokenMismatch);
