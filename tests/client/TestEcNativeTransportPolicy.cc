@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <optional>
 #include <string>
 #include <vector>
 #include <folly/experimental/TestUtil.h>
@@ -34,6 +35,8 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
     std::chrono::steady_clock::time_point deadline;
   };
   std::vector<Call> calls;
+  std::optional<EcStageStateV2> beginReply;
+  std::optional<EcStageStateV2> reconcileReply;
   void note(std::string method, const Control &control) {
     calls.push_back({std::move(method), control.transport, control.deadline});
   }
@@ -47,7 +50,7 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   }
   CoTryTask<EcStageStateV2> beginEcStageV2Controlled(EcBeginStageV2Req, Control c) override {
     note("begin", c);
-    // Force the adapter's actual recovery Query/Reconcile path.
+    if (beginReply) co_return *beginReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
   CoTryTask<EcStageStateV2> queryEcStageV2Controlled(EcQueryStageV2Req, Control c) override {
@@ -56,6 +59,7 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   }
   CoTryTask<EcStageStateV2> reconcileEcStageV2Controlled(EcReconcileStageV2Req, Control c) override {
     note("reconcile", c);
+    if (reconcileReply) co_return *reconcileReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
   CoTryTask<EcStageStateV2> appendEcStageV2Controlled(EcAppendStageV2Req, Control c) override {
@@ -240,6 +244,39 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
       EXPECT_EQ(client->calls[i].deadline, control.deadline);
     }
   }
+  auto transport = NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, Policy::TcpOnly);
+  ASSERT_OK(transport);
+  const auto &target = data.input.targets[0];
+  EcStageStateV2 state;
+  state.receipt = {kEcGrantVersionV2, target.identity, target.operationId, target.endpoint.engineUuid,
+                   target.endpoint.targetIncarnation, bindings.targets[0].request.vChainId, target.endpoint.targetId,
+                   target.integrity.wholeLength, target.integrity.wholeCrc32c, target.integrity.root};
+  state.state = 1;
+  state.revision = 1;
+  state.needsReconcile = false;
+  client->beginReply = state;
+  // Even the initial reservation must surface an unconfirmed barrier.
+  client->calls.clear();
+  ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_EQ(client->calls.size(), 2);
+  EXPECT_EQ(client->calls.back().method, "reconcile");
+  client->reconcileReply = state;
+  client->calls.clear();
+  ASSERT_OK(blockingWait((*transport)->begin(*plan, 0, control)));
+  ASSERT_EQ(client->calls.size(), 2);
+  EXPECT_EQ(client->calls[0].method, "begin");
+  EXPECT_EQ(client->calls[1].method, "reconcile");
+
+  // An existing pending write still takes the full recovery path.
+  state.revision = 2;
+  state.pendingBlock = true;
+  client->beginReply = state;
+  client->reconcileReply = state;
+  client->calls.clear();
+  ASSERT_OK(blockingWait((*transport)->begin(*plan, 0, control)));
+  ASSERT_EQ(client->calls.size(), 3);
+  EXPECT_EQ(client->calls[1].method, "query");
+  EXPECT_EQ(client->calls[2].method, "reconcile");
   for (auto policy : {Policy::Automatic, static_cast<Policy>(255)}) {
     client->calls.clear();
     ASSERT_ERROR(NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, policy),

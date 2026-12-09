@@ -153,14 +153,20 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     if (result->needsReconcile || result->pendingBlock) unconfirmed_[target].store(true);
   }
   if (unconfirmed_[target].load()) {
-    if (auto active = check(plan, control); !active) co_return failure(active.error());
-    EcQueryStageV2Req query{request.request, request.grant};
-    metric.noteInvocation();
-    auto observed = co_await client_->queryEcStageV2Controlled(std::move(query), options(control, observation_, transport_));
-    if (observed) {
-      auto valid = validateEcStageStateV2(*observed, request.request, request.grant.claims);
-      if (!valid) co_return failure(valid.error());
-      observedPrefix = std::max(observedPrefix, observed->prefixBytes);
+    // Begin supplies a verified prefix for an initial reservation. Reconcile
+    // observes progress since Begin and confirms it under the allocation lock.
+    const bool initialReservation = result && result->state == 1 && result->revision == 1 &&
+                                    result->prefixBytes == 0 && !result->pendingBlock && !result->needsReconcile;
+    if (!initialReservation) {
+      if (auto active = check(plan, control); !active) co_return failure(active.error());
+      EcQueryStageV2Req query{request.request, request.grant};
+      metric.noteInvocation();
+      auto observed = co_await client_->queryEcStageV2Controlled(std::move(query), options(control, observation_, transport_));
+      if (observed) {
+        auto valid = validateEcStageStateV2(*observed, request.request, request.grant.claims);
+        if (!valid) co_return failure(valid.error());
+        observedPrefix = std::max(observedPrefix, observed->prefixBytes);
+      }
     }
     // Query is not a barrier. Even a missing/unconfirmed observation may be a
     // lost reservation ACK: Reconcile can reassert that same held allocation.
