@@ -5,6 +5,7 @@
 #include <set>
 
 #include "common/kv/KeyPrefix.h"
+#include "detail/EcManifestReferences.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -371,14 +372,15 @@ CoTryTask<EcOperationRecord> EcCatalog::publish(Tx &txn,
     auto ref = co_await require<EcFragmentRefRecord>(txn, *packed);
     CO_RETURN_ON_ERROR(ref);
     const bool fresh = (op->intent.replacementMask & (1u << i)) != 0;
-    if (ref->gcCandidate || ref->references == std::numeric_limits<uint64_t>::max() ||
-        (fresh ? (ref->owner != operation || ref->references != 0)
-               : (!ref->owner.is_nil() || !ref->references || !same(ref->fragment, fragment)))) {
-      co_return makeError(StatusCode::kTokenStale, "EC fragment is not eligible for publication");
+    if (fresh) {
+      if (ref->version != kEcCatalogVersion || ref->gcCandidate || ref->owner != operation || ref->references)
+        co_return makeError(StatusCode::kTokenStale, "fresh EC fragment is not eligible for publication");
+      ref->fragment = fragment;
+      ref->owner = Uuid::zero();
+      ref->references = 1;
+    } else {
+      CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(*ref, fragment));
     }
-    ref->fragment = fragment;
-    ref->owner = Uuid::zero();
-    ++ref->references;
     CO_RETURN_ON_ERROR(co_await store(txn, *packed, *ref));
   }
   CO_RETURN_ON_ERROR(co_await releaseRepairPin(txn, *op));
@@ -518,10 +520,7 @@ CoTryTask<Void> EcCatalog::retireRevision(Tx &txn, const EcObjectRef &object, ui
     CO_RETURN_ON_ERROR(rKey);
     auto ref = co_await require<EcFragmentRefRecord>(txn, *rKey);
     CO_RETURN_ON_ERROR(ref);
-    if (!ref->references || ref->gcCandidate || !ref->owner.is_nil() || !same(ref->fragment, fragment)) {
-      co_return makeError(StatusCode::kDataCorruption, "EC manifest reference accounting is inconsistent");
-    }
-    if (--ref->references == 0) ref->gcCandidate = true;
+    CO_RETURN_ON_ERROR(ec_manifest_ref::release(*ref, fragment));
     CO_RETURN_ON_ERROR(co_await store(txn, *rKey, *ref));
   }
   manifest->referencesReleased = true;

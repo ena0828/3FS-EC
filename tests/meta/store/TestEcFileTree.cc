@@ -29,6 +29,7 @@
 #include "meta/store/EcV2BindingCatalog.h"
 #include "meta/store/Inode.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
+#include "meta/store/detail/EcManifestReferences.h"
 #include "storage/ec_codec/EcCodec.h"
 #include "storage/ec_scope/EcScopeControlExecutor.h"
 #include "storage/store/StorageTargets.h"
@@ -51,7 +52,8 @@ struct EcFileTreeTestAccess {
   }
   static CoTryTask<EcTreeSlot> assemble(EcFileTreeTxnBudget &txn,
                                         const EcTreeBirth &birth,
-                                        const EcTreeTestMetadata &installed) {
+                                        const EcTreeTestMetadata &installed,
+                                        uint16_t inheritedMask = 0) {
     using namespace ec_tree_detail;
     auto context = co_await EcFileTreeCatalog::open(txn, birth.object);
     CO_RETURN_ON_ERROR(context);
@@ -69,12 +71,28 @@ struct EcFileTreeTestAccess {
     for (const auto &binding : installed.allocations) {
       auto bindingKey = allocationKey(kv::KeyPrefix::EcV2Allocation, binding.fragment.identity);
       CO_RETURN_ON_ERROR(bindingKey);
-      CO_RETURN_ON_ERROR(co_await store(txn, *bindingKey, binding));
       auto refKey = allocationKey(kv::KeyPrefix::EcFragmentRef, binding.fragment.identity);
       CO_RETURN_ON_ERROR(refKey);
       EcFragmentRefRecord ref;
-      ref.fragment = binding.fragment;
-      ref.references = 1;
+      if (inheritedMask & (1u << binding.fragment.identity.shard)) {
+        auto immutable = co_await require<EcV2AllocationBinding>(txn, *bindingKey);
+        CO_RETURN_ON_ERROR(immutable);
+        if (!same(*immutable, binding))
+          co_return makeError(StatusCode::kTokenMismatch, "inherited allocation or origin changed");
+        auto prior = co_await require<EcFragmentRefRecord>(txn, *refKey);
+        CO_RETURN_ON_ERROR(prior);
+        ref = std::move(*prior);
+        CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(ref, binding.fragment));
+      } else {
+        if (inheritedMask) {
+          auto existing = co_await txn.get(*bindingKey);
+          CO_RETURN_ON_ERROR(existing);
+          if (*existing) co_return makeError(StatusCode::kTokenDuplicated);
+        }
+        CO_RETURN_ON_ERROR(co_await store(txn, *bindingKey, binding));
+        ref.fragment = binding.fragment;
+        ref.references = 1;
+      }
       CO_RETURN_ON_ERROR(co_await store(txn, *refKey, ref));
     }
     auto compact = EcFileTreeCatalog::commitment(birth.object, m, installed.allocations, installed.contentSha256);
@@ -326,6 +344,130 @@ TEST_F(TestEcFileTree, FirstManifestActivationRejectsChangedEvidenceAndLeavesNoP
       if (*node) co_return makeError(StatusCode::kDataCorruption, "failed activation persisted a new leaf");
       co_return Void{};
     }));
+  }
+}
+
+TEST(TestEcManifestReferences, RejectsResurrectionOverflowAndChangedOriginWithoutMutatingRecord) {
+  Fixture f;
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  const auto original = metadata->manifest.fragments[0];
+  EcFragmentRefRecord ref;
+  ref.fragment = original;
+  ref.references = 1;
+  ASSERT_OK(ec_manifest_ref::retainShared(ref, original));
+  EXPECT_EQ(ref.references, 2u);
+  auto changed = original;
+  changed.operation = Uuid::random();
+  ASSERT_ERROR(ec_manifest_ref::retainShared(ref, changed), StatusCode::kTokenStale);
+  ASSERT_ERROR(ec_manifest_ref::release(ref, changed), StatusCode::kDataCorruption);
+  EXPECT_EQ(ref.references, 2u);
+  ASSERT_OK(ec_manifest_ref::release(ref, original));
+  ASSERT_OK(ec_manifest_ref::release(ref, original));
+  EXPECT_TRUE(ref.gcCandidate);
+  ASSERT_ERROR(ec_manifest_ref::retainShared(ref, original), StatusCode::kTokenStale);
+  ASSERT_ERROR(ec_manifest_ref::release(ref, original), StatusCode::kDataCorruption);
+  EXPECT_EQ(ref.references, 0u);
+  ref.references = std::numeric_limits<uint64_t>::max();
+  ref.gcCandidate = false;
+  ASSERT_ERROR(ec_manifest_ref::retainShared(ref, original), StatusCode::kTokenStale);
+  EXPECT_EQ(ref.references, std::numeric_limits<uint64_t>::max());
+}
+
+// Seed exact historical manifests through the test assembler. The reference,
+// root, conflict, reclaim and retirement transitions use production catalog code.
+// This fixture issues no Storage grants or GC deletion authorization.
+TEST_F(TestEcFileTree, TwoRevisionsKeepSharedHealthyAllocationsUntilLastRetirement) {
+  Fixture f;
+  ASSERT_OK(f.initialize(std::getenv("EC_CATALOG_TEST_CLUSTER") != nullptr));
+  auto first = f.metadata();
+  auto second = f.metadata();
+  ASSERT_OK(first);
+  ASSERT_OK(second);
+  second->manifest.revision = 2;
+  constexpr uint16_t inherited = 0x3ff;  // two fresh parity allocations
+  for (size_t i = 0; i < 10; ++i) {
+    second->manifest.fragments[i] = first->manifest.fragments[i];
+    second->allocations[i] = first->allocations[i];
+  }
+  auto install = [&](const detail::EcTreeTestMetadata &metadata, const EcTreeEdit &intent, uint16_t inheritedMask) {
+    return f.runProfile([&](Tx &txn) -> CoTryTask<EcTreeEditResult> {
+      auto slot = co_await detail::EcFileTreeTestAccess::assemble(txn, f.birth, metadata, inheritedMask);
+      CO_RETURN_ON_ERROR(slot);
+      auto edit = intent;
+      edit.replacement = *slot;
+      edit.visibleLength = metadata.manifest.logicalLength;
+      auto context = co_await Tree::open(txn, f.birth.object);
+      CO_RETURN_ON_ERROR(context);
+      co_return co_await detail::EcFileTreeTestAccess::data(*context, edit);
+    }, Tx::Profile::Repair);
+  };
+  auto reference = [&](const EcFragment &fragment) {
+    return f.run([&](Tx &txn) { return EcCatalog::getFragmentRef(txn, fragment.identity); });
+  };
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto oldEdit = f.edit(*root);
+  ASSERT_OK(install(*first, oldEdit, 0));
+  root = f.root();
+  ASSERT_OK(root);
+  auto newEdit = f.edit(*root);
+  auto changedOrigin = *second;
+  changedOrigin.allocations[9].engineUuid = Uuid::random();
+  ASSERT_ERROR(install(changedOrigin, newEdit, inherited), StatusCode::kTokenMismatch);
+  // Nine retains were staged before the wrong binding. None may survive.
+  auto unchanged = reference(first->manifest.fragments[0]);
+  ASSERT_OK(unchanged);
+  EXPECT_EQ(unchanged->references, 1u);
+
+  ASSERT_OK(install(*second, newEdit, inherited));
+  auto firstShared = first->manifest.fragments[0];
+  auto sharedRef = reference(firstShared);
+  ASSERT_OK(sharedRef);
+  EXPECT_EQ(sharedRef->references, 2u);
+  EXPECT_EQ(sharedRef->fragment.operation, firstShared.operation);
+  auto guard = [&] {
+    return f.run([&](Tx &txn) {
+      return EcFileTreeGcGuard::requireUnheld(txn, f.birth.object, firstShared.identity);
+    });
+  };
+  ASSERT_ERROR(guard(), StatusCode::kTokenStale);
+
+  EcRevisionRetirementReq req;
+  req.object = f.birth.object;
+  req.stripe = first->manifest.stripe;
+  req.revision = first->manifest.revision;
+  req.client.uuid = Uuid::random();
+  req.uuid = Uuid::random();
+  auto retire = [&] { return f.run([&](Tx &t) { return EcTreeGcCatalog::retire(t, req, false); }); };
+  ASSERT_ERROR(retire(), StatusCode::kTokenStale);
+  for (int i = 15; i >= 0; --i) ASSERT_OK(f.reclaim(oldEdit.nodeIds[i]));
+  ASSERT_OK(retire());
+  ASSERT_OK(retire());  // no second decrement after an unknown commit/retry
+  ASSERT_ERROR(guard(), StatusCode::kTokenStale);
+  for (size_t i = 0; i < 12; ++i) {
+    auto ref = reference(first->manifest.fragments[i]);
+    ASSERT_OK(ref);
+    EXPECT_EQ(ref->references, i < 10 ? 1u : 0u);
+    EXPECT_EQ(ref->gcCandidate, i >= 10);
+    EXPECT_EQ(ref->fragment, first->manifest.fragments[i]);
+  }
+  req.revision = second->manifest.revision;
+  req.uuid = Uuid::random();
+  ASSERT_ERROR(retire(), StatusCode::kTokenStale);
+  root = f.root();
+  ASSERT_OK(root);
+  ASSERT_OK(f.apply(f.edit(*root)));
+  for (int i = 15; i >= 0; --i) ASSERT_OK(f.reclaim(newEdit.nodeIds[i]));
+  ASSERT_OK(retire());
+  ASSERT_OK(retire());
+  ASSERT_OK(guard());
+  for (const auto &fragment : second->manifest.fragments) {
+    auto ref = reference(fragment);
+    ASSERT_OK(ref);
+    EXPECT_EQ(ref->references, 0u);
+    EXPECT_TRUE(ref->gcCandidate);
+    EXPECT_EQ(ref->fragment, fragment);
   }
 }
 
