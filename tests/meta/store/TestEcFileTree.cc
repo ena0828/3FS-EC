@@ -1255,6 +1255,21 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
     for (size_t j = 0; j < pool.size(); ++j)
       pool[j] = {{storage::ChainId(500 + j), storage::TargetId(600 + j), flat::NodeId(700 + j)},
                  Uuid::random(), Uuid::random()};
+    // One old shard retains the same inactive origin row a prior published
+    // execution leaves behind. The remaining source metadata is assembled by
+    // the tree fixture. Selection/abort may touch none of these old origins.
+    const auto &prior = original.allocations[11];
+    EcFileExecutionAllocation historical;
+    historical.object = i.object;
+    historical.child = prior.fragment.operation;
+    historical.allocation.identity = prior.fragment.identity;
+    historical.allocation.operation = prior.fragment.operation;
+    historical.allocation.endpoint = prior.endpoint();
+    historical.allocation.writer = prior.writer;
+    historical.active = false;
+    auto historicalKey = ec_tree_detail::allocationKey(kv::KeyPrefix::EcFileExecutionAllocation, prior.fragment.identity);
+    ASSERT_OK(historicalKey);
+    ASSERT_OK(f.runProfile([&](Tx &t) { return store(t, *historicalKey, historical); }, Tx::Profile::Repair));
     auto choose = [&](Tx &t, Proposals proposals) {
       return EcFileRepairCatalog::chooseSharedLayout(t, i.owner, i.object, i.child, std::move(proposals));
     };
@@ -1268,6 +1283,9 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
     Tx one(*firstRaw, Tx::Profile::Repair), two(*otherRaw, Tx::Profile::Repair);
     auto proposed = blockingWait(choose(one, first));
     ASSERT_OK(proposed);
+    const auto prefix = "selection_" + std::to_string(scenario) + "_";
+    RecordProperty(prefix + "read_bytes", std::to_string(one.usage().readBytes));
+    RecordProperty(prefix + "mutation_bytes", std::to_string(one.usage().mutationBytes));
     if (sharedCompetitor) {
       auto other = blockingWait(choose(two, second));
       ASSERT_OK(other);
@@ -1325,7 +1343,12 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
         ASSERT_OK(binding);
         EXPECT_FALSE(*binding);
       } else {
-        EXPECT_FALSE(*hold);  // The seeded historical source has no ECFE/ECFX owner here.
+        if (j == 11) {
+          ASSERT_TRUE(*hold);
+          EXPECT_TRUE(same(**hold, historical));
+        } else {
+          EXPECT_FALSE(*hold);
+        }
         EXPECT_EQ(a, original.allocations[j]);
       }
     }
@@ -1355,6 +1378,11 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
     auto originalRef = local([&](Tx &t) { return EcCatalog::getFragmentRef(t, original.manifest.fragments[11].identity); });
     ASSERT_OK(originalRef);
     EXPECT_EQ(originalRef->references, 1u);
+    auto after = local([&](Tx &t) {
+      return ec_tree_detail::require<EcFileExecutionAllocation>(t, *historicalKey);
+    });
+    ASSERT_OK(after);
+    EXPECT_TRUE(same(*after, historical));
   }
 }
 
