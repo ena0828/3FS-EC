@@ -65,9 +65,12 @@ class EcFileRepairCatalog {
                                                                             const Uuid &child);
 
  private:
+  friend class EcSharedRepairCatalog;
   static CoTryTask<EcFileRepairLayout> composeSharedLayout(Tx &, const EcFileRepairRecord &, const EcTreeBirth &,
-                                                          std::array<EcRepairLayoutProposal, 2>, bool retained);
-  static CoTryTask<EcFileRepairLayout> recoverSharedLayout(Tx &, const EcFileRepairRecord &, std::string_view);
+                                                          std::array<EcRepairLayoutProposal, 2>, bool retained,
+                                                          EcV2AllocationBindings *sources = nullptr);
+  static CoTryTask<EcFileRepairLayout> recoverSharedLayout(Tx &, const EcFileRepairRecord &, std::string_view,
+                                                           EcV2AllocationBindings *sources = nullptr);
   static CoTryTask<EcTreeBirth> requireCurrentSource(Tx &, const EcFileRepairRecord &);
 };
 }  // namespace hf3fs::meta::server

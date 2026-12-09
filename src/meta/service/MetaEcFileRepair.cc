@@ -7,6 +7,7 @@
 #include "meta/components/EcRmwPublicationVerifier.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/EcFileRepairCatalog.h"
+#include "meta/store/EcSharedRepairCatalog.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
 
 namespace hf3fs::meta::server {
@@ -80,7 +81,13 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   const auto &i = req.intent;
   auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
   CO_RETURN_ON_ERROR(raw);
-  if (*raw && EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
+  if (*raw && EcSharedRepairCatalog::hasTag(**raw)) {
+    auto shared = co_await EcSharedRepairCatalog::get(tx, ownerOf(req), i.object, i.child);
+    CO_RETURN_ON_ERROR(shared);
+    out.progress.outputClosing = shared->state == EcSharedRepairState::Closing || shared->state == EcSharedRepairState::Drained;
+    out.progress.outputDrained = shared->state == EcSharedRepairState::Drained ||
+                                 shared->state == EcSharedRepairState::Published || shared->state == EcSharedRepairState::Aborted;
+  } else if (*raw && EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
     auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, ownerOf(req), i.object, i.child);
     CO_RETURN_ON_ERROR(chosen);
     out.progress.outputDrained = (**r).state == EcFileRepairState::Aborted && !chosen->activeNewAllocations;
@@ -153,6 +160,15 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
           // independent source pin still goes through the actual T2 below.
           co_return std::nullopt;
         }
+        if (i.version == kEcSharedFileRepairVersion) {
+          auto e = co_await EcSharedRepairCatalog::get(tx, owner, i.object, i.child);
+          CO_RETURN_ON_ERROR(e);
+          if (e->state == EcSharedRepairState::Published || e->state == EcSharedRepairState::Aborted) co_return e->drain;
+          const auto revocation = e->drain ? e->drain->identity.revocationId : req.outputRevocation;
+          auto d = co_await EcSharedRepairCatalog::startCancelClosing(tx, owner, i.object, i.child, coordinator.authority(), revocation);
+          CO_RETURN_ON_ERROR(d);
+          co_return std::optional<EcV2DrainRecord>{std::move(*d)};
+        }
         auto e = co_await EcFileExecutionCatalog::get(tx, owner, i.object, i.child);
         CO_RETURN_ON_ERROR(e);
         if (e->record.ownerKind != EcFileExecutionOwner::Repair) co_return makeError(StatusCode::kDataCorruption);
@@ -176,6 +192,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     for (size_t n = 0; n < frozen.identity.endpoints.count; ++n) {
       if (ecTerminalAt(frozen, n)) continue;
       auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
+        if (i.version == kEcSharedFileRepairVersion)
+          return EcSharedRepairCatalog::recordRetirement(tx, owner, i.object, i.child, n, coordinator.controlKey());
         return EcFileExecutionCatalog::recordRetirement(tx, owner, i.object, i.child, n, coordinator.controlKey());
       });
       CO_RETURN_ON_ERROR(retired);
@@ -193,19 +211,21 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
       if (ack->claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy);
       CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
-        auto stored = co_await EcFileExecutionCatalog::recordAck(tx,
-                                                                 owner,
-                                                                 i.object,
-                                                                 i.child,
-                                                                 n,
-                                                                 coordinator.controlKey(),
-                                                                 *request,
-                                                                 *ack);
+        auto stored = i.version == kEcSharedFileRepairVersion
+                          ? co_await EcSharedRepairCatalog::recordAck(tx, owner, i.object, i.child, n, coordinator.controlKey(), *request, *ack)
+                          : co_await EcFileExecutionCatalog::recordAck(tx, owner, i.object, i.child, n, coordinator.controlKey(), *request, *ack);
         CO_RETURN_ON_ERROR(stored);
         co_return Void{};
       }));
     }
     CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
+      if (i.version == kEcSharedFileRepairVersion) {
+        auto done = co_await EcSharedRepairCatalog::finishDrain(tx, owner, i.object, i.child, coordinator.controlKey());
+        CO_RETURN_ON_ERROR(done);
+        if (done->state != EcSharedRepairState::Aborted && done->state != EcSharedRepairState::Published)
+          co_return makeError(StatusCode::kTokenStale);
+        co_return Void{};
+      }
       auto done = co_await EcFileExecutionCatalog::finishDrain(tx, owner, i.object, i.child, coordinator.controlKey());
       CO_RETURN_ON_ERROR(done);
       if (done->record.state != EcFileExecutionState::Aborted && done->record.state != EcFileExecutionState::Published)
