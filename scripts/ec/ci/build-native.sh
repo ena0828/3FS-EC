@@ -204,7 +204,7 @@ sha256sum scripts/ec/install-build-deps.sh scripts/ec/cluster/fetch-fdb.sh \
 
 # Only top-level Ninja concurrency changes. Nested Cargo, Make and Arrow remain
 # at one job. This admission policy is not a proof of peak RSS or completion time.
-python3 - "$work" "$build_jobs" "$local_mode" "$local_container" "$source_root" <<'PY'
+python3 -B - "$work" "$build_jobs" "$local_mode" "$local_container" "$source_root" <<'PY'
 from pathlib import Path
 import json
 import os
@@ -707,7 +707,7 @@ sha256sum "$work/build/CMakeCache.txt" "$work/build/compile_commands.json" \
 du -sh -- "$work/build" "$work/cargo-target" "$work/cargo-home" "$work/fdb"
 # Keep the existing eight-binary lab receipt contract; additionally bind every
 # requested test target and the selected backend in an always-written receipt.
-python3 - "$source_root" "$work" "$backend" "$with_lab" "$with_regression" "$source_revision" "$local_mode" "$dependency_prefix" "$local_container" "$container_arrow_cache" "$container_arrow_source_pack" <<'PY'
+python3 -B - "$source_root" "$work" "$backend" "$with_lab" "$with_regression" "$source_revision" "$local_mode" "$dependency_prefix" "$local_container" "$container_arrow_cache" "$container_arrow_source_pack" <<'PY'
 from pathlib import Path
 import hashlib
 import json

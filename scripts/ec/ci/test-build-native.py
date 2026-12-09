@@ -49,6 +49,35 @@ def bash_path():
 
 
 class BuildInputs(unittest.TestCase):
+    def test_build_helpers_leave_source_checkout_clean(self):
+        # Exercise fresh source copies. This test is commonly launched with -B;
+        # child processes must establish their own bytecode policy.
+        with tempfile.TemporaryDirectory(prefix='native-clean-source-') as folder:
+            checkout = Path(folder)
+            for name in ('prepare-arrow-source-cache.py', 'prepare-libfuse-cache.py'):
+                shutil.copyfile(HERE / name, checkout / name)
+            env = dict(os.environ)
+            env.pop('PYTHONDONTWRITEBYTECODE', None)
+            env.pop('PYTHONPYCACHEPREFIX', None)
+            subprocess.run([sys.executable, '-I', str(checkout / 'prepare-arrow-source-cache.py'), '--help'],
+                           check=True, stdout=subprocess.DEVNULL, env=env)
+            self.assertFalse((checkout / '__pycache__').exists())
+
+            # The two embedded Python programs import helpers during resource
+            # admission and receipt publication. Exercise their actual launch flags.
+            blocks = re.findall(r"^python3 ([^\n]*?)<<'PY'\n(.*?)\nPY$", SCRIPT.read_text(),
+                                re.MULTILINE | re.DOTALL)
+            imports = [header for header, block in blocks if 'spec_from_file_location(' in block]
+            self.assertEqual(len(imports), 2)
+            for header in imports:
+                arguments = shlex.split(header)
+                flags = arguments[:arguments.index('-')]
+                subprocess.run([sys.executable, *flags, '-', str(checkout / 'prepare-libfuse-cache.py')],
+                               input="import importlib.util, sys\ns = importlib.util.spec_from_file_location("
+                                     "'build_helper', sys.argv[1])\ns.loader.exec_module(importlib.util.module_from_spec(s))",
+                               text=True, check=True, env=env)
+                self.assertFalse((checkout / '__pycache__').exists())
+
     def test_script_and_embedded_python_parse(self):
         text = SCRIPT.read_text(encoding='utf-8')
         blocks = re.findall(r"<<'PY'\n(.*?)\nPY\n", text, re.S)

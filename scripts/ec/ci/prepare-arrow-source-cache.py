@@ -8,7 +8,11 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 
+
+# The dedicated source checkout must stay clean, including ignored files.
+sys.dont_write_bytecode = True
 
 REVISION = 'b7d2f7ffca66c868bd2fce5b3749c6caa002a7f0'
 EXPECTED_TREE = '3788349ce2bb6e195cb979d5646a1a7e14731189'
