@@ -68,6 +68,15 @@ CoTryTask<Void> fence(Tx &txn, const EcFileExecutionRecord &r) {
   CO_RETURN_ON_ERROR(co_await EcFileMutationCatalog::sealPrefix(txn, c.intent.object, c.intent.parent, c.owner));
   co_return Void{};
 }
+// Decode the W1 arm after the execution-key format discriminator was checked.
+// Keep the historical size and version bounds of ec_tree_detail::require().
+Result<EcFileExecutionRecord> decodeW1(std::string_view bytes) {
+  if (bytes.size() > (64u << 10)) return makeError(StatusCode::kDataCorruption, "oversized W1 execution record");
+  EcFileExecutionRecord record;
+  if (!serde::deserialize(record, bytes) || record.version != kEcFileTreeVersion)
+    return makeError(StatusCode::kDataCorruption, "invalid W1 execution record");
+  return record;
+}
 std::string key(const EcObjectRef &object, const Uuid &child) {
   return idKey(KeyPrefix::EcFileExecution, object, child);
 }
@@ -279,7 +288,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
     CO_RETURN_ON_ERROR(repair);
     co_return makeError(StatusCode::kTokenMismatch, "shared repair choice cannot enter W1 execution");
   }
-  auto r = ec_tree_detail::decodeRecord<EcFileExecutionRecord>(**raw);
+  auto r = decodeW1(**raw);
   CO_RETURN_ON_ERROR(r);
   auto current = co_await loadChild(txn, owner, object, child, r->ownerKind);
   CO_RETURN_ON_ERROR(current);

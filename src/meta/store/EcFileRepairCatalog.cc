@@ -21,7 +21,7 @@ using Tx = EcFileTreeTxnBudget;
 using namespace ec_file_mutation_detail;
 using kv::KeyPrefix;
 // A compact union tag at ECFE. Existing W1 binaries unconditionally read this
-// key and require a canonical version-1 EcFileExecutionRecord before issuance.
+// key and require a decodable version-1 EcFileExecutionRecord before issuance.
 constexpr std::string_view kSharedLayoutTag = "3FS-EC-REPAIR-CHOICE-v1:";
 struct SharedRepairChoice {
   SERDE_STRUCT_FIELD(version, uint16_t{1});
