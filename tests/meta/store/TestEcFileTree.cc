@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -1064,7 +1065,11 @@ Result<EcV2DrainObservation> gcBudgetObservation(const EcV2DrainRecord &drain,
   return EcV2DrainObservation{std::move(request), std::move(ack)};
 }
 
-void prepareRepairFixture(Fixture &f, uint16_t mask, EcFileRepairIntent &intent, detail::EcTreeTestMetadata &original) {
+void prepareRepairFixture(Fixture &f,
+                          uint16_t mask,
+                          EcFileRepairIntent &intent,
+                          detail::EcTreeTestMetadata &original,
+                          const std::function<void(detail::EcTreeTestMetadata &)> &attachTargets = {}) {
   f.birth.shardBytes = storage::kEcFragmentRpcMaxBytes;
   uint64_t randomInode = 0;
   const auto randomId = Uuid::random();
@@ -1073,6 +1078,7 @@ void prepareRepairFixture(Fixture &f, uint16_t mask, EcFileRepairIntent &intent,
   ASSERT_OK(f.initialize(true));
   auto metadata = f.metadata();
   ASSERT_OK(metadata);
+  if (attachTargets) ASSERT_NO_FATAL_FAILURE(attachTargets(*metadata));
   if (!f.birth.allowColocated) {
     for (size_t n = 0; n < metadata->allocations.size(); ++n) {
       auto &fragment = metadata->manifest.fragments[n];
