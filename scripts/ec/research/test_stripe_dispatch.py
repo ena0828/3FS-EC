@@ -196,6 +196,22 @@ class StripeDispatchTest(unittest.TestCase):
         with open_queue(self.path, self.cfg) as q:
             self.assertEqual(q.next_action(), ("query-close", i))
 
+    def test_restart_checks_bound_source_against_persisted_close_intent(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+            new = self.accepted_snapshots(i)[1]
+            self.assertEqual(q.begin_accepted_close(lambda _: self.accepted_query(i), lambda *_: (None, new)),
+                             "close-debt")
+            # This allocation still has the right file, shard, and generation,
+            # and the proof is internally consistent. The binding names a different allocation.
+            raw, = q.db.execute("SELECT witness FROM accepted_closures WHERE file=?", (i,)).fetchone()
+            witness = json.loads(raw)
+            witness[1]["revisions"][0]["allocations"][0]["allocation"] = str(UUID(int=973))
+            with q.db:
+                q.db.execute("UPDATE accepted_closures SET witness=? WHERE file=?", (json.dumps(witness), i))
+        with self.assertRaisesRegex(ValueError, "invalid durable close intent"), open_queue(self.path, self.cfg):
+            pass
+
     def test_legacy_registration_without_archived_source_stays_in_flight(self):
         with open_queue(self.path, self.cfg) as q:
             _, i = q.next_action(self.prepared)

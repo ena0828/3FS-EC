@@ -306,7 +306,7 @@ class NativeQueue:
             if ordinal != index or (outcome is None) != (now is None) or (outcome is None) != (arrivals is None):
                 raise ValueError("inconsistent durable action sequence or observation")
             if stripes:
-                saved = self._saved_binding(file)
+                saved, prepared_source = self._saved_input(file)
                 if saved is None:
                     if operation is not None or child is not None or outcome in ("Published", "Aborted"):
                         raise ValueError("invalid retirement or missing durable repair binding")
@@ -316,7 +316,9 @@ class NativeQueue:
                 closure = self.db.execute("SELECT witness,terminal FROM accepted_closures WHERE file=?", (file,)).fetchone()
                 if closure:
                     job = self.config["jobs"][str(file)]
-                    if (saved is None or proof or not _source_replaced(job, saved, json.loads(closure[0]))
+                    witness = json.loads(closure[0])
+                    if (saved is None or proof or not _source_replaced(job, saved, witness)
+                            or (prepared_source is not None and witness[1] != prepared_source)
                             or (outcome is None) != (closure[1] is None)):
                         raise ValueError("invalid durable close intent or terminal observation")
                     if closure[1] is not None:
@@ -383,14 +385,18 @@ class NativeQueue:
             self.db.execute("INSERT INTO actions(file,ordinal) VALUES (?,?)", (file, resolved))
         return self._prepare(file, prepare, recovering=False) if stripes else ("dispatch", file)
 
-    def _saved_binding(self, file):
+    def _saved_input(self, file):
         row = self.db.execute("SELECT operation,binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
         if row is None:
-            return None
-        binding = _binding_fields(json.loads(row[1]))
+            return None, None
+        record = json.loads(row[1])
+        binding = _binding_fields(record)
         if row[0] != binding["operation"]:
             raise ValueError("indexed operation differs from its durable binding")
-        return binding
+        return binding, record.get("source_snapshot")
+
+    def _saved_binding(self, file):
+        return self._saved_input(file)[0]
 
     def _closing(self, file):
         return self.db.execute("SELECT 1 FROM accepted_closures WHERE file=?", (file,)).fetchone() is not None
@@ -406,7 +412,7 @@ class NativeQueue:
         if self.config.get("policy") != _STRIPES or file is None:
             raise ValueError("expected an in-flight stripe repair")
         job = self.config["jobs"][str(file)]
-        binding = self._saved_binding(file)
+        binding, prepared = self._saved_input(file)
         if binding is None or self._closing(file):
             raise ValueError("expected an original binding without a prior close decision")
         result = query(job["run_dir"])
@@ -421,8 +427,6 @@ class NativeQueue:
         if pair is None:
             return "unknown"
         original, current = pair
-        stored, = self.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
-        prepared = json.loads(stored).get("source_snapshot")
         if prepared is not None:
             if original is not None:
                 _verify_source(job, binding, original)
