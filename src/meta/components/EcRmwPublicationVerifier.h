@@ -27,8 +27,11 @@ class EcRmwPublicationVerifier final {
                                                                  EcOwner,
                                                                  Uuid child,
                                                                  storage::client::EcRequestControl) const;
+  CoTryTask<Void> publishSharedRepair(EcObjectRef, EcOwner, Uuid child,
+                                     storage::client::EcRequestControl) const;
 
  private:
+  friend class EcSharedRepairPublicationVerifier;
   struct State;
   explicit EcRmwPublicationVerifier(std::shared_ptr<State> state)
       : state_(std::move(state)) {}

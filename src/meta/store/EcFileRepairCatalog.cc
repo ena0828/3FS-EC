@@ -9,6 +9,8 @@
 #include "EcFileAppendCatalog.h"
 #include "EcFileDataInstaller.h"
 #include "EcFileExecutionCatalog.h"
+#include "EcSharedRepairCatalog.h"
+#include "EcTerminalEvidence.h"
 #include "EcFileTruncateCatalog.h"
 #include "EcTargetRetirementCatalog.h"
 #include "EcV2LifecycleUtils.h"
@@ -313,31 +315,77 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::publish(Tx &t,
   CO_RETURN_ON_ERROR(co_await requireExecutable(t, o, f, r->intent.child));
   auto slot = co_await EcFileDataInstaller::installValidated(t, *validation);
   CO_RETURN_ON_ERROR(slot);
-  auto context = co_await EcFileTreeCatalog::open(t, f);
+  auto published = co_await installRoot(t, *r, *slot);
+  CO_RETURN_ON_ERROR(published);
+  CO_RETURN_ON_ERROR(
+      co_await EcFileExecutionCatalog::finishValidatedPublication(t, std::move(*validation), *published));
+  CO_RETURN_ON_ERROR(co_await EcFileSessionCatalog::releaseStructural(t, f, r->intent.session, o, id));
+  co_return r;
+}
+CoTryTask<EcTreeRoot> EcFileRepairCatalog::installRoot(Tx &t, EcFileRepairRecord &repair, const EcTreeSlot &slot) {
+  auto context = co_await EcFileTreeCatalog::open(t, repair.intent.object);
   CO_RETURN_ON_ERROR(context);
   auto root = co_await EcFileTreeCatalog::getRoot(*context);
   CO_RETURN_ON_ERROR(root);
   EcTreeEdit e;
-  e.object = f;
-  e.operation = r->intent.child;
+  e.object = repair.intent.object;
+  e.operation = repair.intent.child;
   e.expectedRoot = root->root;
   e.expectedSequence = root->sequence;
   e.expectedEpoch = root->epoch;
-  e.stripe = r->intent.stripe;
+  e.stripe = repair.intent.stripe;
   e.visibleLength = root->visibleLength;
-  e.nodeIds = r->intent.nodeIds;
-  e.replacement = *slot;
+  e.nodeIds = repair.intent.nodeIds;
+  e.replacement = slot;
   auto installed = co_await EcFileTreeCatalog::replace(*context, e);
   CO_RETURN_ON_ERROR(installed);
-  r->state = EcFileRepairState::Published;
-  r->child.state = EcFileChildState::Published;
-  r->child.publishedRoot = installed->root;
-  CO_RETURN_ON_ERROR(co_await save(t, *r));
-  CO_RETURN_ON_ERROR(
-      co_await EcFileExecutionCatalog::finishValidatedPublication(t, std::move(*validation), installed->root));
-  CO_RETURN_ON_ERROR(co_await EcFileSessionCatalog::releaseStructural(t, f, r->intent.session, o, id));
-  co_return r;
+  repair.state = EcFileRepairState::Published;
+  repair.child.state = EcFileChildState::Published;
+  repair.child.publishedRoot = installed->root;
+  CO_RETURN_ON_ERROR(co_await save(t, repair));
+  co_return installed->root;
 }
+
+CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::publishShared(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child,
+    const storage::EcScopeControlKey &control) {
+  auto chosen = co_await EcSharedRepairCatalog::get(t, owner, object, child);
+  CO_RETURN_ON_ERROR(chosen);
+  const auto &r = chosen->repair;
+  const auto &layout = chosen->layout;
+  const auto &manifest = chosen->manifest;
+  const auto &drain = chosen->drain;
+  if (chosen->state != EcSharedRepairState::Drained && chosen->state != EcSharedRepairState::Published)
+    co_return makeError(StatusCode::kTokenStale, "shared repair has not finished its output drain");
+  if (!drain || !drain->verifiedManifest || *drain->verifiedManifest != manifest ||
+      drain->verifiedContentSha256 != r.child.source.contentSha256 ||
+      drain->identity.scopeId != child || drain->identity.object != object ||
+      drain->identity.owner != owner || !same(drain->identity.endpoints, chosen->endpoints))
+    co_return makeError(StatusCode::kDataCorruption, "shared repair proof differs from its permanent choice");
+  CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(t, *drain, control, EcTerminalPurpose::Publication));
+  if (chosen->state == EcSharedRepairState::Published) {
+    if (r.state != EcFileRepairState::Published || !r.child.publishedRoot || drain->state != EcV2DrainState::Published)
+      co_return makeError(StatusCode::kDataCorruption);
+    co_return r;
+  }
+  if (r.state != EcFileRepairState::Planned || drain->state != EcV2DrainState::Closing)
+    co_return makeError(StatusCode::kTokenStale);
+  CO_RETURN_ON_ERROR(co_await requireCurrentSource(t, r));
+  for (const auto &allocation : layout.allocations)
+    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, allocation.endpoint()));
+  const uint16_t inherited = uint16_t{0x0fff} ^ layout.replacementMask;
+  auto slot = co_await EcFileDataInstaller::installManifest(
+      t, r.child, manifest, layout.allocations, drain->verifiedContentSha256, inherited);
+  CO_RETURN_ON_ERROR(slot);
+  if (!same(*slot, layout.target.slot)) co_return makeError(StatusCode::kDataCorruption);
+  auto result = r;  // The validated pre-edit observation is consumed by finishPublished.
+  auto root = co_await installRoot(t, result, *slot);
+  CO_RETURN_ON_ERROR(root);
+  CO_RETURN_ON_ERROR(co_await EcSharedRepairCatalog::finishPublished(t, *chosen, *root));
+  CO_RETURN_ON_ERROR(co_await EcFileSessionCatalog::releaseStructural(t, object, r.intent.session, owner, r.intent.operation));
+  co_return result;
+}
+
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &id, std::array<EcRepairLayoutProposal, 2> proposals) {
   auto repair = co_await byChild(t, owner, object, id);

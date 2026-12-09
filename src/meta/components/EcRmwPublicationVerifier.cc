@@ -4,6 +4,8 @@
 
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "meta/store/EcSharedRepairCatalog.h"
+#include "meta/store/detail/EcFileTreeKeys.h"
 #include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::meta::server {
@@ -216,4 +218,5 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
   }
 }
 #undef RMW_TRY
+#include "EcSharedRepairPublicationVerifier.inc"
 }  // namespace hf3fs::meta::server
