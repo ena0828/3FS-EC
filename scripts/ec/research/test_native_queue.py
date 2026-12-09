@@ -1,4 +1,6 @@
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from uuid import UUID
@@ -93,6 +95,29 @@ class QueueTest(unittest.TestCase):
         for change in ({"start_ns":99},{"boot_id":"other"}):
             with self.assertRaises(ValueError), open_queue(self.db,self.cfg | change):
                 pass
+
+    def test_restart_validates_recorded_four_file_operation_and_child(self):
+        operation, child = str(UUID(int=0xab)), str(UUID(int=0xcd))
+        for state in ("Planned", "Published", "Aborted"):
+            path = self.db.with_name(state + ".sqlite")
+            with open_queue(path, self.cfg) as q:
+                _, file = q.next_action()
+                result = self.record(file, state) | {"operation": operation.upper(), "child": child.upper()}
+                self.assertEqual(q.reconcile(lambda _: result, lambda: 1, lambda a, b: []), state)
+            # Old writers normalize observed UUIDs before committing the row.
+            with open_queue(path, self.cfg) as q:
+                self.assertEqual(q.db.execute("SELECT operation,child FROM actions").fetchone(), (operation, child))
+            invalid = [(None, child), (operation, None), ("invalid", child), (operation, operation),
+                       (str(UUID(int=0)), child), (operation, str(UUID(int=0))), (operation.upper(), child)]
+            if state != "Planned":
+                invalid.append((None, None))
+            with closing(sqlite3.connect(path)) as raw:
+                for pair in invalid:
+                    with self.subTest(state=state, pair=pair):
+                        with raw:
+                            raw.execute("UPDATE actions SET operation=?, child=?", pair)
+                        with self.assertRaises(ValueError), open_queue(path, self.cfg):
+                            pass
 
     def test_invalid_config_does_not_poison_new_queue(self):
         with self.assertRaises(ValueError), open_queue(self.db,self.cfg | {"repair_ns":{}}):

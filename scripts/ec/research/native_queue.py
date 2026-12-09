@@ -120,6 +120,15 @@ def _binding(job, result):
     return _binding_fields(result)
 
 
+def _operation_pair(operation, child):
+    if not isinstance(operation, str) or not isinstance(child, str):
+        raise ValueError("expected two native operation identifiers")
+    operation, child = UUID(operation), UUID(child)
+    if operation == child or not operation.int or not child.int:
+        raise ValueError("invalid native operation identity")
+    return str(operation), str(child)
+
+
 def _binding_fields(result):
     binding = {k: result.get(k) for k in _IDS + _ROOT}
     for key in _IDS + ("captured_root",):
@@ -219,6 +228,11 @@ class NativeQueue:
                 proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
                 if (outcome == "Superseded") != (proof is not None):
                     raise ValueError("invalid retirement evidence for durable outcome")
+            elif outcome is not None or (operation, child) != (None, None):
+                # A reservation can be unbound. Every observed four-file repair,
+                # including Planned, persists both UUIDs in canonical form.
+                if _operation_pair(operation, child) != (operation, child):
+                    raise ValueError("noncanonical durable native operation identity")
             if planner.decide(planner.boundary)["selected"] != file:
                 raise ValueError("durable action disagrees with the registered policy")
             if outcome is not None:
@@ -365,9 +379,7 @@ class NativeQueue:
             return "unknown"
         if any(encode(result.get(k)) != encode(v) for k,v in job["expect"].items()):
             raise ValueError("native observation does not match the dispatched file or repair geometry")
-        operation, child = (str(UUID(result[k])) for k in ("operation", "child"))
-        if child == operation or not UUID(child).int or not UUID(operation).int:
-            raise ValueError("invalid native operation identity")
+        operation, child = _operation_pair(result.get("operation"), result.get("child"))
         saved = self.db.execute("SELECT operation,child FROM actions WHERE file=?", (file,)).fetchone()
         if saved != (None,None) and saved != (operation,child):
             raise ValueError("native operation identity changed")
