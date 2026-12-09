@@ -59,7 +59,7 @@ jobs:
               "cluster/test-native-spare-storage.py": 11,
               "cluster/test-native-rdma-preflight.py": 11,
               "cluster/test-supervisor-command.py": 9,
-              "cluster/test-native-managed-domain.py": 14,
+              "cluster/test-native-managed-domain.py": 16,
               "cluster/test-ec-host-fence-provider.py": 12,
               "cluster/test-portable-experiments.py": 9,
               "cluster/test-owned-lease.py": 9,
