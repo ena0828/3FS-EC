@@ -57,16 +57,15 @@ CoTryTask<EcTreeSlot> EcFileDataInstaller::installManifest(Tx &txn,
     // before activating the fresh manifest; do not add a third read here.
     auto rk = allocationKey(KeyPrefix::EcFragmentRef, f.identity);
     CO_RETURN_ON_ERROR(rk);
-    auto old = co_await txn.get(*rk);
-    CO_RETURN_ON_ERROR(old);
     EcFragmentRefRecord next;
     if (inheritedMask & (uint16_t{1} << i)) {
-      if (!*old) co_return makeError(StatusCode::kDataCorruption, "inherited fragment lost its reference");
-      auto retained = decodeTreeRecord<EcFragmentRefRecord>(**old);
+      auto retained = co_await EcCatalog::getFragmentRef(txn, f.identity);
       CO_RETURN_ON_ERROR(retained);
       CO_RETURN_ON_ERROR(ec_manifest_ref::retainShared(*retained, f));
       next = std::move(*retained);
     } else {
+      auto old = co_await txn.get(*rk);
+      CO_RETURN_ON_ERROR(old);
       if (*old) co_return makeError(StatusCode::kDataCorruption, "fresh candidate already has a fragment reference");
       next.fragment = f;
       next.references = 1;
