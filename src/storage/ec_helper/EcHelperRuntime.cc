@@ -1,5 +1,6 @@
 #include "EcHelperRuntime.h"
 
+#include <algorithm>
 #include <bit>
 
 namespace hf3fs::storage {
@@ -22,7 +23,7 @@ Result<Void> EcHelperRuntime::enterBlock(const std::string &key, uint16_t bit, u
   if (key.size() != 33 || std::popcount(bit) != 1 || limit == 0 || limit > 4) return makeError(StatusCode::kInvalidArg);
   std::lock_guard lock(windowMutex_);
   auto it = activeBlocks_.find(key);
-  if (it != activeBlocks_.end() && ((it->second & bit) || std::popcount(it->second) >= limit)) {
+  if (it != activeBlocks_.end() && ((it->second.blocks & bit) || std::popcount(it->second.blocks) >= limit)) {
     return makeError(StorageClientCode::kResourceBusy, "helper plan window or duplicate block is still active");
   }
   // Global runtime admission allows at most 64 live entries. Never wait for
@@ -30,17 +31,61 @@ Result<Void> EcHelperRuntime::enterBlock(const std::string &key, uint16_t bit, u
   // outside this mutex; they never occupy a disk-worker resource.
   if (it == activeBlocks_.end()) {
     if (activeBlocks_.size() >= 64) return makeError(StorageClientCode::kResourceBusy);
-    activeBlocks_.emplace(key, bit);
+    activeBlocks_.emplace(key, Window{bit});
   } else
-    it->second |= bit;
+    it->second.blocks |= bit;
   return Void{};
 }
 void EcHelperRuntime::leaveBlock(const std::string &key, uint16_t bit) noexcept {
   std::lock_guard lock(windowMutex_);
   auto it = activeBlocks_.find(key);
-  if (it == activeBlocks_.end() || !(it->second & bit)) std::terminate();
-  it->second &= ~bit;
-  if (!it->second) activeBlocks_.erase(it);
+  if (it == activeBlocks_.end() || !(it->second.blocks & bit)) std::terminate();
+  auto &window = it->second;
+  std::erase_if(window.waiters, [bit](const auto &waiter) { return waiter.bit == bit; });
+  window.notified &= ~bit;
+  window.consumed &= ~bit;
+  window.blocks &= ~bit;
+  if (!window.blocks) activeBlocks_.erase(it);
+}
+
+std::optional<folly::CancellationToken> EcHelperRuntime::watchPredecessor(const std::string &key, uint32_t block) {
+  if (!block || block >= kEcIntegrityMaxBlocks) return folly::CancellationToken{};
+  std::lock_guard lock(windowMutex_);
+  const auto bit = uint16_t(1u << block);
+  auto found = activeBlocks_.find(key);
+  if (found == activeBlocks_.end() || !(found->second.blocks & bit)) return folly::CancellationToken{};
+  auto &window = found->second;
+  if (window.consumed & bit) return folly::CancellationToken{};
+  if (window.notified & bit) {
+    window.consumed |= bit;
+    return std::nullopt;
+  }
+  auto it = std::find_if(window.waiters.begin(), window.waiters.end(), [bit](const auto &w) { return w.bit == bit; });
+  if (it != window.waiters.end()) return it->timer.getToken();
+  return window.waiters.emplace_back(Window::Waiter{bit, {}}).timer.getToken();
+}
+
+void EcHelperRuntime::notifySuccessor(const std::string &key, uint32_t block) {
+  if (block >= kEcIntegrityMaxBlocks - 1) return;
+  std::optional<folly::CancellationSource> wake;
+  {
+    std::lock_guard lock(windowMutex_);
+    auto found = activeBlocks_.find(key);
+    if (found == activeBlocks_.end() || !(found->second.blocks & uint16_t(1u << block))) return;
+    auto &window = found->second;
+    const auto bit = uint16_t(1u << (block + 1));
+    if (!(window.blocks & bit) || (window.notified & bit)) return;
+    window.notified |= bit;
+    auto it = std::find_if(window.waiters.begin(), window.waiters.end(), [bit](const auto &w) { return w.bit == bit; });
+    if (it != window.waiters.end()) {
+      window.consumed |= bit;
+      wake.emplace(std::move(it->timer));
+      window.waiters.erase(it);
+    }
+  }
+  // Cancellation here wakes only a timer. Its callback may resume the
+  // observer inline; the observer must be free to reacquire the window lock.
+  if (wake) wake->requestCancellation();
 }
 
 }  // namespace hf3fs::storage
