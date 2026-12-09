@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -379,6 +380,32 @@ class LinuxOwnedLifecycle(unittest.TestCase):
         gate.path.symlink_to(real)
         with self.assertRaises(OSError):
             gate.query()
+
+    def test_persisted_runtime_requires_the_pid_of_a_started_process(self):
+        gate = self.enroll()
+        record = domain.read_private(gate.path)
+        for state, pid, code in (('joined', None, 0), ('running', None, None), ('launching', 17, None)):
+            with self.subTest(state=state):
+                domain.durable_replace(gate.path, dict(record, runtime=dict(record['runtime'],
+                    state=state, pid=pid, exitcode=code)))
+                with self.assertRaisesRegex(ValueError, 'Contradictory managed process identity'):
+                    gate.read()
+        domain.durable_replace(gate.path, record)
+
+    def test_file_kind_is_verified_before_any_blocking_read(self):
+        fifo = self.root / 'unexpected-input'
+        os.mkfifo(fifo, 0o600)
+        def expired(_signum, _frame):
+            self.fail('waiting for a writer before checking the input type')
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            for reader in (domain.read_private, domain.sync_private, domain.artifact_identity):
+                with self.subTest(reader=reader.__name__), self.assertRaises(ValueError):
+                    signal.alarm(2)
+                    reader(fifo)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
 
     def test_control_inside_data_and_different_owned_executable_refused(self):
         nested = self.root / 'data/control'

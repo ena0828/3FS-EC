@@ -55,8 +55,8 @@ def private_directory(path):
     return path
 
 
-def read_private(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+def read_private(path, *, sync=False):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1 and
@@ -64,7 +64,10 @@ def read_private(path):
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             data = stream.read(MAX_BYTES + 1)
         require(len(data) <= MAX_BYTES, 'Oversized managed record')
-        return json.loads(data)
+        value = json.loads(data)
+        if sync:
+            os.fsync(fd)
+        return value
     finally:
         os.close(fd)
 
@@ -100,12 +103,7 @@ def durable_replace(path, value, *, create=False):
 
 def sync_private(path):
     """A visible record is not a durability acknowledgement until this succeeds."""
-    read_private(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    read_private(path, sync=True)
     fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -136,7 +134,7 @@ def enrollment_lock(root):
 def artifact_identity(path):
     path = Path(path)
     require(path.is_absolute() and path.resolve(strict=True) == path, 'Redirected managed input')
-    with path.open('rb') as stream:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         before = os.fstat(stream.fileno())
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, 'Managed input must be a single-link file')
         value = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -325,6 +323,7 @@ class ManagedDomain:
                 (runtime['pid'] is None or type(runtime['pid']) is int and runtime['pid'] > 0) and
                 (runtime['exitcode'] is None or type(runtime['exitcode']) is int), 'Invalid managed runtime record')
         identifier(runtime['launch_id'])
+        require((runtime['state'] == 'launching') == (runtime['pid'] is None), 'Contradictory managed process identity')
         require((runtime['state'] == 'joined') == (runtime['exitcode'] is not None), 'Contradictory join state')
         return value
 

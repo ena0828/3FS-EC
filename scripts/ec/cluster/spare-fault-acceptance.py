@@ -18,7 +18,7 @@ import uuid
 FILE_DRIVER_SHA = "690503171dcafc1fafb0c21d878e18d920a54cfa36894b8dbbbee72a12ba5a3a"
 PROFILE = "native-gc-local-14-storage-14-targets"
 BUNDLE_SCRIPTS = {
-    "native_managed_domain.py": "5e8a91992d6bf8f2f54f30089d2145a100465885b8d356f70f89d69911527128",
+    "native_managed_domain.py": "b23e2319dacfa40469f5e9cdb0592df2c38ee958e575b983dfa47a765a75883b",
     "experiment-runner.py": "974894b54d1c4690477fdde963efc61090972baa32cc1130fb1ac749f6eb509c",
     "ack-service-acceptance.py": "97488e7109c7b6c76d6180dc7203dd02c11910199bfaa13487f47929e4e39769",
     "file-command.py": "05ec1363e875bf5d4782ee21049feedcbccb2b6ec9da60d7c4b3c8ce1fc0966e",
@@ -27,7 +27,7 @@ BUNDLE_SCRIPTS = {
     "native_fault_control.py": "72f362337906b20f8da4272150d333880cba6bfaf2834bbdc7e93eda08b4a4b0",
     "run-cluster.py": "baad4f20addd5e4c788b2bcabbe0dfbc266fa44821750e381d659cfc70e8822c",
     "generate.py": "0847c990c675440d0ec0f9059eb7655369013dd6604098f6af47e092e3b13bba",
-    "ack-expected-scripts.json": "58c0020ec2577bf9b7d5153a4ea75b7b51679d6e1fb6ac33d5f9f27dcde39058",
+    "ack-expected-scripts.json": "ef5f688cadd48bb681ad1949a2e784e311387da5a0bde0980d897b00f653ed62",
 }
 
 
