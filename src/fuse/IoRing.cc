@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "EcRingIo.h"
 #include "PioV.h"
 #include "common/utils/UtcTime.h"
 #include "fbs/meta/Schema.h"
@@ -167,37 +168,19 @@ CoTask<void> IoRing::process(
             continue;
           }
           try {
-            auto opened = co_await clients.ecFiles->open(inodes[i]->inode, userInfo_, forRead_ ? O_RDONLY : O_WRONLY);
-            if (!opened) {
-              res[i] = -static_cast<ssize_t>(opened.error().code());
-              continue;
-            }
-            if (forRead_) {
-              auto read = co_await clients.ecFiles->read(opened->handle, userInfo_, args.fileOff, args.ioLen, false);
-              if (!read)
-                res[i] = -static_cast<ssize_t>(read.error().code());
-              else if (read->data.size() > args.ioLen)
-                res[i] = -static_cast<ssize_t>(StatusCode::kDataCorruption);
-              else {
-                if (read->data.size()) std::memcpy(bufs[i]->ptr(), read->data.bytes().data(), read->data.size());
-                res[i] = static_cast<ssize_t>(read->data.size());
-                inodes[i]->dynamicAttr.wlock()->ecObservedLength = read->length;
-              }
-              // Payload is destroyed here, after copy to the owned ring's Shm
-              // lease; the worker never receives the Shm pointer or SQE.
-            } else {
-              auto written =
-                  co_await clients.ecFiles->write(opened->handle,
-                                                  userInfo_,
-                                                  args.fileOff,
-                                                  {reinterpret_cast<const uint8_t *>(bufs[i]->ptr()), args.ioLen});
-              res[i] = written ? static_cast<ssize_t>(*written) : -static_cast<ssize_t>(written.error().code());
-              if (written) inodes[i]->dynamicAttr.wlock()->ecObservedLength.reset();
-            }
-            auto closed = co_await clients.ecFiles->release(opened->handle, userInfo_);
-            if (!closed) reportEcLocalMaintenanceFailure();  // Result bytes remain valid; debt remains durable.
+            res[i] = co_await runEcRingSqe(*clients.ecFiles,
+                                           inodes[i]->inode,
+                                           userInfo_,
+                                           forRead_,
+                                           args.fileOff,
+                                           {bufs[i]->ptr(), args.ioLen},
+                                           [&](std::optional<uint64_t> length) {
+                                             inodes[i]->dynamicAttr.wlock()->ecObservedLength = length;
+                                           },
+                                           reportEcLocalMaintenanceFailure);
           } catch (...) {
-            res[i] = -static_cast<ssize_t>(StatusCode::kIOError);
+            // Task creation or open failed before a handle became available.
+            res[i] = ecRingExceptionResult();
           }
           continue;
         }
