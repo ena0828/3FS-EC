@@ -274,3 +274,22 @@ class StripeDispatchTest(unittest.TestCase):
             current = q.restore()
             self.assertEqual((current.completed, current.boundary, current.observations), ([i], 2, 1))
             self.assertIsNotNone(current.inflight)
+
+    def test_reopen_requires_consistent_grant_before_and_after_publication(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, file = q.next_action(self.prepared)
+        for outcome in (None, "Published", "Aborted"):
+            for mutation in ("DELETE FROM stripe_inputs", "UPDATE actions SET child=operation",
+                             "UPDATE stripe_inputs SET operation='different'",
+                             "UPDATE actions SET ordinal=5", "DELETE FROM settings"):
+                with self.subTest(outcome=outcome, mutation=mutation):
+                    damaged = self.path.with_name("damaged.sqlite")
+                    with sqlite3.connect(self.path) as source, sqlite3.connect(damaged) as copy:
+                        source.backup(copy)
+                        if outcome is not None:
+                            copy.execute("UPDATE actions SET outcome=?,observed_ns=1,arrivals='[]'", (outcome,))
+                        copy.execute(mutation)
+                    with self.assertRaises(ValueError), open_queue(damaged, self.cfg):
+                        pass
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query", file))

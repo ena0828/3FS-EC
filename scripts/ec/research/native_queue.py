@@ -83,7 +83,10 @@ def open_queue(database, config):
                         file INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, binding TEXT NOT NULL)""")
                     db.execute("""CREATE TABLE IF NOT EXISTS supersessions (
                         file INTEGER PRIMARY KEY, evidence TEXT NOT NULL)""")
-                db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?)", (body,))
+                if db.execute("SELECT 1 FROM settings WHERE id=1").fetchone() is None:
+                    if db.execute("SELECT 1 FROM actions LIMIT 1").fetchone():
+                        raise ValueError("dispatch history has lost its registration")
+                    db.execute("INSERT INTO settings VALUES (1, ?)", (body,))
             if db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0] != body:
                 raise ValueError("dispatch configuration differs from its durable registration")
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -109,6 +112,10 @@ def _uint64(value):
 def _binding(job, result):
     if any(encode(result.get(k)) != encode(v) for k, v in job["expect"].items()):
         raise ValueError("native observation does not match the dispatched object or stripe geometry")
+    return _binding_fields(result)
+
+
+def _binding_fields(result):
     binding = {k: result.get(k) for k in _IDS + _ROOT}
     for key in _IDS + ("captured_root",):
         value = binding[key]
@@ -186,8 +193,27 @@ class NativeQueue:
 
     def restore(self):
         planner = _new_planner(self.config)
-        rows = self.db.execute("SELECT file,outcome,observed_ns,arrivals,operation,child FROM actions ORDER BY ordinal")
-        for file, outcome, now, arrivals, operation, child in rows:
+        stripes = self.config.get("policy") == _STRIPES
+        if stripes:
+            orphan = self.db.execute("""SELECT file FROM (
+                SELECT file FROM stripe_inputs UNION SELECT file FROM supersessions
+            ) EXCEPT SELECT file FROM actions LIMIT 1""").fetchone()
+            if orphan:
+                raise ValueError("stripe evidence has no durable reservation")
+        rows = self.db.execute("SELECT ordinal,file,outcome,observed_ns,arrivals,operation,child FROM actions ORDER BY ordinal")
+        for index, (ordinal, file, outcome, now, arrivals, operation, child) in enumerate(rows):
+            if ordinal != index or (outcome is None) != (now is None) or (outcome is None) != (arrivals is None):
+                raise ValueError("inconsistent durable action sequence or observation")
+            if stripes:
+                saved = self._saved_binding(file)
+                if saved is None:
+                    if operation is not None or child is not None or outcome in ("Published", "Aborted"):
+                        raise ValueError("invalid retirement or missing durable repair binding")
+                elif (operation, child) != (saved["operation"], saved["child"]):
+                    raise ValueError("durable operation differs from the prepared repair")
+                proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
+                if (outcome == "Superseded") != (proof is not None):
+                    raise ValueError("invalid retirement evidence for durable outcome")
             if planner.decide(planner.boundary)["selected"] != file:
                 raise ValueError("durable action disagrees with the registered policy")
             if outcome is not None:
@@ -197,9 +223,8 @@ class NativeQueue:
                     planner.complete(file, now)
                 elif outcome == "Aborted":
                     planner.fail(file, now)
-                elif outcome == "Superseded" and self.config.get("policy") == _STRIPES:
-                    proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
-                    if proof is None or operation is not None or child is not None or self._saved_binding(file) is not None:
+                elif outcome == "Superseded" and stripes:
+                    if saved is not None:
                         raise ValueError("invalid retirement of an unbound repair")
                     _verify_supersession(self.config["jobs"][str(file)], json.loads(proof[0]))
                     planner.supersede(file, now)
@@ -238,8 +263,13 @@ class NativeQueue:
         return self._prepare(file, prepare, recovering=False) if stripes else ("dispatch", file)
 
     def _saved_binding(self, file):
-        row = self.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
-        return None if row is None else json.loads(row[0])
+        row = self.db.execute("SELECT operation,binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
+        if row is None:
+            return None
+        binding = _binding_fields(json.loads(row[1]))
+        if row[0] != binding["operation"]:
+            raise ValueError("indexed operation differs from its durable binding")
+        return binding
 
     def supersede_unbound(self, inspect, clock, arrivals):
         """Retire an unsubmitted reservation after a newer immutable stripe revision is observed.
