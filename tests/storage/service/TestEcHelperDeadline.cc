@@ -16,7 +16,7 @@ TEST(TestEcHelperDeadline, PreservesLegacyWindowByDefault) {
   EXPECT_TRUE(EcHelperDeadline::fromSamples(160000, 0, arrival, 100000));
 }
 
-TEST(TestEcHelperDeadline, BoundedOffsetsCannotExtendTheOriginatorsBudget) {
+TEST(TestEcHelperDeadline, BoundedTransitClockErrorCannotExtendTheOriginatorsBudget) {
   const auto arrival = Clock::time_point{1s};
   const uint64_t origin = 1000000;
   for (auto ttl : {20, 99, 100, 101, 201, 59999, 60000}) {
@@ -34,6 +34,23 @@ TEST(TestEcHelperDeadline, BoundedOffsetsCannotExtendTheOriginatorsBudget) {
       }
     }
   }
+}
+
+TEST(TestEcHelperDeadline, SharedBackwardStepConsumesTheTransitClockAllowance) {
+  // Both hosts start at 100 s. After two seconds in transit, both clocks have
+  // stepped back five seconds and still agree. The sender has 18 s remaining.
+  const auto arrival = Clock::time_point{2s};
+  const auto wire = 120000;
+  const auto receivedWall = 97000;
+  const auto elapsed = 18s;
+  const auto wallAtOriginDeadline = receivedWall + 18000;
+  const auto insufficient = EcHelperDeadline::fromSamples(wire, 0, arrival, receivedWall);
+  const auto covered = EcHelperDeadline::fromSamples(wire, 5000, arrival, receivedWall);
+  ASSERT_TRUE(insufficient);
+  ASSERT_TRUE(covered);
+  EXPECT_FALSE(insufficient->expired(arrival + elapsed, wallAtOriginDeadline));
+  EXPECT_TRUE(covered->expired(arrival + elapsed, wallAtOriginDeadline));
+  EXPECT_FALSE(covered->expired(arrival + elapsed - 1ms, wallAtOriginDeadline - 1));
 }
 
 TEST(TestEcHelperDeadline, QueueDelayAndClockStepsDoNotRenewAdmittedDeadline) {

@@ -9,7 +9,8 @@
 namespace hf3fs::storage {
 
 // The absolute deadline on the wire is immutable across all helper hops.
-// A receiver can charge its bounded clock error to the request's budget.
+// The receiver subtracts the deployment's clock uncertainty before converting
+// to a local monotonic deadline. The bound must cover backward steps in transit.
 struct EcHelperDeadline {
   using Clock = std::chrono::steady_clock;
   static constexpr uint64_t kMaximumMillis = 60000;

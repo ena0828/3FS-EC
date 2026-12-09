@@ -66,7 +66,8 @@ class StorageOperator {
     CONFIG_OBJ(ec_rmw_client, client::StorageClient::Config);
     CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
     CONFIG_ITEM(enable_ec_helpers, false);
-    // Deployment bound on the UTC offset between the originating client and this Storage.
+    // Bound how far this Storage's wall clock at admission can lag the sender's
+    // wall time at dispatch plus elapsed transit time, including clock steps in flight.
     CONFIG_ITEM(ec_helper_clock_uncertainty_ms, 0u, [](auto value) { return value < EcHelperDeadline::kMaximumMillis; });
     CONFIG_ITEM(ec_helper_key_file, Path{});
     CONFIG_ITEM(enable_ec_gc, false);
