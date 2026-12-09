@@ -232,10 +232,42 @@ def _uuid(value):
 
 
 def _allocations(job, source, table):
+    """Validate the full export before using its identities for dispatch or cleanup."""
     stripe = job["expect"]["stripe_decimal"]
+    _uuid(table.get("birth"))
+    _uuid(table.get("range"))
+    _uuid(table.get("session"))
+    _uuid(table["object"].get("incarnation"))
+    _uuid(table["owner"].get("client_namespace"))
+    uid = table["owner"].get("uid_decimal")
+    _uint64(uid)
+    if int(uid) >= 1 << 32:
+        raise ValueError("owner UID exceeds the native field width")
+    shard_bytes = table.get("shard_bytes")
+    # EcCodec::kMaxShardBytes; FILE uses ten data shards per stripe.
+    if type(shard_bytes) is not int or not 1 <= shard_bytes <= 1 << 20:
+        raise ValueError("invalid native shard size")
+    visible = table["root"].get("visible_length_decimal")
+    _uint64(visible)
+    available = int(visible) - int(stripe) * 10 * shard_bytes
+    if available <= 0:
+        raise ValueError("the selected data stripe starts beyond the visible file")
+    if ("0" in (table["root"]["epoch_decimal"], table["root"]["sequence_decimal"],
+                source["revision_decimal"], source["generation_decimal"])
+            or source["content_sha256"] == "0" * 64):
+        raise ValueError("invalid data revision in the captured tree root")
     row, = (r for r in table["revisions"] if r["stripe_decimal"] == stripe)
+    if "logical_length_decimal" in row:
+        length = row["logical_length_decimal"]
+        _uint64(length)
+        if not 0 < int(length) <= min(available, 10 * shard_bytes):
+            raise ValueError("source revision exceeds its visible extent")
+    if not isinstance(row.get("allocations"), list):
+        raise ValueError("expected the allocation array for the selected stripe")
     identities = {}
     for item in row["allocations"]:
+        if not isinstance(item, dict):
+            raise ValueError("expected a native allocation identity")
         index = item.get("shard")
         if (type(index) is not int or index not in range(12) or index in identities
                 or type(item.get("version")) is not int or item["version"] != 1
@@ -253,14 +285,16 @@ def _source_replaced(job, binding, witness):
     if _observed_repair(job, binding, planned) != "Planned":
         raise ValueError("cleanup requires an accepted, unfinished repair")
     _verify_source(job, binding, original)
+    old = job["source"]
+    prior_ids = _allocations(job, old, original)
     root = current["root"]
     _uuid(root["node"])
     _uint64(root["sequence_decimal"])
-    _uint64(original["root"]["visible_length_decimal"])
-    if (_uuid(original["range"]) == _uuid(current["range"])
-            or _uuid(original["birth"]) != _uuid(current["birth"])
-            or type(original["shard_bytes"]) is not int or original["shard_bytes"] <= 0
-            or type(current["shard_bytes"]) is not int or current["shard_bytes"] != original["shard_bytes"]
+    new_root = dict(zip(_ROOT, (root["node"], root["sequence_decimal"], root["epoch_decimal"])))
+    observed = _snapshot_source(job, new_root, current)
+    new_ids = _allocations(job, observed, current)
+    if (original["range"] == current["range"] or original["birth"] != current["birth"]
+            or current["shard_bytes"] != original["shard_bytes"]
             or current["owner"] != original["owner"]
             or current["root"]["visible_length_decimal"] != original["root"]["visible_length_decimal"]
             or root["epoch_decimal"] != binding["captured_epoch_decimal"]
@@ -268,11 +302,6 @@ def _source_replaced(job, binding, witness):
             or (root["node"] == binding["captured_root"]) !=
                (root["sequence_decimal"] == binding["captured_sequence_decimal"])):
         raise ValueError("range identity, file length, structural epoch or root sequence changed inconsistently")
-    new_root = dict(zip(_ROOT, (root["node"], root["sequence_decimal"], root["epoch_decimal"])))
-    observed = _snapshot_source(job, new_root, current)
-    old = job["source"]
-    prior_ids = _allocations(job, old, original)
-    new_ids = _allocations(job, observed, current)
     if observed == old and prior_ids == new_ids:
         return False
     # A repair can change placement at the same content generation. A newer
@@ -430,7 +459,6 @@ class NativeQueue:
         if prepared is not None:
             if original is not None:
                 _verify_source(job, binding, original)
-                _uuid(original["range"])
                 if (any(original[k] != prepared[k] for k in ("birth", "shard_bytes", "owner", "root"))
                         or _allocations(job, job["source"], original) != _allocations(job, job["source"], prepared)):
                     raise ValueError("supplied preparation export differs from the one bound to the repair")
@@ -496,8 +524,9 @@ class NativeQueue:
         _verify_source(job, binding, manifest)
         # Older producers supplied only revision metadata. Such registrations
         # can still proceed and need their archived full export during recovery.
-        if "range" in manifest and all("allocations" in row for row in manifest["revisions"]
-                                       if row["stripe_decimal"] == job["expect"]["stripe_decimal"]):
+        if "metadata_observation_only" in manifest or any(
+                "allocations" in row for row in manifest["revisions"]
+                if row["stripe_decimal"] == job["expect"]["stripe_decimal"]):
             _allocations(job, job["source"], manifest)
             binding["source_snapshot"] = _selected_source(manifest, job["expect"]["stripe_decimal"])
         with self.db:
