@@ -253,7 +253,7 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
   EXPECT_EQ(retry->observed.layout.digest, grants->observed.layout.digest);
   for (size_t n = 0; n < 10; ++n) {
     auto &g = grants->reads[n];
-    EXPECT_EQ(g.claims.identity, original.allocations[i.selection.sourceOrder[n]].fragment.identity);
+    EXPECT_TRUE(same(g.claims.identity, original.allocations[i.selection.sourceOrder[n]].fragment.identity));
     EXPECT_EQ(g.claims.scopeKind, EcGrantScope::ReadPin);
     EXPECT_EQ(g.claims.scopeId, i.sourcePin);
     ASSERT_OK(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::ReadBlock, 1700000001));
@@ -264,7 +264,7 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
   for (size_t n = 0; n < outputs.size(); ++n) {
     const auto &g = grants->writes[n];
     const auto &a = grants->observed.layout.allocations[n];
-    EXPECT_EQ(g.claims.identity, a.fragment.identity);
+    EXPECT_TRUE(same(g.claims.identity, a.fragment.identity));
     EXPECT_EQ(g.claims.scopeKind, EcGrantScope::WriteOperation);
     EXPECT_EQ(g.claims.scopeId, i.child);
     ASSERT_OK(verifyEcGrantV2(*key, g, g.claims, EcGrantRightV2::Begin, 1700000001));
@@ -318,7 +318,7 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
     ASSERT_OK(ack);
     ASSERT_OK(run(observe));
     if (!n) {
-      ASSERT_FALSE(run(finish));
+      ASSERT_ERROR(run(finish), StatusCode::kTokenStale);
       auto held = run([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t,i.object,grants->writes[0].claims.identity); });
       ASSERT_ERROR(held, StatusCode::kTokenStale);
     }
@@ -336,6 +336,39 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
   });
   ASSERT_OK(pinRecord);
   EXPECT_EQ(pinRecord->state, EcTreeSourcePinState::Active);
+  const auto sourceRevocation = Uuid::random();
+  const auto &pinIntent = pinRecord->intent;
+  auto closingSource = run([&](Tx &t) { return SourcePins::startClosing(t, pinIntent, phys.authority, sourceRevocation); });
+  ASSERT_OK(closingSource);
+  for (size_t n = 0; n < 12; ++n) {
+    auto request = EcV2DrainCatalog::makeRequest(*closingSource, n, EcScopeControlAction::Revoke, *phys.key, 1700000000);
+    ASSERT_OK(request);
+    auto ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, phys.physical[n]));
+    ASSERT_OK(ack);
+    ASSERT_OK(run([&](Tx &t) { return SourcePins::recordAck(t, pinIntent, n, *phys.key, *request, *ack); }));
+  }
+  ASSERT_OK(run([&](Tx &t) { return SourcePins::finishRelease(t, pinIntent, *phys.key); }));
+  auto retained = run([&](Tx &t) { return EcSharedRepairCatalog::get(t,i.owner,i.object,i.child); });
+  ASSERT_OK(retained);
+  EXPECT_TRUE(same(retained->drain, done->drain));
+  EXPECT_EQ(retained->layout.digest, done->layout.digest);
+  // Reopen the same persistent target directories. Even with time fixed
+  // inside the original grant lifetime the old output scope cannot re-enter.
+  for (auto &p : outputs) p.reset();
+  for (auto &p : phys.physical) p.reset();
+  phys.map.release().reset();
+  phys.targets.reset();
+  phys.targets = std::make_unique<StorageTargets>(phys.config, phys.map);
+  ASSERT_OK(phys.targets->load(phys.cpu));
+  for (size_t n = 0; n < outputs.size(); ++n) {
+    auto found = phys.map.getByTargetId(storage::TargetId(400+n));
+    ASSERT_OK(found);
+    auto state = (*found)->storageTarget->ecScopeState();
+    ASSERT_OK(state);
+    ASSERT_OK(verifyEcGrantV2(*key, grants->writes[n], grants->writes[n].claims, EcGrantRightV2::Begin, 1700000001));
+    ASSERT_ERROR(state->first->prepare(bindings[n]), StatusCode::kTokenStale);
+    ASSERT_ERROR(state->first->tryAdmit(bindings[n]), StatusCode::kTokenStale);
+  }
 }
 TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
