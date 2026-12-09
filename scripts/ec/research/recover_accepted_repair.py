@@ -67,10 +67,11 @@ def recover(args):
                             != "Published" or not current["all_cleanup_complete"]):
                         return "unknown"
                 return queue.reconcile(lambda _: current, time.monotonic_ns, arrivals)
-            if not args.original or not args.current:
-                raise ValueError("a new close decision needs both pinned native exports")
+            if not args.current:
+                raise ValueError("a new close decision needs the current pinned native export")
             status = queue.begin_accepted_close(lambda _: current,
-                                                lambda *_: (read_json(args.original), read_json(args.current)))
+                                                lambda *_: (read_json(args.original) if args.original else None,
+                                                            read_json(args.current)))
             if status != "close-debt":
                 return status
         elif action != "query-close":
@@ -92,7 +93,7 @@ def main():
     parser.add_argument("--arrivals", required=True, type=Path, help="durable JSON array of [monotonic_ns, path]")
     parser.add_argument("--file-cli", required=True, type=Path, help="native ec_file_cli executable")
     parser.add_argument("--client-config", required=True, type=Path, help="native file client configuration")
-    parser.add_argument("--original", type=Path, help="native allocation export at the prepared root")
+    parser.add_argument("--original", type=Path, help="original preparation export for older queue registrations")
     parser.add_argument("--current", type=Path, help="independent active allocation export after replacement")
     args = parser.parse_args()
     status = recover(args)

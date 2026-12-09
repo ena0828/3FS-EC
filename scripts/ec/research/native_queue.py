@@ -202,6 +202,14 @@ def _verify_source(job, binding, manifest):
         raise ValueError("registered source stripe revision or allocation set changed")
 
 
+def _selected_source(manifest, stripe):
+    """Keep the evidence for one registration without copying unrelated stripe metadata."""
+    keys = ("schema", "kind", "scope", "cluster", "session", "object", "owner", "journal", "birth",
+            "range", "shard_bytes", "root")
+    return {**{k: manifest[k] for k in keys},
+            **{k: [row for row in manifest[k] if row["stripe_decimal"] == stripe] for k in ("slots", "revisions")}}
+
+
 def _observed_repair(job, binding, result):
     if (not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] != 1
             or result.get("command") != "mode4-query-repair" or result.get("revalidated") is not True
@@ -390,8 +398,8 @@ class NativeQueue:
     def begin_accepted_close(self, query, snapshots):
         """Persist the reason before giving permission to close the original SDK run.
 
-        snapshots(file, job) returns active allocation exports taken at preparation
-        and inspection, respectively. Keep the inspection range pinned through
+        snapshots(file, job) returns the preparation export (or None to use
+        the source saved at bind) and the inspection export. Keep the inspection range pinned through
         this decision. A failed or missing query never authorizes cleanup.
         """
         file = self.restore().inflight
@@ -412,7 +420,20 @@ class NativeQueue:
         pair = snapshots(file, json.loads(encode(job)))
         if pair is None:
             return "unknown"
-        witness = (result, *pair)
+        original, current = pair
+        stored, = self.db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
+        prepared = json.loads(stored).get("source_snapshot")
+        if prepared is not None:
+            if original is not None:
+                _verify_source(job, binding, original)
+                _uuid(original["range"])
+                if (any(original[k] != prepared[k] for k in ("birth", "shard_bytes", "owner", "root"))
+                        or _allocations(job, job["source"], original) != _allocations(job, job["source"], prepared)):
+                    raise ValueError("supplied preparation export differs from the one bound to the repair")
+            original = prepared
+        if original is None:
+            return "unknown"
+        witness = (result, original, current)
         if not _source_replaced(job, binding, witness):
             return "unchanged"
         with self.db:
@@ -469,6 +490,12 @@ class NativeQueue:
             raise ValueError("expected an unused native repair journal")
         binding = _binding(job, result)
         _verify_source(job, binding, manifest)
+        # Older producers supplied only revision metadata. Such registrations
+        # can still proceed and need their archived full export during recovery.
+        if "range" in manifest and all("allocations" in row for row in manifest["revisions"]
+                                       if row["stripe_decimal"] == job["expect"]["stripe_decimal"]):
+            _allocations(job, job["source"], manifest)
+            binding["source_snapshot"] = _selected_source(manifest, job["expect"]["stripe_decimal"])
         with self.db:
             cursor = self.db.execute("""UPDATE actions SET operation=?,child=?
                 WHERE file=? AND outcome IS NULL AND operation IS NULL AND child IS NULL""",

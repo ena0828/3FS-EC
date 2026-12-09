@@ -172,6 +172,39 @@ class StripeDispatchTest(unittest.TestCase):
         return dict(self.receipt(i, state), output_drained=drained, source_released=released,
                     all_cleanup_complete=drained and released)
 
+    def test_reopen_uses_original_allocations_saved_at_binding(self):
+        def prepare(i, job):
+            old, _ = self.accepted_snapshots(i)
+            old["slots"].append(dict(stripe_decimal="999", kind="hole"))
+            old["revisions"].append(dict(stripe_decimal="1000"))
+            return self.record(i, job), old
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(prepare)
+        with open_queue(self.path, self.cfg) as q:
+            old, new = self.accepted_snapshots(i)
+            query = lambda _: self.accepted_query(i)
+            altered = deepcopy(old)
+            altered["revisions"][0]["allocations"][0]["allocation"] = str(UUID(int=970))
+            with self.assertRaisesRegex(ValueError, "differs from the one bound"):
+                q.begin_accepted_close(query, lambda *_: (altered, new))
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.begin_accepted_close(query, lambda *_: (None, new)), "close-debt")
+            raw, = q.db.execute("SELECT witness FROM accepted_closures WHERE file=?", (i,)).fetchone()
+            source = json.loads(raw)[1]
+            self.assertEqual(source["slots"], old["slots"])
+            self.assertEqual(source["revisions"], old["revisions"])
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query-close", i))
+
+    def test_legacy_registration_without_archived_source_stays_in_flight(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            query = lambda _: self.accepted_query(i)
+            old, new = self.accepted_snapshots(i)
+            self.assertEqual(q.begin_accepted_close(query, lambda *_: (None, new)), "unknown")
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.begin_accepted_close(query, lambda *_: (old, new)), "close-debt")
+
     def test_accepted_replacement_restarts_after_each_cleanup_phase(self):
         empty = lambda *_: []
         with open_queue(self.path, self.cfg) as q:
