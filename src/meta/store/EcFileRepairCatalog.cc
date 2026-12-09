@@ -360,7 +360,7 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::publishShared(
   if (!drain || !drain->verifiedManifest || *drain->verifiedManifest != manifest ||
       drain->verifiedContentSha256 != r.child.source.contentSha256 ||
       drain->identity.scopeId != child || drain->identity.object != object ||
-      drain->identity.owner != owner || !same(drain->identity.endpoints, chosen->endpoints))
+      !same(drain->identity.owner, owner) || !same(drain->identity.endpoints, chosen->endpoints))
     co_return makeError(StatusCode::kDataCorruption, "shared repair proof differs from its permanent choice");
   CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(t, *drain, control, EcTerminalPurpose::Publication));
   if (chosen->state == EcSharedRepairState::Published) {
