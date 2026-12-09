@@ -80,7 +80,11 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   const auto &i = req.intent;
   auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
   CO_RETURN_ON_ERROR(raw);
-  if (*raw) {
+  if (*raw && EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
+    auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, ownerOf(req), i.object, i.child);
+    CO_RETURN_ON_ERROR(chosen);
+    out.progress.outputDrained = (**r).state == EcFileRepairState::Aborted && !chosen->activeNewAllocations;
+  } else if (*raw) {
     auto e = co_await EcFileExecutionCatalog::get(tx, ownerOf(req), i.object, i.child);
     CO_RETURN_ON_ERROR(e);
     if (e->record.ownerKind != EcFileExecutionOwner::Repair) co_return makeError(StatusCode::kDataCorruption);
@@ -122,7 +126,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     auto r = co_await retained(tx, req);
     CO_RETURN_ON_ERROR(r);
     if (!*r) co_return makeError(MetaCode::kNotFound, "missing repair is not debt completion");
-    if ((**r).state == EcFileRepairState::Planned) {
+    if ((**r).state != EcFileRepairState::Published) {
       auto aborted = co_await EcFileRepairCatalog::abort(tx, owner, i.object, i.operation);
       CO_RETURN_ON_ERROR(aborted);
       co_return std::move(*aborted);
@@ -138,8 +142,15 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
         if (!*r || (**r).state == EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
         auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
         CO_RETURN_ON_ERROR(raw);
-        if (!*raw) {
+        if (!*raw || EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
           if ((**r).state != EcFileRepairState::Aborted) co_return makeError(StatusCode::kDataCorruption);
+          if (*raw) {
+            auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, owner, i.object, i.child);
+            CO_RETURN_ON_ERROR(chosen);
+            if (chosen->activeNewAllocations) co_return makeError(StatusCode::kTokenStale);
+          }
+          // No format-v1 shared choice can issue an output grant. The
+          // independent source pin still goes through the actual T2 below.
           co_return std::nullopt;
         }
         auto e = co_await EcFileExecutionCatalog::get(tx, owner, i.object, i.child);

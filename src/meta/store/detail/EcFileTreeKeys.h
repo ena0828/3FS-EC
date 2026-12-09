@@ -33,15 +33,21 @@ inline bool same(const auto &left, const auto &right) {
   return std::string_view(a) == std::string_view(b);
 }
 template <typename T>
+Result<T> decodeRecord(std::string_view bytes) {
+  if (bytes.size() > (64u << 10)) return makeError(StatusCode::kDataCorruption, "oversized EC tree record");
+  T record;
+  if (!serde::deserialize(record, bytes) || record.version != kEcFileTreeVersion)
+    return makeError(StatusCode::kDataCorruption, "invalid EC tree record");
+  return record;
+}
+template <typename T>
 CoTryTask<std::optional<T>> load(kv::IReadWriteTransaction &txn, std::string key) {
   auto bytes = co_await txn.get(key);
   CO_RETURN_ON_ERROR(bytes);
   if (!*bytes) co_return std::nullopt;
-  if ((**bytes).size() > (64u << 10)) co_return makeError(StatusCode::kDataCorruption, "oversized EC tree record");
-  T record;
-  if (!serde::deserialize(record, **bytes) || record.version != kEcFileTreeVersion)
-    co_return makeError(StatusCode::kDataCorruption, "invalid EC tree record");
-  co_return record;
+  auto record = decodeRecord<T>(**bytes);
+  CO_RETURN_ON_ERROR(record);
+  co_return std::move(*record);
 }
 template <typename T>
 CoTryTask<T> require(kv::IReadWriteTransaction &txn, std::string key) {

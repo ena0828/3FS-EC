@@ -1231,6 +1231,133 @@ TEST_F(TestEcFileTree, ReadOnlySharedRepairLayoutKeepsEveryOriginAndRejectsMixed
   }
 }
 
+TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommitResponse) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    const bool sharedCompetitor = scenario == 2;
+    const bool legacyWins = scenario == 1;
+    Fixture f;
+    EcFileRepairIntent i;
+    detail::EcTreeTestMetadata original;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, sharedCompetitor ? 1 : 3, i, original));
+    ASSERT_OK(f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }, Tx::Profile::Repair));
+    const size_t missing = sharedCompetitor ? 1 : 2;
+    using Proposals = std::array<EcRepairLayoutProposal, 2>;
+    Proposals first{}, second{};
+    for (size_t j = 0; j < missing; ++j) {
+      first[j].allocation = Uuid::random();
+      first[j].endpoint = {{storage::ChainId(300 + j), storage::TargetId(400 + j), flat::NodeId(19)},
+                           Uuid::random(), Uuid::random()};
+      second[j] = first[j];
+      second[j].allocation = Uuid::random();
+    }
+    EcFileExecutionCatalog::TrustedPool pool;
+    for (size_t j = 0; j < pool.size(); ++j)
+      pool[j] = {{storage::ChainId(500 + j), storage::TargetId(600 + j), flat::NodeId(700 + j)},
+                 Uuid::random(), Uuid::random()};
+    auto choose = [&](Tx &t, Proposals proposals) {
+      return EcFileRepairCatalog::chooseSharedLayout(t, i.owner, i.object, i.child, std::move(proposals));
+    };
+    auto legacy = [&](Tx &t) {
+      return EcFileExecutionCatalog::reserveExecution(t, i.owner, i.object, i.child, pool, 0, EcFileExecutionOwner::Repair);
+    };
+    auto observe = [&](Tx &t) { return EcFileRepairCatalog::getSharedLayout(t, i.owner, i.object, i.child); };
+    auto local = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+    auto firstRaw = f.engine->createReadWriteTransaction();
+    auto otherRaw = f.engine->createReadWriteTransaction();
+    Tx one(*firstRaw, Tx::Profile::Repair), two(*otherRaw, Tx::Profile::Repair);
+    auto proposed = blockingWait(choose(one, first));
+    ASSERT_OK(proposed);
+    if (sharedCompetitor) {
+      auto other = blockingWait(choose(two, second));
+      ASSERT_OK(other);
+      EXPECT_NE(other->digest, proposed->digest);
+    } else {
+      ASSERT_OK(blockingWait(legacy(two)));
+    }
+    auto &winner = legacyWins ? two : one;
+    auto lost = [&]() -> CoTryTask<Void> {
+      CO_RETURN_ON_ERROR(co_await winner.commit());
+      co_return makeError(TransactionCode::kMaybeCommitted, "discarded the actual FDB commit response");
+    };
+    ASSERT_ERROR(blockingWait(lost()), TransactionCode::kMaybeCommitted);
+    ASSERT_ERROR(blockingWait((legacyWins ? one : two).commit()), TransactionCode::kConflict);
+    if (legacyWins) {
+      ASSERT_OK(local(legacy));
+      ASSERT_ERROR(local([&](Tx &t) { return choose(t, second); }), StatusCode::kTokenMismatch);
+      auto rejected = ec_tree_detail::allocationKey(kv::KeyPrefix::EcFileExecutionAllocation,
+                                                    proposed->allocations[0].fragment.identity);
+      ASSERT_OK(rejected);
+      auto ghost = local([&](Tx &t) { return t.get(*rejected); });
+      ASSERT_OK(ghost);
+      EXPECT_FALSE(*ghost);
+      continue;
+    }
+    auto recovered = local(observe);
+    ASSERT_OK(recovered);
+    EXPECT_EQ(recovered->digest, proposed->digest);
+    EXPECT_EQ(recovered->activeNewAllocations, missing);
+    auto replay = local([&](Tx &t) { return choose(t, second); });
+    ASSERT_OK(replay);
+    EXPECT_EQ(replay->digest, proposed->digest);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    ASSERT_ERROR(local(legacy), StatusCode::kTokenMismatch);
+    ASSERT_ERROR(local([&](Tx &t) { return EcFileExecutionCatalog::bindRepairOutput(t, i.owner, i.object, i.child); }),
+                 StatusCode::kTokenMismatch);
+    ASSERT_ERROR(local([&](Tx &t) { return EcFileExecutionCatalog::reserveIssuance(t, i.owner, i.object, i.child); }),
+                 StatusCode::kTokenMismatch);
+    const auto executionKey = idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child);
+    // Exact canonical decoder used by the old W1 get()/resume path.
+    ASSERT_ERROR(local([&](Tx &t) { return ec_tree_detail::require<EcFileExecutionRecord>(t, executionKey); }),
+                 StatusCode::kDataCorruption);
+    for (size_t j = 0; j < recovered->allocations.size(); ++j) {
+      const auto &a = recovered->allocations[j];
+      auto holdKey = ec_tree_detail::allocationKey(kv::KeyPrefix::EcFileExecutionAllocation, a.fragment.identity);
+      ASSERT_OK(holdKey);
+      auto hold = local([&](Tx &t) { return ec_tree_detail::load<EcFileExecutionAllocation>(t, *holdKey); });
+      ASSERT_OK(hold);
+      if (j < missing) {
+        ASSERT_TRUE(*hold);
+        EXPECT_TRUE((**hold).active);
+        auto bindingKey = ec_tree_detail::allocationKey(kv::KeyPrefix::EcV2Allocation, a.fragment.identity);
+        ASSERT_OK(bindingKey);
+        auto binding = local([&](Tx &t) { return t.get(*bindingKey); });
+        ASSERT_OK(binding);
+        EXPECT_FALSE(*binding);
+      } else {
+        EXPECT_FALSE(*hold);  // The seeded historical source has no ECFE/ECFX owner here.
+        EXPECT_EQ(a, original.allocations[j]);
+      }
+    }
+    auto selectedId = recovered->allocations[0].fragment.identity;
+    ASSERT_ERROR(local([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t, i.object, selectedId); }),
+                 StatusCode::kTokenStale);
+    auto corrupt = local([&](Tx &t) -> CoTryTask<EcFileRepairLayout> {
+      auto bytes = co_await t.get(executionKey);
+      CO_RETURN_ON_ERROR(bytes);
+      if (!*bytes) co_return makeError(MetaCode::kNotFound);
+      auto damaged = std::string(**bytes);
+      damaged.back() ^= 1;
+      CO_RETURN_ON_ERROR(co_await t.set(executionKey, damaged));
+      co_return co_await observe(t);
+    });
+    ASSERT_ERROR(corrupt, StatusCode::kDataCorruption);
+    auto abort = [&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); };
+    ASSERT_OK(local(abort));
+    auto terminal = local(observe);
+    ASSERT_OK(terminal);
+    EXPECT_EQ(terminal->activeNewAllocations, 0u);
+    EXPECT_EQ(terminal->digest, proposed->digest);
+    ASSERT_OK(local([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t, i.object, selectedId); }));
+    ASSERT_OK(local(abort));
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    ASSERT_ERROR(local(legacy), StatusCode::kTokenMismatch);
+    auto originalRef = local([&](Tx &t) { return EcCatalog::getFragmentRef(t, original.manifest.fragments[11].identity); });
+    ASSERT_OK(originalRef);
+    EXPECT_EQ(originalRef->references, 1u);
+  }
+}
+
 TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasuredBudget) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;
