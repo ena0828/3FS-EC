@@ -398,13 +398,16 @@ int executeMode4(const Config &cfg, const std::string &command) {
       std::cout << folly::toJson(o) << '\n';
       return done ? 0 : 1;
     }
+    const auto readStarted = std::chrono::steady_clock::now();
     auto data = blockingWait(reader->readTree(tree, control(cfg)));
+    const auto readElapsed =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - readStarted).count();
     if (!data) return fail(data.error());
     auto saved = saveEcFileReadOutput(cfg.output_file(), data->data.bytes());
     if (!saved) return fail(saved.error());
     folly::dynamic o =
         folly::dynamic::object("data_ready", true)("readable_length_decimal", std::to_string(data->data.size()))(
-            "storage_block_calls", data->storageBlockCalls)("verified_payload_bytes", data->verifiedPayloadBytes)(
+            "read_tree_ns", readElapsed)("storage_block_calls", data->storageBlockCalls)("verified_payload_bytes", data->verifiedPayloadBytes)(
             "whole_stripes_verified", data->wholeStripesVerified)("fallback_stripes", data->fallbackStripes)(
             "all_cleanup_complete",
             false)("range", tree->record().intent.range.toHexString())("error_code", 0);
