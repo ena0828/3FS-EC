@@ -214,11 +214,12 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       auto nextAddress = address(plan->input().sources[position + 1].endpoint,
                                   request.sourceRouteVersions[position + 1]);
       CO_RETURN_ON_ERROR(nextAddress);
-      auto opts = options();
-      CO_RETURN_ON_ERROR(opts);
       auto forwarded = request;
       forwarded.packet = std::move(packet);
       forwarded.predecessor = std::move(*stamp);
+      auto opts = options();
+      CO_RETURN_ON_ERROR(opts);
+      if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
       dispatchedMutation = true;
       auto response = co_await ecHelpers_->messenger.executeEcHelperDirect(*nextAddress, forwarded, &*opts);
       CO_RETURN_ON_ERROR(response);

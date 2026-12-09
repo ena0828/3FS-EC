@@ -62,6 +62,30 @@ TEST(TestEcHelperDeadline, QueueDelayAndClockStepsDoNotRenewAdmittedDeadline) {
   EXPECT_TRUE(result->expired(arrival + 1ms, 159998));  // Wall clock stepped forwards.
 }
 
+TEST(TestEcHelperDeadline, ForwardingCannotReturnLocalProcessingTimeToTheNextHop) {
+  const auto arrival = Clock::time_point{1s};
+  const auto budget = EcHelperDeadline::fromSamples(120000, 100, arrival, 100000, arrival + 10ms);
+  ASSERT_TRUE(budget);
+  EXPECT_TRUE(budget->canForward(arrival + 2010ms, 102000));
+  EXPECT_FALSE(budget->canForward(arrival + 2010ms, 101999));
+  EXPECT_FALSE(budget->canForward(arrival + 2010ms, 99000));
+  EXPECT_TRUE(budget->canForward(arrival + 2010ms, 110000));
+  EXPECT_FALSE(budget->canForward(arrival + 2010ms, 119900));
+  EXPECT_FALSE(budget->canForward(budget->localDeadline, 119899));
+}
+
+TEST(TestEcHelperDeadline, ClockReadPreemptionAndSubmillisecondRoundingKeepValidHops) {
+  const auto arrival = Clock::time_point{1s};
+  const auto end = std::numeric_limits<uint64_t>::max();
+  const auto budget = EcHelperDeadline::fromSamples(end, 0, arrival, end - 20, arrival + 3ms);
+  ASSERT_TRUE(budget);
+  EXPECT_TRUE(budget->canForward(arrival + 3999us, end - 20));
+  EXPECT_TRUE(budget->canForward(arrival + 4ms, end - 19));
+  EXPECT_FALSE(budget->canForward(arrival + 4ms, end - 20));
+  EXPECT_FALSE(budget->canForward(arrival + 2ms, end - 20));
+  EXPECT_FALSE(EcHelperDeadline::fromSamples(end, 0, arrival, end - 20, arrival - 1ms));
+}
+
 TEST(TestEcHelperDeadline, RejectsMalformedBudgetsWithoutUnsignedWraparound) {
   const auto arrival = Clock::time_point{1s};
   constexpr auto max = std::numeric_limits<uint64_t>::max();
