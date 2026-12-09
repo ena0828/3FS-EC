@@ -1365,6 +1365,20 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
       co_return co_await observe(t);
     });
     ASSERT_ERROR(corrupt, StatusCode::kDataCorruption);
+    auto selectedBytes = local([&](Tx &t) { return t.get(executionKey); });
+    ASSERT_OK(selectedBytes);
+    ASSERT_TRUE(*selectedBytes);
+    size_t retainedBytes = executionKey.size() + (**selectedBytes).size();
+    for (size_t j = 0; j < missing; ++j) {
+      auto key = ec_tree_detail::allocationKey(kv::KeyPrefix::EcFileExecutionAllocation,
+                                               recovered->allocations[j].fragment.identity);
+      ASSERT_OK(key);
+      auto row = local([&](Tx &t) { return t.get(*key); });
+      ASSERT_OK(row);
+      ASSERT_TRUE(*row);
+      retainedBytes += key->size() + (**row).size();
+    }
+    RecordProperty(prefix + "exclusive_choice_and_holds_bytes", std::to_string(retainedBytes));
     auto abort = [&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); };
     ASSERT_OK(local(abort));
     auto terminal = local(observe);
