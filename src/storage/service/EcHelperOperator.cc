@@ -8,10 +8,6 @@
 
 namespace hf3fs::storage {
 namespace {
-uint64_t unixMillis() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
 Uuid uuid(const std::array<uint8_t, 16> &bytes) {
   Uuid result = Uuid::zero();
   std::copy(bytes.begin(), bytes.end(), std::begin(result.data));
@@ -64,7 +60,7 @@ Result<Void> StorageOperator::initEcHelpers() {
 
 CoTryTask<EcHelperHopRsp> StorageOperator::executeEcHelper(const EcHelperHopReq &request,
                                                          net::Address::Type transportType) {
-  const auto receivedAt = std::chrono::steady_clock::now();
+  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
   EcHelperHopRsp response;
   if (transportType != net::Address::TCP && transportType != net::Address::RDMA) {
     response.result = makeError(StatusCode::kInvalidArg, "helper requires explicit TCP or RDMA ingress");
@@ -76,6 +72,10 @@ CoTryTask<EcHelperHopRsp> StorageOperator::executeEcHelper(const EcHelperHopReq 
   }
   // Non-waiting limits prevent an exhausted recursive chain from deadlocking
   // itself. All 64 occupied slots still leave control25/26 independent.
+  if (!budget || budget->expired()) {
+    response.result = makeError(StorageClientCode::kTimeout);
+    co_return response;
+  }
   auto session = ecHelpers_->sessions->acquire();
   if (!session) {
     response.result = makeError(session.error());
@@ -90,12 +90,12 @@ CoTryTask<EcHelperHopRsp> StorageOperator::executeEcHelper(const EcHelperHopReq 
   // child completes. Session and budget outlive the owned response/postchecks.
   response.result = co_await folly::coro::co_withCancellation(
       CancellationToken{},
-      executeEcHelperOwned(request, receivedAt, transportType).scheduleOn(&ecHelpers_->executor));
+      executeEcHelperOwned(request, *budget, transportType).scheduleOn(&ecHelpers_->executor));
   co_return response;
 }
 
 CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopReq request,
-                                                                   std::chrono::steady_clock::time_point receivedAt,
+                                                                   EcHelperDeadline budget,
                                                                    net::Address::Type transportType) {
   try {
     auto planResult = EcRepairPlan::create(request.plan);
@@ -104,12 +104,8 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     const uint8_t position = request.packet.nextHelper;
     const uint32_t block = request.packet.blockIndex;
     if (position >= 10) co_return makeError(StatusCode::kInvalidArg, "helper position is out of range");
-    const auto wallNow = unixMillis();
-    if (request.deadlineUnixMillis <= wallNow || request.deadlineUnixMillis - wallNow > 60000) {
-      co_return makeError(StorageClientCode::kTimeout, "helper requires a finite absolute deadline within 60 seconds");
-    }
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(request.deadlineUnixMillis - wallNow);
+    if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
+    const auto deadline = budget.localDeadline;
     const auto &source = plan->input().sources[position];
     EcReadBlockV2Req read;
     read.request.identity = source.identity;
@@ -140,7 +136,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                                  uuid(identity.engine),
                                  uuid(identity.incarnation)};
     const auto validate = [&]() -> Result<Void> {
-      if (std::chrono::steady_clock::now() >= deadline || unixMillis() >= request.deadlineUnixMillis) {
+      if (budget.expired()) {
         return makeError(StorageClientCode::kTimeout);
       }
       RETURN_ON_ERROR(validateEcTarget(target, false));
@@ -178,7 +174,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     binding.client_namespace = bytes(plan->input().clientNamespace);
     // RocksDB cold fence loading runs on the separate helper executor. Do not
     // register a target here or keep any DB transaction across a remote await.
-    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), receivedAt, deadline};
+    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), budget.receivedAt, deadline};
     auto grantExpires = std::min(helper.claims.expiresAtSeconds, read.grant.claims.expiresAtSeconds);
     if (position != 0) grantExpires = std::min(grantExpires, request.predecessor.expiresAtSeconds);
     auto wait = loadBudget.remaining(EcScopeLoadBudget::Clock::now(), grantExpires, ecAuthorizationNow_());

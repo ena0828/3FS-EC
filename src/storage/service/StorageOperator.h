@@ -22,6 +22,7 @@
 #include "fbs/storage/Ec.h"
 #include "fbs/storage/EcAuthorized.h"
 #include "fbs/storage/EcGcDiscovery.h"
+#include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcStageResultV2.h"
 #include "storage/aio/AioReadWorker.h"
@@ -65,6 +66,8 @@ class StorageOperator {
     CONFIG_OBJ(ec_rmw_client, client::StorageClient::Config);
     CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
     CONFIG_ITEM(enable_ec_helpers, false);
+    // Deployment bound on the UTC offset between the originating client and this Storage.
+    CONFIG_ITEM(ec_helper_clock_uncertainty_ms, 0u, [](auto value) { return value < EcHelperDeadline::kMaximumMillis; });
     CONFIG_ITEM(ec_helper_key_file, Path{});
     CONFIG_ITEM(enable_ec_gc, false);
     CONFIG_ITEM(ec_gc_key_file, Path{});
@@ -220,10 +223,10 @@ class StorageOperator {
 
   Result<Void> initEcHelpers();
   CoTryTask<EcHelperHopResult> executeEcHelperOwned(EcHelperHopReq,
-                                                   std::chrono::steady_clock::time_point receivedAt,
+                                                   EcHelperDeadline deadline,
                                                    net::Address::Type transportType);
   CoTryTask<EcHelperDirectHopResult> executeEcHelperDirectOwned(EcHelperDirectHopReq,
-                                                              std::chrono::steady_clock::time_point receivedAt,
+                                                              EcHelperDeadline deadline,
                                                               net::Address::Type transportType);
   std::unique_ptr<EcHelperRuntime> ecHelpers_;
 

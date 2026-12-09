@@ -5,6 +5,7 @@
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/storage/EcRequestControl.h"
+#include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -302,13 +303,8 @@ CoTryTask<storage::EcRepairBlock> NativeEcRepairTransport::helperBlock(Plan plan
     request.routeVersions[i] = bindings_.sources[i].request.vChainId.chainVer;
   }
   request.packet = helperPacket(std::move(*seed));
-  const auto remaining =
-      std::chrono::duration_cast<std::chrono::milliseconds>(control.deadline - std::chrono::steady_clock::now());
-  if (remaining.count() <= 0) co_return makeError(StorageClientCode::kTimeout);
-  const auto wall =
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-          .count();
-  request.deadlineUnixMillis = wall + std::min<int64_t>(60000, remaining.count());
+  request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+  if (!request.deadlineUnixMillis) co_return makeError(StorageClientCode::kTimeout);
   storage::client::EcRequestControl options{control.deadline,
                                             control.cancellation,
                                             transport_,
@@ -381,13 +377,8 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
       request.targetRouteVersions[target] = bindings_.targets[target].request.vChainId.chainVer;
     }
     request.packet = helperPacket(std::move(*seed));
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(control.deadline - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0) co_return makeError(failure(Status(StorageClientCode::kTimeout)));
-    const auto wall =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count();
-    request.deadlineUnixMillis = wall + std::min<int64_t>(60000, remaining.count());
+    request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+    if (!request.deadlineUnixMillis) co_return makeError(failure(Status(StorageClientCode::kTimeout)));
     if (auto valid = validateEcHelperDirectRequest(*plan_, request); !valid)
       co_return makeError(failure(valid.error()));
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));

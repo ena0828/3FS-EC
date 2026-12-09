@@ -21,6 +21,7 @@
 #include "common/utils/SemaphoreGuard.h"
 #include "common/utils/StatusCodeConversion.h"
 #include "common/utils/StringUtils.h"
+#include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -3823,7 +3824,9 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq r
   if (node->app.nodeId != source.endpoint.nodeId) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
   CO_RETURN_ON_ERROR(check());
   const DebugOptions debug;
-  const auto remaining = control.deadline - std::chrono::steady_clock::now();
+  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, 0);
+  if (!budget) co_return makeError(StorageClientCode::kTimeout);
+  const auto remaining = std::min(control.deadline, budget->localDeadline) - std::chrono::steady_clock::now();
   if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
   ClientRequestContext
       context(MethodType::executeEcHelper, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
@@ -3835,6 +3838,7 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq r
   CO_RETURN_ON_ERROR(response);
   CO_RETURN_ON_ERROR(response->result);
   CO_RETURN_ON_ERROR(check());
+  if (budget->expired()) co_return makeError(StorageClientCode::kTimeout);
   if (response->result->packet.blockIndex != request.packet.blockIndex)
     co_return makeError(StatusCode::kDataCorruption);
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(**plan, response->result->packet));
@@ -3861,13 +3865,9 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
     auto plan = EcRepairPlan::create(request.plan);
     CO_RETURN_ON_ERROR(plan);
     CO_RETURN_ON_ERROR(validateEcHelperDirectRequest(**plan, request));
-    const auto wall = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::system_clock::now().time_since_epoch()).count());
-    if (request.deadlineUnixMillis <= wall || request.deadlineUnixMillis - wall > 60000)
-      co_return makeError(StorageClientCode::kTimeout);
-    const auto deadline = std::min(control.deadline,
-                                  std::chrono::steady_clock::now() +
-                                      std::chrono::milliseconds(request.deadlineUnixMillis - wall));
+    const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, 0);
+    if (!budget) co_return makeError(StorageClientCode::kTimeout);
+    const auto deadline = std::min(control.deadline, budget->localDeadline);
     if (!ecHelperConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
     auto release = folly::makeGuard([this] { ecHelperConcurrency_.signal(); });
     const auto position = request.packet.nextHelper;
@@ -3896,7 +3896,7 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
       co_return makeError(response.error());
     }
     if (!response->result) co_return unknown();
-    if (!check() || std::chrono::steady_clock::now() >= deadline) co_return unknown();
+    if (!check() || budget->expired()) co_return unknown();
     node = getEcNodeInfo(getCurrentRoutingInfo(),
                          {source.endpoint.chainId, request.sourceRouteVersions[position]},
                          source.endpoint.targetId);

@@ -11,10 +11,6 @@
 
 namespace hf3fs::storage {
 namespace {
-uint64_t directWallMillis() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
 Uuid directUuid(const std::array<uint8_t, 16> &value) {
   auto out = Uuid::zero();
   std::copy(value.begin(), value.end(), std::begin(out.data));
@@ -61,7 +57,7 @@ auto directUnknown() {
 
 CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcHelperDirectHopReq &request,
                                                                      net::Address::Type transportType) {
-  const auto receivedAt = std::chrono::steady_clock::now();
+  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
   EcHelperDirectHopRsp response;
   if (transportType != net::Address::TCP && transportType != net::Address::RDMA) {
     response.result = makeError(StatusCode::kInvalidArg, "direct helper requires explicit TCP or RDMA ingress");
@@ -75,6 +71,10 @@ CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcH
       request.packet.outputs[0].data.size() > kEcIntegrityBlockBytes ||
       request.packet.outputs[1].data.size() > kEcIntegrityBlockBytes) {
     response.result = makeError(StatusCode::kInvalidArg);
+    co_return response;
+  }
+  if (!budget || budget->expired()) {
+    response.result = makeError(StorageClientCode::kTimeout);
     co_return response;
   }
   auto session = ecHelpers_->sessions->acquire();
@@ -91,7 +91,7 @@ CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcH
     // Copy only after bounded admission. A network waiter disappearing cannot
     // cancel these owned frames or destroy their tickets while a child runs.
     response.result = co_await folly::coro::co_withCancellation(
-        CancellationToken{}, executeEcHelperDirectOwned(request, receivedAt, transportType).scheduleOn(&ecHelpers_->executor));
+        CancellationToken{}, executeEcHelperDirectOwned(request, *budget, transportType).scheduleOn(&ecHelpers_->executor));
   } catch (...) {
     // Includes construction/await/response failures outside the owned body.
     // Conservatively retain uncertainty even if this particular copy failed early.
@@ -102,7 +102,7 @@ CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcH
 
 CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     EcHelperDirectHopReq request,
-    std::chrono::steady_clock::time_point receivedAt,
+    EcHelperDeadline budget,
     net::Address::Type transportType) {
   bool dispatchedMutation = false;
   // The stored closure and all referenced locals outlive this immediately joined
@@ -114,11 +114,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(validateEcHelperDirectRequest(*plan, request));
     const auto position = request.packet.nextHelper;
     const auto block = request.packet.blockIndex;
-    const auto wall = directWallMillis();
-    if (request.deadlineUnixMillis <= wall || request.deadlineUnixMillis - wall > 60000)
-      co_return makeError(StorageClientCode::kTimeout);
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(request.deadlineUnixMillis - wall);
+    if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
+    const auto deadline = budget.localDeadline;
     const auto &source = plan->input().sources[position];
     EcReadBlockV2Req read;
     read.request = directAccess(source, request.sourceRouteVersions[position]);
@@ -139,7 +136,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const EcScopeEndpoint actual{components_.appInfo.nodeId, target->vChainId.chainId, target->targetId,
                                  directUuid(identity.engine), directUuid(identity.incarnation)};
     const auto validate = [&]() -> Result<Void> {
-      if (std::chrono::steady_clock::now() >= deadline || directWallMillis() >= request.deadlineUnixMillis)
+      if (budget.expired())
         return makeError(StorageClientCode::kTimeout);
       RETURN_ON_ERROR(validateEcTarget(target, false));
       RETURN_ON_ERROR(target->storageTarget->checkEcScopeTarget(identity));
@@ -169,7 +166,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     auto expires = std::min({request.helpers[position].claims.expiresAtSeconds, claims.expiresAtSeconds,
                              request.delegation.directGrant.claims.expiresAtSeconds});
     if (position) expires = std::min(expires, request.predecessor.expiresAtSeconds);
-    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), receivedAt, deadline};
+    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), budget.receivedAt, deadline};
     auto wait = loadBudget.remaining(EcScopeLoadBudget::Clock::now(), expires, ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
