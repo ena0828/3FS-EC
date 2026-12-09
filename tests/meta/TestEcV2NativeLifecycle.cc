@@ -51,6 +51,7 @@
 #include "meta/service/MetaSerdeService.h"
 #include "meta/store/EcCatalog.h"
 #include "meta/store/EcFileExecutionCatalog.h"
+#include "meta/store/EcTreeGcCatalog.h"
 #include "meta/store/EcFileOutputResolutionCatalog.h"
 #include "meta/store/EcFileRepairCatalog.h"
 #include "meta/store/EcFileTruncateCatalog.h"

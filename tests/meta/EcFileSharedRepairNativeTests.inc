@@ -110,3 +110,129 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
     EXPECT_TRUE(closed.progress.sourceReleased);
   }
 }
+
+TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndRetirements) {
+  using namespace hf3fs::client::ec;
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "shared-gc");
+  open.session = Uuid::random();
+  open.shardBytes = kShardBytes;
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  const auto object = opened->object.object;
+  AdvanceEcFilePwriteReq first;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 13, 17), false, first));
+  std::array<EcManifest, 3> revisions;
+  {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget t(*raw);
+    auto w = blockingWait(EcFileExecutionCatalog::get(t, {user_.uid, metaClientId_.uuid}, object, first.child));
+    ASSERT_OK(w);
+    ASSERT_TRUE(w->record.drain && w->record.drain->verifiedManifest);
+    revisions[0] = *w->record.drain->verifiedManifest;
+  }
+  for (unsigned step = 0; step < 2; ++step) {
+    SCOPED_TRACE(step);
+    opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    std::array<uint8_t, 10> order{};
+    for (uint8_t n = 0, count = 0; count < order.size(); ++n)
+      if (n != step) order[count++] = n;
+    auto run = prepareEcTreeRepair(opened->session, opened->root, fmt::format("shared-gc-{}", step), 0,
+                                   1u << step, EcFileRepairMode::ClientPipeline, order, 1);
+    ASSERT_OK(run);
+    run->intent.version = kEcSharedFileRepairVersion;
+    auto journal = EcTreeRepairJournal::create(std::filesystem::path(traces_.path().string()) /
+                                              fmt::format("gc-repair-{}", step), *run);
+    ASSERT_OK(journal);
+    auto result = (*client)->repair(**journal, ctl());
+    ASSERT_FALSE(result.failure) << (result.failure ? result.failure->describe() : "");
+    ASSERT_TRUE(result.progress.record && result.progress.record->state == EcFileRepairState::Published);
+    auto repeat = request<AdvanceEcFileRepairReq>();
+    repeat.intent = run->intent;
+    repeat.uuid = run->publishRequest;
+    repeat.action = EcFileRepairAdvance::Publish;
+    ASSERT_OK(blockingWait(metaClient_->advanceEcFileRepair(repeat)));
+    auto closed = (*client)->closeDebt(**journal, ctl());
+    ASSERT_FALSE(closed.failure);
+    ASSERT_TRUE(closed.progress.outputDrained && closed.progress.sourceReleased);
+    auto raw = kv_->createReadWriteTransaction();
+    auto manifest = blockingWait(EcCatalog::getManifest(*raw, object, 0, result.progress.record->child.targetRevision));
+    ASSERT_OK(manifest);
+    revisions[step + 1] = manifest->manifest;
+  }
+  const auto &inherited = revisions[0].fragments[2].identity;
+  const auto &replacement = revisions[1].fragments[0].identity;
+  EXPECT_FALSE(serde::equals(replacement, revisions[0].fragments[0].identity));
+  EXPECT_TRUE(serde::equals(replacement, revisions[2].fragments[0].identity));
+  const auto checkRefs = [&](const auto &id, uint64_t count) {
+    auto raw = kv_->createReadWriteTransaction();
+    auto r = blockingWait(EcCatalog::getFragmentRef(*raw, id));
+    ASSERT_OK(r);
+    EXPECT_EQ(r->references, count);
+  };
+  ASSERT_NO_FATAL_FAILURE(checkRefs(inherited, 3));
+  ASSERT_NO_FATAL_FAILURE(checkRefs(replacement, 2));
+  auto admin = fileOutputRequest({});
+  ASSERT_OK(admin);
+  auto collect = request<CollectEcFragmentV2Req>();
+  collect.user = admin->user;
+  collect.object = object;
+  collect.identity = replacement;
+  collect.claimId = Uuid::random();
+  ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(collect)), StatusCode::kTokenStale);
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq overwritten;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 13, 34), false, overwritten));
+  metaConfig_.set_enable_ec_revision_retirement(true);
+  auto work = request<AdvanceEcTreeReclaimReq>();
+  work.user = admin->user;
+  work.object = object;
+  auto queue = blockingWait(metaClient_->advanceEcTreeReclaim(work));
+  ASSERT_OK(queue);
+  for (size_t n = 0; !queue->progress.next.is_nil() && n < 128; ++n) {
+    work.node = queue->progress.next;
+    work.uuid = Uuid::random();
+    queue = blockingWait(metaClient_->advanceEcTreeReclaim(work));
+    ASSERT_OK(queue);
+  }
+  ASSERT_TRUE(queue->progress.next.is_nil());
+  for (size_t n = 0; n < revisions.size(); ++n) {
+    SCOPED_TRACE(n);
+    auto retire = request<RetireEcRevisionV2Req>();
+    retire.user = admin->user;
+    retire.object = object;
+    retire.stripe = 0;
+    retire.revision = revisions[n].revision;
+    ASSERT_OK(blockingWait(metaClient_->retireEcRevisionV2(retire)));
+    ASSERT_OK(blockingWait(metaClient_->retireEcRevisionV2(retire)));
+    ASSERT_NO_FATAL_FAILURE(checkRefs(inherited, 2 - n));
+    ASSERT_NO_FATAL_FAILURE(checkRefs(replacement, n == 0 ? 2 : 2 - n));
+    if (n < 2) ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(collect)), StatusCode::kTokenStale);
+  }
+  auto removed = blockingWait(metaClient_->collectEcFragmentV2(collect));
+  ASSERT_OK(removed);
+  auto key = storage::EcScopeControlKey::loadFile(std::filesystem::path(controlKeyPath_.string()));
+  ASSERT_OK(key);
+  auto raw = kv_->createReadWriteTransaction();
+  auto origin = blockingWait(EcTreeGcCatalog::closureForClaim(*raw, object, replacement, collect.claimId, **key));
+  ASSERT_OK(origin);
+  EXPECT_EQ(origin->drain.identity.scopeId, revisions[1].fragments[0].operation);
+  EXPECT_EQ(origin->drain.identity.endpoints.count, 1);
+  auto query = request<QueryEcFragmentGcV2Req>();
+  query.user = admin->user;
+  query.object = object;
+  query.identity = replacement;
+  query.claimId = collect.claimId;
+  auto replay = blockingWait(metaClient_->queryEcFragmentGcV2(query));
+  ASSERT_OK(replay);
+  EXPECT_EQ(removed->ledgerSha256, replay->ledgerSha256);
+}
