@@ -180,7 +180,7 @@ impl ImmutableStagingEngine {
         slot.unknown = false;
         // Active's held allocation is counted once. Sealed's pending holder is
         // separate and must not decrement StageRegistry::active.
-        self.finish_terminal(slot);
+        self.finish_terminal(slot)?;
         slot.gc_pending = None;
         Ok(EcStageGcReceipt {
             claim_id: ledger.claim_id,
@@ -211,7 +211,7 @@ impl ImmutableStagingEngine {
             }
             error
         })?;
-        let mut slot = handle.lock().map_err(|_| ImmutableStageError::Busy)?;
+        let mut slot = Self::lock_slot(&handle)?;
         if let Some(ledger) = self.0.engine.meta_store.stage_gc_record(key)? {
             if !ledger.matches(key, claim) {
                 Self::log_gc_rejection(claim, "gc.ledger_mismatch", 64, 0, 0, 0);
@@ -361,7 +361,7 @@ impl ImmutableStagingEngine {
             }
             error
         })?;
-        let mut slot = handle.lock().map_err(|_| ImmutableStageError::Busy)?;
+        let mut slot = Self::lock_slot(&handle)?;
         let Some(ledger) = self.0.engine.meta_store.stage_gc_record(key)? else {
             let present = u16::from(slot.record.is_some()) | (u16::from(slot.chunk.is_some()) << 1)
                 | (u16::from(slot.gc_pending.is_some()) << 2) | (u16::from(slot.unknown) << 3);

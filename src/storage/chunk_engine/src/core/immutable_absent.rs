@@ -77,14 +77,14 @@ impl ImmutableStagingEngine {
         // Install/find the very same per-key serialization used by Begin and
         // old GC. No registry lock is held while reading or syncing RocksDB.
         let slot={
-            let mut r=self.0.registry.lock().unwrap();
+            let mut r = self.lock_registry()?;
             if let Some(slot)=r.slots.get(&Bytes::from(key)) {slot.clone()} else {
                 Self::cache_space(&mut r,self.0.limits.max_cached_records)?;
                 let slot=Arc::new(Mutex::new(StageSlot {record:None,chunk:None,unknown:false,gc_pending:None}));
                 r.slots.insert(key.into(),slot.clone()); slot
             }
         };
-        let mut slot=slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         let engine=&self.0.engine;
         let prior=engine.meta_store.stage_absent_record(key)?;
         if let Some(r)=&prior {if r!=&expected {

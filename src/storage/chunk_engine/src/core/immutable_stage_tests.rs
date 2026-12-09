@@ -4,6 +4,89 @@ use std::io::Write;
 // Engine::open creates 5,632 descriptors. Serialize this module's real-engine
 // tests rather than hiding resource failures with skipped tests or fake stores.
 static ENGINE_TEST: Mutex<()> = Mutex::new(());
+
+fn poison<T>(mutex: &Mutex<T>) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("test interrupted a holder");
+    }));
+    assert!(result.is_err());
+    assert!(mutex.is_poisoned());
+}
+
+#[test]
+fn poisoned_stage_slot_preserves_its_reservation_until_reopen() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, mut config) = root();
+    let bytes = data(4096, 7);
+    let request = spec(&bytes, 1);
+    let key = b"ec-interrupted-slot";
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    engine.begin(key, &request).unwrap();
+    append_all(&engine, key, &request, &bytes);
+    let reserved = position(&engine, key);
+    poison(&engine.slot(key).unwrap());
+
+    assert!(matches!(
+        engine.query(key, &request.stage_id),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        engine.seal(key, &request.stage_id),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
+    let other = b"ec-unaffected-slot";
+    let other_spec = spec(&bytes, 2);
+    engine.begin(other, &other_spec).unwrap();
+    append_all(&engine, other, &other_spec, &bytes);
+    assert_ne!(engine.seal(other, &other_spec.stage_id).unwrap().pos, reserved);
+    assert_eq!(engine.lock_registry().unwrap().active, 1);
+    drop(engine);
+
+    config.create = false;
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    assert!(engine.query(key, &request.stage_id).unwrap().needs_reconcile);
+    let status = engine.reconcile(key, &request.stage_id).unwrap();
+    assert_eq!(status.prefix_bytes, bytes.len() as u32);
+    assert_eq!(engine.seal(key, &request.stage_id).unwrap().pos, reserved);
+    assert_eq!(engine.read_sealed_block(key, &request.stage_id, 0).unwrap(), bytes);
+    assert_eq!(engine.lock_registry().unwrap().active, 0);
+}
+
+#[test]
+fn poisoned_stage_registry_fails_closed_until_reopen() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, mut config) = root();
+    let bytes = data(4096, 4);
+    let request = spec(&bytes, 1);
+    let key = b"ec-interrupted-registry";
+    let other = b"ec-unallocated";
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    engine.begin(key, &request).unwrap();
+    let reserved = position(&engine, key);
+    poison(&engine.0.registry);
+    assert!(matches!(
+        engine.begin(other, &request),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        engine.append(key, &request.stage_id, 0, &bytes),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
+    drop(engine);
+
+    config.create = false;
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    assert!(matches!(
+        engine.query(other, &request.stage_id),
+        Err(ImmutableStageError::Missing)
+    ));
+    let status = engine.reconcile(key, &request.stage_id).unwrap();
+    assert_eq!(status.prefix_bytes, 0);
+    append_all(&engine, key, &request, &bytes);
+    assert_eq!(engine.seal(key, &request.stage_id).unwrap().pos, reserved);
+    assert_eq!(engine.read_sealed_block(key, &request.stage_id, 0).unwrap(), bytes);
+}
 // The joint format record is owned by ec_scope, separate from stage records.
 const STAGE_FORMAT_PREFIX: u8 = 15;
 

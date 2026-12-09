@@ -20,7 +20,7 @@ use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const IMMUTABLE_STAGE_ENGINE_DIRECTORY: &str = "engine-ec-v2";
 pub const IMMUTABLE_STAGE_ROOT_MARKER: &[u8] = b"3FS_EC_ENGINE_ROOT_V2\n";
@@ -397,7 +397,9 @@ impl ImmutableStagingEngine {
                 let Some(slot) = registry.slots.get(&Bytes::from(&value[1..])) else {
                     return Err(Error::MetaError("orphan stage position index".into()));
                 };
-                let slot = slot.lock().unwrap();
+                let slot = slot.lock().map_err(|_| {
+                    Error::MetaError("poisoned slot during recovery".into())
+                })?;
                 let record = slot.record.as_ref().unwrap();
                 if record.state != ImmutableStageState::Active || record.pos != pos {
                     return Err(Error::MetaError("mismatched stage position index".into()));
@@ -518,7 +520,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<()> {
         self.check_key(key)?;
         let slot = self.slot(key)?;
-        let slot = slot.lock().map_err(|_| ImmutableStageError::Busy)?;
+        let slot = Self::lock_slot(&slot)?;
         let record = slot.record.as_ref().ok_or_else(|| {
             ImmutableStageError::OutcomeUnknown("stage reservation not yet confirmed".into())
         })?;
@@ -569,6 +571,20 @@ impl ImmutableStagingEngine {
         Ok(IoPermit(&self.0.io_in_flight))
     }
 
+    // A panic may have interrupted a durable write or changed ownership
+    // accounting. Keep the holder pinned until the engine reopens its ledger.
+    fn lock_slot(slot: &Mutex<StageSlot>) -> ImmutableStageResult<MutexGuard<'_, StageSlot>> {
+        slot.lock().map_err(|_| {
+            ImmutableStageError::OutcomeUnknown("stage slot poisoned; reopen the engine".into())
+        })
+    }
+
+    fn lock_registry(&self) -> ImmutableStageResult<MutexGuard<'_, StageRegistry>> {
+        self.0.registry.lock().map_err(|_| {
+            ImmutableStageError::OutcomeUnknown("stage registry poisoned; reopen the engine".into())
+        })
+    }
+
     fn cache_space(registry: &mut StageRegistry, limit: usize) -> ImmutableStageResult<()> {
         if registry.slots.len() < limit {
             return Ok(());
@@ -605,10 +621,7 @@ impl ImmutableStagingEngine {
     fn lookup_slot(&self, key: &[u8]) -> ImmutableStageResult<Option<Arc<Mutex<StageSlot>>>> {
         self.check_key(key)?;
         if let Some(slot) = self
-            .0
-            .registry
-            .lock()
-            .unwrap()
+            .lock_registry()?
             .slots
             .get(&Bytes::from(key))
             .cloned()
@@ -616,7 +629,7 @@ impl ImmutableStagingEngine {
             return Ok(Some(slot));
         }
         let record = self.0.engine.meta_store.stage_record(key)?;
-        let mut registry = self.0.registry.lock().unwrap();
+        let mut registry = self.lock_registry()?;
         // A concurrent Begin may have installed its holder while the lookup
         // was reading RocksDB. Always prefer that serialized runtime slot.
         if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
@@ -772,7 +785,7 @@ impl ImmutableStagingEngine {
         let (slot, inserted) = if let Some(slot) = existing {
             (slot, false)
         } else {
-            let mut registry = self.0.registry.lock().unwrap();
+            let mut registry = self.lock_registry()?;
             if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
                 (slot.clone(), false)
             } else {
@@ -791,7 +804,7 @@ impl ImmutableStagingEngine {
                 (slot, true)
             }
         };
-        let mut slot_guard = slot.lock().unwrap();
+        let mut slot_guard = Self::lock_slot(&slot)?;
         if !inserted {
             let record = Self::record_for(&slot_guard, &spec.stage_id)?;
             if record.spec != *spec {
@@ -820,7 +833,7 @@ impl ImmutableStagingEngine {
         let chunk = match allocation {
             Ok(chunk) => Arc::new(chunk),
             Err(error) => {
-                let mut registry = self.0.registry.lock().unwrap();
+                let mut registry = self.lock_registry()?;
                 registry.slots.remove(&Bytes::from(key));
                 registry.active -= 1;
                 return Err(error);
@@ -848,7 +861,7 @@ impl ImmutableStagingEngine {
         stage_id: &[u8; 16],
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let slot = self.slot(key)?;
-        let mut slot = slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         Self::record_for(&slot, stage_id)?;
         let actual = self.actual(key, &slot)?;
         if Some(&actual) != slot.record.as_ref() {
@@ -873,7 +886,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         let record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             return Err(ImmutableStageError::OutcomeUnknown(
@@ -1011,12 +1024,18 @@ impl ImmutableStagingEngine {
         Ok(())
     }
 
-    fn finish_terminal(&self, slot: &mut StageSlot) {
+    fn finish_terminal(&self, slot: &mut StageSlot) -> ImmutableStageResult<()> {
         // The reference is released only after a confirmed terminal write or
         // successful reconciliation. There is at most one holder per stage.
-        if slot.chunk.take().is_some() {
-            self.0.registry.lock().unwrap().active -= 1;
+        if slot.chunk.is_some() {
+            let mut registry = self.lock_registry()?;
+            registry.active = registry.active.checked_sub(1).ok_or(
+                ImmutableStageError::Corrupt("terminal stage has no active reservation"),
+            )?;
+            drop(registry);
+            slot.chunk.take();
         }
+        Ok(())
     }
 
     /// Validate the exact authoritative state and completed prefix, then sync
@@ -1029,7 +1048,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         Self::record_for(&slot, stage_id)?;
         self.reconcile_locked(key, &mut slot)
     }
@@ -1162,7 +1181,7 @@ impl ImmutableStagingEngine {
         slot.record = Some(record);
         slot.unknown = false;
         if slot.record.as_ref().unwrap().state != ImmutableStageState::Active {
-            self.finish_terminal(slot);
+            self.finish_terminal(slot)?;
         }
         Ok(Self::status(&slot))
     }
@@ -1172,7 +1191,7 @@ impl ImmutableStagingEngine {
     pub fn seal(&self, key: &[u8], stage_id: &[u8; 16]) -> ImmutableStageResult<ChunkMeta> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         let mut record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             if record.state == ImmutableStageState::Sealed && slot.chunk.is_none() {
@@ -1233,7 +1252,7 @@ impl ImmutableStagingEngine {
         self.publish_cache(key, &record)?;
         slot.record = Some(record.clone());
         slot.unknown = false;
-        self.finish_terminal(&mut slot);
+        self.finish_terminal(&mut slot)?;
         Ok(record.metadata())
     }
 
@@ -1247,7 +1266,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = slot.lock().unwrap();
+        let mut slot = Self::lock_slot(&slot)?;
         let mut record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             if record.state == ImmutableStageState::Aborted && slot.chunk.is_none() {
@@ -1283,7 +1302,7 @@ impl ImmutableStagingEngine {
         self.write_batch(batch, StageWritePoint::Abort)?;
         slot.record = Some(record);
         slot.unknown = false;
-        self.finish_terminal(&mut slot);
+        self.finish_terminal(&mut slot)?;
         Ok(Self::status(&slot))
     }
 
@@ -1297,7 +1316,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<Vec<u8>> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let slot = slot.lock().unwrap();
+        let slot = Self::lock_slot(&slot)?;
         let record = Self::record_for(&slot, stage_id)?;
         if record.state != ImmutableStageState::Sealed || index >= record.spec.block_count() {
             return Err(ImmutableStageError::NotActive);
