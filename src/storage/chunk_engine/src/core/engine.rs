@@ -1146,10 +1146,10 @@ impl Engine {
         prefix: &[u8],
         chain_ver: u32,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        // Reconstructing owners from the process-local writing list is only
-        // safe while its retained position accounting is trustworthy.
-        drop(self.lock_retained_writing()?);
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
+        // Bind the recovery owners to one healthy snapshot. Replacement
+        // takes these locks in the same order.
+        let retained = self.lock_retained_writing()?;
 
         let mut chunks = Vec::with_capacity(writing_list.len());
         let mut uncommitted_chunks = Vec::with_capacity(writing_list.len());
@@ -1167,6 +1167,7 @@ impl Engine {
             });
             uncommitted_chunks.push((chunk_id.clone(), holder.chunk.meta().clone()));
         }
+        drop(retained);
         drop(writing_list);
         self.commit_chunks(chunks, true)?;
         Ok(uncommitted_chunks)
