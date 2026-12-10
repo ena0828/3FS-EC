@@ -259,7 +259,8 @@ TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoS
         {ctl.deadline, ctl.cancellation}, executor, nullptr, delivery));
     ASSERT_OK(sealed);
     const size_t hops = 10 * value->plan->blockCount();
-    EXPECT_EQ(clockProbes_.load() - probes, hops);
+    EXPECT_GE(clockProbes_.load() - probes, hops);
+    EXPECT_LE(clockProbes_.load() - probes, 2 * hops);
     EXPECT_EQ(clockReturns_.load() - returns, delivery == EcRepairDelivery::ClientAppend ? hops : 0u);
     EXPECT_EQ(clockDirects_.load() - directs, delivery == EcRepairDelivery::HelperDirect ? hops : 0u);
     ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before));

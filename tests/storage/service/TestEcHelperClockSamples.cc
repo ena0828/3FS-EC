@@ -1,4 +1,5 @@
 #include <atomic>
+#include <folly/experimental/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <thread>
@@ -169,7 +170,7 @@ TEST(TestEcHelperClockSamples, LatePreparationMaySpendOneFreshProposal) {
   };
   auto now = ecHelperBootMicros();
   ASSERT_TRUE(now);
-  auto result = blockingWait(client::prepareEcHelperClockExchange(
+  auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
       *now + 3'000'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, delayed));
   ASSERT_TRUE(result);
   ASSERT_EQ(proposals.size(), 2u);
@@ -191,7 +192,7 @@ TEST(TestEcHelperClockSamples, FailedOrUnmatchedProbeDoesNotIssueAnotherProposal
     };
     auto now = ecHelperBootMicros();
     ASSERT_TRUE(now);
-    auto result = blockingWait(client::prepareEcHelperClockExchange(
+    auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
         *now + 3'000'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, rejected));
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(), busy ? StorageClientCode::kResourceBusy : StatusCode::kTokenMismatch);
