@@ -108,6 +108,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   }
   EcFileTreeReadOutput output;
   output.snapshot = *fixed;
+  // allocate() zero-initializes the payload, including holes and partial Data tails.
   auto payload = budget->allocate(fixed->readableLength);
   if (!payload)
     error = std::move(payload.error());
@@ -119,7 +120,6 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   auto clipped = plan ? clipEcFileRead(*plan, fixed->root.visibleLength)
                       : Result<EcFileExtentPlan>(makeError(StatusCode::kInvalidArg));
   if (!clipped) error = std::move(clipped.error());
-  if (!error) std::fill(output.data.bytes().begin(), output.data.bytes().end(), 0);
   size_t copied = 0;
   for (size_t i = 0; !error && i < fixed->stripeCount; ++i) {
     auto check = active(control);
