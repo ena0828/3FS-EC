@@ -130,11 +130,43 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::get(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child) {
   co_return co_await read(t, owner, object, child, false);
 }
+CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::observe(Tx &t, const EcFileOutputIdentity &id) {
+  auto index = co_await load<EcFileRepairChildIndex>(t, idKey(KeyPrefix::EcFileRepairChild, id.object, id.child));
+  CO_RETURN_ON_ERROR(index);
+  if (*index) {
+    if ((**index).operation.is_nil()) co_return makeError(StatusCode::kDataCorruption);
+    auto repair = co_await indexedRepair(t, id.owner, id.object, id.child, **index, StatusCode::kDataCorruption);
+    CO_RETURN_ON_ERROR(repair);
+    if (repair->intent.operation != id.parent) co_return makeError(StatusCode::kTokenMismatch);
+    co_return co_await readIssuance(t, std::move(*repair), false);
+  }
+
+  auto parent = co_await EcFileRepairCatalog::query(t, id.owner, id.object, id.parent);
+  CO_RETURN_ON_ERROR(parent);
+  if (*parent) {
+    if ((**parent).intent.child != id.child) co_return makeError(StatusCode::kTokenMismatch);
+    co_return makeError(StatusCode::kDataCorruption, "registered repair lost its child index");
+  }
+  // ECFE is shared by repairs, writes and truncate tails. Only an empty key
+  // together with the two absent repair records describes an unstarted lookup.
+  auto raw = co_await t.get(idKey(KeyPrefix::EcFileExecution, id.object, id.child));
+  CO_RETURN_ON_ERROR(raw);
+  if (!*raw) co_return makeError(MetaCode::kNotFound);
+  if (hasTag(**raw) || EcFileRepairCatalog::hasSharedLayoutTag(**raw))
+    co_return makeError(StatusCode::kDataCorruption, "shared execution lost its original repair");
+  auto other = co_await EcFileExecutionCatalog::get(t, id.owner, id.object, id.child);
+  CO_RETURN_ON_ERROR(other);
+  co_return makeError(StatusCode::kTokenMismatch, "execution uses a different operation");
+}
 CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::read(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool installing) {
   auto repair = co_await EcFileRepairCatalog::byChild(t, owner, object, child);
   CO_RETURN_ON_ERROR(repair);
-  auto raw = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, child));
+  co_return co_await readIssuance(t, std::move(*repair), installing);
+}
+CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
+    Tx &t, EcFileRepairRecord repair, bool installing) {
+  auto raw = co_await t.get(idKey(KeyPrefix::EcFileExecution, repair.intent.object, repair.intent.child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound);
   if (!hasTag(**raw)) co_return makeError(StatusCode::kTokenMismatch, "execution uses a different repair protocol");
@@ -143,7 +175,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::read(
   if (bytes.size() > (64u << 10) || !serde::deserialize(r, bytes) || serde::serialize(r) != bytes || r.version != 2)
     co_return makeError(StatusCode::kDataCorruption);
   EcSharedRepairObservation o;
-  o.repair = std::move(*repair);
+  o.repair = std::move(repair);
   o.selection_ = std::move(r.selection);
   auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &o.sources);
   CO_RETURN_ON_ERROR(layout);

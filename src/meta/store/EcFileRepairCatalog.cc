@@ -145,18 +145,26 @@ CoTryTask<std::optional<EcFileRepairRecord>> EcFileRepairCatalog::query(Tx &t,
   if (!*alias || std::string_view(**alias) != serde::serialize((**r).intent)) co_return makeError(StatusCode::kDataCorruption);
   co_return r;
 }
+namespace {
+CoTryTask<EcFileRepairRecord> indexedRepair(Tx &t, const EcOwner &o, const EcObjectRef &f,
+                                            const Uuid &child, const EcFileRepairChildIndex &index,
+                                            status_code_t missingParent) {
+  if (index.object != f || index.child != child) co_return makeError(StatusCode::kDataCorruption);
+  CO_RETURN_ON_ERROR(owner(index.owner, o));
+  auto r = co_await EcFileRepairCatalog::query(t, o, f, index.operation);
+  CO_RETURN_ON_ERROR(r);
+  if (!*r) co_return makeError(missingParent, "repair child index lost its original parent");
+  if ((**r).intent.child != child) co_return makeError(StatusCode::kDataCorruption);
+  co_return std::move(**r);
+}
+}  // namespace
 CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::byChild(Tx &t,
                                                            const EcOwner &o,
                                                            const EcObjectRef &f,
                                                            const Uuid &child) {
   auto index = co_await require<EcFileRepairChildIndex>(t, idKey(KeyPrefix::EcFileRepairChild, f, child));
   CO_RETURN_ON_ERROR(index);
-  if (index->object != f || index->child != child) co_return makeError(StatusCode::kDataCorruption);
-  CO_RETURN_ON_ERROR(owner(index->owner, o));
-  auto r = co_await required(t, o, f, index->operation);
-  CO_RETURN_ON_ERROR(r);
-  if (r->intent.child != child) co_return makeError(StatusCode::kDataCorruption);
-  co_return r;
+  co_return co_await indexedRepair(t, o, f, child, *index, MetaCode::kNotFound);
 }
 CoTryTask<EcFileChildRecord> EcFileRepairCatalog::executionChild(Tx &t,
                                                                  const EcOwner &o,

@@ -23,7 +23,6 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
     auto begin = request<BeginEcFileRepairReq>();
     begin.intent = i;
     begin.uuid = i.request;
-    ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
     EcFileOutputIdentity identity;
     identity.object = i.object;
     identity.owner = i.owner;
@@ -35,6 +34,10 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
     auto query = request<QueryEcSharedRepairOutputsReq>();
     query.user = auth->user;
     query.identity = identity;
+    // The client has already journaled this identity, but Begin may never
+    // have reached the server. No repair metadata is required to exist yet.
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)), MetaCode::kNotFound);
+    ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
     ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)), MetaCode::kNotFound);
     auto prepare = request<PrepareEcSharedFileRepairReq>();
     prepare.intent = i;
@@ -85,7 +88,53 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
     if (observed.second) EXPECT_TRUE(serde::equals(*observed.second, expected.back()));
     auto replay = blockingWait(metaClient_->queryEcSharedRepairOutputs(query));
     ASSERT_OK(replay);
-    EXPECT_TRUE(serde::equals(observed, replay->observation));
+    EXPECT_EQ(serde::serialize(observed), serde::serialize(replay->observation));
+    if (mask == 1) {
+      auto wrongChild = query;
+      wrongChild.identity.child = Uuid::random();
+      ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(wrongChild)), StatusCode::kTokenMismatch);
+      auto pwrite = query;
+      pwrite.identity.parent = write.operation;
+      pwrite.identity.child = write.child;
+      ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(pwrite)), StatusCode::kTokenMismatch);
+
+      auto key = [&](kv::KeyPrefix prefix, const Uuid &uuid) {
+        std::string value(kv::toStr(prefix));
+        value.append(i.object.incarnation.asStringView());
+        value.append(uuid.asStringView());
+        return value;
+      };
+      const auto parentKey = key(kv::KeyPrefix::EcFileRepair, i.operation);
+      const auto childKey = key(kv::KeyPrefix::EcFileRepairChild, i.child);
+      auto snapshot = kv_->createReadWriteTransaction();
+      auto parentBytes = blockingWait(snapshot->get(parentKey));
+      auto childBytes = blockingWait(snapshot->get(childKey));
+      ASSERT_OK(parentBytes);
+      ASSERT_OK(childBytes);
+      ASSERT_TRUE(*parentBytes && *childBytes);
+      snapshot.reset();
+      auto records = [&](bool parentPresent, bool childPresent) {
+        auto tx = kv_->createReadWriteTransaction();
+        if (parentPresent) {
+          ASSERT_OK(blockingWait(tx->set(parentKey, **parentBytes)));
+        } else {
+          ASSERT_OK(blockingWait(tx->clear(parentKey)));
+        }
+        if (childPresent) {
+          ASSERT_OK(blockingWait(tx->set(childKey, **childBytes)));
+        } else {
+          ASSERT_OK(blockingWait(tx->clear(childKey)));
+        }
+        ASSERT_OK(blockingWait(tx->commit()));
+      };
+      for (const auto [parentPresent, childPresent] : {std::pair{true, false}, {false, true}, {false, false}}) {
+        SCOPED_TRACE(::testing::Message() << "parent=" << parentPresent << " child=" << childPresent);
+        ASSERT_NO_FATAL_FAILURE(records(parentPresent, childPresent));
+        ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)), StatusCode::kDataCorruption);
+      }
+      ASSERT_NO_FATAL_FAILURE(records(true, true));
+      ASSERT_OK(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)));
+    }
   }
   auto full = prepareEcTreeRepair(opened->session, opened->root, "exclude-full-output", 0, 1,
                                   EcFileRepairMode::CentralSerial, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
