@@ -965,6 +965,23 @@ struct QueryEcFileOutputRsp : RspBase {
   SERDE_STRUCT_FIELD(requestId, Uuid::zero());
   SERDE_STRUCT_FIELD(observation, EcFileOutputObservation{});
 };
+struct QueryEcSharedRepairOutputsReq : ReqBase {
+  SERDE_STRUCT_FIELD(identity, EcFileOutputIdentity{});
+
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(checkUuid());
+    RETURN_ON_ERROR(identity.valid());
+    if (client.uuid.is_nil() || identity.ownerKind != EcFileOutputOwner::Repair)
+      return makeError(StatusCode::kInvalidArg);
+    return Void{};
+  }
+};
+struct QueryEcSharedRepairOutputsRsp : RspBase {
+  SERDE_STRUCT_FIELD(clientNamespace, Uuid::zero());
+  SERDE_STRUCT_FIELD(requestId, Uuid::zero());
+  SERDE_STRUCT_FIELD(observation, EcSharedRepairOutputs{});
+};
 
 struct ConfirmEcFileOutputResolutionReq : ReqBase {
   SERDE_STRUCT_FIELD(identity, EcFileOutputIdentity{});
@@ -1556,6 +1573,7 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(bindEcRmwOutput, 52, BindEcRmwOutputReq, BindEcRmwOutputRsp);
 
   META_SERVICE_METHOD(prepareEcSharedFileRepair, 80, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  META_SERVICE_METHOD(queryEcSharedRepairOutputs, 81, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
 #undef META_SERVICE_METHOD
 
  private:

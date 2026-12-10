@@ -99,6 +99,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(closeEcFileRepairDebt, CloseEcFileRepairDebtReq, EcFileRepairRsp);
 
   IMETA_STUB_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  IMETA_STUB_METHOD(queryEcSharedRepairOutputs, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
 #undef IMETA_STUB_METHOD
 };
 

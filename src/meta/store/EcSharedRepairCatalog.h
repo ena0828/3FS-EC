@@ -1,9 +1,10 @@
 #pragma once
 
 #include "EcFileRepairCatalog.h"
+#include "fbs/meta/EcFileOutput.h"
 
 namespace hf3fs::meta::server {
-enum class EcSharedRepairState : uint8_t { Issued = 1, Closing, Drained, Published, Aborted };
+using EcSharedRepairState = EcSharedRepairOutputState;
 
 struct EcSharedRepairObservation {
   EcFileRepairRecord repair;

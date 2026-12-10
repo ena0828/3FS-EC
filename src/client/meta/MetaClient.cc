@@ -583,6 +583,12 @@ CoTryTask<QueryEcFileOutputRsp> MetaClient::queryEcFileOutput(QueryEcFileOutputR
   once.set_retry_init_wait(0_ms);
   co_return co_await retry(&IMetaServiceStub::queryEcFileOutput, req, std::move(once));
 }
+CoTryTask<QueryEcSharedRepairOutputsRsp> MetaClient::queryEcSharedRepairOutputs(QueryEcSharedRepairOutputsReq req) {
+  if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "fixed shared repair query UUID is required");
+  auto once = config_.retry_default();
+  once.set_retry_init_wait(0_ms);
+  co_return co_await retry(&IMetaServiceStub::queryEcSharedRepairOutputs, req, std::move(once));
+}
 CoTryTask<ConfirmEcFileOutputResolutionRsp> MetaClient::confirmEcFileOutputResolution(ConfirmEcFileOutputResolutionReq req) {
   if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "fixed output resolution request UUID is required");
   auto once = config_.retry_default();
