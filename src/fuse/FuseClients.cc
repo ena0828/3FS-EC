@@ -504,7 +504,7 @@ CoTask<void> FuseClients::ioRingWorker(int i, int ths) {
                 memcpy(id.data, arg.bufId, sizeof(id.data));
 
                 std::shared_ptr<lib::ShmBuf> shm;
-                if (i && id == lastId) {
+                if (lastShm && id == lastId) {
                   shm = lastShm;
                 } else {
                   auto it = iovs.shmsById.find(id);
