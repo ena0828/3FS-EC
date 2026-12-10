@@ -218,6 +218,7 @@ struct StageReplyDropState {
   std::optional<uint16_t> delayedReadShard;
   std::shared_ptr<ConcurrentWindow> concurrentWindow;
   std::condition_variable directChanged;
+  size_t clockedDirectFinished = 0;
   DirectTrace direct;
   std::shared_ptr<ReadDelay> directDelay;
   std::shared_ptr<DirectBudgetHold> directBudget;
@@ -236,6 +237,16 @@ class StageReplyDropStorageService : public StorageService {
   StageReplyDropStorageService(StorageOperator &storageOperator, StageReplyDropState &fault)
       : StorageService(storageOperator),
         fault_(fault) {}
+
+  CoTryTask<EcHelperDirectHopRsp> executeClockedEcHelperDirect(serde::CallContext &ctx,
+                                                               const EcClockedHelperDirectReq &request) {
+    auto finished = folly::makeGuard([&] {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.clockedDirectFinished;
+      fault_.directChanged.notify_all();
+    });
+    co_return co_await StorageService::executeClockedEcHelperDirect(ctx, request);
+  }
 
   void disconnectDirect(const net::TransportPtr &transport) {
     const bool tcp = transport->isTCP();
@@ -761,6 +772,9 @@ class TestEcStageService : public ::testing::Test {
       group->setCoroutinesPoolGetter([this](const serde::MessagePacket<> &packet) -> DynamicCoroutinesPool & {
         if (packet.serviceId == StorageSerde<>::kServiceID) {
           if (packet.methodId == StorageSerde<>::executeEcHelperMethodId) ++helperDispatches_;
+          if (packet.methodId == StorageSerde<>::prepareEcHelperClockMethodId) ++clockProbes_;
+          if (packet.methodId == StorageSerde<>::executeClockedEcHelperMethodId) ++clockReturns_;
+          if (packet.methodId == StorageSerde<>::executeClockedEcHelperDirectMethodId) ++clockDirects_;
           // This is the production Components routing function, not a
           // test-only decision duplicating its method classification.
           return components_->getCoroutinesPool(packet.methodId);
@@ -876,6 +890,7 @@ class TestEcStageService : public ::testing::Test {
   bool operatorInitialized_ = false;
   bool helperDispatchStarted_ = false;
   std::atomic<size_t> helperDispatches_{0};
+  std::atomic<size_t> clockProbes_{0}, clockReturns_{0}, clockDirects_{0};
   StageReplyDropState replyDrop_;
   net::Server::Config serverConfig_;
   std::unique_ptr<net::Server> server_;

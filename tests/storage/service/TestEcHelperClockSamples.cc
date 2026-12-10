@@ -1,0 +1,232 @@
+#include <atomic>
+#include <gtest/gtest.h>
+#include <limits>
+#include <thread>
+
+#include "client/storage/EcHelperClockExchange.h"
+#include "common/serde/Serde.h"
+#include "storage/ec_helper/EcHelperClockSamples.h"
+
+namespace hf3fs::storage {
+namespace {
+
+EcHelperClockBinding proposal() {
+  EcHelperClockBinding binding{};
+  binding.planDigest.front() = 1;
+  binding.block = 2;
+  binding.position = 3;
+  binding.mode = kEcHelperClockReturn;
+  binding.budgetMicros = 1001;
+  binding.nonce = Uuid::from(1, 2);
+  return binding;
+}
+
+TEST(TestEcHelperClockSamples, OnlyConfirmsTheReturnedProposalWithinTheOriginalSenderBudget) {
+  const auto base = proposal();
+  const auto made = makeEcHelperClockBinding(base.planDigest, base.block, base.position, base.mode, 40'000);
+  ASSERT_TRUE(made);
+  EXPECT_EQ(made->budgetMicros, 35'000u);
+  const auto longBudget = makeEcHelperClockBinding(base.planDigest, 0, 0, kEcHelperClockDirect, 100'000'000);
+  ASSERT_TRUE(longBudget);
+  EXPECT_EQ(longBudget->budgetMicros, kEcHelperClockMaxMicros);
+  EXPECT_FALSE(makeEcHelperClockBinding(base.planDigest, 0, 0, kEcHelperClockReturn, 1));
+  uint64_t now = 200;
+  EcHelperClockSamples registry([&] { return now; });
+  auto receipt = registry.prepare(*made);
+  ASSERT_TRUE(receipt);
+  EXPECT_TRUE(ecHelperClockCanConfirm(*made, *receipt, made->budgetMicros));
+  EXPECT_FALSE(ecHelperClockCanConfirm(*made, *receipt, made->budgetMicros - 1));
+  receipt->binding.nonce = Uuid::from(3, 4);
+  EXPECT_FALSE(ecHelperClockCanConfirm(*made, *receipt, 100'000));
+  receipt->binding = *made;
+  receipt->ticket = Uuid::zero();
+  EXPECT_FALSE(ecHelperClockCanConfirm(*made, *receipt, 100'000));
+}
+
+TEST(TestEcHelperClockSamples, PrepareReplayPreservesAnchorAndExpiryIsExclusive) {
+  uint64_t now = 100;
+  const auto binding = proposal();
+  EcHelperClockSamples registry([&] { return now; });
+  auto receipt = registry.prepare(binding);
+  ASSERT_TRUE(receipt);
+  // floor(1001 * 999000 / 1001000) = 999. Just before the deadline
+  // the receiver can still accept this exact request.
+  now = 1098;
+  auto duplicate = registry.prepare(binding);
+  ASSERT_TRUE(duplicate);
+  EXPECT_EQ(duplicate->ticket, receipt->ticket);
+  auto admitted = registry.consume(binding, receipt->ticket);
+  ASSERT_TRUE(admitted);
+  EXPECT_EQ(*admitted, 1099u);
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket));
+
+  auto next = registry.prepare(binding);
+  ASSERT_TRUE(next);
+  EXPECT_NE(next->ticket, receipt->ticket);
+  now += 999;
+  const auto late = registry.consume(binding, next->ticket);
+  ASSERT_FALSE(late);
+  EXPECT_EQ(late.error().code(), StorageClientCode::kTimeout);
+}
+
+TEST(TestEcHelperClockSamples, RejectsBindingSubstitutionWithoutConsumingTheValidTicket) {
+  EcHelperClockSamples registry([] { return 250u; });
+  const auto base = proposal();
+  auto receipt = registry.prepare(base);
+  ASSERT_TRUE(receipt);
+  auto changed = base;
+  const auto rejects = [&] {
+    EXPECT_FALSE(registry.consume(changed, receipt->ticket));
+    EXPECT_FALSE(ecHelperClockCanConfirm(base, EcHelperClockConfirmation{changed, receipt->ticket}, 2000));
+    changed = base;
+  };
+  changed.planDigest[0] ^= 1;
+  changed.planDigest[1] = 2;
+  rejects();
+  ++changed.block;
+  rejects();
+  ++changed.position;
+  rejects();
+  changed.mode = kEcHelperClockDirect;
+  EXPECT_FALSE(registry.prepare(changed));  // Same live nonce.
+  rejects();
+  ++changed.budgetMicros;
+  rejects();
+  changed.nonce = Uuid::from(9, 8);
+  rejects();
+  EXPECT_TRUE(registry.consume(base, receipt->ticket));
+}
+
+TEST(TestEcHelperClockSamples, BoundsOutstandingSamplesAndRejectsOldTicketsAfterRestart) {
+  uint64_t now = 100;
+  const auto base = proposal();
+  auto other = base;
+  other.nonce = Uuid::from(3, 4);
+  EcHelperClockSamples registry([&] { return now; }, 1);
+  const auto first = registry.prepare(base);
+  ASSERT_TRUE(first);
+  const auto full = registry.prepare(other);
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code(), StorageClientCode::kResourceBusy);
+  EcHelperClockSamples restarted([&] { return now; }, 1);
+  EXPECT_FALSE(restarted.consume(base, first->ticket));
+  const auto fresh = restarted.prepare(base);
+  ASSERT_TRUE(fresh);
+  EXPECT_FALSE(restarted.consume(base, first->ticket));
+  EXPECT_TRUE(restarted.consume(base, fresh->ticket));
+  now += 999;
+  EXPECT_TRUE(registry.prepare(other));
+  EXPECT_FALSE(registry.consume(base, first->ticket));
+}
+
+TEST(TestEcHelperClockSamples, AtMostOneConcurrentExecutionConsumesTheReceipt) {
+  EcHelperClockSamples registry([] { return 123u; });
+  const auto base = proposal();
+  const auto receipt = registry.prepare(base);
+  ASSERT_TRUE(receipt);
+  std::atomic<size_t> successes{0};
+  std::array<std::thread, 8> consumers;
+  for (auto &consumer : consumers) {
+    consumer = std::thread([&] {
+      if (registry.consume(base, receipt->ticket)) ++successes;
+    });
+  }
+  for (auto &consumer : consumers) consumer.join();
+  EXPECT_EQ(successes.load(), 1u);
+}
+
+TEST(TestEcHelperClockSamples, MalformedInputsUnusableTimeAndOverflowFailClosed) {
+  std::optional<uint64_t> now;
+  EcHelperClockSamples registry([&] { return now; });
+  const auto base = proposal();
+  EXPECT_FALSE(registry.prepare(base));
+  now = 5000;
+  auto bad = base;
+  bad.budgetMicros = 0;
+  EXPECT_FALSE(registry.prepare(bad));
+  bad.budgetMicros = 1;  // Conservatively rounded duration vanishes.
+  EXPECT_FALSE(registry.prepare(bad));
+  bad.budgetMicros = kEcHelperClockMaxMicros + 1;
+  EXPECT_FALSE(registry.prepare(bad));
+  const auto receipt = registry.prepare(base);
+  ASSERT_TRUE(receipt);
+  now = 4999;
+  EXPECT_FALSE(registry.consume(base, receipt->ticket));
+  now = 5001;
+  EXPECT_FALSE(registry.consume(base, receipt->ticket));
+  now = std::numeric_limits<uint64_t>::max() - 100;
+  EcHelperClockSamples overflow([&] { return now; });
+  EXPECT_FALSE(overflow.prepare(base));
+}
+
+TEST(TestEcHelperClockSamples, LatePreparationMaySpendOneFreshProposal) {
+  const auto base = proposal();
+  std::vector<EcHelperClockBinding> proposals;
+  auto delayed = [&](const EcHelperClockPrepareReq &req) -> CoTryTask<EcHelperClockPrepareRsp> {
+    proposals.push_back(req.binding);
+    if (proposals.size() == 1) std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{req.binding, Uuid::random()}};
+  };
+  auto now = ecHelperBootMicros();
+  ASSERT_TRUE(now);
+  auto result = blockingWait(client::prepareEcHelperClockExchange(
+      *now + 3'000'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, delayed));
+  ASSERT_TRUE(result);
+  ASSERT_EQ(proposals.size(), 2u);
+  EXPECT_NE(proposals[0].nonce, proposals[1].nonce);
+  EXPECT_LT(proposals[1].budgetMicros, proposals[0].budgetMicros);
+  EXPECT_EQ(result->binding, proposals[1]);
+}
+
+TEST(TestEcHelperClockSamples, FailedOrUnmatchedProbeDoesNotIssueAnotherProposal) {
+  const auto base = proposal();
+  for (bool busy : {false, true}) {
+    size_t calls = 0;
+    auto rejected = [&](const EcHelperClockPrepareReq &req) -> CoTryTask<EcHelperClockPrepareRsp> {
+      ++calls;
+      if (busy) co_return EcHelperClockPrepareRsp{.result = makeError(StorageClientCode::kResourceBusy)};
+      auto stale = req.binding;
+      stale.nonce = Uuid::random();
+      co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{stale, Uuid::random()}};
+    };
+    auto now = ecHelperBootMicros();
+    ASSERT_TRUE(now);
+    auto result = blockingWait(client::prepareEcHelperClockExchange(
+        *now + 3'000'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, rejected));
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(), busy ? StorageClientCode::kResourceBusy : StatusCode::kTokenMismatch);
+    EXPECT_EQ(calls, 1u);
+  }
+}
+
+TEST(TestEcHelperClockSamples, WireRoundTripPreservesTheBindingAndRedactsTheTicket) {
+  const auto binding = proposal();
+  const EcHelperClockConfirmation receipt{binding, Uuid::from(8, 9)};
+  const auto rejectsLegacy = [&](auto &wrapped) {
+    wrapped.confirmation = receipt;
+    wrapped.forwardMac[2] = 77;
+    const auto raw = serde::serialize(wrapped);
+    std::decay_t<decltype(wrapped)> decoded{};
+    EXPECT_NE(serde::toJsonString(wrapped).find("redacted"), std::string::npos);
+    std::decay_t<decltype(wrapped.request)> legacy{};
+    EXPECT_FALSE(serde::deserialize(legacy, raw));
+    EXPECT_FALSE(serde::deserialize(decoded, serde::serialize(legacy)));
+  };
+  EcClockedHelperReq regular{};
+  rejectsLegacy(regular);
+  EcClockedHelperDirectReq direct{};
+  rejectsLegacy(direct);
+  EcHelperClockPrepareReq request{binding, {}};
+  EcHelperClockPrepareReq decoded{};
+  ASSERT_TRUE(serde::deserialize(decoded, serde::serialize(request)));
+  EXPECT_TRUE(decoded.binding == binding);
+  EcHelperClockPrepareRsp reply;
+  reply.result = receipt;
+  EcHelperClockPrepareRsp answer;
+  ASSERT_TRUE(serde::deserialize(answer, serde::serialize(reply)));
+  ASSERT_TRUE(answer.result);
+  EXPECT_TRUE(ecHelperClockCanConfirm(binding, *answer.result, binding.budgetMicros));
+}
+
+}  // namespace
+}  // namespace hf3fs::storage

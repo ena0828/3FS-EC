@@ -232,3 +232,191 @@ TEST_F(TestEcNativeRepairService, HelperTransportRdmaPolicyNeverFallsBackToTcp) 
   RecordProperty("transport_coverage", "owned RDMA policy rejects TCP-only next hop and direct final target; "
                                       "no RDMA connection attempted or hardware result claimed");
 }
+
+TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoShards) {
+  using namespace hf3fs::client::ec;
+  folly::CPUThreadPoolExecutor executor(2);
+  clientConfig_.set_ec_helper_clock_handshake(true);
+  config_.storage().set_require_ec_helper_clock_handshake(true);
+  for (auto delivery : {EcRepairDelivery::ClientAppend, EcRepairDelivery::HelperDirect}) {
+    auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 1);
+    ASSERT_OK(value);
+    auto direct = directRequest(*value);
+    ASSERT_OK(direct);
+    auto transport = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+                                                      nullptr, direct->delegation);
+    ASSERT_OK(transport);
+    std::array<uint64_t, 2> before{};
+    for (size_t i = 0; i < before.size(); ++i) {
+      auto used = committedBytes(value->plan->input().targets[i]);
+      ASSERT_OK(used);
+      before[i] = *used;
+    }
+    const auto probes = clockProbes_.load(), returns = clockReturns_.load(), directs = clockDirects_.load();
+    auto ctl = control();
+    ctl.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    auto sealed = blockingWait(EcRepairPipeline::run(value->plan, *transport, EcRepairMode::HelperChain,
+        {ctl.deadline, ctl.cancellation}, executor, nullptr, delivery));
+    ASSERT_OK(sealed);
+    const size_t hops = 10 * value->plan->blockCount();
+    EXPECT_EQ(clockProbes_.load() - probes, hops);
+    EXPECT_EQ(clockReturns_.load() - returns, delivery == EcRepairDelivery::ClientAppend ? hops : 0u);
+    EXPECT_EQ(clockDirects_.load() - directs, delivery == EcRepairDelivery::HelperDirect ? hops : 0u);
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before));
+  }
+}
+
+TEST_F(TestEcNativeRepairService, ClockedHelperDirectSeparatesPreparationFailureFromLostAppendReply) {
+  auto value = prepare({0, 11}, 31, 1);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  auto request = directRequest(*value);
+  ASSERT_OK(request);
+  request->version = kEcHelperClockedDirectVersion;
+  request->deadlineUnixMillis = 0;
+  auto invalid = *request;
+  invalid.helpers[0].claims.grantId = Uuid::random();  // Shape is valid, the original MAC is not.
+  bool dispatched = true;
+  auto rejected = blockingWait(client_->executeClockedEcHelperDirect(std::move(invalid), control(), dispatched));
+  ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+  EXPECT_FALSE(dispatched);
+  EXPECT_EQ(clockProbes_.load(), 1u);
+  EXPECT_EQ(clockDirects_.load(), 0u);
+
+  const auto &first = value->bindings.targets[0];
+  armDirect(*value);
+  replyDrop_.armAppend(first.request, 0);
+  auto failed = blockingWait(client_->executeClockedEcHelperDirect(*request, control(), dispatched));
+  ASSERT_ERROR(failed, StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_TRUE(dispatched);
+  const auto saved = replyDrop_.snapshot();
+  ASSERT_TRUE(saved.droppedAppend);
+  ASSERT_EQ(saved.droppedAppend->prefixBytes, 31u);
+  {
+    std::unique_lock lock(replyDrop_.mutex);
+    ASSERT_TRUE(replyDrop_.directChanged.wait_for(lock, std::chrono::seconds(15),
+        [&] { return replyDrop_.clockedDirectFinished == 10; }));
+    EXPECT_EQ(replyDrop_.direct.shutdownCalls, 1u);
+    EXPECT_EQ(replyDrop_.direct.shutdownResult, 0);
+  }
+  EXPECT_EQ(clockDirects_.load(), 10u);
+  auto query = blockingWait(client_->queryEcStageV2Controlled({first.request, first.grant}, control()));
+  ASSERT_OK(query);
+  EXPECT_EQ(query->prefixBytes, saved.droppedAppend->prefixBytes);
+  ASSERT_OK(blockingWait(client_->reconcileEcStageV2Controlled({first.request, first.grant}, control())));
+  auto retry = blockingWait(client_->executeClockedEcHelperDirect(*request, control(), dispatched));
+  ASSERT_OK(retry);
+  EXPECT_TRUE(dispatched);
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
+TEST_F(TestEcNativeRepairService, ClockedHelperBoundAtReceiverRejectsLateAndPreRestartTickets) {
+  auto value = prepare({0}, 31, 1);
+  ASSERT_OK(value);
+  auto inner = request(*value);
+  inner.deadlineUnixMillis = 0;
+  net::UserRequestOptions options;
+  options.timeout = 5_s;
+  options.sendRetryTimes = 0;
+  const auto prepareAtReceiver = [&](uint64_t budget) -> Result<EcHelperClockConfirmation> {
+    EcHelperClockBinding binding{value->plan->digest(), 0, 0, kEcHelperClockReturn, budget, Uuid::random()};
+    auto receipt = blockingWait(messenger_->prepareEcHelperClock(address_, {binding, value->helpers[0]}, &options));
+    RETURN_ON_ERROR(receipt);
+    return std::move(receipt->result);
+  };
+  auto late = prepareAtReceiver(20'000);
+  ASSERT_OK(late);
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  auto send = [&](const EcHelperClockConfirmation &sample) {
+    return blockingWait(messenger_->executeClockedEcHelper(address_, EcClockedHelperReq{sample, inner}, &options));
+  };
+  auto expired = send(*late);
+  ASSERT_OK(expired);
+  ASSERT_ERROR(expired->result, StorageClientCode::kTimeout);
+  EXPECT_EQ(clockProbes_.load(), 1u);  // No downstream Prepare followed the late first hop.
+  const auto start = ecHelperBootMicros();
+  ASSERT_TRUE(start);
+  const auto fresh = prepareAtReceiver(kEcHelperClockMaxMicros);
+  ASSERT_OK(fresh);
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  auto previousRuntime = send(*fresh);
+  ASSERT_OK(previousRuntime);
+  ASSERT_ERROR(previousRuntime->result, StatusCode::kAuthenticationFail);
+  const auto stop = ecHelperBootMicros();
+  ASSERT_TRUE(stop);
+  // Positive margin proves the old ticket was rejected while its original
+  // sixty-second grant would still have admitted on the intact instance.
+  ASSERT_LT(*stop - *start, 59'000'000u);
+  EXPECT_EQ(clockProbes_.load(), 2u);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedHelperRejectsPredecessorsFromTheOtherProtocol) {
+  auto value = prepare({0, 11}, 31, 1);
+  ASSERT_OK(value);
+  auto legacy = request(*value);
+  auto original = blockingWait(client_->executeEcHelper(legacy, control()));
+  ASSERT_OK(original);
+  ASSERT_OK(verifyEcHelperFinal(*helperKey_, *value->plan, *original, 1000));
+  ASSERT_ERROR(verifyEcHelperFinal(*helperKey_, *value->plan, *original, 1000, true),
+               StatusCode::kAuthenticationFail);
+  auto strict = legacy;
+  strict.deadlineUnixMillis = 0;
+  auto current = blockingWait(client_->executeClockedEcHelper(strict, control()));
+  ASSERT_OK(current);
+  ASSERT_OK(verifyEcHelperFinal(*helperKey_, *value->plan, *current, 1000, true));
+  ASSERT_ERROR(verifyEcHelperFinal(*helperKey_, *value->plan, *current, 1000),
+               StatusCode::kAuthenticationFail);
+
+  auto first = EcRepairBlockCore::advance(*value->plan, 0, repairBlock(legacy.packet),
+      repair_test::blockBytes(value->data, value->plan->input().sources[0], 0));
+  ASSERT_OK(first);
+  legacy.packet = helperPacket(std::move(*first));
+  strict.packet = legacy.packet;
+  auto oldStamp = ec_helper_detail::stamp(*helperKey_, *value->plan, legacy.packet, 1000, 1100);
+  auto newStamp = ec_helper_detail::stamp(*helperKey_, *value->plan, legacy.packet, 1000, 1100, true);
+  ASSERT_OK(oldStamp);
+  ASSERT_OK(newStamp);
+  legacy.predecessor = *newStamp;
+  strict.predecessor = *oldStamp;
+  net::UserRequestOptions options;
+  options.timeout = 5_s;
+  options.sendRetryTimes = 0;
+  auto wrongOld = blockingWait(messenger_->executeEcHelper(address_, legacy, &options));
+  ASSERT_OK(wrongOld);
+  ASSERT_ERROR(wrongOld->result, StatusCode::kAuthenticationFail);
+  EcHelperClockBinding binding{value->plan->digest(), 0, 1, kEcHelperClockReturn, 1'000'000, Uuid::random()};
+  auto sample = blockingWait(messenger_->prepareEcHelperClock(address_, {binding, value->helpers[1]}, &options));
+  ASSERT_OK(sample);
+  ASSERT_OK(sample->result);
+  auto mac = ec_helper_detail::clockForwardMac(*helperKey_, *sample->result, strict.predecessor);
+  ASSERT_OK(mac);
+  auto wrongNew = blockingWait(messenger_->executeClockedEcHelper(
+      address_, EcClockedHelperReq{*sample->result, strict, *mac}, &options));
+  ASSERT_OK(wrongNew);
+  ASSERT_ERROR(wrongNew->result, StatusCode::kAuthenticationFail);
+
+  config_.storage().set_require_ec_helper_clock_handshake(true);
+  auto validOld = request(*value);
+  auto denied = blockingWait(messenger_->executeEcHelper(address_, validOld, &options));
+  ASSERT_OK(denied);
+  ASSERT_ERROR(denied->result, StatusCode::kInvalidArg);
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  auto deniedDirect = blockingWait(messenger_->executeEcHelperDirect(address_, *direct, &options));
+  ASSERT_OK(deniedDirect);
+  ASSERT_ERROR(deniedDirect->result, StatusCode::kInvalidArg);
+
+  // Use actual V2 data grants: even binary decoding of those grants checks
+  // their scope, rights and lifetime. Blank grant structures are malformed.
+  const auto roundTrip = [](const auto &sent) {
+    const auto bytes = serde::serialize(sent);
+    std::decay_t<decltype(sent)> decoded{};
+    ASSERT_OK(serde::deserialize(decoded, bytes));
+    EXPECT_EQ(bytes, serde::serialize(decoded));
+    EXPECT_EQ(sent.forwardMac, decoded.forwardMac);
+    EXPECT_TRUE(sent.confirmation.binding == decoded.confirmation.binding);
+    EXPECT_EQ(sent.confirmation.ticket, decoded.confirmation.ticket);
+  };
+  roundTrip(EcClockedHelperReq{*sample->result, strict, *mac});
+  roundTrip(EcClockedHelperDirectReq{*sample->result, *direct, *mac});
+}
