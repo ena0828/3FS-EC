@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "EcFilePayload.h"
 #include "EcFileRunJournal.h"
 #include "EcTreeReadJournal.h"
@@ -18,6 +20,8 @@ struct EcFileReadOutput {
 struct EcFileTreeReadOutput {
   meta::EcTreeReadRecord snapshot;
   EcFilePayload data;
+  // Data bytes before trailing sparse space. Empty if Data follows a hole in this request.
+  std::optional<size_t> contiguousDataBytes = 0;
   uint32_t storageBlockCalls = 0, verifiedPayloadBytes = 0;
   uint16_t wholeStripesVerified = 0, fallbackStripes = 0;
 };

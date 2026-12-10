@@ -174,6 +174,7 @@ CoTask<void> IoRing::process(
                                            forRead_,
                                            args.fileOff,
                                            {bufs[i]->ptr(), args.ioLen},
+                                            flags_ & HF3FS_IOR_FORBID_READ_HOLES,
                                            [&](std::optional<uint64_t> length) {
                                              inodes[i]->dynamicAttr.wlock()->ecObservedLength = length;
                                            },
@@ -204,6 +205,7 @@ CoTask<void> IoRing::process(
             res[i] = -static_cast<ssize_t>(read->readFailure ? read->readFailure->code() : StatusCode::kIOError);
             continue;
           }
+          // The flat snapshot requires complete Data stripes through its captured EOF.
           const auto bytes = read->data->bytes();
           if (bytes.size() > args.ioLen) {
             res[i] = -static_cast<ssize_t>(StatusCode::kDataCorruption);
