@@ -2,7 +2,7 @@
 #include <chrono>
 #include <folly/ScopeGuard.h>
 
-#include "client/storage/EcHelperClockExchange.h"
+#include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -143,14 +143,27 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                                  target->targetId,
                                  uuid(identity.engine),
                                  uuid(identity.incarnation)};
-    const auto validate = [&]() -> Result<Void> {
+    // Forwarding replaces the packet and its predecessor. Keep only the time
+    // interval of the authenticated incoming stamp for later local checks.
+    struct Lifetime {
+      uint64_t issued;
+      uint64_t expires;
+      Result<Void> check(uint64_t at) const {
+        if (issued <= at && at < expires) return Void{};
+        return makeError(StatusCode::kAuthenticationFail, "incoming helper proof is outside its lifetime");
+      }
+    };
+    std::optional<Lifetime> incomingWindow;
+    const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      const auto current = [&] { return sampled ? *sampled : ecAuthorizationNow_(); };
       if (budget.expired()) {
         return makeError(StorageClientCode::kTimeout);
       }
+      if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(current()));
       RETURN_ON_ERROR(validateEcTarget(target, false));
       RETURN_ON_ERROR(target->storageTarget->checkEcScopeTarget(identity));
       RETURN_ON_ERROR(
-          verifyEcHelperGrant(*ecHelpers_->key, helper, *plan, actual, position, block, ecAuthorizationNow_()));
+          verifyEcHelperGrant(*ecHelpers_->key, helper, *plan, actual, position, block, current()));
       const auto *key = components_.getEcCapabilityKey();
       if (!key) return makeError(StatusCode::kAuthenticationFail);
       EcLocalTargetV2 local{actual.engineUuid,
@@ -158,17 +171,18 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                             target->vChainId,
                             actual.targetId,
                             actual.nodeId};
-      RETURN_ON_ERROR(verifyEcRequestV2(*key, read, local, ecAuthorizationNow_()));
+      RETURN_ON_ERROR(verifyEcRequestV2(*key, read, local, current()));
       return Void{};
     };
     CO_RETURN_ON_ERROR(validate());
-    CO_RETURN_ON_ERROR(verifyEcHelperPredecessor(*ecHelpers_->key,
-                                                 *plan,
-                                                 request.packet,
-                                                 request.predecessor,
-                                                 position,
-                                                 ecAuthorizationNow_(),
-                                                 budget.bootDeadlineMicros.has_value()));
+    const auto predecessor = [&](uint64_t now, uint64_t) {
+      return verifyEcHelperPredecessor(*ecHelpers_->key, *plan, request.packet, request.predecessor,
+                                       position, now, budget.bootDeadlineMicros.has_value());
+    };
+    CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, request.predecessor.issuedAtSeconds,
+        ecAuthorizationNow_, predecessor, validate));
+    if (budget.bootDeadlineMicros && position)
+      incomingWindow = Lifetime{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
     const uint16_t blockBit = uint16_t{1} << block;
@@ -208,6 +222,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     CO_RETURN_ON_ERROR(computed);
     readResponse->result->payload.data.clear();
     const auto now = ecAuthorizationNow_();
+    if (incomingWindow) CO_RETURN_ON_ERROR(incomingWindow->check(now));
     auto expires = std::min(helper.claims.expiresAtSeconds, read.grant.claims.expiresAtSeconds);
     if (position != 0) expires = std::min(expires, request.predecessor.expiresAtSeconds);
     auto packet = helperPacket(std::move(*computed));
@@ -266,8 +281,15 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       CO_RETURN_ON_ERROR(response->result);
       result = std::move(*response->result);
       if (result.packet.blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
-      CO_RETURN_ON_ERROR(verifyEcHelperFinal(*ecHelpers_->key, *plan, result, ecAuthorizationNow_(),
-                                           budget.bootDeadlineMicros.has_value()));
+      const auto finalProof = [&](uint64_t now, uint64_t) {
+        return verifyEcHelperFinal(*ecHelpers_->key, *plan, result, now, budget.bootDeadlineMicros.has_value());
+      };
+      const auto stillAdmitted = [&](uint64_t now) -> Result<Void> {
+        RETURN_ON_ERROR(validate(now));
+        return ticket->checkExecution();
+      };
+      CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
+                                                                ecAuthorizationNow_, finalProof, stillAdmitted));
     }
     CO_RETURN_ON_ERROR(validate());
     CO_RETURN_ON_ERROR(ticket->checkExecution());

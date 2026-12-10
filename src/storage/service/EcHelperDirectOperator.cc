@@ -3,8 +3,8 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Sleep.h>
 
-#include "client/storage/EcHelperClockExchange.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
@@ -145,22 +145,33 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto identity = scope->second;
     const EcScopeEndpoint actual{components_.appInfo.nodeId, target->vChainId.chainId, target->targetId,
                                  directUuid(identity.engine), directUuid(identity.incarnation)};
-    const auto validate = [&]() -> Result<Void> {
+    const auto validate = [&](std::optional<uint64_t> proofTime = std::nullopt,
+                              std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      const auto current = [&] { return sampled ? *sampled : ecAuthorizationNow_(); };
       if (budget.expired())
         return makeError(StorageClientCode::kTimeout);
       RETURN_ON_ERROR(validateEcTarget(target, false));
       RETURN_ON_ERROR(target->storageTarget->checkEcScopeTarget(identity));
       RETURN_ON_ERROR(verifyEcHelperGrant(*ecHelpers_->key, request.helpers[position], *plan, actual, position,
-                                         block, ecAuthorizationNow_()));
-      RETURN_ON_ERROR(verifyEcHelperDirectPredecessor(*ecHelpers_->key, *plan, request, ecAuthorizationNow_()));
+                                         block, current()));
+      RETURN_ON_ERROR(verifyEcHelperDirectPredecessor(*ecHelpers_->key, *plan, request,
+                                                       proofTime ? *proofTime : current()));
       const auto *key = components_.getEcCapabilityKey();
       if (!key) return makeError(StatusCode::kAuthenticationFail);
       RETURN_ON_ERROR(verifyEcRequestV2(*key, read,
                                        {actual.engineUuid, actual.targetIncarnation, target->vChainId, actual.targetId,
-                                        actual.nodeId}, ecAuthorizationNow_()));
+                                        actual.nodeId}, current()));
       return Void{};
     };
-    CO_RETURN_ON_ERROR(validate());
+    if (budget.bootDeadlineMicros && position) {
+      const auto grantsActive = [&](uint64_t now) {
+        return ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(*ecHelpers_->key, *plan, request, now);
+      };
+      CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, request.predecessor.issuedAtSeconds,
+                                                                ecAuthorizationNow_, validate, grantsActive));
+    } else {
+      CO_RETURN_ON_ERROR(validate());
+    }
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
     const auto bit = uint16_t(uint16_t{1} << block);
@@ -183,8 +194,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(validate());
     auto ticket = scope->first->tryAdmit(binding);
     CO_RETURN_ON_ERROR(ticket);
-    const auto check = [&]() -> Result<Void> {
-      RETURN_ON_ERROR(validate());
+    const auto check = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      RETURN_ON_ERROR(validate(sampled, sampled));
       return ticket->checkExecution();
     };
     const auto address = [&](const EcScopeEndpoint &endpoint, ChainVer version) -> Result<net::Address> {
@@ -342,7 +353,11 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       if (plan->input().maxBlocksInFlight > 1) ecHelpers_->notifySuccessor(windowKey, block);
       result = std::move(*finished);
     }
-    CO_RETURN_ON_ERROR(verifyEcHelperDirectResult(*ecHelpers_->key, *plan, request, result, ecAuthorizationNow_()));
+    const auto finalProof = [&](uint64_t now, uint64_t) {
+      return verifyEcHelperDirectResult(*ecHelpers_->key, *plan, request, result, now);
+    };
+    CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
+        ecAuthorizationNow_, finalProof, check));
     CO_RETURN_ON_ERROR(check());
     co_return result;
   };

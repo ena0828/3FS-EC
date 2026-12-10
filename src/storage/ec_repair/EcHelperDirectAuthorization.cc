@@ -326,13 +326,20 @@ Result<EcSha256> digestEcHelperDirectContext(const EcRepairPlan &plan, const EcH
   return digestContextFields(plan, r);
 }
 
+Result<Void> ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(const EcHelperKey &key,
+                                                                      const EcRepairPlan &plan,
+                                                                      const EcHelperDirectHopReq &request,
+                                                                      uint64_t now) {
+  RETURN_ON_ERROR(authenticateDirectGrant(key, request.delegation.directGrant, now));
+  return requestTimes(plan, request, now);
+}
+
 Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
                                              const EcRepairPlan &plan,
                                              const EcHelperDirectHopReq &r,
                                              uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, r));
-  RETURN_ON_ERROR(authenticateDirectGrant(key, r.delegation.directGrant, now));
-  RETURN_ON_ERROR(requestTimes(plan, r, now));
+  RETURN_ON_ERROR(ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(key, plan, r, now));
   if (!r.packet.nextHelper) {
     if (!ec_helper_direct_detail::Access::empty(r.predecessor))
       return makeError(StatusCode::kAuthenticationFail, "first direct predecessor must be empty");
@@ -376,8 +383,7 @@ Result<Void> verifyEcHelperDirectResult(const EcHelperKey &key,
                                        const EcHelperDirectHopResult &result,
                                        uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectResult(plan, request, result));
-  RETURN_ON_ERROR(authenticateDirectGrant(key, request.delegation.directGrant, now));
-  RETURN_ON_ERROR(requestTimes(plan, request, now));
+  RETURN_ON_ERROR(ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(key, plan, request, now));
   RETURN_ON_ERROR(time(result.finalStamp.issuedAtSeconds, result.finalStamp.expiresAtSeconds, now));
   CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(result.finalStamp, "3FSECDF1")));
   if (!ec_helper_direct_detail::Access::matches(result.finalStamp, signature))

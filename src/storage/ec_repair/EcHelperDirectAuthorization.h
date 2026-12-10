@@ -42,6 +42,10 @@ Result<Void> verifyEcHelperDirectResult(const EcHelperKey &,
 // Trusted key-holder operations after real source computation / target Append.
 // They do not certify local/remote drain, publication or physical GC.
 namespace ec_helper_direct_detail {
+// Check the delegation MAC and the temporal bounds of all grants in this
+// request. Packet binding and the predecessor/final MAC are checked separately.
+Result<Void> verifyDirectGrantAndRequestTimes(const EcHelperKey &, const EcRepairPlan &,
+                                              const EcHelperDirectHopReq &, uint64_t nowSeconds);
 Result<EcHelperDirectStamp> stamp(const EcHelperKey &,
                                   const EcRepairPlan &,
                                   const EcHelperDirectHopReq &,
