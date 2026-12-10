@@ -45,9 +45,8 @@ CoTryTask<QueryEcSharedRepairOutputsRsp> MetaOperator::queryEcSharedRepairOutput
     if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
     EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
     const auto &id = req.identity;
-    auto shared = co_await EcSharedRepairCatalog::get(tx, id.owner, id.object, id.child);
+    auto shared = co_await EcSharedRepairCatalog::observe(tx, id);
     CO_RETURN_ON_ERROR(shared);
-    if (shared->repair.intent.operation != id.parent) co_return makeError(StatusCode::kTokenMismatch);
     QueryEcSharedRepairOutputsRsp out;
     out.requestId = req.uuid;
     out.clientNamespace = req.client.uuid;

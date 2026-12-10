@@ -28,6 +28,7 @@ class EcSharedRepairCatalog {
   using Tx = EcFileTreeTxnBudget;
   static bool hasTag(std::string_view);
   static CoTryTask<EcSharedRepairObservation> get(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
+  static CoTryTask<EcSharedRepairObservation> observe(Tx &, const EcFileOutputIdentity &);
   static CoTryTask<EcSharedRepairObservation> reserveIssuance(Tx &, const EcOwner &, const EcObjectRef &,
                                                              const Uuid &child, const Uuid &authority,
                                                              const std::array<EcRepairLayoutProposal, 2> &);
@@ -51,5 +52,6 @@ class EcSharedRepairCatalog {
   static CoTryTask<Void> save(Tx &, const EcSharedRepairObservation &);
   static CoTryTask<EcSharedRepairObservation> read(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
                                                   bool installing);
+  static CoTryTask<EcSharedRepairObservation> readIssuance(Tx &, EcFileRepairRecord, bool installing);
 };
 }  // namespace hf3fs::meta::server
