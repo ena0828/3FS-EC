@@ -31,8 +31,9 @@ struct EcRepairPlanInput {
   std::array<EcRepairFragment, 10> sources;
   std::array<EcRepairFragment, 2> targets;
   uint8_t targetCount = 0;
-  // Full operation set, including unselected base and candidate allocations.
-  // The selected ten sources plus replacements are not a sufficient GC set.
+  // Endpoints covered by this plan. Full-layout repair includes the base and
+  // candidate allocations. Shared helper repair includes the selected sources
+  // and replacements; a separate source pin retains the old allocations.
   std::array<EcScopeEndpoint, 24> operationEndpoints;
   uint8_t operationEndpointCount = 0;
   uint8_t maxBlocksInFlight = 1;

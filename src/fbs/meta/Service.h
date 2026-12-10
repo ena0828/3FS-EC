@@ -1588,8 +1588,8 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(bindEcRmwOutput, 52, BindEcRmwOutputReq, BindEcRmwOutputRsp);
 
   META_SERVICE_METHOD(prepareEcSharedFileRepair, 80, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
-  META_SERVICE_METHOD(prepareEcSharedHelperRepair, 82, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   META_SERVICE_METHOD(queryEcSharedRepairOutputs, 81, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
+  META_SERVICE_METHOD(prepareEcSharedHelperRepair, 82, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
 #undef META_SERVICE_METHOD
 
  private:

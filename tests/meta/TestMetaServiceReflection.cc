@@ -13,10 +13,10 @@ namespace {
 using VoidMethods = refl::Helper::FieldInfoList<MetaSerde<>>;
 using BoundMethods = refl::Helper::FieldInfoList<MetaSerde<server::MetaSerdeService>>;
 using WrappedMethods = refl::Helper::FieldInfoList<server::MetaSerdeService>;
-static_assert(std::tuple_size_v<VoidMethods> == 81);
-static_assert(std::tuple_size_v<BoundMethods> == 81);
+static_assert(std::tuple_size_v<VoidMethods> == 82);
+static_assert(std::tuple_size_v<BoundMethods> == 82);
 static_assert(std::is_same_v<BoundMethods, WrappedMethods>);
-static_assert(serde::MaxMethodId<VoidMethods> == 81);
+static_assert(serde::MaxMethodId<VoidMethods> == 82);
 static_assert(MetaSerde<>::testRpcMethodId == 50);
 static_assert(MetaSerde<>::bindEcRmwOutputMethodId == 52);
 static_assert(MetaSerde<>::closeEcFileRepairDebtMethodId == 67);
@@ -35,9 +35,10 @@ static_assert(MetaSerde<>::queryEcUnreservedRepairMethodId == 78);
 static_assert(MetaSerde<>::resolveEcFragmentRetiredMethodId == 79);
 static_assert(MetaSerde<>::prepareEcSharedFileRepairMethodId == 80);
 static_assert(MetaSerde<>::queryEcSharedRepairOutputsMethodId == 81);
+static_assert(MetaSerde<>::prepareEcSharedHelperRepairMethodId == 82);
 
 // Expected wire mapping, independent of declaration order.
-constexpr std::array<std::string_view, 81> kNamesByWireId{
+constexpr std::array<std::string_view, 82> kNamesByWireId{
     "statFs",                       // 1
     "stat",                         // 2
     "create",                       // 3
@@ -119,6 +120,7 @@ constexpr std::array<std::string_view, 81> kNamesByWireId{
     "resolveEcFragmentRetired",      // 79
     "prepareEcSharedFileRepair",     // 80
     "queryEcSharedRepairOutputs",    // 81
+    "prepareEcSharedHelperRepair",   // 82
 };
 template <class... M>
 consteval bool exactWireMap(std::tuple<M...> *) {
@@ -167,6 +169,7 @@ TEST(TestMetaServiceReflection, RegistersAllMethodsIncludingBeyondDefaultFieldRa
   EXPECT_EQ(Extractor::get(0), nullptr);
   EXPECT_EQ(Extractor::get(kNamesByWireId.size() + 1), nullptr);
   EXPECT_EQ(Extractor::get(65535), nullptr);
+  EXPECT_EQ(MetaSerde<>::getRpcName(PrepareEcSharedHelperRepairReq{}), "prepareEcSharedHelperRepair");
   EXPECT_EQ(MetaSerde<>::getRpcName(TestRpcReq{}), "testRpc");
   EXPECT_EQ(MetaSerde<>::getRpcName(BindEcRmwOutputReq{}), "bindEcRmwOutput");
   EXPECT_EQ(MetaSerde<>::getRpcName(CloseEcFileRepairDebtReq{}), "closeEcFileRepairDebt");
@@ -182,6 +185,44 @@ TEST(TestMetaServiceReflection, RegistersAllMethodsIncludingBeyondDefaultFieldRa
   EXPECT_EQ(MetaSerde<>::getRpcName(ConfirmEcUnreservedRepairReq{}), "confirmEcUnreservedRepair");
   EXPECT_EQ(MetaSerde<>::getRpcName(QueryEcUnreservedRepairReq{}), "queryEcUnreservedRepair");
   EXPECT_EQ(MetaSerde<>::getRpcName(ResolveEcFragmentRetiredReq{}), "resolveEcFragmentRetired");
+}
+TEST(TestMetaServiceReflection, PrepareRoutesRespectPersistedRepairVersionAndMode) {
+  EcFileRepairIntent intent;
+  intent.object.inode = InodeId(99);
+  intent.object.incarnation = Uuid::random();
+  intent.owner.client = Uuid::random();
+  intent.session = Uuid::random();
+  intent.request = Uuid::random();
+  intent.operation = Uuid::random();
+  intent.child = Uuid::random();
+  intent.sourcePin = Uuid::random();
+  intent.expectedRoot = Uuid::random();
+  intent.expectedSequence = intent.expectedEpoch = 1;
+  intent.replacementMask = 1;
+  intent.selection.planId = Uuid::random();
+  for (uint8_t n = 0; n < 10; ++n) intent.selection.sourceOrder[n] = n + 1;
+  for (auto &id : intent.nodeIds) id = Uuid::random();
+  for (const auto version : {1, 2, 3, 4}) {
+    intent.version = version;
+    for (const auto mode : {EcFileRepairMode::CentralSerial, EcFileRepairMode::ClientPipeline,
+                            EcFileRepairMode::HelperChain, EcFileRepairMode::HelperChainDirect}) {
+      intent.mode = mode;
+      SCOPED_TRACE(version);
+      SCOPED_TRACE(int(mode));
+      auto accepted = [&](auto req) {
+        req.intent = intent;
+        req.uuid = intent.request;
+        req.client.uuid = intent.owner.client;
+        return bool(req.valid());
+      };
+      const bool direct = mode == EcFileRepairMode::HelperChainDirect;
+      const bool helper = direct || mode == EcFileRepairMode::HelperChain;
+      EXPECT_EQ(accepted(AdvanceEcFileRepairReq{}), version == 1 && !direct);
+      EXPECT_EQ(accepted(PrepareEcFileRepairDirectReq{}), version == 1 && direct);
+      EXPECT_EQ(accepted(PrepareEcSharedFileRepairReq{}), version == 2 && !helper);
+      EXPECT_EQ(accepted(PrepareEcSharedHelperRepairReq{}), version == 3 && helper);
+    }
+  }
 }
 }  // namespace
 }  // namespace hf3fs::meta
