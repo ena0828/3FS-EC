@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from native_queue import open_queue
+from native_queue import encode, open_queue
 import recover_accepted_repair as controller
 
 
@@ -56,6 +56,62 @@ class StripeDispatchTest(unittest.TestCase):
         prepare = self.record(i, self.cfg["jobs"][str(i)])
         return dict(prepare, command="mode4-query-repair", revalidated=True, observed=state != "Missing",
                     state=state, published=state == "Published", output_drained=state == "Published")
+
+    def test_shared_layout_must_match_before_dispatch_and_after_reopen(self):
+        for index, (mode, delivery) in enumerate((("pipeline", "return"), ("helper", "return"), ("helper", "direct"))):
+            with self.subTest(mode=mode, delivery=delivery):
+                cfg = deepcopy(self.cfg)
+                for job in cfg["jobs"].values():
+                    job["expect"].update(repair_layout="shared", strategy=mode, delivery=delivery)
+                path = self.path.with_suffix("." + str(index))
+                def missing_layout(i, job):
+                    receipt, snapshot = self.prepared(i, job)
+                    del receipt["repair_layout"]
+                    return receipt, snapshot
+                with open_queue(path, cfg) as queue:
+                    with self.assertRaises(ValueError):
+                        queue.next_action(prepare=missing_layout)
+                    self.assertEqual(queue.db.execute("SELECT count(*) FROM stripe_inputs").fetchone(), (0,))
+                    status, i = queue.next_action(recover_prepared=self.prepared)
+                    self.assertEqual(status, "dispatch")
+                with self.assertRaises(ValueError), open_queue(path, self.cfg):
+                    pass
+                with open_queue(path, cfg) as queue:
+                    self.assertEqual(queue.next_action(), ("query", i))
+                    actual = dict(self.receipt(i, "Published"), **cfg["jobs"][str(i)]["expect"])
+                    for wrong in ("full", None):
+                        other = dict(actual, repair_layout=wrong)
+                        if wrong is None:
+                            del other["repair_layout"]
+                        with self.assertRaises(ValueError):
+                            queue.reconcile(lambda _: other, lambda: 1, lambda *_: [])
+                    self.assertEqual(queue.db.execute("SELECT outcome FROM actions").fetchone(), (None,))
+                    self.assertEqual(queue.reconcile(lambda _: actual, lambda: 1, lambda *_: []), "Published")
+
+    def test_old_sqlite_binding_keeps_its_full_layout_default(self):
+        i = 7
+        body = encode(self.cfg)
+        old, _ = self.prepared(i, self.cfg["jobs"][str(i)])
+        binding = {k: old[k] for k in ("operation", "child", "plan", "source_pin",
+                                         "captured_root", "captured_epoch_decimal", "captured_sequence_decimal")}
+        with sqlite3.connect(self.path) as db:
+            db.executescript("""
+                CREATE TABLE settings(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+                CREATE TABLE actions(file INTEGER PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, operation TEXT,
+                                     child TEXT, outcome TEXT, observed_ns INTEGER, arrivals TEXT);
+                CREATE TABLE stripe_inputs(file INTEGER PRIMARY KEY, operation TEXT UNIQUE NOT NULL, binding TEXT NOT NULL);
+            """)
+            db.execute("INSERT INTO settings VALUES (1, ?)", (body,))
+            db.execute("INSERT INTO actions VALUES (?,0,?,?,NULL,NULL,NULL)", (i, old["operation"], old["child"]))
+            db.execute("INSERT INTO stripe_inputs VALUES (?,?,?)", (i, old["operation"], encode(binding)))
+        with open_queue(self.path, self.cfg) as queue:
+            self.assertEqual(queue.next_action(), ("query", i))
+            original = self.receipt(i, "Published")
+            self.assertNotIn("repair_layout", original)
+            with self.assertRaises(ValueError):
+                queue.reconcile(lambda _: dict(original, repair_layout="shared"), lambda: 1, lambda *_: [])
+            self.assertEqual(queue.reconcile(lambda _: original, lambda: 1, lambda *_: []), "Published")
+            self.assertEqual(queue.db.execute("SELECT value FROM settings").fetchone(), (body,))
 
     def test_replay_against_same_inode_and_against_same_stripe(self):
         completed = []

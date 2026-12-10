@@ -44,14 +44,14 @@ def parser():
     for name in ("create", "open", "resume-open", "pwrite", "resume", "query", "seal", "close",
                  "read", "resume-read", "release-read", "export-read-allocations", "truncate", "resume-truncate", "query-truncate",
                  "close-truncate-debt", "append", "resume-append", "query-append", "seal-append",
-                 "fsync", "resume-fsync", "repair", "resume-repair", "query-repair", "close-repair-debt",
+                 "fsync", "resume-fsync", "repair", "prepare-repair", "resume-repair", "query-repair", "close-repair-debt",
                  "unlink", "resume-unlink", "inspect-unlink", "export-output-identities"):
         item = sub.add_parser(name)
         item.add_argument("--run-dir", type=Path, required=True, help="该操作的固定日志目录；新操作必须使用新目录")
         if name in ("repair", "resume-repair", "query-repair", "close-repair-debt"):
             item.add_argument("--metrics", action=argparse.BooleanOptionalAction, default=None,
                               help="显式开启/关闭本次原生修复计量；默认沿用配置（默认关闭），开启有计量开销")
-        if name in ("pwrite", "read", "truncate", "append", "fsync", "repair", "unlink"):
+        if name in ("pwrite", "read", "truncate", "append", "fsync", "repair", "prepare-repair", "unlink"):
             item.add_argument("--session", type=Path, required=True, help="已接受会话的原日志目录")
         if name in ("pwrite", "read"):
             item.add_argument("--offset", type=decimal, required=True, help="字节偏移")
@@ -64,13 +64,15 @@ def parser():
                               help="原日志类型；仅导出固定候选身份，不查询Meta或认定输出已物化")
         if name == "read":
             item.add_argument("--length", type=decimal, required=True, help="最大读取字节数，实际受 EOF 限制")
-        if name == "repair":
+        if name in ("repair", "prepare-repair"):
             item.add_argument("--stripe", type=decimal, required=True, help="文件中的条带索引")
             item.add_argument("--targets", type=lambda value: shards(value, (1, 2)), required=True,
                               help="待重建的1或2个分片索引，以英文逗号分隔，例如0,11")
             item.add_argument("--sources", type=lambda value: shards(value, (10,)), required=True,
                               help="固定的10个源分片索引与顺序，不得包含待重建片")
             item.add_argument("--strategy", choices=("central", "pipeline", "helper"), required=True)
+            item.add_argument("--layout", choices=("full", "shared"),
+                              help="full 为全部分片分配新位置，shared 仅替换缺失分片；默认 full")
             item.add_argument("--delivery", choices=("return", "direct"), default=None,
                               help="仅 helper 策略：return 回传客户端写入（默认）；direct 末站直写目标")
             item.add_argument("--window", choices=("1", "2", "3", "4"), default="2")
@@ -118,7 +120,7 @@ def command(args):
         if hasattr(args, source):
             value = getattr(args, source)
             options[target] = absolute(value) if isinstance(value, Path) else value
-    if args.action == "repair":
+    if args.action in ("repair", "prepare-repair"):
         if args.delivery is not None and args.strategy != "helper":
             raise ValueError("--delivery 只适用于 helper 修复策略")
         if set(args.targets) & set(args.sources):
@@ -129,6 +131,8 @@ def command(args):
                        repair_mode=args.strategy, repair_window_decimal=args.window)
         if args.delivery is not None:
             options["repair_delivery"] = args.delivery
+        if args.layout is not None:
+            options["repair_layout"] = args.layout
     if hasattr(args, "rights"):
         options["session_rights"] = RIGHTS[args.rights]
     if getattr(args, "metrics", None) is not None:

@@ -57,9 +57,16 @@ def open_queue(database, config):
     if (not stripe_policy and len(jobs) != 4) or {str(i) for i in normalized["reference"]} != set(jobs):
         raise ValueError("registered candidate identifiers do not match the policy")
     for job in jobs.values():
+        expected = job["expect"]
         if (not Path(job["run_dir"]).is_absolute() or ".." in Path(job["run_dir"]).parts
-                or set(job["expect"]) != set(_OBJECT + _GEOMETRY)):
+                or not isinstance(expected, dict) or set(expected) - {"repair_layout"} != set(_OBJECT + _GEOMETRY)
+                or expected.get("repair_layout", "full") not in ("full", "shared")):
             raise ValueError("incomplete journal or native binding")
+        if "repair_layout" in expected:
+            strategy = expected["strategy"]
+            deliveries = ("return", "direct") if strategy == "helper" else ("return",)
+            if strategy not in ("central", "pipeline", "helper") or expected["delivery"] not in deliveries:
+                raise ValueError("invalid delivery for the registered file repair strategy")
     if len({str(Path(j["run_dir"])) for j in jobs.values()}) != len(jobs):
         raise ValueError("each repair needs an exclusive SDK journal")
     key = ("cluster", "inode_decimal", "incarnation")
@@ -116,9 +123,17 @@ def _uint64(value):
         raise ValueError("expected canonical unsigned 64-bit decimal")
 
 
-def _binding(job, result):
-    if any(encode(result.get(k)) != encode(v) for k, v in job["expect"].items()):
+def _check_geometry(job, result):
+    expected = job["expect"]
+    # Original registrations and CLI receipts predate layout selection. Their
+    # default full allocation cannot establish that a shared repair ran.
+    if (result.get("repair_layout", "full") != expected.get("repair_layout", "full")
+            or any(encode(result.get(k)) != encode(v) for k, v in expected.items() if k != "repair_layout")):
         raise ValueError("native observation does not match the dispatched object or stripe geometry")
+
+
+def _binding(job, result):
+    _check_geometry(job, result)
     return _binding_fields(result)
 
 
@@ -571,8 +586,8 @@ class NativeQueue:
             return "unknown" if closing else "Missing"
         if result.get("observed") is not True:
             return "unknown"
-        if any(encode(result.get(k)) != encode(v) for k,v in job["expect"].items()):
-            raise ValueError("native observation does not match the dispatched file or repair geometry")
+        if not stripes:
+            _check_geometry(job, result)
         operation, child = _operation_pair(result.get("operation"), result.get("child"))
         saved = self.db.execute("SELECT operation,child FROM actions WHERE file=?", (file,)).fetchone()
         if saved != (None,None) and saved != (operation,child):

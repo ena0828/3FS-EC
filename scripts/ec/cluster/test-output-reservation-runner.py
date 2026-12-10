@@ -553,6 +553,19 @@ class OutputReservationTests(unittest.TestCase):
         self.assertEqual(argv[-1], 'mode4-seal')
         with self.assertRaises(RuntimeError):
             ack.validate_leased_file_command(owner, argv[:-1] + ['--config.input_file=' + self.plan['source_record'], argv[-1]])
+        repair = cli.parser().parse_args([
+            '--root', str(self.base), 'repair', '--run-dir', self.plan['source_run'], '--session', self.plan['source_run'],
+            '--stripe', '0', '--sources', '1,2,3,4,5,6,7,8,9,10', '--targets', '0,11',
+            '--strategy', 'helper', '--delivery', 'direct', '--layout', 'shared'])
+        request = cli.command(repair)
+        self.assertFalse(ack.validate_leased_file_command(owner, request))
+        self.assertFalse(ack.validate_leased_file_command(owner, request[:-1] + ['mode4-prepare-repair']))
+        field = request.index('--config.repair_layout=shared')
+        request[field] = '--config.repair_layout=other'
+        with self.assertRaises(RuntimeError):
+            ack.validate_leased_file_command(owner, request)
+        with self.assertRaises(RuntimeError):
+            ack.validate_leased_file_command(owner, argv[:-1] + ['--config.repair_layout=shared', argv[-1]])
 
 
 if __name__ == '__main__': unittest.main()

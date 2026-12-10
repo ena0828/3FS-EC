@@ -226,6 +226,17 @@ class PortableExperiments(unittest.TestCase):
             self.assertIn("--config.repair_window_decimal=4", repair)
             self.assertIn("--config.repair_stripe_decimal=9007199254740993", repair)
             self.assertFalse(any(value.startswith("--config.repair_delivery=") for value in repair))
+            self.assertFalse(any(value.startswith("--config.repair_layout=") for value in repair))
+            for layout in ("full", "shared"):
+                forwarded = file_command.command(file_command.parser().parse_args(repair_args + ["--layout", layout]))
+                self.assertIn("--config.repair_layout=" + layout, forwarded)
+                self.assertEqual(len(forwarded), len(repair) + 1)
+            prepare_args = repair_args.copy()
+            prepare_args[prepare_args.index("repair")] = "prepare-repair"
+            prepared = file_command.command(file_command.parser().parse_args(
+                prepare_args + ["--delivery", "direct", "--layout", "shared"]))
+            self.assertEqual(prepared[:-1], repair[:-1] + ["--config.repair_delivery=direct", "--config.repair_layout=shared"])
+            self.assertEqual(prepared[-1], "mode4-prepare-repair")
             for delivery in ("return", "direct"):
                 forwarded = file_command.command(file_command.parser().parse_args(
                     repair_args + ["--delivery", delivery]))

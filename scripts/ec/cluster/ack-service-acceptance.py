@@ -208,11 +208,12 @@ def validate_leased_file_command(runner,argv):
         'resume-read':{'output_file'}, 'release-read':set(),
         'export-read-allocations':{'output_file'},
         'export-output-identities':{'output_file','output_kind'},
-        'repair':{'session_run_dir','repair_stripe_decimal','repair_mask_decimal','repair_source_order',
-                  'repair_mode','repair_window_decimal','repair_delivery'},
         'resume-repair':set(), 'query-repair':set(), 'close-repair-debt':set(),
         'truncate':{'session_run_dir','length_decimal'}, 'resume-truncate':set(),
         'query-truncate':set(), 'close-truncate-debt':set()}
+    for action in ('repair','prepare-repair'):
+        fields[action]={'session_run_dir','repair_stripe_decimal','repair_mask_decimal','repair_source_order',
+                        'repair_mode','repair_window_decimal'}
     require(argv[-1].startswith('mode4-') and argv[-1][6:] in fields, 'Leased file operation is not supported')
     action=argv[-1][6:]; values={}
     for arg in argv[2:-1]:
@@ -221,11 +222,12 @@ def validate_leased_file_command(runner,argv):
         require(key not in values and value!='','Duplicate/empty leased file argument')
         values[key]=value
     optional={'storage_transport','deadline_seconds','max_application_bytes'}
-    if action=='repair':optional.add('repair_delivery')
+    if action in ('repair','prepare-repair'):optional.update(('repair_delivery','repair_layout'))
     required=common|fields[action]
-    if action=='repair':required=required-{'repair_delivery'}
     require(required<=values.keys() and values.keys()<=required|optional,'Leased file argument set differs')
     require(values.get('storage_transport','tcp') in ('tcp','rdma'),'Invalid leased transport')
+    if 'repair_layout' in values:
+        require(values['repair_layout'] in ('full','shared'),'Invalid leased repair layout')
     if action=='export-output-identities':
         require(values['output_kind'] in ('pwrite','repair','truncate'),'Invalid output journal kind')
     for key in ('run_dir','session_run_dir','input_file','output_file'):

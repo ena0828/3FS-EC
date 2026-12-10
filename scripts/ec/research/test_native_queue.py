@@ -30,6 +30,18 @@ class QueueTest(unittest.TestCase):
                     published=state=="Published", failure=None, operation=str(UUID(int=file+10)),
                     child=str(UUID(int=file+30)))
 
+    def test_file_job_rejects_an_unreported_shared_layout(self):
+        for job in self.cfg["jobs"].values():
+            job["expect"].update(repair_layout="shared", strategy="helper", delivery="direct")
+        with open_queue(self.db, self.cfg) as queue:
+            _, selected = queue.next_action()
+            actual = self.record(selected)
+            legacy = dict(actual)
+            del legacy["repair_layout"]
+            with self.assertRaises(ValueError):
+                queue.reconcile(lambda _: legacy, lambda: 1, lambda *_: [])
+            self.assertEqual(queue.reconcile(lambda _: actual, lambda: 1, lambda *_: []), "Published")
+
     def test_registration_rejects_ambiguous_costs_and_duplicate_prior_rows(self):
         for key, value in (("prior", [[[0, 1], 2], [[0, 1], 0]]),
                            ("repair_ns", self.cfg["repair_ns"] | {"00": 99})):
