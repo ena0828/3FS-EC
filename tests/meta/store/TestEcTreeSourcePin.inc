@@ -35,9 +35,15 @@ TEST_F(TestEcFileTree, RealFdbSourcePinKeepsExactHistoryAndConflictsWithClosing)
   root = f.root();
   ASSERT_OK(root);
   const auto intent = sourceIntent(f, *root, *slot);
-  auto pin = f.run([&](Tx &t) { return SourcePins::pinExactSource(t, intent); });
-  ASSERT_OK(pin);
-  ASSERT_OK(f.run([&](Tx &t) { return SourcePins::pinExactSource(t, intent); }));
+  auto first = f.engine->createReadWriteTransaction();
+  auto second = f.engine->createReadWriteTransaction();
+  Tx firstRegistration(*first), concurrentRegistration(*second);
+  ASSERT_OK(blockingWait(SourcePins::pinExactSource(firstRegistration, intent)));
+  ASSERT_OK(blockingWait(SourcePins::pinExactSource(concurrentRegistration, intent)));
+  ASSERT_OK(blockingWait(firstRegistration.commit()));
+  ASSERT_ERROR(blockingWait(concurrentRegistration.commit()), TransactionCode::kConflict);
+  ASSERT_ERROR(f.run([&](Tx &t) { return SourcePins::pinExactSource(t, intent); }), StatusCode::kTokenDuplicated);
+  ASSERT_OK(f.run([&](Tx &t) { return SourcePins::query(t, intent); }));
   auto historical = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
   ASSERT_OK(historical);
   EXPECT_EQ(historical->pins, 1);

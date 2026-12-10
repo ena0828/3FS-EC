@@ -160,10 +160,20 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   ASSERT_OK(opening);
   auto intent = treeReadIntent(f, *opening, 0, 641);
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }));
+  // The prior acquire committed. A repeated business request must recover its
+  // stored snapshot without registering a second source pin or session range.
+  auto recovered = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
+  ASSERT_OK(recovered);
+  ASSERT_TRUE(recovered->stripes[0].snapshot);
+  EXPECT_EQ(recovered->stripes[0].snapshot->pin, intent.selection.pins[0].pin);
+  auto retained = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
+  ASSERT_OK(retained);
+  EXPECT_EQ(retained->pins, 1u);
   auto session =
       f.run([&](Tx &t) { return EcFileSessionCatalog::close(t, f.birth.object, opening->session, opening->owner); });
   ASSERT_OK(session);
   EXPECT_EQ(session->state, EcFileSessionState::Closing);
+  EXPECT_EQ(session->activeReadRanges, 1u);
   auto inner = f.engine->createReadWriteTransaction();
   Tx issuing(*inner, TreeReads::transactionProfile());
   ASSERT_OK(blockingWait(TreeReads::reserveRead(issuing, intent, 0)));
