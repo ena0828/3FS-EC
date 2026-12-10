@@ -139,6 +139,115 @@ struct SourcePinTargetFixture {
     control = std::move(*executor);
   }
 };
+TEST_F(TestEcFileTree, UnissuedSharedHelperSourceClosesOnlyAfterFence) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  detail::EcTreeTestMetadata original;
+  EcFileRepairIntent i;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, i, original));
+  i.version = kEcSharedHelperRepairVersion;
+  i.mode = EcFileRepairMode::HelperChain;
+  const auto authority = Uuid::random(), revocation = Uuid::random();
+  auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+  auto registered = run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); });
+  ASSERT_OK(registered);
+  const auto pin = EcFileRepairCatalog::sourceIntent(*registered);
+  ASSERT_EQ(pin.version, kEcSharedHelperSourcePinVersion);
+  auto legacy = pin;
+  legacy.version = kEcFileTreeVersion;
+  ASSERT_ERROR(run([&](Tx &t) { return SourcePins::query(t, legacy); }), StatusCode::kTokenMismatch);
+  ASSERT_ERROR(run([&](Tx &t) { return SourcePins::pinExactSource(t, pin); }), StatusCode::kTokenMismatch);
+  ASSERT_ERROR(run([&](Tx &t) { return SourcePins::reserveIssuance(t, pin); }), StatusCode::kTokenMismatch);
+  auto close = [&](Tx &t) { return SourcePins::startClosing(t, pin, authority, revocation); };
+  ASSERT_ERROR(run(close), StatusCode::kTokenStale);
+  ASSERT_OK(run([&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); }));
+  ASSERT_OK(run(close));
+  auto source = run([&](Tx &t) { return SourcePins::query(t, pin); });
+  ASSERT_OK(source);
+  EXPECT_EQ(source->issuanceSequence, 0u);
+  EXPECT_EQ(source->state, EcTreeSourcePinState::Closing);
+}
+
+TEST_F(TestEcFileTree, SharedHelperSourceReleaseRequiresEveryChildParticipant) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  using namespace storage;
+  Fixture f;
+  SourcePinTargetFixture phys;
+  detail::EcTreeTestMetadata original;
+  EcFileRepairIntent i;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, i, original, [&](auto &m) { phys.initialize(m); }));
+  i.version = kEcSharedHelperRepairVersion;
+  i.mode = EcFileRepairMode::HelperChainDirect;
+  auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+  auto registered = run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); });
+  ASSERT_OK(registered);
+  const auto pin = EcFileRepairCatalog::sourceIntent(*registered);
+  std::array<EcRepairLayoutProposal, 2> proposals{};
+  // A new allocation on the former target lets this case run real controls at
+  // every endpoint, including both scopes on the same persistent engine.
+  proposals[0].allocation = Uuid::random();
+  proposals[0].endpoint = original.allocations[0].endpoint();
+  auto issued = run([&](Tx &t) {
+    return EcSharedRepairCatalog::reserveIssuance(t, i.owner, i.object, i.child, phys.authority, proposals);
+  });
+  ASSERT_OK(issued);
+  ASSERT_EQ(issued->endpoints.count, 11);
+  ASSERT_EQ(issued->layout.activeNewAllocations, 1);
+  for (size_t n = 0; n < i.selection.sourceOrder.size(); ++n) {
+    const auto &a = original.allocations[i.selection.sourceOrder[n]];
+    EXPECT_EQ(issued->endpoints.endpoints[n], a.endpoint());
+    ASSERT_OK(run([&](Tx &t) { return EcFileExecutionCatalog::requireUnheld(t, i.object, a.fragment.identity); }));
+    ASSERT_ERROR(run([&](Tx &t) { return SourcePins::requireUnheld(t, i.object, a.fragment.identity); }),
+                 StatusCode::kTokenStale);
+  }
+  ASSERT_EQ(issued->endpoints.endpoints[10], proposals[0].endpoint);
+  const auto childRevoke = Uuid::random(), sourceRevoke = Uuid::random();
+  auto close = [&](Tx &t) { return SourcePins::startClosing(t, pin, phys.authority, sourceRevoke); };
+  auto finish = [&](Tx &t) { return SourcePins::finishRelease(t, pin, *phys.key); };
+  auto child = run([&](Tx &t) {
+    return EcSharedRepairCatalog::startCancelClosing(t, i.owner, i.object, i.child, phys.authority, childRevoke);
+  });
+  ASSERT_OK(child);
+  auto ackAt = [&](const EcV2DrainRecord &d, size_t n, bool forChild) {
+    auto request = EcV2DrainCatalog::makeRequest(d, n, EcScopeControlAction::Revoke, *phys.key, 1700000000);
+    ASSERT_OK(request);
+    auto target = phys.map.getByTargetId(d.identity.endpoints.endpoints[n].placement.target);
+    ASSERT_OK(target);
+    auto ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, (*target)->storageTarget));
+    ASSERT_OK(ack);
+    if (forChild) {
+      ASSERT_OK(run([&](Tx &t) {
+        return EcSharedRepairCatalog::recordAck(t, i.owner, i.object, i.child, n, *phys.key, *request, *ack);
+      }));
+    } else {
+      ASSERT_OK(run([&](Tx &t) { return SourcePins::recordAck(t, pin, n, *phys.key, *request, *ack); }));
+    }
+  };
+  auto drain = [&](Tx &t) { return EcSharedRepairCatalog::finishDrain(t, i.owner, i.object, i.child, *phys.key); };
+  // A real replacement ACK plus nine helper ACKs is still one helper short.
+  for (size_t n = 1; n < child->identity.endpoints.count; ++n) ASSERT_NO_FATAL_FAILURE(ackAt(*child, n, true));
+  ASSERT_ERROR(run(drain), StatusCode::kTokenStale);
+  ASSERT_ERROR(run(close), StatusCode::kTokenStale);
+  ASSERT_NO_FATAL_FAILURE(ackAt(*child, 0, true));
+  ASSERT_OK(run(drain));
+  auto source = run(close);
+  ASSERT_OK(source);
+  ASSERT_EQ(source->identity.endpoints.count, 12);
+  for (size_t n = 0; n < 12; ++n) ASSERT_NO_FATAL_FAILURE(ackAt(*source, n, false));
+  // Simulate a missing child record inside an uncommitted transaction. Full
+  // ReadPin ACKs must not release an issued helper source without its child proof.
+  ASSERT_ERROR(run([&](Tx &t) -> CoTryTask<EcTreeSourcePinRecord> {
+    CO_RETURN_ON_ERROR(co_await t.clear(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child)));
+    co_return co_await finish(t);
+  }), StatusCode::kDataCorruption);
+  auto done = run(finish);
+  ASSERT_OK(done);
+  EXPECT_EQ(done->state, EcTreeSourcePinState::Released);
+  EXPECT_EQ(done->issuanceSequence, 1);
+  ASSERT_OK(run(finish));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+}
+
 TEST_F(TestEcFileTree, AbortedSharedRepairRetainsItsChoiceAfterTwelveStorageRevocations) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;
