@@ -3834,8 +3834,16 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScope(const EcScopeCont
 CoTryTask<EcScopeControlAck> StorageClientImpl::revokeEcScope(const EcScopeControlRequest &request) {
   return controlEcScope(request, EcScopeControlAction::Revoke);
 }
-CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScopeBefore(const EcScopeControlRequest &request,
-                                                                    const EcRequestControl &control) {
+CoTryTask<EcScopeControlAck> StorageClient::controlEcScopeBefore(const EcScopeControlRequest &request,
+                                                                const EcRequestControl &control) {
+  // Only the native RPC implementation can impose the remaining TCP budget.
+  // Keep the public StorageClient virtual table compatible with old callers.
+  if (auto *rpc = dynamic_cast<StorageClientImpl *>(this))
+    co_return co_await rpc->sendEcScopeControlBefore(request, control);
+  co_return makeError(StatusCode::kNotImplemented, "bounded EC scope control requires the RPC storage client");
+}
+CoTryTask<EcScopeControlAck> StorageClientImpl::sendEcScopeControlBefore(const EcScopeControlRequest &request,
+                                                                        const EcRequestControl &control) {
   return controlEcScope(request, request.claims.action, &control);
 }
 CoTryTask<EcScopeControlAck> StorageClientImpl::queryEcScopeDrain(const EcScopeControlRequest &request) {

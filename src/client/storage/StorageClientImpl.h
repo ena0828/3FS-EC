@@ -113,7 +113,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcTargetRetirementObservation> queryEcTargetRetirement(
       EcTargetRetirementRequest, std::shared_ptr<const EcScopeControlKey>, EcRequestControl) override;
   CoTryTask<EcScopeControlAck> revokeEcScope(const EcScopeControlRequest &) override;
-  CoTryTask<EcScopeControlAck> controlEcScopeBefore(const EcScopeControlRequest &, const EcRequestControl &) override;
+  CoTryTask<EcScopeControlAck> sendEcScopeControlBefore(const EcScopeControlRequest &, const EcRequestControl &);
   CoTryTask<EcScopeControlAck> queryEcScopeDrain(const EcScopeControlRequest &) override;
 
   CoTryTask<OfflineTargetRsp> offlineTarget(NodeId nodeId, const OfflineTargetReq &req) override;

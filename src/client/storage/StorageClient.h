@@ -726,9 +726,7 @@ class StorageClient : public folly::MoveOnly {
 
   // One delivery under the caller's absolute deadline. Ordinary transport errors
   // give no information about whether the target committed its durable deny.
-  virtual CoTryTask<EcScopeControlAck> controlEcScopeBefore(const EcScopeControlRequest &, const EcRequestControl &) {
-    co_return makeError(StatusCode::kNotImplemented, "bounded EC scope control requires the RPC storage client");
-  }
+  CoTryTask<EcScopeControlAck> controlEcScopeBefore(const EcScopeControlRequest &, const EcRequestControl &);
   std::chrono::steady_clock::time_point scopeControlDeadline(std::chrono::steady_clock::time_point outer) const {
     const auto now = std::chrono::steady_clock::now();
     if (outer <= now) return outer;
