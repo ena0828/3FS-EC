@@ -1,9 +1,12 @@
 #include "EcFilePwriteClient.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <folly/synchronization/Baton.h>
 #include <thread>
 
 #include "detail/EcFileValidation.h"
+#include "detail/EcPwritePoll.h"
 
 namespace hf3fs::client::ec {
 namespace {
@@ -56,6 +59,21 @@ Result<net::Address> address(hf3fs::client::ICommonMgmtdClient &mgmtd,
   return makeError(StorageClientCode::kRoutingError);
 }
 }  // namespace
+
+Result<Void> detail::waitForEcPwritePoll(const EcStripeControl &control,
+                                         std::chrono::steady_clock::time_point nextPoll) {
+  RETURN_ON_ERROR(active(control));
+  const auto until = std::min(nextPoll, control.deadline);
+  if (control.cancellation.canBeCancelled()) {
+    folly::Baton<> wake;
+    folly::CancellationCallback onCancel(control.cancellation, [&wake] { wake.post(); });
+    wake.try_wait_until(until, folly::WaitOptions{}.spin_max(std::chrono::nanoseconds::zero()));
+  } else {
+    std::this_thread::sleep_until(until);
+  }
+  return active(control);
+}
+
 Result<std::unique_ptr<EcFilePwriteClient>> EcFilePwriteClient::connect(
     std::shared_ptr<meta::client::MetaClient> meta,
     std::shared_ptr<storage::client::EcRmwTransport> transport,
@@ -301,10 +319,8 @@ Result<Void> EcFilePwriteClient::upload(EcFilePwriteJournal &j,
   }
   while (status->state != 4) {
     if (status->state < 1 || status->state > 4) return makeError(StatusCode::kDataCorruption);
-    auto remaining = active(control);
-    if (!remaining) return makeError(remaining.error().convert(StorageCode::kEcSealOutcomeUnknown));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    remaining = active(control);
+    const auto nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    auto remaining = detail::waitForEcPwritePoll(control, nextPoll);
     if (!remaining) return makeError(remaining.error().convert(StorageCode::kEcSealOutcomeUnknown));
     req.action = storage::EcRmwActionRequest::Query;
     status = blockingWait(transport_->action(destination, req, rpcControl()));

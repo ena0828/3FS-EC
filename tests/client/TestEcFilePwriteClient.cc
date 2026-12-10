@@ -1,10 +1,12 @@
 #include <filesystem>
 #include <folly/experimental/TestUtil.h>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
 #include <set>
 
 #include "client/ec/EcFilePwriteClient.h"
+#include "client/ec/detail/EcPwritePoll.h"
 #include "client/storage/StorageClientInMem.h"
 #include "fbs/meta/MockService.h"
 #include "tests/FakeMgmtdClient.h"
@@ -12,6 +14,41 @@
 
 namespace hf3fs::client::ec {
 namespace {
+using namespace std::chrono_literals;
+using PollClock = std::chrono::steady_clock;
+
+TEST(TestEcFilePwritePoll, ReachesPollTimeUnlessDeadlineExpiresFirst) {
+  CancellationSource source;
+  for (const auto &token : {CancellationToken{}, source.getToken()}) {
+    const auto nextPoll = PollClock::now() + 5ms;
+    ASSERT_OK(detail::waitForEcPwritePoll({nextPoll + 5s, token}, nextPoll));
+    EXPECT_GE(PollClock::now(), nextPoll);
+
+    const auto deadline = PollClock::now() + 5ms;
+    ASSERT_ERROR(detail::waitForEcPwritePoll({deadline, token}, deadline + 5s), StorageClientCode::kTimeout);
+    EXPECT_LT(PollClock::now(), deadline + 5s);
+  }
+}
+
+TEST(TestEcFilePwritePoll, CancellationWakesWaitingCallerBeforePollTime) {
+  CancellationSource source;
+  const auto nextPoll = PollClock::now() + 10s;
+  const EcStripeControl control{nextPoll + 1s, source.getToken()};
+  std::promise<void> started;
+  auto waiting = std::async(std::launch::async, [&] {
+    started.set_value();
+    return detail::waitForEcPwritePoll(control, nextPoll);
+  });
+  started.get_future().wait();
+  EXPECT_EQ(waiting.wait_for(20ms), std::future_status::timeout);
+  source.requestCancellation();
+  EXPECT_EQ(waiting.wait_for(2s), std::future_status::ready);
+  ASSERT_ERROR(waiting.get(), StorageClientCode::kRequestCanceled);
+  // A request already cancelled before wait registration must also return immediately.
+  ASSERT_ERROR(detail::waitForEcPwritePoll(control, nextPoll), StorageClientCode::kRequestCanceled);
+  EXPECT_LT(PollClock::now(), nextPoll);
+}
+
 struct State {
   meta::EcOwner owner;
   meta::EcObjectRef object{meta::InodeId(777), Uuid::random()};
