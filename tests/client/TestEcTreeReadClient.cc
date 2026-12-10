@@ -758,6 +758,47 @@ TEST_F(TestEcTreeReadClient, ExtentInDataSlotsLogicalHoleReturnsZerosWithoutStor
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
+TEST_F(TestEcTreeReadClient, VerifiedWholeStripeReturnsOverlappingSubrange) {
+  create(2, 12, 19);
+  installData();
+  auto selected = control();
+  selected.verifyWholeStripe = true;
+  auto read = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            "23456789abcd");
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedWholeStripeReturnsZerosBeyondDataSlotLength) {
+  create(25, 16, 60);
+  installData();
+  auto selected = control();
+  selected.verifyWholeStripe = true;
+  auto read = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(read);
+  ASSERT_EQ(read->data.size(), 16u);
+  EXPECT_TRUE(std::all_of(read->data.bytes().begin(), read->data.bytes().end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, WholeStripeDigestFailureDoesNotDeliverAPartialRange) {
+  create(2, 12, 19);
+  installData();
+  auto &digest = calls_->record.stripes[0].slot.contentSha256;
+  digest[0] ^= 1;
+  calls_->data->contentSha256 = digest;
+  auto selected = control();
+  selected.verifyWholeStripe = true;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, selected)), StatusCode::kDataCorruption);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_GT(storage_->calls.load(), 0u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
 TEST_F(TestEcTreeReadClient, ReleasedReadExportPreservesTwelveIdentitiesAndJournalBytes) {
   create(0, 80, 80);
   installData();
