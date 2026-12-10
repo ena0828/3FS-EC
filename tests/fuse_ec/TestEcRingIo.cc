@@ -11,7 +11,7 @@ namespace {
 using folly::coro::blockingWait;
 class RingMount {
  public:
-  enum Fault { None, RejectOpen, ReadOversize, ReadThrow, WriteFail, WriteThrow, CloseFail, CloseThrow };
+  enum Fault { None, RejectOpen, ReadOversize, ReadCorrupt, ReadThrow, WriteFail, WriteThrow, CloseFail, CloseThrow };
   Fault dataFault = None, closeFault = None;
   unsigned opens = 0, releases = 0;
   Uuid active = Uuid::zero();
@@ -30,6 +30,7 @@ class RingMount {
   }
 
   CoTryTask<EcMountReadResult> read(const EcMountHandle &, const flat::UserInfo &, uint64_t off, uint64_t len, bool) {
+    if (dataFault == ReadCorrupt) co_return makeError(StatusCode::kDataCorruption);
     if (dataFault == ReadThrow) throw StatusException(Status(StatusCode::kTokenStale));
     auto budget = client::ec::EcFilePayloadBudget::create();
     CO_RETURN_ON_ERROR(budget);
@@ -122,6 +123,16 @@ TEST(TestEcRingIo, RejectsOversizedDataWithoutTouchingDestination) {
   EXPECT_EQ(job.run(true, 8, job.buffer), -ssize_t(StatusCode::kDataCorruption));
   EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](auto value) { return value == 42; }));
   EXPECT_TRUE(job.mount.closedAfterPayload);
+  EXPECT_EQ(job.mount.releases, 1u);
+  EXPECT_EQ(job.observed, 0u);
+}
+
+TEST(TestEcRingIo, CorruptReadKeepsRegisteredBytesAndClosesOriginalSession) {
+  RingJob job;
+  job.buffer.fill(42);
+  job.mount.dataFault = RingMount::ReadCorrupt;
+  EXPECT_EQ(job.run(true, 2, std::span(job.buffer).subspan(1, 4)), -ssize_t(StatusCode::kDataCorruption));
+  EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](uint8_t byte) { return byte == 42; }));
   EXPECT_EQ(job.mount.releases, 1u);
   EXPECT_EQ(job.observed, 0u);
 }

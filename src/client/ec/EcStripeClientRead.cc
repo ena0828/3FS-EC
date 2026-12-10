@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstring>
 #include <folly/CancellationToken.h>
 
 #include "NativeEcBlockTransport.h"
@@ -198,9 +199,6 @@ CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
   const auto &range = *state.range;
   const auto &manifest = initial.pinned.manifest;
   const uint32_t width = manifest.fragments[0].integrity.wholeLength;
-  if (range.length && (range.offset >= manifest.logicalLength ||
-                       range.length > manifest.logicalLength - range.offset))
-    co_return makeError(StatusCode::kDataCorruption, "range exceeds pinned logical length");
   output.resize(range.length);
   // A stalled systematic target must leave time for the existing degraded
   // reader. All windows share this deadline, including jobs still queued.
@@ -295,6 +293,10 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   EcStripeReadOutput output;
   output.pinned = pinned;
   output.contentSha256 = acquired->contentSha256;
+  if (state->range && state->range->length &&
+      (state->range->offset >= pinned.manifest.logicalLength ||
+       state->range->length > pinned.manifest.logicalLength - state->range->offset))
+    co_return makeError(StatusCode::kDataCorruption, "range exceeds pinned logical length");
   if (state->range && !state->control.verifyWholeStripe && state->range->length < pinned.manifest.logicalLength) {
     auto direct = co_await readSystematicRange(*initial, *transport, *state, *core, output.logicalData);
     CO_RETURN_ON_ERROR(direct);
@@ -322,7 +324,9 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
     co_return makeError(StatusCode::kDataCorruption, "logical content SHA mismatch");
   if (state->range) {
     state->range->verifiedWholeStripe = true;
-    output.logicalData.erase(0, state->range->offset);
+    // A zero-length interval can start in the logical hole beyond the stored data.
+    if (state->range->offset && state->range->length)
+      std::memmove(output.logicalData.data(), output.logicalData.data() + state->range->offset, state->range->length);
     output.logicalData.resize(state->range->length);
   }
   output.readyElapsed = std::chrono::steady_clock::now() - started;
