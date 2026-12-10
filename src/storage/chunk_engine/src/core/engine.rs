@@ -1283,6 +1283,10 @@ impl std::fmt::Debug for Engine {
 }
 
 #[cfg(test)]
+#[path = "engine_retention_tests.rs"]
+mod retention_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
