@@ -122,7 +122,8 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         auto observed = co_await ecV2Coordinator_->observeDrain(
             *current,
             endpoint,
-            revokeSent[endpoint] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke);
+            revokeSent[endpoint] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke,
+            deadline);
         CO_RETURN_ON_ERROR(observed);
         revokeSent[endpoint] = true;
         if (!*observed) continue;

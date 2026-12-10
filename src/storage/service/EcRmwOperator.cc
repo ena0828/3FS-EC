@@ -3,7 +3,7 @@
 #include <folly/experimental/coro/WithCancellation.h>
 
 #include "common/utils/SemaphoreGuard.h"
-#include "storage/ec_rmw/EcRmwActivation.h"
+#include "client/storage/EcGrantActivation.h"
 #include "storage/ec_rmw/NativeEcRmwOutputBinder.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
@@ -151,7 +151,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
   std::shared_ptr<EcWorkerSession> activationSession;
   const auto sampled = ecAuthorizationNow_();
   const auto startsNext = [sampled](const auto &grant) {
-    return ec_rmw_detail::nextGrantTick(grant.claims.issuedAtSeconds, sampled);
+    return client::nextGrantTick(grant.claims.issuedAtSeconds, sampled);
   };
   if (plan->worker().nodeId == components_.appInfo.nodeId &&
       (startsNext(req.grant) || (req.reads && std::any_of(req.reads->begin(), req.reads->end(), startsNext)))) {
@@ -170,7 +170,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       static Semaphore waiters{1, 1};
       SemaphoreGuard waiting(waiters);
       if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
-      CO_RETURN_ON_ERROR(co_await ec_rmw_detail::waitOneGrantTick(control));
+      CO_RETURN_ON_ERROR(co_await client::waitOneGrantTick(control));
       if (ecAuthorizationNow_() <= sampled) co_return makeError(StatusCode::kAuthenticationFail);
       if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
     }

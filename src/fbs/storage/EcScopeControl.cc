@@ -1,6 +1,7 @@
 #include "EcScopeControl.h"
 
 #include <algorithm>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 
 #include "fbs/storage/EcAuthorizationCrypto.h"
@@ -10,6 +11,8 @@ namespace {
 constexpr std::string_view requestDomain = "3FSECRQ1";
 constexpr std::string_view ackDomain = "3FSECAK1";
 constexpr std::string_view denyDomain = "3FSECDN1";
+constexpr std::string_view earlyRevokeDomain = "3FSECEA1";
+constexpr std::string_view earlyRevokePrefix = "EC_REVOKE_EARLY_V1 ";
 using Crypto = ec_authorization_detail::Access;
 
 template <size_t N>
@@ -237,6 +240,32 @@ Result<EcScopeControlAckClaims> Codec::decodeAck(std::string_view bytes) {
   assert(in.offset == bytes.size());
   RETURN_ON_ERROR(validate(value));
   return value;
+}
+Result<std::string> Codec::earlyRevokeProof(const EcScopeControlKey &key, const EcScopeControlRequest &request) {
+  // Signed over the complete immutable request, including the issuer's fresh
+  // nonce, under a domain distinct from requests, ACKs and durable denies.
+  Writer<8 + kEcScopeControlRequestBytes + EcSha256{}.size()> body;
+  body.domain(earlyRevokeDomain);
+  body.raw(encode(request.claims));
+  body.raw(request.signature_);
+  CHECK_RESULT(mac, Crypto::authenticate(*key.key_, body.finish()));
+  constexpr char hex[] = "0123456789abcdef";
+  std::string out(earlyRevokePrefix);
+  out.reserve(out.size() + 2 * mac.size());
+  for (const auto b : mac) {
+    out.push_back(hex[b >> 4]);
+    out.push_back(hex[b & 15]);
+  }
+  return out;
+}
+bool Codec::matchesEarlyRevoke(const EcScopeControlKey &key,
+                               const EcScopeControlRequest &request,
+                               const Status &status) {
+  if (status.code() != StatusCode::kAuthenticationFail || request.claims.action != EcScopeControlAction::Revoke ||
+      status.message().size() != earlyRevokePrefix.size() + 2 * EcSha256{}.size() ||
+      !status.message().starts_with(earlyRevokePrefix)) return false;
+  auto expected = earlyRevokeProof(key, request);
+  return expected && CRYPTO_memcmp(expected->data(), status.message().data(), expected->size()) == 0;
 }
 Result<EcScopeControlRequest> Codec::signRequest(const EcScopeControlKey &key,
                                                  const EcScopeControlClaims &claims,

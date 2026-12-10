@@ -51,7 +51,8 @@ class EcV2Coordinator {
   CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> verifyForPublish(const EcV2MutationRsp &);
   CoTryTask<std::optional<EcVerifiedDrainAck>> observeDrain(const EcV2DrainRecord &,
                                                             size_t index,
-                                                            storage::EcScopeControlAction);
+                                                            storage::EcScopeControlAction,
+                                                            std::chrono::steady_clock::time_point deadline);
 
  private:
   Result<storage::EcCapabilityV2> issueGrant(const EcV2AllocationBinding &,

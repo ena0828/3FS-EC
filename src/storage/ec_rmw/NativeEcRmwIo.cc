@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "EcRmwActivation.h"
+#include "client/storage/EcGrantActivation.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/store/StorageTarget.h"
 
@@ -181,11 +181,11 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
   };
   const auto sampled = clock_();
   if (std::any_of(grants->begin(), grants->end(), [sampled](const auto &g) {
-        return ec_rmw_detail::nextGrantTick(g.claims.issuedAtSeconds, sampled);
+        return client::nextGrantTick(g.claims.issuedAtSeconds, sampled);
       }) && validateGrants([sampled] { return sampled + 1; })) {
     // Meta already bound the commitment. Retain this one job's signed reply
     // and lease; no second Meta transaction or output mutation is issued.
-    CO_RETURN_ON_ERROR(co_await ec_rmw_detail::waitOneGrantTick(control_));
+    CO_RETURN_ON_ERROR(co_await client::waitOneGrantTick(control_));
     CO_RETURN_ON_ERROR(check());
   }
   CO_RETURN_ON_ERROR(validateGrants(clock_));

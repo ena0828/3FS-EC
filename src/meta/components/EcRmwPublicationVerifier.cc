@@ -1,5 +1,7 @@
 #include "EcRmwPublicationVerifier.h"
 
+#include "EcDrainExchange.h"
+
 #include <folly/ScopeGuard.h>
 
 #include "fbs/meta/EcRequestDigest.h"
@@ -174,20 +176,16 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
         if (record.observations[i]) continue;
         RMW_TRY(ready(control));
-        auto request =
-            EcV2DrainCatalog::makeRequest(record, i, EcScopeControlAction::Revoke, *s->controlKey, s->config.now());
-        RMW_TRY(request);
-        // Existing control transport has its own finite TCP timer. Its owned
-        // request must complete even when the outer caller cancels/expires.
-        auto ack = co_await s->storage->revokeEcScope(*request);
-        RMW_TRY(ack);
-        RMW_TRY(verifyEcScopeControlAck(*s->controlKey, *ack, *request));
-        if (ack->claims.state != EcScopeControlState::Drained) co_return makeError(StorageClientCode::kResourceBusy);
+        auto observation = co_await exchangeEcDrain(*s->storage, record, i, *s->controlKey, s->config.now, control);
+        RMW_TRY(observation);
+        if (observation->ack.claims.state != EcScopeControlState::Drained)
+          co_return makeError(StorageClientCode::kResourceBusy);
         auto ackRaw = s->db->createReadWriteTransaction();
         if (!ackRaw) co_return makeError(StatusCode::kKVStoreNotFound);
         EcFileTreeTxnBudget ackTx(*ackRaw, EcFileTreeTxnBudget::Profile::Rmw);
         auto persisted =
-            co_await EcFileExecutionCatalog::recordAck(ackTx, owner, object, child, i, *s->controlKey, *request, *ack);
+            co_await EcFileExecutionCatalog::recordAck(
+                ackTx, owner, object, child, i, *s->controlKey, observation->request, observation->ack);
         RMW_TRY(persisted);
         RMW_TRY(co_await ackTx.commit());
       }

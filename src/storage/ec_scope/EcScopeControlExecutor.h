@@ -26,7 +26,8 @@ class EcScopeControlExecutor final {
   CoTryTask<EcScopeControlAck> execute(EcScopeControlAction action,
                                        EcScopeControlRequest request,
                                        std::shared_ptr<StorageTarget> target);
-  Result<Void> validateRequest(EcScopeControlAction action, const EcScopeControlRequest &request) const;
+  using TargetLookup = std::function<std::shared_ptr<StorageTarget>(TargetId)>;
+  Result<Void> validateRequest(EcScopeControlAction, const EcScopeControlRequest &, const TargetLookup &) const;
   void stopAndJoin();
 
  private:

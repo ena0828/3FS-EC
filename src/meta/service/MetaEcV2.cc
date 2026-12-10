@@ -164,7 +164,8 @@ CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &
       auto observed = co_await ecV2Coordinator_->observeDrain(
           record,
           i,
-          revokeSent[i] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke);
+          revokeSent[i] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke,
+          deadline);
       CO_RETURN_ON_ERROR(observed);
       revokeSent[i] = true;
       if (!*observed) continue;

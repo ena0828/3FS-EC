@@ -113,6 +113,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcTargetRetirementObservation> queryEcTargetRetirement(
       EcTargetRetirementRequest, std::shared_ptr<const EcScopeControlKey>, EcRequestControl) override;
   CoTryTask<EcScopeControlAck> revokeEcScope(const EcScopeControlRequest &) override;
+  CoTryTask<EcScopeControlAck> controlEcScopeBefore(const EcScopeControlRequest &, const EcRequestControl &) override;
   CoTryTask<EcScopeControlAck> queryEcScopeDrain(const EcScopeControlRequest &) override;
 
   CoTryTask<OfflineTargetRsp> offlineTarget(NodeId nodeId, const OfflineTargetReq &req) override;
@@ -196,7 +197,8 @@ class StorageClientImpl : public StorageClient {
                                              const WriteOptions &options);
 
  private:
-  CoTryTask<EcScopeControlAck> controlEcScope(const EcScopeControlRequest &, EcScopeControlAction);
+  CoTryTask<EcScopeControlAck> controlEcScope(const EcScopeControlRequest &, EcScopeControlAction,
+                                              const EcRequestControl * = nullptr);
   hf3fs::Semaphore ecControlConcurrency_{16, 16};
   hf3fs::Semaphore ecGcConcurrency_{16, 16};
   hf3fs::Semaphore ecHelperConcurrency_{64, 64};
