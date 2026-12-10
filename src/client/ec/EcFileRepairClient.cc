@@ -275,7 +275,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
 }
 CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const EcTreeRepairRun &r, EcStripeControl c,
                                            EcRepairObservation *observation,
-                                           uint32_t healthyCopyWindow,
+                                           uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
                                            std::optional<EcHelperDirectDelegation> direct) {
   if ((r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value())
     co_return makeError(StatusCode::kTokenMismatch);
@@ -313,7 +313,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
     auto done = co_await EcRepairPipeline::run(
         *plan, *transport, mode, {c.deadline, c.cancellation}, executor_, observation,
         r.intent.mode == meta::EcFileRepairMode::HelperChainDirect ? EcRepairDelivery::HelperDirect
-                                                                : EcRepairDelivery::ClientAppend);
+                                                                : EcRepairDelivery::ClientAppend, sourceOrder);
     CO_RETURN_ON_ERROR(done);
     selected.success();
   }
@@ -331,6 +331,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
                                                              const meta::EcFileRepairRecord &record,
                                                              EcStripeControl control,
                                                              EcRepairObservation *observation,
+                                                             EcClientSourceOrder sourceOrder,
                                                              std::optional<std::array<EcHelperCapability, 10>> helpers,
                                                              std::optional<EcHelperDirectDelegation> direct) {
   CO_RETURN_ON_ERROR(active(control));
@@ -394,7 +395,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
   const auto delivery = i.mode == meta::EcFileRepairMode::HelperChainDirect
                       ? EcRepairDelivery::HelperDirect : EcRepairDelivery::ClientAppend;
   auto sealed = co_await EcRepairPipeline::run(*plan, *transport, mode, {control.deadline, control.cancellation},
-                                               executor_, observation, delivery);
+                                               executor_, observation, delivery, sourceOrder);
   CO_RETURN_ON_ERROR(sealed);
   selected.success();
   co_return std::move(*sealed);
@@ -403,7 +404,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
                                                EcStripeControl c,
                                                uint8_t action,
                                                bool collectMetrics,
-                                               uint32_t healthyCopyWindow) {
+                                               uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder) {
   EcTreeRepairOutcome out;
   if (healthyCopyWindow == 0 || healthyCopyWindow > detail::kMaxHealthyCopyWindow) {
     out.failure.emplace(StatusCode::kInvalidArg);
@@ -448,6 +449,9 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     auto ok = check(j, c);
     if (!ok) return fail(std::move(ok.error()));
     const auto &r = j.record();
+    if (sourceOrder != EcClientSourceOrder::Plan &&
+        (sourceOrder != EcClientSourceOrder::Staggered || r.intent.mode != meta::EcFileRepairMode::ClientPipeline))
+      return fail(Status(StatusCode::kInvalidArg));
     auto state = j.latest().value_or(EcTreeRepairState{});
     auto remember = [&](const auto &rsp, Uuid id) -> Result<Void> {
       if (rsp.requestId != id) return makeError(StatusCode::kTokenMismatch);
@@ -537,7 +541,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
       if (state.progress.record->state != meta::EcFileRepairState::Planned) return fail(Status(StatusCode::kTokenStale));
       if (!state.progress.outputClosing) {
         if (!access) return fail(Status(StatusCode::kDataCorruption));
-        auto sealed = blockingWait(transferShared(std::move(*access), *state.progress.record, c, metrics,
+        auto sealed = blockingWait(transferShared(std::move(*access), *state.progress.record, c, metrics, sourceOrder,
                                                  std::move(helpers), std::move(direct)));
         if (!sealed) return fail(std::move(sealed.error()));
         ok = saveTransfer();
@@ -582,7 +586,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         ok = validateEcHelperDirectDelegation(**plan, *direct, 0);
         if (!ok) return fail(std::move(ok.error()));
       }
-      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, std::move(direct)));
+      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, sourceOrder, std::move(direct)));
       if (!moved) return fail(std::move(moved.error()));
       ok = saveTransfer();
       if (!ok) return fail(std::move(ok.error()));
@@ -609,6 +613,10 @@ EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeC
 EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics,
                                               uint32_t healthyCopyWindow) {
   return execute(j, c, 1, collectMetrics, healthyCopyWindow);
+}
+EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics,
+                                              uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder) {
+  return execute(j, c, 1, collectMetrics, healthyCopyWindow, sourceOrder);
 }
 EcTreeRepairOutcome EcFileRepairClient::query(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics) {
   return execute(j, c, 0, collectMetrics);

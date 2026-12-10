@@ -24,6 +24,9 @@ class EcFileRepairClient final {
   // Opt-in observations describe this call only, never historical journal totals.
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow);
+  // This local scheduling option is valid only for a ClientPipeline repair.
+  EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow,
+                             EcClientSourceOrder sourceOrder);
   EcTreeRepairOutcome query(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   // Explicit close aborts a still-Planned operation. Published repair remains
   // published even if an unreachable original source keeps real T2 debt open.
@@ -42,12 +45,12 @@ class EcFileRepairClient final {
   Result<Void> check(const EcTreeRepairJournal &, EcStripeControl) const;
   void request(meta::EcFileRepairReq &, const EcTreeRepairRun &, Uuid) const;
   EcTreeRepairOutcome execute(EcTreeRepairJournal &, EcStripeControl, uint8_t action, bool collectMetrics,
-                              uint32_t healthyCopyWindow = 1);
+                              uint32_t healthyCopyWindow = 1, EcClientSourceOrder sourceOrder = EcClientSourceOrder::Plan);
   CoTryTask<Void> transfer(meta::EcFileRepairAccess, const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
-                          uint32_t healthyCopyWindow,
+                          uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
                           std::optional<storage::EcHelperDirectDelegation> direct = std::nullopt);
   CoTryTask<EcRepairSealed> transferShared(meta::EcSharedFileRepairAccess, const meta::EcFileRepairRecord &,
-                                           EcStripeControl, EcRepairObservation *,
+                                           EcStripeControl, EcRepairObservation *, EcClientSourceOrder,
                                            std::optional<std::array<storage::EcHelperCapability, 10>>,
                                            std::optional<storage::EcHelperDirectDelegation>);
   CoTryTask<Void> copyOne(const meta::EcV2AllocationBinding &,

@@ -292,6 +292,38 @@ TEST(TestEcRepairPipeline, ShortStripesShareWindowAndUsePlanSourceOrder) {
   }
 }
 
+TEST(TestEcRepairPipeline, RegularStripeReadsEachBoundSourceOnceInStaggeredOrder) {
+  folly::CPUThreadPoolExecutor executor(4);
+  for (uint8_t window : {2, 3, 4}) {
+    for (auto order : {EcClientSourceOrder::Plan, EcClientSourceOrder::Staggered}) {
+      const auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 31, {0, 11}, window);
+      auto plan = EcRepairPlan::create(data.input);
+      ASSERT_OK(plan);
+      auto transport = std::make_shared<TestTransport>(data);
+      std::array<std::vector<uint8_t>, 6> reads;
+      std::mutex mutex;
+      transport->beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+        {
+          std::lock_guard lock(mutex);
+          reads.at(block).push_back(source);
+        }
+        co_return Void{};
+      };
+      auto result = folly::coro::blockingWait(
+          EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+                                EcRepairDelivery::ClientAppend, order));
+      ASSERT_OK(result);
+      for (size_t block = 0; block < reads.size(); ++block) {
+        const size_t start = order == EcClientSourceOrder::Staggered && window >= 3 ? (block % window) * 10 / window : 0;
+        ASSERT_EQ(reads[block].size(), 10);
+        for (size_t i = 0; i < 10; ++i) EXPECT_EQ(reads[block][i], (start + i) % 10);
+      }
+      EXPECT_EQ(transport->written[0], data.shards[0]);
+      EXPECT_EQ(transport->written[1], data.shards[11]);
+    }
+  }
+}
+
 TEST(TestEcRepairPipeline, BatchedReadExceptionJoinsBothActorsAndPreservesSourceErrorOrder) {
   // One executor thread makes release of the other actor run after the first
   // actor's error has unwound. Batons still let all four reads enter.

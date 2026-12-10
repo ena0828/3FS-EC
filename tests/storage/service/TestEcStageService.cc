@@ -696,6 +696,7 @@ class StageReplyDropStorageService : public StorageService {
 
 class TestEcStageService : public ::testing::Test {
  protected:
+  virtual uint32_t fragmentAdmissionLimit() const { return 2; }
   virtual void configureEcAuthorization() {
     config_.storage().set_allow_unsafe_ec_fragment_rpc_for_testing(false);
     for (size_t i = 0; i != keyBytes_.size(); ++i) keyBytes_[i] = static_cast<uint8_t>(i + 41);
@@ -726,7 +727,7 @@ class TestEcStageService : public ::testing::Test {
     config_.targets().set_collect_all_fds(false);
     config_.storage().set_enable_ec_fragments(true);
     ASSERT_NO_FATAL_FAILURE(configureEcAuthorization());
-    config_.storage().set_max_concurrent_ec_requests(2);
+    config_.storage().set_max_concurrent_ec_requests(fragmentAdmissionLimit());
     config_.storage().write_worker().set_num_threads(2);
     config_.storage().write_worker().set_bg_num_threads(1);
     config_.storage().write_worker().set_queue_size(8);
@@ -1736,6 +1737,37 @@ TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) 
       ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *replay, before));
     }
   }
+}
+
+class TestEcNativeRepairFullWindow : public TestEcNativeRepairService {
+ protected:
+  // Twelve targets share a single server. Four source reads and one ordered
+  // append can overlap. Use the production default for this capacity case.
+  uint32_t fragmentAdmissionLimit() const override { return 8; }
+};
+
+TEST_F(TestEcNativeRepairFullWindow, ClientPipelineResumesBothFixedTargetsAfterReopen) {
+  using namespace hf3fs::client::ec;
+  folly::CPUThreadPoolExecutor executor(4);
+  auto value = prepare({0, 11}, 4 * kEcIntegrityBlockBytes + 7, 4);
+  ASSERT_OK(value);
+  for (uint8_t target = 0; target < 2; ++target) {
+    const auto &fixed = value->bindings.targets[target];
+    ASSERT_OK(blockingWait(client_->beginEcStageV2Controlled(fixed, control())));
+    EcAppendStageV2Req append{fixed.request, 0, {}, fixed.grant};
+    append.payload.data = repair_test::blockBytes(value->data, value->plan->input().targets[target], 0);
+    ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(std::move(append), control())));
+  }
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  auto transport = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers);
+  ASSERT_OK(transport);
+  auto ctl = control();
+  auto result = blockingWait(EcRepairPipeline::run(value->plan, *transport, EcRepairMode::ClientPipeline,
+                                                  {ctl.deadline, ctl.cancellation}, executor, nullptr,
+                                                  EcRepairDelivery::ClientAppend, EcClientSourceOrder::Staggered));
+  ASSERT_OK(result);
+  EXPECT_EQ(result->planDigest, value->plan->digest());
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
 TEST_F(TestEcNativeRepairService, ThreeNativeStrategiesRepairSingleAndDoubleTargetsThroughTcp) {

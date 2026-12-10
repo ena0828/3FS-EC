@@ -5,6 +5,7 @@
 #include <new>
 #include <openssl/evp.h>
 
+#include "EcClientBlock.h"
 #include "fbs/storage/EcHelper.h"
 
 namespace hf3fs::storage {
@@ -171,11 +172,14 @@ BlockView view(const EcHelperPacket &p) {
           {p.outputs[0].data, p.outputs[1].data}};
 }
 
-Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uint8_t expectedNextHelper) {
+Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uint8_t expectedNextHelper,
+                           uint8_t firstSource = 0) {
   CHECK_RESULT(length, plan.blockLength(block.blockIndex));
-  if (expectedNextHelper > 10 || block.nextHelper != expectedNextHelper || block.planDigest != plan.digest() ||
-      block.targetCount != plan.input().targetCount ||
-      block.contributorMask != uint16_t((uint16_t{1} << expectedNextHelper) - 1)) {
+  if (expectedNextHelper > 10 || firstSource >= 10) return makeError(StatusCode::kInvalidArg, "invalid source range");
+  const uint16_t prefix = (1u << expectedNextHelper) - 1;
+  const uint16_t expectedMask = ((prefix << firstSource) | (prefix >> (10 - firstSource))) & 0x3ff;
+  if (block.nextHelper != expectedNextHelper || block.planDigest != plan.digest() ||
+      block.targetCount != plan.input().targetCount || block.contributorMask != expectedMask) {
     return makeError(StatusCode::kInvalidArg, "repair block violates plan, hop or contribution prefix");
   }
   for (size_t i = 0; i != block.outputs.size(); ++i) {
@@ -253,9 +257,18 @@ Result<EcRepairBlock> EcRepairBlockCore::advance(const EcRepairPlan &plan,
                                                  uint8_t position,
                                                  EcRepairBlock incoming,
                                                  std::string_view localBlock) {
+  return advanceClientBlock(plan, 0, position, std::move(incoming), localBlock);
+}
+
+Result<EcRepairBlock> advanceClientBlock(const EcRepairPlan &plan,
+                                        uint8_t firstSource,
+                                        uint8_t step,
+                                        EcRepairBlock incoming,
+                                        std::string_view localBlock) {
   try {
-    if (position >= 10) return makeError(StatusCode::kInvalidArg, "repair helper position is out of range");
-    RETURN_ON_ERROR(validate(plan, incoming, position));
+    if (step >= 10) return makeError(StatusCode::kInvalidArg, "repair helper position is out of range");
+    RETURN_ON_ERROR(validateBlock(plan, view(incoming), step, firstSource));
+    const uint8_t position = (firstSource + step) % 10;
     const auto &source = plan.input().sources[position];
     RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, incoming.blockIndex, localBlock));
     const auto &format = source.integrity;
@@ -266,9 +279,9 @@ Result<EcRepairBlock> EcRepairBlockCore::advance(const EcRepairPlan &plan,
         localBlock,
         std::span(incoming.outputs).first(incoming.targetCount),
         {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
-    incoming.nextHelper = position + 1;
+    incoming.nextHelper = step + 1;
     incoming.contributorMask |= uint16_t{1} << position;
-    if (incoming.nextHelper == 10) RETURN_ON_ERROR(validateComplete(plan, incoming));
+    if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
     return incoming;
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);

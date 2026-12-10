@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "client/storage/EcHelperClockExchange.h"
+#include "storage/ec_repair/EcClientBlock.h"
 
 namespace hf3fs::client::ec {
 namespace {
@@ -69,6 +70,7 @@ struct Window {
   std::shared_ptr<EcRepairTransport> transport;
   EcRepairMode mode;
   EcRepairDelivery delivery;
+  EcClientSourceOrder sourceOrder;
   EcRepairControl control;
   EcRepairObservation *observation = nullptr;
   std::mutex mutex;
@@ -149,28 +151,34 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
     if (block->blockIndex != blockIndex)
       co_return makeError(StatusCode::kDataCorruption, "helper returned another block");
   } else {
-    // When all block slots can be occupied, keep the original single-source
-    // fast path. A shorter stripe shares unused slots across its fixed actors.
+    // A full block window admits one source per actor. A shorter stripe
+    // shares unused slots across its fixed actors.
     // Their quotas sum to the window, bounding both reads and retained source
     // payloads to W blocks; a completed batch drops its payloads before refill.
     const uint32_t blocks = state->plan->blockCount();
     const uint32_t window = state->plan->input().maxBlocksInFlight;
     const uint8_t quota = blocks < window ? window / blocks + (blockIndex < window % blocks) : 1;
-    const auto consume = [&](uint8_t source, Result<std::string> &bytes) -> Result<Void> {
+    const auto sources = state->plan->input().sources.size();
+    // Distribute starting plan positions across active blocks. A source's
+    // slot in the plan, bound endpoint and code coefficient stay together.
+    const bool stagger = state->sourceOrder == EcClientSourceOrder::Staggered && blocks >= window && window >= 3;
+    const uint8_t start = stagger ? (blockIndex % window) * sources / window : 0;
+    const auto consume = [&](uint8_t step, Result<std::string> &bytes) -> Result<Void> {
       RETURN_ON_ERROR(bytes);
       EcRepairObservation::Scope compute(state->observation, EcRepairPoint::ClientBlockAdvance);
-      block = EcRepairBlockCore::advance(*state->plan, source, std::move(*block), *bytes);
+      block = start ? advanceClientBlock(*state->plan, start, step, std::move(*block), *bytes)
+                    : EcRepairBlockCore::advance(*state->plan, step, std::move(*block), *bytes);
       if (block) compute.success();
       RETURN_ON_ERROR(block);
       return Void{};
     };
-    const auto sources = state->plan->input().sources.size();
     for (uint8_t first = 0; first < sources; first += quota) {
       if (state->stopped()) co_return Void{};
       CO_RETURN_ON_ERROR(active(state->control));
       const auto count = std::min<size_t>(quota, sources - first);
       if (count == 1) {
-        auto bytes = co_await state->transport->read(state->plan, first, blockIndex, state->control);
+        const uint8_t source = (start + first) % sources;
+        auto bytes = co_await state->transport->read(state->plan, source, blockIndex, state->control);
         CO_RETURN_ON_ERROR(consume(first, bytes));
         continue;
       }
@@ -254,9 +262,11 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
                                    EcRepairMode mode,
                                    EcRepairControl control,
                                    EcRepairObservation *observation,
-                                   EcRepairDelivery delivery) {
+                                   EcRepairDelivery delivery, EcClientSourceOrder sourceOrder) {
   try {
     if (!plan || !transport ||
+        (sourceOrder != EcClientSourceOrder::Plan &&
+         (sourceOrder != EcClientSourceOrder::Staggered || mode != EcRepairMode::ClientPipeline)) ||
         (mode != EcRepairMode::CentralSerial && mode != EcRepairMode::ClientPipeline &&
          mode != EcRepairMode::HelperChain) ||
         (delivery != EcRepairDelivery::ClientAppend && delivery != EcRepairDelivery::HelperDirect) ||
@@ -275,6 +285,7 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
     state->transport = std::move(transport);
     state->mode = mode;
     state->delivery = delivery;
+    state->sourceOrder = sourceOrder;
     state->control = control;
     state->observation = observation;
     state->writeTurn[0].post();
@@ -342,13 +353,25 @@ CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::E
                                                 folly::CPUThreadPoolExecutor &executor,
                                                 EcRepairObservation *observation,
                                                 EcRepairDelivery delivery) {
+  return run(std::move(plan), std::move(transport), mode, control, executor, observation, delivery,
+             EcClientSourceOrder::Plan);
+}
+
+CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::EcRepairPlan> plan,
+                                                std::shared_ptr<EcRepairTransport> transport,
+                                                EcRepairMode mode,
+                                                EcRepairControl control,
+                                                folly::CPUThreadPoolExecutor &executor,
+                                                EcRepairObservation *observation,
+                                                EcRepairDelivery delivery,
+                                                EcClientSourceOrder sourceOrder) {
   // This entry is eager. Capture once before enqueueing work or returning a
   // lazy task: a later block may start after the entire system was suspended.
   if (mode == EcRepairMode::HelperChain && transport && transport->usesHelperClockHandshake()) {
     const auto bootDeadline = storage::client::ecHelperOriginBootDeadline(control.deadline);
     control.helperBootDeadlineMicros = std::min(bootDeadline, control.helperBootDeadlineMicros.value_or(bootDeadline));
   }
-  return runJoined(runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery), executor);
+  return runJoined(runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery, sourceOrder), executor);
 }
 
 }  // namespace hf3fs::client::ec

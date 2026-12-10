@@ -1,4 +1,5 @@
 #include "fbs/storage/EcStageResultV2.h"
+#include "storage/ec_repair/EcClientBlock.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "tests/EcRepairTestData.h"
 
@@ -24,6 +25,36 @@ TEST(TestEcRepairPlan, IndependentAllSingleAndDoubleErasures) {
         ASSERT_EQ(block->outputs[target], data.shards[data.input.targets[target].identity.shard]);
       }
     }
+  }
+}
+
+TEST(TestEcRepairPlan, ClientRotationsCheckContributorsAndKeepHelperPrefixStrict) {
+  auto data = makeData(31, {0, 11});
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (uint8_t first = 0; first < 10; ++first) {
+    auto block = EcRepairBlockCore::begin(**plan, 0);
+    ASSERT_OK(block);
+    for (uint8_t step = 0; step < 10; ++step) {
+      const auto source = (first + step) % 10;
+      const auto bytes = blockBytes(data, data.input.sources[source], 0);
+      if (first && step == 1) {
+        ASSERT_ERROR(EcRepairBlockCore::validate(**plan, helperPacket(*block), step), StatusCode::kInvalidArg);
+        ASSERT_ERROR(EcRepairBlockCore::advance(**plan, step, *block, bytes), StatusCode::kInvalidArg);
+        ASSERT_ERROR(advanceClientBlock(**plan, first, 0, *block, bytes), StatusCode::kInvalidArg);
+        auto tampered = *block;
+        tampered.contributorMask = 1;
+        ASSERT_ERROR(advanceClientBlock(**plan, first, step, std::move(tampered), bytes), StatusCode::kInvalidArg);
+        auto wrongBytes = bytes;
+        wrongBytes[0] ^= 1;
+        ASSERT_ERROR(advanceClientBlock(**plan, first, step, *block, wrongBytes), StatusCode::kDataCorruption);
+      }
+      block = advanceClientBlock(**plan, first, step, std::move(*block), bytes);
+      ASSERT_OK(block);
+    }
+    ASSERT_OK(EcRepairBlockCore::validateComplete(**plan, *block));
+    EXPECT_EQ(block->outputs[0], data.shards[0]);
+    EXPECT_EQ(block->outputs[1], data.shards[11]);
   }
 }
 

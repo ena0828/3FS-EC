@@ -13,6 +13,8 @@
 namespace hf3fs::client::ec {
 
 enum class EcRepairMode { CentralSerial, ClientPipeline, HelperChain };
+// Local read order. Source identities, coefficients and the signed plan remain fixed.
+enum class EcClientSourceOrder { Plan, Staggered };
 enum class EcRepairDelivery { ClientAppend, HelperDirect };
 
 struct EcRepairControl {
@@ -70,6 +72,14 @@ class EcRepairPipeline {
                                        folly::CPUThreadPoolExecutor &executor,
                                        EcRepairObservation *observation = nullptr,
                                        EcRepairDelivery delivery = EcRepairDelivery::ClientAppend);
+  static CoTryTask<EcRepairSealed> run(std::shared_ptr<const storage::EcRepairPlan> plan,
+                                       std::shared_ptr<EcRepairTransport> transport,
+                                       EcRepairMode mode,
+                                       EcRepairControl control,
+                                       folly::CPUThreadPoolExecutor &executor,
+                                       EcRepairObservation *observation,
+                                       EcRepairDelivery delivery,
+                                       EcClientSourceOrder sourceOrder);
 };
 
 }  // namespace hf3fs::client::ec
