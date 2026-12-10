@@ -512,6 +512,8 @@ TEST_F(TestEcFileNativeRepair, SharedHelperDirectPublishesTwoReplacements) {
   exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChainDirect}});
 }
 
+#include "EcFileSharedHelperScopeTests.inc"
+
 TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndRetirements) {
   using namespace hf3fs::client::ec;
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
