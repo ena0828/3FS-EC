@@ -1,7 +1,11 @@
 #include "EcRmwPublicationVerifier.h"
 
+#include <array>
+#include <atomic>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Collect.h>
+#include <mutex>
+#include <optional>
 
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
@@ -66,12 +70,30 @@ struct EcRmwPublicationVerifier::State {
   std::shared_ptr<EcRmwPlanIssuer> issuer;
   std::shared_ptr<storage::client::StorageClient> storage;
   std::shared_ptr<const storage::EcScopeControlKey> controlKey;
-  // One verification, charged as a whole 64MiB application reservation.
+  // Each verification is charged as a whole 64MiB application reservation.
   // Before logical allocation: 12*S C++ bytes + bridge/Rust input and
   // verification codeword copies (at most 3 additional 12*S buffers).
   // After verify returns: 12*S bytes; the digest borrows the data shards.
   // S<=1MiB. At most four read RPCs hold a <=64KiB block apiece.
-  std::atomic_flag active{};
+  static constexpr size_t kMaxSlots = 4;
+  std::mutex admissionMutex;
+  std::array<std::optional<InodeId>, kMaxSlots> active;
+
+  std::optional<size_t> acquire(InodeId inode) {
+    std::lock_guard lock(admissionMutex);
+    std::optional<size_t> available;
+    for (size_t i = 0; i < config.publicationSlots; ++i) {
+      if (active[i] == inode) return {};
+      if (!active[i] && !available) available = i;
+    }
+    if (available) active[*available] = inode;
+    return available;
+  }
+
+  void release(size_t slot) {
+    std::lock_guard lock(admissionMutex);
+    active[slot].reset();
+  }
 };
 Result<std::shared_ptr<EcRmwPublicationVerifier>> EcRmwPublicationVerifier::create(
     Config c,
@@ -79,7 +101,8 @@ Result<std::shared_ptr<EcRmwPublicationVerifier>> EcRmwPublicationVerifier::crea
     std::shared_ptr<EcRmwPlanIssuer> issuer,
     std::shared_ptr<storage::client::StorageClient> storage,
     std::shared_ptr<const EcScopeControlKey> key) {
-  if (!db || !issuer || !storage || !key || !key->fileIdentity() || c.authority.is_nil() || !c.now || !c.route)
+  if (!db || !issuer || !storage || !key || !key->fileIdentity() || c.authority.is_nil() || !c.now || !c.route ||
+      !c.publicationSlots || c.publicationSlots > State::kMaxSlots)
     return makeError(StatusCode::kInvalidConfig);
   auto s = std::make_shared<State>();
   s->config = std::move(c);
@@ -107,8 +130,9 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
                                                                                       Uuid child,
                                                                                       Control control) {
   RMW_TRY(ready(control));
-  if (s->active.test_and_set()) co_return makeError(StorageClientCode::kResourceBusy);
-  auto release = folly::makeGuard([&] { s->active.clear(); });
+  const auto slot = s->acquire(object.inode);
+  if (!slot) co_return makeError(StorageClientCode::kResourceBusy);
+  auto release = folly::makeGuard([&] { s->release(*slot); });
   std::atomic<bool> irreversible{false};
   try {
     auto raw = s->db->createReadWriteTransaction();

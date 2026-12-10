@@ -37,7 +37,8 @@ Result<Void> MetaOperator::initEcRmw() {
                                         ecV2Coordinator_->sharedDataKey());
   RETURN_ON_ERROR(issuer);
   auto verifier = EcRmwPublicationVerifier::create(
-      {*authority, now, [this](const EcV2PhysicalEndpoint &endpoint) { return ecV2Coordinator_->route(endpoint); }},
+      {*authority, now, [this](const EcV2PhysicalEndpoint &endpoint) { return ecV2Coordinator_->route(endpoint); },
+       config_.ec_publication_slots()},
       kvEngine_,
       *issuer,
       ecRmwStorage_,

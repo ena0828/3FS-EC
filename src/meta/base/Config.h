@@ -90,6 +90,8 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(ec_rmw_key_file, Path{});
   CONFIG_ITEM(ec_rmw_authority, std::string{});
   CONFIG_ITEM(ec_rmw_grant_ttl_seconds, uint64_t{60});
+  // One verifier slot reserves 64 MiB of application work space.
+  CONFIG_ITEM(ec_publication_slots, uint32_t{1});
   CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
   CONFIG_ITEM(ec_gc_key_file, Path{});
   CONFIG_ITEM(ec_gc_key_id, std::string{});

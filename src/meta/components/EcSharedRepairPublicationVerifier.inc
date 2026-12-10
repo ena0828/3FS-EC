@@ -85,8 +85,9 @@ class EcSharedRepairPublicationVerifier {
  public:
   static CoTryTask<Void> run(std::shared_ptr<State> s, EcObjectRef object, EcOwner owner, Uuid child, Control control) {
     CO_RETURN_ON_ERROR(ready(control));
-    if (s->active.test_and_set()) co_return makeError(StorageClientCode::kResourceBusy);
-    auto release = folly::makeGuard([&] { s->active.clear(); });
+    const auto slot = s->acquire(object.inode);
+    if (!slot) co_return makeError(StorageClientCode::kResourceBusy);
+    auto release = folly::makeGuard([&] { s->release(*slot); });
     bool irreversible = false;
     try {
       auto current = co_await transaction<EcSharedRepairObservation>(*s, [&](Tx &tx) {

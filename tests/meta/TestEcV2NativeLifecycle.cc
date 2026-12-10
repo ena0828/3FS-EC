@@ -6,11 +6,13 @@
 #include <filesystem>
 #include <folly/Random.h>
 #include <folly/ScopeGuard.h>
+#include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Collect.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <linux/magic.h>
 #include <mutex>
 #include <optional>
@@ -454,8 +456,22 @@ class DropPublishMetaService : public MetaSerdeService {
   PublishReplyDrop &fault_;
 };
 
+struct PublicationReadGate {
+  Uuid child{};
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool entered = false;
+  folly::coro::Baton release;
+
+  bool waitForRead() {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+  }
+};
+
 struct ControlFailure {
   std::mutex mutex;
+  std::array<std::shared_ptr<PublicationReadGate>, 2> publicationGates{};
   Uuid publicationChild = Uuid::zero();
   bool damageReadReply = false;
   bool damageSealReplies = false;
@@ -492,13 +508,26 @@ class ControlFailureStorageService : public storage::StorageService {
         fault_(fault) {}
   CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
     auto response = co_await StorageService::readEcBlockV2(ctx, req);
+    std::shared_ptr<PublicationReadGate> gate;
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
       const auto shard = req.request.identity.shard;
+      if (shard == 0 && req.blockIndex == 0) {
+        for (const auto &candidate : fault_.publicationGates)
+          if (candidate && candidate->child == req.request.operationId) gate = candidate;
+      }
       if (req.request.operationId == fault_.publicationChild && shard < 12) {
         fault_.completedReads |= uint16_t(1u << shard);
         if (fault_.damageReadReply && shard == 1) ++response->result->blockIndex;
       }
+    }
+    if (gate) {
+      {
+        std::lock_guard lock(gate->mutex);
+        gate->entered = true;
+      }
+      gate->changed.notify_one();
+      co_await gate->release;
     }
     co_return response;
   }
@@ -634,6 +663,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
  protected:
   static constexpr uint32_t kShardBytes = 4096;
   virtual uint32_t ecAdmissionLimit() const { return 2; }
+  virtual uint32_t publicationSlots() const { return 1; }
   virtual bool enableHelperIssuance() const { return false; }
   virtual bool enableExactGc() const { return false; }
   virtual bool enableMetaGcAdmin() const { return false; }
@@ -1036,6 +1066,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     metaConfig_.set_enable_ec_target_retirement(enableTargetRetirement());
     if (enableFileRmw()) {
       metaConfig_.set_enable_ec_rmw(true);
+      metaConfig_.set_ec_publication_slots(publicationSlots());
       metaConfig_.set_ec_rmw_key_file(rmwKeyPath_);
       metaConfig_.set_enable_ec_file_ranges(true);
       metaConfig_.set_ec_rmw_authority(authority_.toHexString());
@@ -1515,6 +1546,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 // clang-format off
 // The following fragments require TestEcFileNativeWrite to be defined first.
 #include "EcFileNativeWriteTests.inc"
+#include "EcPublicationAdmissionNativeTests.inc"
 #include "EcRmwBindConflictNativeTests.inc"
 #include "EcFileOutputNativeTests.inc"
 #include "EcFileOutputResolutionNativeTests.inc"
