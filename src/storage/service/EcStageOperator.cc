@@ -67,7 +67,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   auto scope = target->storageTarget->ecScopeState();
   CO_RETURN_ON_ERROR(scope);
   const auto identity = scope->second;
-  const auto validate = [&, target, identity]() -> Result<VerifiedEcGrantV2> {
+  const auto validateAt = [&, target, identity](uint64_t now) -> Result<VerifiedEcGrantV2> {
     if (changesContent && config_.read_only()) return makeError(StatusCode::kReadOnlyMode);
     RETURN_ON_ERROR(validateEcTarget(target, allocates));
     if (!target->storageTarget->usesEcStagingEngine()) {
@@ -80,9 +80,19 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     local.vChainId = target->vChainId;
     local.targetId = target->targetId;
     local.nodeId = components_.appInfo.nodeId;
-    return verifyEcRequestV2(*key, wire, local, ecAuthorizationNow_());
+    return verifyEcRequestV2(*key, wire, local, now);
   };
-  auto verified = validate();
+  const auto now = ecAuthorizationNow_();
+  const auto issued = wire.grant.claims.issuedAtSeconds;
+  if (issued > now && issued - now == 1) {
+    auto atIssue = validateAt(issued);
+    // Sole source of this response. No admission, durable job or queue item
+    // exists. Checking at the signed start time can only produce a refusal.
+    if (atIssue) co_return makeError(StorageCode::kEcGrantAwaitingActivation);
+    if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());
+    // A malformed block or changed route retains the original check order.
+  }
+  auto verified = validateAt(now);
   CO_RETURN_ON_ERROR(verified);
   // Reject instead of waiting with additional owned payloads. The generic
   // receiver and the disk queue retain independent bounded-resource limits.
@@ -91,7 +101,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   auto session = updateWorker_.acquireEcSession();
   CO_RETURN_ON_ERROR(session);
   const auto validateAccess = [&]() -> Result<Void> {
-    auto current = validate();
+    auto current = validateAt(ecAuthorizationNow_());
     if (!current) return makeError(current.error());
     return Void{};
   };

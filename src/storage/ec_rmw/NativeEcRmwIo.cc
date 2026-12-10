@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "EcRmwActivation.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/store/StorageTarget.h"
 
@@ -74,12 +75,7 @@ Result<std::shared_ptr<NativeEcRmwIo>> NativeEcRmwIo::create(std::shared_ptr<con
   out->control_ = std::move(control);
   RETURN_ON_ERROR(out->check());
   if (p.sourceKind == EcRmwSourceKind::Data)
-    for (size_t i = 0; i < 12; ++i)
-      RETURN_ON_ERROR(verifyEcGrantV2(*out->dataKey_,
-                                      out->reads_[i],
-                                      out->expected(p.sources[i], EcGrantScope::ReadPin, p.sourcePin),
-                                      EcGrantRightV2::ReadBlock,
-                                      out->clock_()));
+    RETURN_ON_ERROR(validateSourceGrants(*out->plan_, *out->dataKey_, out->reads_, out->clock_));
   return out;
 }
 Result<Void> NativeEcRmwIo::check() const {
@@ -91,7 +87,8 @@ Result<Void> NativeEcRmwIo::check() const {
   RETURN_ON_ERROR(target_->checkEcScopeTarget(ticket_->binding().target));
   return ticket_->checkExecution();
 }
-EcGrantBindingV2 NativeEcRmwIo::expected(const EcRepairFragment &f, EcGrantScope kind, const Uuid &scope) const {
+namespace {
+EcGrantBindingV2 expected(const EcRmwPlanInput &plan, const EcRepairFragment &f, EcGrantScope kind, const Uuid &scope) {
   EcGrantBindingV2 b;
   b.engineUuid = f.endpoint.engineUuid;
   b.targetIncarnation = f.endpoint.targetIncarnation;
@@ -106,12 +103,21 @@ EcGrantBindingV2 NativeEcRmwIo::expected(const EcRepairFragment &f, EcGrantScope
   // commitment, which can never validate an authentic nonzero V2 credential.
   auto hash = digestEcIntegrityV2(f.identity, f.integrity);
   if (hash) b.integrityDigest = *hash;
-  b.ownerUid = plan_->input().ownerUid;
-  b.clientNamespace = plan_->input().clientNamespace;
-  b.scopeObject = plan_->input().object;
+  b.ownerUid = plan.ownerUid;
+  b.clientNamespace = plan.clientNamespace;
+  b.scopeObject = plan.object;
   b.scopeKind = kind;
   b.scopeId = scope;
   return b;
+}
+}  // namespace
+Result<Void> NativeEcRmwIo::validateSourceGrants(const EcRmwPlan &plan, const EcCapabilityKey &key,
+                                                  const std::array<EcCapabilityV2, 12> &reads, const Clock &clock) {
+  const auto &p = plan.input();
+  for (size_t i = 0; i < reads.size(); ++i)
+    RETURN_ON_ERROR(verifyEcGrantV2(key, reads[i], expected(p, p.sources[i], EcGrantScope::ReadPin, p.sourcePin),
+                                    EcGrantRightV2::ReadBlock, clock()));
+  return Void{};
 }
 CoTryTask<std::string> NativeEcRmwIo::readSource(uint8_t index) {
   if (index >= 12 || plan_->input().sourceKind != EcRmwSourceKind::Data) co_return makeError(StatusCode::kInvalidArg);
@@ -120,7 +126,7 @@ CoTryTask<std::string> NativeEcRmwIo::readSource(uint8_t index) {
   CO_RETURN_ON_ERROR(check());
   CO_RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_,
                                      reads_[index],
-                                     expected(source, EcGrantScope::ReadPin, p.sourcePin),
+                                     expected(p, source, EcGrantScope::ReadPin, p.sourcePin),
                                      EcGrantRightV2::ReadBlock,
                                      clock_()));
   std::string output;
@@ -158,20 +164,31 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
   auto grants = co_await binder_->bind(*plan_, *authenticated, control_);
   if (!grants) co_return makeError(std::move(grants.error()));
   CO_RETURN_ON_ERROR(check());
-  for (size_t i = 0; i < 12; ++i) {
-    EcRepairFragment f;
-    f.identity = plan_->input().targets[i].identity;
-    f.endpoint = plan_->input().targets[i].endpoint;
-    f.operationId = plan_->input().operationId;
-    f.integrity = commitment.descriptors[i];
-    const auto b = expected(f, EcGrantScope::WriteOperation, plan_->input().operationId);
-    for (auto right : {EcGrantRightV2::Begin,
-                       EcGrantRightV2::Append,
-                       EcGrantRightV2::Query,
-                       EcGrantRightV2::Reconcile,
-                       EcGrantRightV2::Seal})
-      CO_RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_, (*grants)[i], b, right, clock_()));
+  const auto validateGrants = [&](const auto &clock) -> Result<Void> {
+    const auto &p = plan_->input();
+    for (size_t i = 0; i < grants->size(); ++i) {
+      EcRepairFragment f;
+      f.identity = p.targets[i].identity;
+      f.endpoint = p.targets[i].endpoint;
+      f.operationId = p.operationId;
+      f.integrity = commitment.descriptors[i];
+      const auto b = expected(p, f, EcGrantScope::WriteOperation, p.operationId);
+      for (auto right : {EcGrantRightV2::Begin, EcGrantRightV2::Append, EcGrantRightV2::Query,
+                         EcGrantRightV2::Reconcile, EcGrantRightV2::Seal})
+        RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_, (*grants)[i], b, right, clock()));
+    }
+    return Void{};
+  };
+  const auto sampled = clock_();
+  if (std::any_of(grants->begin(), grants->end(), [sampled](const auto &g) {
+        return ec_rmw_detail::nextGrantTick(g.claims.issuedAtSeconds, sampled);
+      }) && validateGrants([sampled] { return sampled + 1; })) {
+    // Meta already bound the commitment. Retain this one job's signed reply
+    // and lease; no second Meta transaction or output mutation is issued.
+    CO_RETURN_ON_ERROR(co_await ec_rmw_detail::waitOneGrantTick(control_));
+    CO_RETURN_ON_ERROR(check());
   }
+  CO_RETURN_ON_ERROR(validateGrants(clock_));
   writes_ = std::move(*grants);
   bound_ = commitment;
   co_return Void{};

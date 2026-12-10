@@ -128,12 +128,16 @@ class StorageClientImpl : public StorageClient {
       EcTargetRetirementRequest, std::shared_ptr<const EcScopeControlKey>, EcRequestControl, EcTargetRetirementAction);
   template <typename WireReq>
   CoTryTask<EcFragmentReceipt> createEcFragmentImpl(const WireReq &request);
+  struct EcStageAttempt {
+    bool dispatched = false;
+    bool grantNotActive = false;
+  };
   template <typename WireReq, typename Response, auto Method>
   CoTryTask<Response> stageRequestV2(const WireReq &,
                                      MethodType,
                                      bool durable,
                                      const EcRequestControl *control = nullptr,
-                                     bool *wasDispatched = nullptr);
+                                     EcStageAttempt *attempt = nullptr);
   template <typename WireReq, typename Response, auto Method>
   CoTryTask<Response> controlledStageRequestV2(WireReq, MethodType, bool durable, EcRequestControl);
   template <typename WireReq>

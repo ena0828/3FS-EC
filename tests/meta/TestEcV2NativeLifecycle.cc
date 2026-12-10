@@ -11,9 +11,11 @@
 #include <folly/experimental/coro/Sleep.h>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <linux/magic.h>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <openssl/evp.h>
 #include <bit>
 #include <condition_variable>
@@ -78,7 +80,9 @@
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/meta/EcNativeTxnObservation.h"
 #include "tests/meta/EcPendingWriteFault.h"
+#include "tests/meta/EcRmwClockFault.h"
 #include "tests/storage/EcRmwTestAccess.h"
+#include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -100,6 +104,7 @@ void smallClient(net::Client::Config &config) {
 }
 
 struct PublishReplyDrop {
+  std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::shared_ptr<detail::EcMountedTruncateFault> mountedTruncate;
   std::shared_ptr<detail::EcRmwBindConflictFault> bindConflict;
   Uuid bindTrackedChild = Uuid::zero();
@@ -165,7 +170,19 @@ class DropPublishMetaService : public MetaSerdeService {
         fault_(fault) {}
 
   CoTryTask<BindEcRmwOutputRsp> bindEcRmwOutput(serde::CallContext &ctx, const BindEcRmwOutputReq &req) {
+    if (const auto probe = fault_.rmwClock) {
+      bool separateIssueTimes = false;
+      {
+        std::lock_guard lock(probe->mutex);
+        separateIssueTimes = probe->bindMode != detail::EcRmwClockFault::Mode::Normal;
+      }
+      // The outer Install/Execute grant must already be valid while the
+      // newly signed write grants are one tick ahead of the worker.
+      while (separateIssueTimes && detail::EcRmwClockFault::wall() <= req.execution.claims.issuedAtSeconds)
+        co_await folly::coro::sleep(std::chrono::milliseconds(10));
+    }
     auto response = co_await MetaSerdeService::bindEcRmwOutput(ctx, req);
+    if (response && fault_.rmwClock) fault_.rmwClock->outputBound(response->writes.front().claims.issuedAtSeconds);
     if (fault_.bindConflict) {
       std::lock_guard lock(fault_.mutex);
       if (fault_.bindTrackedChild == req.child) {
@@ -456,6 +473,7 @@ class DropPublishMetaService : public MetaSerdeService {
 };
 
 struct ControlFailure {
+  std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::mutex mutex;
   Uuid publicationChild = Uuid::zero();
   bool damageReadReply = false;
@@ -516,10 +534,23 @@ class ControlFailureStorageService : public storage::StorageService {
     }
     co_return response;
   }
+  CoTryTask<storage::EcRmwStatusRsp> installEcRmw(serde::CallContext &ctx, const storage::EcRmwInstallReq &req) {
+    if (fault_.rmwClock) fault_.rmwClock->installStarted(req);
+    co_return co_await storage::StorageService::installEcRmw(ctx, req);
+  }
+  CoTryTask<storage::EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const storage::EcBeginStageV2Req &req) {
+    if (fault_.rmwClock) {
+      std::lock_guard lock(fault_.rmwClock->mutex);
+      ++fault_.rmwClock->begins;
+    }
+    co_return co_await storage::StorageService::beginEcStageV2(ctx, req);
+  }
   CoTryTask<storage::EcScopeControlRsp> revokeEcScope(serde::CallContext &ctx,
                                                       const storage::EcScopeControlRequest &req) {
+    if (fault_.rmwClock) fault_.rmwClock->observeRevoke(req.claims);
     auto response = co_await storage::StorageService::revokeEcScope(ctx, req);
     if (response && response->result) {
+      if (fault_.rmwClock) fault_.rmwClock->observeRevokeAck(req.claims, response->result->claims);
       std::lock_guard lock(fault_.mutex);
       ++fault_.actualRevokes;
       if (fault_.fail && fault_.scope == req.claims.scopeId)
@@ -643,6 +674,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   virtual bool enableFileRmw() const { return false; }
   virtual bool enableMountedTruncateFault() const { return false; }
   virtual bool enableRmwBindConflictFault() const { return false; }
+  virtual bool enableRmwClockFault() const { return false; }
   struct Mutation {
     std::string logical;
     storage::EcCodec::Shards shards;
@@ -689,6 +721,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     RecordProperty("private_fdb_reset", "user keys [empty, 0xff), before Meta initialization");
     if (enableFileRmw()) {
       txnObservation_ = std::make_shared<detail::EcNativeTxnObservation>();
+      if (enableRmwClockFault()) controlFault_.rmwClock = replyDrop_.rmwClock = std::make_shared<detail::EcRmwClockFault>();
       if (enableMountedTruncateFault()) replyDrop_.mountedTruncate = std::make_shared<detail::EcMountedTruncateFault>();
       if (enableRmwBindConflictFault()) replyDrop_.bindConflict = std::make_shared<detail::EcRmwBindConflictFault>();
       kv_ = std::make_shared<detail::EcObservedNativeEngine>(
@@ -958,6 +991,8 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     smallClient(storageConfig_.forward_client());
     smallClient(storageConfig_.client());
     components_ = std::make_unique<storage::Components>(storageConfig_);
+    if (const auto probe = controlFault_.rmwClock)
+      storage::StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [probe] { return probe->now(); });
     components_->appInfo.nodeId = storageNode_;
     if (enableFileRmw()) {
       routing_ = std::make_shared<flat::RoutingInfo>();
@@ -1240,6 +1275,22 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
       ASSERT_EQ(claims.engineUuid, out.reservation.reservation->candidates[i].endpoint.engineUuid);
     }
   }
+  Result<storage::EcStageResult> observeStage(const EcV2AllocationBinding &allocation,
+                                              storage::EcStageOperation operation) {
+    CHECK_RESULT(found, components_->targetMap.getByTargetId(allocation.fragment.placement.target));
+    storage::EcStageRequest request;
+    request.operation = operation;
+    request.identity = allocation.fragment.identity;
+    request.operationId = allocation.fragment.operation;
+    request.writerNamespace = allocation.writer.client;
+    request.targetId = allocation.fragment.placement.target;
+    request.vChainId = {allocation.fragment.placement.chain, storage::ChainVer{1}};
+    request.integrity = allocation.fragment.integrity;
+    // Read-only local observation bypasses revoked network read credentials;
+    // no delete, receipt fabrication or stage mutation occurs here.
+    return found->storageTarget->executeEcStage(request);
+  }
+
   storage::client::EcRequestControl control() const {
     storage::client::EcRequestControl value;
     value.deadline = SteadyClock::now() + 20_s;
@@ -1516,6 +1567,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 // clang-format off
 // The following fragments require TestEcFileNativeWrite to be defined first.
 #include "EcFileNativeWriteTests.inc"
+#include "EcRmwClockNativeTests.inc"
 #include "EcRmwBindConflictNativeTests.inc"
 #include "EcFileOutputNativeTests.inc"
 #include "EcFileOutputResolutionNativeTests.inc"
@@ -2748,21 +2800,6 @@ class TestEcV2NativeExactGc : public TestEcV2NativeLifecycle {
     coordinator = std::move(*built);
   }
 
-  Result<storage::EcStageResult> observeStage(const EcV2AllocationBinding &allocation,
-                                              storage::EcStageOperation operation) {
-    CHECK_RESULT(found, components_->targetMap.getByTargetId(allocation.fragment.placement.target));
-    storage::EcStageRequest request;
-    request.operation = operation;
-    request.identity = allocation.fragment.identity;
-    request.operationId = allocation.fragment.operation;
-    request.writerNamespace = allocation.writer.client;
-    request.targetId = allocation.fragment.placement.target;
-    request.vChainId = {allocation.fragment.placement.chain, storage::ChainVer{1}};
-    request.integrity = allocation.fragment.integrity;
-    // Read-only local observation bypasses revoked network read credentials;
-    // no delete, receipt fabrication or stage mutation occurs here.
-    return found->storageTarget->executeEcStage(request);
-  }
 
   // MetaStore add_mut/remove_mut account pos.chunk_size(), not payload bytes.
   // This fixture's 4096-byte shards use CHUNK_SIZE_SMALL (64 KiB), defined in

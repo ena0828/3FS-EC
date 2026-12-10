@@ -149,8 +149,18 @@ class TestEcFileNativeWrite : public TestEcV2NativeLifecycle {
                   bool losePublishReply,
                   AdvanceEcFilePwriteReq &accepted,
                   bool stopBeforePublication = false,
-                  bool resumeCommittedChild = false) {
+                  bool resumeCommittedChild = false,
+                  status_code_t expectedExecutionError = StatusCode::kOK) {
     ASSERT_NO_FATAL_FAILURE(acceptPatch(opened, offset, bytes, accepted));
+    ASSERT_NO_FATAL_FAILURE(runAcceptedPatch(bytes, losePublishReply, accepted, stopBeforePublication,
+                                             resumeCommittedChild, expectedExecutionError));
+  }
+  void runAcceptedPatch(const std::string &bytes,
+                        bool losePublishReply,
+                        AdvanceEcFilePwriteReq &accepted,
+                        bool stopBeforePublication,
+                        bool resumeCommittedChild,
+                        status_code_t expectedExecutionError) {
     std::optional<EcFileChildRecord> committed;
     if (resumeCommittedChild) {
       committed.emplace();
@@ -206,8 +216,8 @@ class TestEcFileNativeWrite : public TestEcV2NativeLifecycle {
       ASSERT_OK(submitted);
     }
     ASSERT_EQ(submitted->state, 4);
-    ASSERT_EQ(submitted->executionError, StatusCode::kOK);
-    if (stopBeforePublication) return;
+    ASSERT_EQ(submitted->executionError, expectedExecutionError);
+    if (expectedExecutionError != StatusCode::kOK || stopBeforePublication) return;
     if (losePublishReply) {
       std::lock_guard lock(replyDrop_.mutex);
       replyDrop_.fileTreePublishDropChild = accepted.child;

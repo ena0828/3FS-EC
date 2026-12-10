@@ -1,0 +1,72 @@
+#pragma once
+
+#include <chrono>
+#include <mutex>
+
+#include "fbs/storage/EcRmwRpc.h"
+#include "fbs/storage/EcScopeControl.h"
+
+namespace hf3fs::meta::server::detail {
+// Only the Storage authorization clock changes. Meta signs real transactions
+// at wall time; the worker, deadline and RPC clocks keep running normally.
+struct EcRmwClockFault {
+  enum class Mode { Normal, CatchUp, Frozen, Distant };
+  using Steady = std::chrono::steady_clock;
+  static uint64_t wall() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+  uint64_t now() {
+    std::lock_guard lock(mutex);
+    if (Steady::now() < until) return reading;
+    return wall();
+  }
+  void setLocked(Mode mode, uint64_t issued) {
+    reading = issued - (mode == Mode::Distant ? 2 : 1);
+    until = mode == Mode::Normal ? Steady::time_point{} :
+            mode == Mode::CatchUp ? Steady::now() + std::chrono::milliseconds(700) : Steady::time_point::max();
+  }
+  void installStarted(const storage::EcRmwInstallReq &req) {
+    std::lock_guard lock(mutex);
+    ++installs;
+    captured = req;
+    installIssued = req.grant.claims.issuedAtSeconds;
+    if (req.reads) dataInstalls++;
+    setLocked(installMode, installIssued);
+  }
+  void outputBound(uint64_t issued) {
+    std::lock_guard lock(mutex);
+    ++binds;
+    bindIssued = issued;
+    boundAt = Steady::now();
+    if (bindMode != Mode::Normal) setLocked(bindMode, issued);
+  }
+  void observeRevoke(const storage::EcScopeControlClaims &claims) {
+    std::lock_guard lock(mutex);
+    if (!workerRevoke && captured && claims.scopeId == captured->plan.input.operationId &&
+        claims.targetId == captured->grant.claims.worker.targetId)
+      workerRevoke = Steady::now();
+  }
+  void observeRevokeAck(const storage::EcScopeControlClaims &claims, const storage::EcScopeControlAckClaims &ack) {
+    std::lock_guard lock(mutex);
+    if (captured && claims.scopeId == captured->plan.input.operationId && claims.targetId == captured->grant.claims.worker.targetId) {
+      if (ack.state == storage::EcScopeControlState::Pending && ack.durable && ack.inflight) {
+        pendingRevoke = claims.revocationId;
+        pendingInflight = ack.inflight;
+      }
+      if (ack.state == storage::EcScopeControlState::Drained && ack.durable && !ack.inflight)
+        drainedRevoke = claims.revocationId;
+    }
+  }
+  std::mutex mutex;
+  Mode installMode = Mode::Normal, bindMode = Mode::Normal;
+  Steady::time_point until{};
+  Steady::time_point boundAt{};
+  std::optional<Steady::time_point> workerRevoke;
+  Uuid pendingRevoke = Uuid::zero(), drainedRevoke = Uuid::zero();
+  uint64_t pendingInflight = 0;
+  uint64_t reading = 0, installIssued = 0, bindIssued = 0;
+  size_t installs = 0, dataInstalls = 0, binds = 0, begins = 0;
+  std::optional<storage::EcRmwInstallReq> captured;
+};
+}  // namespace hf3fs::meta::server::detail
