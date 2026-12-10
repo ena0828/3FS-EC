@@ -333,7 +333,6 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
   const auto deadline = SteadyClock::now() + config_.ec_verify_timeout();
   storage::client::EcRequestControl control;
   control.deadline = deadline;
-  control.cancellation = co_await folly::coro::co_current_cancellation_token;
   control.transport = config_.ec_storage_transport() == "rdma"
                           ? storage::client::EcRequestControl::TransportPolicy::RdmaOnly
                           : storage::client::EcRequestControl::TransportPolicy::TcpOnly;
@@ -420,6 +419,7 @@ CoTryTask<std::optional<EcVerifiedDrainAck>> EcV2Coordinator::observeDrain(
   CO_RETURN_ON_ERROR(checkEnabled());
   storage::client::EcRequestControl control;
   control.deadline = deadline;
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
   auto observation = co_await exchangeEcDrain(*storage_, record, index, *controlKey_, wallSeconds, control, action);
   CO_RETURN_ON_ERROR(observation);
   if (observation->ack.claims.state != storage::EcScopeControlState::Drained) co_return std::nullopt;
