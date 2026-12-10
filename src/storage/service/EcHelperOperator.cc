@@ -239,8 +239,14 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
       auto forward = [&]() -> CoTryTask<EcHelperHopRsp> {
         if (!budget.bootDeadlineMicros) co_return co_await ecHelpers_->messenger.executeEcHelper(*address, request, &options);
-        auto prepare = [&](const EcHelperClockPrepareReq &probe) {
-          return ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &options);
+        auto prepare = [&](const EcHelperClockPrepareReq &probe) -> CoTryTask<EcHelperClockPrepareRsp> {
+          CO_RETURN_ON_ERROR(validate());
+          CO_RETURN_ON_ERROR(ticket->checkExecution());
+          const auto remaining = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
+          if (!remaining) co_return makeError(StorageClientCode::kTimeout);
+          auto probeOptions = options;
+          probeOptions.timeout = Duration(std::chrono::microseconds(remaining));
+          co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &probeOptions);
         };
         auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
             block, position + 1, kEcHelperClockReturn, request.helpers[position + 1], prepare);

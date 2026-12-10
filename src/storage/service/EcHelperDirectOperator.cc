@@ -199,6 +199,11 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       if (remaining <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
       net::UserRequestOptions out;
       out.timeout = Duration(remaining);
+      if (budget.bootDeadlineMicros) {
+        const auto bootLeft = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
+        if (!bootLeft) return makeError(StorageClientCode::kTimeout);
+        out.timeout = std::min(*out.timeout, Duration(std::chrono::microseconds(bootLeft)));
+      }
       out.sendRetryTimes = 0;
       out.requireRdma = transportType == net::Address::RDMA;
       return out;
@@ -234,8 +239,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           dispatchedMutation = true;
           co_return co_await ecHelpers_->messenger.executeEcHelperDirect(*nextAddress, forwarded, &*opts);
         }
-        auto prepare = [&](const EcHelperClockPrepareReq &probe) {
-          return ecHelpers_->messenger.prepareEcHelperClock(*nextAddress, probe, &*opts);
+        auto prepare = [&](const EcHelperClockPrepareReq &probe) -> CoTryTask<EcHelperClockPrepareRsp> {
+          auto probeOptions = options();
+          CO_RETURN_ON_ERROR(probeOptions);
+          co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*nextAddress, probe, &*probeOptions);
         };
         auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
             block, position + 1, kEcHelperClockDirect, forwarded.helpers[position + 1], prepare);
