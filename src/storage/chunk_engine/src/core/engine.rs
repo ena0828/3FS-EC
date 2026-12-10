@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct EngineConfig {
@@ -20,6 +20,7 @@ pub const MAX_IMMUTABLE_ETAG_LEN: usize = 64;
 
 const MAX_RETAINED_WRITING_PER_KEY: usize = 8;
 const MAX_RETAINED_WRITING_CHUNKS: usize = 64;
+type RetainedWriting = HashMap<Bytes, Vec<Chunk>>;
 
 /// Metadata persisted together with a newly created immutable chunk.
 ///
@@ -47,7 +48,7 @@ pub struct Engine {
     pub writing_list: Arc<WritingList>,
     // Failed log replacements may leave any earlier candidate on disk. Keep
     // their positions referenced until a later synchronous replacement wins.
-    retained_writing: Arc<Mutex<HashMap<Bytes, Vec<Chunk>>>>,
+    retained_writing: Arc<Mutex<RetainedWriting>>,
     immutable_namespace: Arc<ImmutableNamespace>,
     pub(crate) ec_scope_bootstrap: Arc<crate::ec_scope::EcScopeBootstrap>,
 }
@@ -564,10 +565,17 @@ impl Engine {
         mut sync_directory: impl FnMut(&std::path::Path) -> Result<()>,
     ) -> Result<()> {
         let namespace = &self.immutable_namespace;
-        let mut synced = namespace.synced.lock().unwrap();
-        if *synced {
-            return Ok(());
-        }
+        let mut synced = match namespace.synced.lock() {
+            Ok(synced) if *synced => return Ok(()),
+            Ok(synced) => synced,
+            Err(poisoned) => {
+                // Discard the interrupted cache value. A full directory
+                // barrier is idempotent, including after a partial fsync.
+                let mut synced = poisoned.into_inner();
+                *synced = false;
+                synced
+            }
+        };
         // Each class has 256 files created at open. Later allocations, moves
         // and hole punching do not add or rename filesystem entries.
         for allocator in &self.allocators.vec {
@@ -585,6 +593,7 @@ impl Engine {
             sync_directory(parent)?;
         }
         *synced = true;
+        namespace.synced.clear_poison();
         Ok(())
     }
 
@@ -793,7 +802,7 @@ impl Engine {
     ) -> Result<WritingChunk> {
         // Refuse additional candidates before data allocation when previous
         // log outcomes have exhausted the conservative retention budget.
-        Self::check_retained_writing_capacity(&self.retained_writing.lock().unwrap(), chunk_id)?;
+        Self::check_retained_writing_capacity(&*self.lock_retained_writing()?, chunk_id)?;
         let etag = match &old_chunk {
             Some(chunk) => {
                 if req.create_new {
@@ -920,15 +929,21 @@ impl Engine {
                 // Lock order is writing_list -> retained_writing. No code
                 // holding retained_writing acquires writing_list. Recheck
                 // under both locks so concurrent retries cannot exceed caps.
-                let mut retained = self.retained_writing.lock().unwrap();
+                let mut retained = self.lock_retained_writing()?;
                 Self::check_retained_writing_capacity(&retained, chunk_id)?;
+                // Reserve before moving the old holder, whose position may
+                // still be named in the durable writing log.
+                let candidates = retained.entry(chunk_id.into()).or_default();
+                candidates.try_reserve(1).map_err(|e| {
+                    Error::MetaError(format!("cannot reserve writing-log retention: {e}"))
+                })?;
                 let replaced = occupied_entry
                     .insert(WritingHolder {
                         chunk: new_chunk.clone(),
                         abort: false,
                     })
                     .chunk;
-                retained.entry(chunk_id.into()).or_default().push(replaced);
+                candidates.push(replaced);
             }
             std::collections::hash_map::Entry::Occupied(occupied_entry) => {
                 return Err(Error::InvalidArg(format!(
@@ -964,13 +979,26 @@ impl Engine {
         Ok(writing)
     }
 
+    fn lock_retained_writing(&self) -> Result<MutexGuard<'_, RetainedWriting>> {
+        self.retained_writing.lock().map_err(|_| {
+            Error::MetaError("writing-log retention is poisoned; reopen the engine".into())
+        })
+    }
+
     fn release_retained_writing(&self, chunk_id: &[u8]) {
-        let replaced = self.retained_writing.lock().unwrap().remove(chunk_id);
+        // The synchronous metadata operation already succeeded. A poisoned
+        // map must keep every old position until reopen. Propagating a
+        // failure here would also skip the commit's cache/owner bookkeeping.
+        let Ok(mut retained) = self.retained_writing.lock() else {
+            return;
+        };
+        let replaced = retained.remove(chunk_id);
+        drop(retained);
         drop(replaced);
     }
 
     fn check_retained_writing_capacity(
-        retained: &HashMap<Bytes, Vec<Chunk>>,
+        retained: &RetainedWriting,
         chunk_id: &[u8],
     ) -> Result<()> {
         if retained.get(chunk_id).map_or(0, Vec::len) >= MAX_RETAINED_WRITING_PER_KEY
@@ -1118,6 +1146,9 @@ impl Engine {
         prefix: &[u8],
         chain_ver: u32,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
+        // Reconstructing owners from the process-local writing list is only
+        // safe while its retained position accounting is trustworthy.
+        drop(self.lock_retained_writing()?);
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
 
         let mut chunks = Vec::with_capacity(writing_list.len());
