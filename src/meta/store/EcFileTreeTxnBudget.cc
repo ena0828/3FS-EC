@@ -71,10 +71,12 @@ EcFileTreeTxnBudget::EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Limit
       limits_(limits) {
   poisoned_ = !validLimits();
 }
-EcFileTreeTxnBudget::EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Profile profile)
+EcFileTreeTxnBudget::EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Profile profile,
+                                         SourceAccountReads sourceAccountReads)
     : inner_(inner),
       limits_(profileLimits(profile)),
-      profile_(profile) {
+      profile_(profile),
+      sourceAccountReads_(sourceAccountReads) {
   poisoned_ = !validLimits();
 }
 EcFileTreeTxnBudget::~EcFileTreeTxnBudget() { observe(ObservationPoint::Destroy); }
@@ -109,12 +111,12 @@ Status EcFileTreeTxnBudget::unavailable() {
 }
 Result<Void> EcFileTreeTxnBudget::charge(size_t operations, size_t read, size_t mutation, size_t conflict) {
   if (poisoned_) return makeError(StatusCode::kInvalidArg, "EC tree transaction is poisoned");
-  size_t left = limits_.bytes - usage_.totalBytes();
-  if (operations > limits_.keyOperations - usage_.keyOperations || read > left) return makeError(unavailable());
-  left -= read;
-  if (mutation > left) return makeError(unavailable());
-  left -= mutation;
-  if (conflict > left) return makeError(unavailable());
+  const size_t left = limits_.bytes - usage_.totalBytes();
+  if (operations > limits_.keyOperations - usage_.keyOperations ||
+      read > left || mutation > left - read || conflict > left - read - mutation) {
+    exceededBudget_ = true;
+    return makeError(unavailable());
+  }
   usage_.keyOperations += operations;
   usage_.readBytes += read;
   usage_.mutationBytes += mutation;
@@ -194,6 +196,7 @@ void EcFileTreeTxnBudget::reset() {
   observe(ObservationPoint::BeforeReset);
   inner_.reset();
   usage_ = {};
+  exceededBudget_ = false;
   commitOutcome_ = CommitOutcome::NotCalled;
   commitError_ = StatusCode::kOK;
   ++attempt_;

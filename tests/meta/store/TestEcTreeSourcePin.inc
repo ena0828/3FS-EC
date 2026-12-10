@@ -489,19 +489,43 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
       auto accounting = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation,
                                                      original.allocations.back().fragment.identity);
       ASSERT_OK(accounting);
-      for (const auto &key : {enrollment, *accounting}) {
+      auto first = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation,
+                                                 original.allocations.front().fragment.identity);
+      ASSERT_OK(first);
+      // A retained generation can have many retired allocations for one shard.
+      // The first source is in the 24-row span; the last requires a point read.
+      auto populate = f.engine->createReadWriteTransaction();
+      std::string neighbor;
+      for (size_t j = 0; j < 32; ++j) {
+        EcTreeSourceAllocationRecord old;
+        old.object = i.object;
+        old.identity = original.allocations[1].fragment.identity;
+        old.identity.allocation = Uuid::random();
+        old.registered = old.released = 1;
+        auto key = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, old.identity);
+        ASSERT_OK(key);
+        ASSERT_LT(*first, *key);
+        ASSERT_LT(*key, *accounting);
+        ASSERT_OK(blockingWait(populate->set(*key, serde::serialize(old))));
+        if (neighbor.empty() || *key < neighbor) neighbor = *key;
+      }
+      ASSERT_OK(blockingWait(populate->commit()));
+      for (const auto &key : {enrollment, *first, *accounting}) {
         auto candidate = f.engine->createReadWriteTransaction();
-        Tx observed(*candidate, Tx::Profile::Repair);
+        Tx observed(*candidate, Tx::Profile::Repair, Tx::SourceAccountReads::BoundedSpan);
         ASSERT_OK(blockingWait(observe(observed)));
 
         auto writer = f.engine->createReadWriteTransaction();
         auto before = blockingWait(writer->get(key));
         ASSERT_OK(before);
-        ASSERT_EQ(before->has_value(), key == *accounting);
+        ASSERT_EQ(before->has_value(), key != enrollment);
         ASSERT_OK(blockingWait(writer->set(key, "invalid")));
         ASSERT_OK(blockingWait(writer->commit()));
         ASSERT_ERROR(blockingWait(observed.commit()), TransactionCode::kConflict);
         ASSERT_ERROR(run(observe), StatusCode::kDataCorruption);
+        auto check = f.engine->createReadWriteTransaction();
+        Tx bounded(*check, Tx::Profile::Repair, Tx::SourceAccountReads::BoundedSpan);
+        ASSERT_ERROR(blockingWait(observe(bounded)), StatusCode::kDataCorruption);
 
         auto restore = f.engine->createReadWriteTransaction();
         if (*before) {
@@ -515,6 +539,18 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
       ASSERT_OK(unchanged);
       ASSERT_TRUE(unchanged->drain);
       EXPECT_FALSE(unchanged->drain->observations[n]);
+      auto readOwnWrite = f.engine->createReadWriteTransaction();
+      Tx own(*readOwnWrite, Tx::Profile::Repair, Tx::SourceAccountReads::BoundedSpan);
+      ASSERT_OK(blockingWait(own.clear(*first)));
+      ASSERT_ERROR(blockingWait(observe(own)), StatusCode::kDataCorruption);
+
+      auto candidate = f.engine->createReadWriteTransaction();
+      Tx exact(*candidate, Tx::Profile::Repair, Tx::SourceAccountReads::BoundedSpan);
+      ASSERT_OK(blockingWait(observe(exact)));
+      auto prune = f.engine->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(prune->clear(neighbor)));
+      ASSERT_OK(blockingWait(prune->commit()));
+      ASSERT_OK(blockingWait(exact.commit()));
     }
     ASSERT_OK(run(observe));
     if (!n) {

@@ -166,10 +166,22 @@ CoTryTask<Void> adjust(Tx &txn,
 }
 CoTryTask<Void> activeAccounting(Tx &txn, const EcTreeSourcePinRecord &r) {
   if (r.state == State::Released) co_return Void{};
-  for (const auto &a : r.allocations) {
-    auto key = allocationKey(KeyPrefix::EcTreeSourceAllocation, a.fragment.identity);
+  Tx::AllocationKeys keys;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto key = allocationKey(KeyPrefix::EcTreeSourceAllocation, r.allocations[i].fragment.identity);
     CO_RETURN_ON_ERROR(key);
-    auto count = co_await require<EcTreeSourceAllocationRecord>(txn, *key);
+    keys[i] = std::move(*key);
+  }
+  Tx::AllocationValues values;
+  if (txn.sourceAccountReads() == Tx::SourceAccountReads::BoundedSpan) {
+    auto rows = co_await txn.prefetchAllocations(keys);
+    CO_RETURN_ON_ERROR(rows);
+    values = std::move(*rows);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto &a = r.allocations[i];
+    auto count = values[i] ? decodeTreeRecord<EcTreeSourceAllocationRecord>(*values[i])
+                           : co_await require<EcTreeSourceAllocationRecord>(txn, std::move(keys[i]));
     CO_RETURN_ON_ERROR(count);
     CO_RETURN_ON_ERROR(validAllocation(*count, r.intent.object, a.fragment.identity));
     if (!count->active) co_return makeError(StatusCode::kDataCorruption, "live source lost physical protection");

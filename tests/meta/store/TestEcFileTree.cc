@@ -695,7 +695,13 @@ TEST_F(TestEcFileTree, RealFdbAllocationPrefetchConflictsOnlyOnSelectedKeys) {
   Tx probe(*probeRaw, small);
   ASSERT_ERROR(blockingWait(probe.prefetchAllocations(wanted)), StatusCode::kInvalidArg);
   EXPECT_TRUE(probe.poisoned());
+  EXPECT_TRUE(probe.exceededBudget());
   ASSERT_ERROR(blockingWait(probe.commit()), StatusCode::kInvalidArg);
+  probe.reset();
+  EXPECT_FALSE(probe.exceededBudget());
+  ASSERT_ERROR(blockingWait(probe.snapshotGet(nearby)), StatusCode::kInvalidArg);
+  EXPECT_TRUE(probe.poisoned());
+  EXPECT_FALSE(probe.exceededBudget());
   auto pointsRaw = f.engine->createReadWriteTransaction();
   Tx points(*pointsRaw, small);
   for (const auto &k : wanted) {

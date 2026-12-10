@@ -4,14 +4,23 @@ class EcSharedRepairPublicationVerifier {
   using Tx = EcFileTreeTxnBudget;
 
   template <typename T, typename Fn>
-  static CoTryTask<T> transaction(State &s, Fn fn) {
-    auto raw = s.db->createReadWriteTransaction();
-    if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
-    Tx tx(*raw, Tx::Profile::Repair);
-    auto result = co_await fn(tx);
-    CO_RETURN_ON_ERROR(result);
-    CO_RETURN_ON_ERROR(co_await tx.commit());
-    co_return std::move(*result);
+  static CoTryTask<T> transaction(State &s, Fn fn, bool *probeSourceAccounts = nullptr) {
+    for (;;) {
+      const bool probe = probeSourceAccounts && *probeSourceAccounts;
+      auto raw = s.db->createReadWriteTransaction();
+      if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+      Tx tx(*raw, Tx::Profile::Repair, probe ? Tx::SourceAccountReads::BoundedSpan : Tx::SourceAccountReads::Points);
+      auto result = co_await fn(tx);
+      if (!result && probe && tx.exceededBudget()) {
+        // Old allocations can fill the span. Retry the same signed receipt
+        // with point reads in a fresh transaction before sending another revoke.
+        *probeSourceAccounts = false;
+        continue;
+      }
+      CO_RETURN_ON_ERROR(result);
+      CO_RETURN_ON_ERROR(co_await tx.commit());
+      co_return std::move(*result);
+    }
   }
 
   static CoTryTask<Void> verifyReplacementData(State &s, const EcSharedRepairVerificationAccess &issued,
@@ -108,6 +117,7 @@ class EcSharedRepairPublicationVerifier {
       irreversible = true;
       if (current->state == EcSharedRepairState::Closing) {
         const auto &drain = *current->drain;
+        bool probeSourceAccounts = true;
         for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
           if (drain.observations[n]) continue;
           CO_RETURN_ON_ERROR(ready(control));
@@ -118,7 +128,7 @@ class EcSharedRepairPublicationVerifier {
           auto saved = co_await transaction<EcV2DrainRecord>(*s, [&](Tx &tx) {
             return EcSharedRepairCatalog::recordAck(
                 tx, owner, object, child, n, *s->controlKey, observation->request, observation->ack);
-          });
+          }, &probeSourceAccounts);
           CO_RETURN_ON_ERROR(saved);
         }
         auto finished = co_await transaction<EcSharedRepairObservation>(*s, [&](Tx &tx) {

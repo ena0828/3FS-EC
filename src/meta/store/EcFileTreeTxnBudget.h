@@ -15,6 +15,7 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   // Range/Gc/Repair/Rmw include their complete metadata workflow, from the first
   // normal conflict read through permanent request/result writes and commit.
   enum class Profile : uint8_t { W0, Range, Gc, Repair, Rmw };
+  enum class SourceAccountReads : uint8_t { Points, BoundedSpan };
   struct Limits {
     size_t bytes = 256u << 10;
     size_t keyOperations = 1024;
@@ -53,12 +54,15 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   };
   explicit EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner);
   EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Limits limits);
-  EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Profile profile);
+  EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Profile profile,
+                      SourceAccountReads sourceAccountReads = SourceAccountReads::Points);
   ~EcFileTreeTxnBudget() override;
   Profile profile() const noexcept { return profile_; }
   const Limits &limits() const noexcept { return limits_; }
   const Usage &usage() const noexcept { return usage_; }
   bool poisoned() const noexcept { return poisoned_; }
+  bool exceededBudget() const noexcept { return exceededBudget_; }
+  SourceAccountReads sourceAccountReads() const noexcept { return sourceAccountReads_; }
   uint64_t attempt() const noexcept { return attempt_; }
   void setReadVersion(int64_t) override;
   CoTryTask<std::optional<String>> snapshotGet(std::string_view) override;
@@ -90,8 +94,10 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   kv::IReadWriteTransaction &inner_;
   Limits limits_;
   Profile profile_ = Profile::W0;
+  SourceAccountReads sourceAccountReads_ = SourceAccountReads::Points;
   Usage usage_;
   bool poisoned_ = false;
+  bool exceededBudget_ = false;
   uint64_t attempt_ = 1;
   CommitOutcome commitOutcome_ = CommitOutcome::NotCalled;
   uint32_t commitError_ = StatusCode::kOK;
