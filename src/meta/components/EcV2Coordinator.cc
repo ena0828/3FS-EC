@@ -28,16 +28,14 @@ storage::EcFragmentAccessV2 accessFor(const EcV2AllocationBinding &allocation, s
   request.integrity = allocation.fragment.integrity;
   return request;
 }
-}  // namespace
-CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &client,
-                                               const EcV2DrainRecord &record,
-                                               size_t index,
-                                               const storage::EcScopeControlKey &key,
-                                               std::function<uint64_t()> clock,
-                                               storage::client::EcRequestControl control,
-                                               storage::EcScopeControlAction action) {
+CoTryTask<EcV2DrainObservation> exchangeBefore(storage::client::StorageClient &client,
+                                              const EcV2DrainRecord &record,
+                                              size_t index,
+                                              const storage::EcScopeControlKey &key,
+                                              std::function<uint64_t()> clock,
+                                              storage::client::EcRequestControl control,
+                                              storage::EcScopeControlAction action) {
   using namespace hf3fs::storage;
-  control.deadline = client.scopeControlDeadline(control.deadline);
   auto request = EcV2DrainCatalog::makeRequest(record, index, action, key, clock());
   CO_RETURN_ON_ERROR(request);
   auto ack = co_await client.controlEcScopeBefore(*request, control);
@@ -58,6 +56,18 @@ CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &
   CO_RETURN_ON_ERROR(ack);
   CO_RETURN_ON_ERROR(verifyEcScopeControlAck(key, *ack, *request));
   co_return EcV2DrainObservation{std::move(*request), std::move(*ack)};
+}
+}  // namespace
+
+CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &client,
+                                               const EcV2DrainRecord &record,
+                                               size_t index,
+                                               const storage::EcScopeControlKey &key,
+                                               std::function<uint64_t()> clock,
+                                               storage::client::EcRequestControl control,
+                                               storage::EcScopeControlAction action) {
+  control.deadline = client.scopeControlDeadline(control.deadline);
+  return exchangeBefore(client, record, index, key, std::move(clock), std::move(control), action);
 }
 
 EcV2Coordinator::EcV2Coordinator(const Config &config,
@@ -418,9 +428,23 @@ CoTryTask<std::optional<EcVerifiedDrainAck>> EcV2Coordinator::observeDrain(
     std::chrono::steady_clock::time_point deadline) {
   CO_RETURN_ON_ERROR(checkEnabled());
   storage::client::EcRequestControl control;
-  control.deadline = deadline;
+  control.deadline = storage_->scopeControlDeadline(deadline);
   control.cancellation = co_await folly::coro::co_current_cancellation_token;
-  auto observation = co_await exchangeEcDrain(*storage_, record, index, *controlKey_, wallSeconds, control, action);
+  auto observation = co_await exchangeBefore(*storage_, record, index, *controlKey_, wallSeconds, control, action);
+  if (!observation && control.deadline == deadline) {
+    const auto &status = observation.error();
+    // Waiter schedules floor(now in ms) + floor(remaining in ms). Both
+    // truncations can precede the actual steady deadline by less than 2 ms.
+    const auto now = SteadyClock::now();
+    const bool rpcDeadline = status.code() == RPCCode::kTimeout &&
+                             (now >= deadline || deadline - now < std::chrono::milliseconds(2));
+    if (rpcDeadline || status.code() == StorageClientCode::kTimeout) {
+      // A local timeout also covers an authenticated refusal for which there
+      // is insufficient time to make the one allowed second delivery.
+      // A timeout supplies no drain evidence, even if Storage committed.
+      co_return MAKE_ERROR_F(MetaCode::kOperationTimeout, "EC drain deadline exhausted without an ACK: {}", status);
+    }
+  }
   CO_RETURN_ON_ERROR(observation);
   if (observation->ack.claims.state != storage::EcScopeControlState::Drained) co_return std::nullopt;
   auto evidence = EcVerifiedDrainAck::verify(*controlKey_, record, index, observation->request, observation->ack);
