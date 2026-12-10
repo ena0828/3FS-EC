@@ -330,7 +330,9 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
 CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileRepairAccess access,
                                                              const meta::EcFileRepairRecord &record,
                                                              EcStripeControl control,
-                                                             EcRepairObservation *observation) {
+                                                             EcRepairObservation *observation,
+                                                             std::optional<std::array<EcHelperCapability, 10>> helpers,
+                                                             std::optional<EcHelperDirectDelegation> direct) {
   CO_RETURN_ON_ERROR(active(control));
   auto plan = EcRepairPlan::create(access.plan);
   CO_RETURN_ON_ERROR(plan);
@@ -338,8 +340,12 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
   const auto &i = record.intent;
   const auto &slot = record.child.source;
   const auto &id = p.sources.front().identity;
-  if (i.version != meta::kEcSharedFileRepairVersion ||
-      (i.mode != meta::EcFileRepairMode::CentralSerial && i.mode != meta::EcFileRepairMode::ClientPipeline) ||
+  const bool pinned = i.version == meta::kEcSharedFileRepairVersion &&
+                      (i.mode == meta::EcFileRepairMode::CentralSerial || i.mode == meta::EcFileRepairMode::ClientPipeline);
+  const bool sharedHelper = i.version == meta::kEcSharedHelperRepairVersion &&
+                            (i.mode == meta::EcFileRepairMode::HelperChain || i.mode == meta::EcFileRepairMode::HelperChainDirect);
+  if ((!pinned && !sharedHelper) ||
+      sharedHelper != helpers.has_value() || (i.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value() ||
       p.planId != i.selection.planId || p.operationId != i.child ||
       p.ownerUid != i.owner.uid || p.clientNamespace != i.owner.client || p.baseEpoch != i.expectedEpoch ||
       p.baseRevision != slot.revision || p.logicalLength != slot.logicalLength || p.logicalSha256 != slot.contentSha256 ||
@@ -376,13 +382,19 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
     req.request.integrity = t.integrity;
     req.grant = n ? std::move(*access.secondWrite) : std::move(access.firstWrite);
   }
-  auto transport = NativeEcRepairTransport::createPinned(*plan, storage_, std::move(bindings), i.sourcePin,
-                                                          observation, control.transport);
+  auto transport = sharedHelper
+      ? NativeEcRepairTransport::createSharedHelper(*plan, storage_, std::move(bindings), std::move(*helpers),
+                                                    observation, std::move(direct), control.transport)
+      : NativeEcRepairTransport::createPinned(*plan, storage_, std::move(bindings), i.sourcePin, observation,
+                                              control.transport);
   CO_RETURN_ON_ERROR(transport);
   EcRepairObservation::Scope selected(observation, EcRepairPoint::SelectedRepair);
-  const auto mode = i.mode == meta::EcFileRepairMode::CentralSerial ? EcRepairMode::CentralSerial : EcRepairMode::ClientPipeline;
+  const auto mode = sharedHelper ? EcRepairMode::HelperChain
+                  : i.mode == meta::EcFileRepairMode::CentralSerial ? EcRepairMode::CentralSerial : EcRepairMode::ClientPipeline;
+  const auto delivery = i.mode == meta::EcFileRepairMode::HelperChainDirect
+                      ? EcRepairDelivery::HelperDirect : EcRepairDelivery::ClientAppend;
   auto sealed = co_await EcRepairPipeline::run(*plan, *transport, mode, {control.deadline, control.cancellation},
-                                               executor_, observation);
+                                               executor_, observation, delivery);
   CO_RETURN_ON_ERROR(sealed);
   selected.success();
   co_return std::move(*sealed);
@@ -492,20 +504,41 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
       if (!saved) return makeError(TransactionCode::kMaybeCommitted, "fixed targets require reconciliation");
       return Void{};
     };
-    if (!state.dataComplete && !state.progress.outputClosing && r.intent.version == meta::kEcSharedFileRepairVersion) {
-      meta::PrepareEcSharedFileRepairReq prepare;
-      request(prepare, r, r.prepareRequest);
+    const bool sharedHelper = r.intent.version == meta::kEcSharedHelperRepairVersion;
+    if (!state.dataComplete && !state.progress.outputClosing &&
+        (sharedHelper || r.intent.version == meta::kEcSharedFileRepairVersion)) {
+      std::optional<meta::EcSharedFileRepairAccess> access;
+      std::optional<std::array<EcHelperCapability, 10>> helpers;
+      std::optional<EcHelperDirectDelegation> direct;
       invoked = true;
-      auto response = observeResult(metrics, EcRepairPoint::Prepare,
-          [&] { return blockingWait(meta_->prepareEcSharedFileRepair(std::move(prepare))); }, true);
-      if (!response) return fail(std::move(response.error()));
-      ok = remember(*response, r.prepareRequest);
+      auto prepare = [&](auto req, auto method, auto takeAccess) -> Result<Void> {
+        request(req, r, r.prepareRequest);
+        auto response = observeResult(metrics, EcRepairPoint::Prepare,
+            [&] { return blockingWait((meta_.get()->*method)(std::move(req))); }, true);
+        if (!response) return makeError(std::move(response.error()));
+        RETURN_ON_ERROR(remember(*response, r.prepareRequest));
+        if (response->access) takeAccess(std::move(*response->access));
+        return Void{};
+      };
+      if (sharedHelper) {
+        ok = prepare(meta::PrepareEcSharedHelperRepairReq{}, &meta::client::MetaClient::prepareEcSharedHelperRepair,
+                     [&](meta::EcSharedHelperRepairAccess &&a) {
+                       access = std::move(a.base);
+                       helpers = std::move(a.helpers);
+                       direct = std::move(a.delegation);
+                     });
+      } else {
+        ok = prepare(meta::PrepareEcSharedFileRepairReq{}, &meta::client::MetaClient::prepareEcSharedFileRepair,
+                     [&](meta::EcSharedFileRepairAccess &&a) { access = std::move(a); });
+      }
       if (!ok) return fail(std::move(ok.error()));
       if (!state.progress.record) return fail(Status(StatusCode::kDataCorruption));
       if (state.progress.record->state == meta::EcFileRepairState::Published) return finish();
+      if (state.progress.record->state != meta::EcFileRepairState::Planned) return fail(Status(StatusCode::kTokenStale));
       if (!state.progress.outputClosing) {
-        if (!response->access) return fail(Status(StatusCode::kDataCorruption));
-        auto sealed = blockingWait(transferShared(std::move(*response->access), *state.progress.record, c, metrics));
+        if (!access) return fail(Status(StatusCode::kDataCorruption));
+        auto sealed = blockingWait(transferShared(std::move(*access), *state.progress.record, c, metrics,
+                                                 std::move(helpers), std::move(direct)));
         if (!sealed) return fail(std::move(sealed.error()));
         ok = saveTransfer();
         if (!ok) return fail(std::move(ok.error()));

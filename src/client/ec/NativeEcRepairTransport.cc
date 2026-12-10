@@ -1,6 +1,7 @@
 #include "NativeEcRepairTransport.h"
 
 #include <algorithm>
+#include <span>
 
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
@@ -10,6 +11,7 @@
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
+#include "storage/ec_rmw/EcRmwPlan.h"
 
 namespace hf3fs::client::ec {
 namespace {
@@ -95,6 +97,50 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
     return makeError(StatusCode::kInvalidArg, "shared repair requires a distinct fixed source pin");
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::nullopt, observation,
                        std::nullopt, transport, sourcePin);
+}
+
+Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createSharedHelper(
+    Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+    std::array<EcHelperCapability, 10> helpers, EcRepairObservation *observation,
+    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport) {
+  if (!plan) return makeError(StatusCode::kInvalidArg, "shared helper requires a fixed repair plan");
+  const auto &p = plan->input();
+  const auto mask = static_cast<uint16_t>((uint32_t{1} << plan->blockCount()) - 1);
+  for (size_t i = 0; i < p.sources.size(); ++i) {
+    const auto &claims = helpers[i].claims;
+    const auto rights = i + 1 == helpers.size() ? uint16_t(EcHelperRight::Compute) : kEcHelperAllRights;
+    if (bindings.sources[i].grant.claims.rights != uint16_t(EcGrantRightV2::ReadBlock) ||
+        claims.version != kEcHelperVersion || claims.planDigest != plan->digest() ||
+        !ec_rmw_detail::sameEndpoint(claims.recipient, p.sources[i].endpoint) || claims.helperPosition != i ||
+        claims.rights != rights || claims.blockMask != mask || claims.grantId.is_nil() ||
+        claims.expiresAtSeconds <= claims.issuedAtSeconds ||
+        claims.expiresAtSeconds - claims.issuedAtSeconds > kEcHelperMaxTtlSeconds)
+      return makeError(StatusCode::kTokenMismatch, "shared helper grant differs from its fixed source or block set");
+  }
+  const auto targets = std::span(p.targets).first(p.targetCount);
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const auto &grant = bindings.targets[i].grant.claims;
+    if (grant.rights != kEcSharedRepairTargetRights || grant.grantId.is_nil() ||
+        grant.expiresAtSeconds <= grant.issuedAtSeconds ||
+        grant.expiresAtSeconds - grant.issuedAtSeconds > kEcGrantMaxTtlSeconds)
+      return makeError(StatusCode::kTokenMismatch, "shared helper target grant differs from replacement rights");
+  }
+  const auto endpoints = std::span(p.operationEndpoints).first(p.operationEndpointCount);
+  for (size_t i = 0; i < endpoints.size(); ++i) {
+    const auto same = [&](const EcScopeEndpoint &other) { return ec_rmw_detail::sameEndpoint(endpoints[i], other); };
+    const auto onEndpoint = [&](const EcRepairFragment &fragment) { return same(fragment.endpoint); };
+    if (std::any_of(endpoints.begin(), endpoints.begin() + i, same))
+      return makeError(StatusCode::kTokenMismatch, "shared helper scope repeats a physical endpoint");
+    if (!std::any_of(p.sources.begin(), p.sources.end(), onEndpoint) &&
+        !std::any_of(targets.begin(), targets.end(), onEndpoint))
+      return makeError(StatusCode::kTokenMismatch, "shared helper scope includes a non-participating endpoint");
+  }
+  if (direct && direct->directGrant.claims.blockMask != mask)
+    return makeError(StatusCode::kTokenMismatch, "shared helper delegation must cover every repair block");
+  // create checks all source and target bindings against the child operation
+  // and validates the direct delegation. Storage authenticates the MACs.
+  return create(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
+                std::move(direct), transport);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createChecked(

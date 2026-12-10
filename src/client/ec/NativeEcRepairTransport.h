@@ -35,6 +35,12 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
       Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport);
+  // Shared Helper sources join the child operation with ReadBlock only. The
+  // physical targets are the one or two replacement allocations in the plan.
+  static Result<std::shared_ptr<NativeEcRepairTransport>> createSharedHelper(
+      Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+      std::array<storage::EcHelperCapability, 10> helpers, EcRepairObservation *observation,
+      std::optional<storage::EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport);
   bool supportsHelperChain() const override { return helpers_.has_value(); }
   bool usesHelperClockHandshake() const override { return client_->useEcHelperClockHandshake(); }
   bool supportsHelperDirect() const override { return helpers_.has_value() && direct_.has_value(); }

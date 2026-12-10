@@ -1363,6 +1363,12 @@ CoTryTask<PrepareEcSharedFileRepairRsp> MetaClient::prepareEcSharedFileRepair(Pr
   once.set_retry_init_wait(0_ms);
   co_return co_await retry(&IMetaServiceStub::prepareEcSharedFileRepair, req, std::move(once));
 }
+CoTryTask<PrepareEcSharedHelperRepairRsp> MetaClient::prepareEcSharedHelperRepair(PrepareEcSharedHelperRepairReq req) {
+  if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "persist fixed repair request before dispatch");
+  auto once = config_.retry_default();
+  once.set_retry_init_wait(0_ms);
+  co_return co_await retry(&IMetaServiceStub::prepareEcSharedHelperRepair, req, std::move(once));
+}
 CoTryTask<PrepareEcRepairDirectV2Rsp> MetaClient::prepareEcRepairDirectV2(PrepareEcRepairDirectV2Req req) {
   if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "persist fixed repair request before dispatch");
   auto once = config_.retry_default();

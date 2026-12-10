@@ -35,6 +35,7 @@ struct EcTreeRepairState {
   Result<Void> checkAdvance(const EcTreeRepairState &previous) const;
   Result<Void> validate(const EcTreeRepairRun &, const EcTreeRepairState *previous = nullptr) const;
 };
+enum class EcFileRepairLayout { Full, Shared };
 Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &,
                                             const meta::EcTreeRoot &,
                                             std::string cluster,
@@ -43,6 +44,10 @@ Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &,
                                             meta::EcFileRepairMode,
                                             std::array<uint8_t, 10> sourceOrder,
                                             uint16_t maxBlocksInFlight = 2);
+Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &, const meta::EcTreeRoot &,
+                                            std::string cluster, uint64_t stripe, uint16_t replacementMask,
+                                            meta::EcFileRepairMode, std::array<uint8_t, 10> sourceOrder,
+                                            uint16_t maxBlocksInFlight, EcFileRepairLayout);
 Result<std::string> encodeEcTreeRepairRun(const EcTreeRepairRun &);
 Result<EcTreeRepairRun> decodeEcTreeRepairRun(std::string_view);
 Result<std::string> encodeEcTreeRepairState(const EcTreeRepairState &);

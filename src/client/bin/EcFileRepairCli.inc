@@ -78,7 +78,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["stripe_decimal"] = std::to_string(i.stripe);
       out["replacement_mask_decimal"] = std::to_string(i.replacementMask);
       out["strategy"] = repairModeName(i.mode);
-      out["repair_layout"] = i.version == meta::kEcSharedFileRepairVersion ? "shared" : "full";
+      out["repair_layout"] = i.version == meta::kEcSharedFileRepairVersion ||
+                             i.version == meta::kEcSharedHelperRepairVersion ? "shared" : "full";
       out["delivery"] = i.mode == meta::EcFileRepairMode::HelperChainDirect ? "direct" : "return";
       out["window"] = unsigned(i.selection.maxBlocksInFlight);
       out["source_order"] = folly::dynamic::array();
@@ -162,9 +163,6 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       }
       if (!cfg.repair_layout().empty() && cfg.repair_layout() != "full" && cfg.repair_layout() != "shared")
         return fail(Status(StatusCode::kInvalidArg, "repair_layout must be full or shared"), 2);
-      if (cfg.repair_layout() == "shared" &&
-          (mode == meta::EcFileRepairMode::HelperChain || mode == meta::EcFileRepairMode::HelperChainDirect))
-        return fail(Status(StatusCode::kInvalidArg, "shared repair requires central or pipeline mode"), 2);
       auto order = repairSources(cfg.repair_source_order(), mask);
       if (!order) return fail(std::move(order.error()), 2);
       sources = *order;
@@ -240,10 +238,10 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto accepted = (*writer)->open(*session, control(cfg));
       if (!accepted) return fail(std::move(accepted.error()));
       if (!session->latest()->root) return fail(Status(StatusCode::kDataCorruption));
-      auto record =
-          prepareEcTreeRepair(*accepted, *session->latest()->root, cluster, stripe, mask, mode, sources, window);
+      const auto layout = cfg.repair_layout() == "shared" ? EcFileRepairLayout::Shared : EcFileRepairLayout::Full;
+      auto record = prepareEcTreeRepair(*accepted, *session->latest()->root, cluster, stripe, mask, mode,
+                                        sources, window, layout);
       if (!record) return fail(std::move(record.error()));
-      if (cfg.repair_layout() == "shared") record->intent.version = meta::kEcSharedFileRepairVersion;
       auto created = EcTreeRepairJournal::create(cfg.run_dir(), std::move(*record));
       if (!created) return fail(std::move(created.error()));
       journal = std::move(*created);

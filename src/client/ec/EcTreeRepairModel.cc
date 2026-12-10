@@ -121,6 +121,12 @@ Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &s,
                                             meta::EcFileRepairMode mode,
                                             std::array<uint8_t, 10> sources,
                                             uint16_t window) {
+  return prepareEcTreeRepair(s, root, std::move(cluster), stripe, mask, mode, sources, window, EcFileRepairLayout::Full);
+}
+Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &s, const meta::EcTreeRoot &root,
+                                            std::string cluster, uint64_t stripe, uint16_t mask,
+                                            meta::EcFileRepairMode mode, std::array<uint8_t, 10> sources,
+                                            uint16_t window, EcFileRepairLayout layout) {
   if (s.state != meta::EcFileSessionState::Open || s.intent.rights != 3 || root.object != s.intent.object ||
       root.birth != s.intent.birth)
     return makeError(MetaCode::kNoPermission, "repair requires a live READ and WRITE session and captured root");
@@ -129,6 +135,12 @@ Result<EcTreeRepairRun> prepareEcTreeRepair(const meta::EcFileSessionRecord &s,
   r.cluster = std::move(cluster);
   r.birth = s.intent.birth;
   auto &i = r.intent;
+  if (layout == EcFileRepairLayout::Shared) {
+    const bool helper = mode == meta::EcFileRepairMode::HelperChain || mode == meta::EcFileRepairMode::HelperChainDirect;
+    i.version = helper ? meta::kEcSharedHelperRepairVersion : meta::kEcSharedFileRepairVersion;
+  } else if (layout != EcFileRepairLayout::Full) {
+    return makeError(StatusCode::kInvalidArg, "unsupported file repair layout");
+  }
   i.object = s.intent.object;
   i.owner = s.intent.owner;
   i.session = s.intent.session;

@@ -13,6 +13,7 @@
 #include "client/ec/NativeEcRepairTransport.h"
 #include "client/ec/detail/EcStripeClientCore.h"
 #include "client/storage/StorageClientInMem.h"
+#include "fbs/storage/EcSharedRepairRights.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "tests/EcRepairTestData.h"
 #include "tests/FakeMgmtdClient.h"
@@ -297,6 +298,116 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
     client->calls.clear();
     ASSERT_ERROR(NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, policy),
                  StatusCode::kInvalidArg);
+    EXPECT_TRUE(client->calls.empty());
+  }
+}
+
+TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplacementOutputs) {
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  storage::client::StorageClient::Config config;
+  auto client = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+  std::array<uint8_t, 32> secret;
+  secret.fill(36);
+  EcCapabilityKey key(secret);
+  folly::test::TemporaryDirectory directory;
+  const auto keyPath = std::filesystem::path(directory.path().string()) / "helper.key";
+  {
+    std::ofstream out(keyPath, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(secret.data()), secret.size());
+    out.close();
+    ASSERT_TRUE(out.good());
+  }
+  ASSERT_EQ(::chmod(keyPath.c_str(), 0600), 0);
+  auto helperKey = EcHelperKey::loadFile(keyPath);
+  ASSERT_OK(helperKey);
+  for (const auto &erasures : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    auto p = repair_test::makeData(kEcIntegrityBlockBytes + 1, erasures).input;
+    p.operationEndpoints = {};
+    p.operationEndpointCount = 0;
+    EcRepairNativeBindings bindings;
+    for (size_t i = 0; i < p.sources.size(); ++i) {
+      const auto &source = p.sources[i];
+      ASSERT_NE(source.operationId, p.operationId);
+      ASSERT_NE(source.writerNamespace, p.clientNamespace);
+      p.operationEndpoints[p.operationEndpointCount++] = source.endpoint;
+      auto read = grant(p, source, uint16_t(EcGrantRightV2::ReadBlock), key);
+      ASSERT_OK(read);
+      bindings.sources[i].request = access(source);
+      bindings.sources[i].grant = *read;
+    }
+    std::array<EcCapabilityV2, 2> append{}, query{};
+    for (size_t i = 0; i < p.targetCount; ++i) {
+      const auto &target = p.targets[i];
+      p.operationEndpoints[p.operationEndpointCount++] = target.endpoint;
+      auto stage = grant(p, target, kEcSharedRepairTargetRights, key);
+      auto a = grant(p, target, uint16_t(EcGrantRightV2::Append), key);
+      auto q = grant(p, target, uint16_t(EcGrantRightV2::Query), key);
+      ASSERT_OK(stage);
+      ASSERT_OK(a);
+      ASSERT_OK(q);
+      bindings.targets[i] = {access(target), *stage};
+      append[i] = *a;
+      query[i] = *q;
+    }
+    auto plan = EcRepairPlan::create(p);
+    ASSERT_OK(plan);
+    ASSERT_EQ((*plan)->blockCount(), 2u);
+    std::array<EcHelperCapability, 10> helpers;
+    auto issue = [&](const EcRepairPlan &fixed) {
+      for (size_t i = 0; i < helpers.size(); ++i) {
+        auto claims = makeEcHelperClaims(fixed, i, 3, 1000, 30);
+        ASSERT_OK(claims);
+        auto signedGrant = signEcHelperGrant(**helperKey, *claims, 1000);
+        ASSERT_OK(signedGrant);
+        helpers[i] = *signedGrant;
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(issue(**plan));
+    auto bind = [&](std::optional<EcHelperDirectDelegation> direct = std::nullopt) {
+      return NativeEcRepairTransport::createSharedHelper(*plan, client, bindings, helpers, nullptr,
+                                                        std::move(direct), Policy::TcpOnly);
+    };
+    auto ordinary = bind();
+    ASSERT_OK(ordinary);
+    EXPECT_TRUE((*ordinary)->supportsHelperChain());
+    EXPECT_FALSE((*ordinary)->supportsHelperDirect());
+    auto direct = issueEcHelperDirectDelegation(**helperKey, **plan, append, query, 3, 1000, 30);
+    ASSERT_OK(direct);
+    auto actual = bind(*direct);
+    ASSERT_OK(actual);
+    EXPECT_TRUE((*actual)->supportsHelperDirect());
+    auto oneBlock = issueEcHelperDirectDelegation(**helperKey, **plan, append, query, 1, 1000, 30);
+    ASSERT_OK(oneBlock);
+    ASSERT_ERROR(bind(*oneBlock), StatusCode::kTokenMismatch);
+
+    const auto read = bindings.sources[0].grant;
+    auto pin = read.claims;
+    pin.scopeKind = EcGrantScope::ReadPin;
+    pin.scopeId = Uuid::random();
+    auto pinned = signEcGrantV2(key, pin, 1000);
+    ASSERT_OK(pinned);
+    bindings.sources[0].grant = *pinned;
+    ASSERT_ERROR(bind(), StatusCode::kInvalidArg);
+    bindings.sources[0].grant = read;
+    const auto stage = bindings.targets[0].grant;
+    auto full = grant(p, p.targets[0], kEcGrantAllRightsV2, key);
+    ASSERT_OK(full);
+    bindings.targets[0].grant = *full;
+    ASSERT_ERROR(bind(), StatusCode::kTokenMismatch);
+    bindings.targets[0].grant = stage;
+    std::swap(helpers[0], helpers[1]);
+    ASSERT_ERROR(bind(), StatusCode::kTokenMismatch);
+    std::swap(helpers[0], helpers[1]);
+
+    // A valid plan may include other endpoints for a full-layout repair.
+    // Re-issue its exact helper grants to test the shared scope independently.
+    auto extra = p.sources.front().endpoint;
+    extra.targetIncarnation = Uuid::random();
+    p.operationEndpoints[p.operationEndpointCount++] = extra;
+    plan = EcRepairPlan::create(p);
+    ASSERT_OK(plan);
+    ASSERT_NO_FATAL_FAILURE(issue(**plan));
+    ASSERT_ERROR(bind(), StatusCode::kTokenMismatch);
     EXPECT_TRUE(client->calls.empty());
   }
 }

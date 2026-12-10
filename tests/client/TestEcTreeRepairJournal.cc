@@ -134,6 +134,46 @@ TEST(TestEcTreeRepairJournal, LegacyIntentRecordAndJournalBytesRemainCompatible)
   EXPECT_FALSE(decodeEcTreeRepairRun(invalid));
 }
 
+TEST(TestEcTreeRepairJournal, SharedLayoutSelectsTheProtocolAndReopensTheOriginalIntents) {
+  meta::EcFileSessionRecord session;
+  session.intent.object = {meta::InodeId(17), Uuid::random()};
+  session.intent.birth = Uuid::random();
+  session.intent.owner = {flat::Uid(1000), Uuid::random()};
+  session.intent.session = Uuid::random();
+  session.intent.rights = 3;
+  meta::EcTreeRoot root;
+  root.object = session.intent.object;
+  root.birth = session.intent.birth;
+  root.root = Uuid::random();
+  root.epoch = 1;
+  root.sequence = 7;
+  const std::array<uint8_t, 10> order{10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+  using Mode = meta::EcFileRepairMode;
+  for (auto mode : {Mode::CentralSerial, Mode::ClientPipeline, Mode::HelperChain, Mode::HelperChainDirect}) {
+    folly::test::TemporaryDirectory temp;
+    const auto path = std::filesystem::path(temp.path().string()) / "repair";
+    auto shared = prepareEcTreeRepair(session, root, "tree-repair", 0, 2049, mode, order, 2, EcFileRepairLayout::Shared);
+    ASSERT_OK(shared);
+    const bool helper = mode == Mode::HelperChain || mode == Mode::HelperChainDirect;
+    EXPECT_EQ(shared->intent.version, helper ? meta::kEcSharedHelperRepairVersion : meta::kEcSharedFileRepairVersion);
+    auto journal = EcTreeRepairJournal::create(path, *shared);
+    ASSERT_OK(journal);
+    EcTreeRepairState uncertain;
+    uncertain.issued = true;
+    ASSERT_OK((*journal)->append(uncertain));
+    journal->reset();
+    auto reopened = EcTreeRepairJournal::resume(path);
+    ASSERT_OK(reopened);
+    EXPECT_EQ(serde::serialize((*reopened)->record()), serde::serialize(*shared));
+    ASSERT_TRUE((*reopened)->latest());
+    EXPECT_TRUE((*reopened)->latest()->issued);
+    EXPECT_FALSE((*reopened)->latest()->dataComplete);
+    auto full = prepareEcTreeRepair(session, root, "tree-repair", 0, 2049, mode, order, 2);
+    ASSERT_OK(full);
+    EXPECT_EQ(full->intent.version, 1u);
+  }
+}
+
 TEST(TestEcTreeRepairJournal, FixedSelectionSurvivesUnknownAndExclusiveResume) {
   meta::EcFileSessionRecord s;
   s.intent.object = {meta::InodeId(712), Uuid::random()};
