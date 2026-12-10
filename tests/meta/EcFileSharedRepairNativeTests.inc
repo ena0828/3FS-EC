@@ -85,7 +85,7 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
     if (observed.second) EXPECT_TRUE(serde::equals(*observed.second, expected.back()));
     auto replay = blockingWait(metaClient_->queryEcSharedRepairOutputs(query));
     ASSERT_OK(replay);
-    EXPECT_TRUE(serde::equals(observed, replay->observation));
+    EXPECT_EQ(serde::serialize(observed), serde::serialize(replay->observation));
   }
   auto full = prepareEcTreeRepair(opened->session, opened->root, "exclude-full-output", 0, 1,
                                   EcFileRepairMode::CentralSerial, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
