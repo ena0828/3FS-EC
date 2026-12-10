@@ -9,4 +9,7 @@ namespace hf3fs::storage {
 Result<Void> validateEcReceiptV2(const EcFragmentReceiptV2 &, const EcFragmentAccessV2 &, const EcGrantClaimsV2 &);
 Result<Void> validateEcStageStateV2(const EcStageStateV2 &, const EcFragmentAccessV2 &, const EcGrantClaimsV2 &);
 Result<Void> validateEcReadBlockV2(const EcReadBlockResultV2 &, const EcReadBlockV2Req &);
+// Check that the ordered block CRCs describe the declared whole fragment.
+// A reader must still authenticate every response and verify its payload.
+Result<Void> validateEcReadbackDescriptorV2(const EcFragmentIdentity &, const EcIntegrityDescriptor &);
 }  // namespace hf3fs::storage

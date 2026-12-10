@@ -1,5 +1,7 @@
 #include "EcStageValidationV2.h"
 
+#include <folly/hash/Checksum.h>
+
 namespace hf3fs::storage {
 Result<Void> validateEcReceiptV2(const EcFragmentReceiptV2 &result,
                                  const EcFragmentAccessV2 &request,
@@ -35,5 +37,19 @@ Result<Void> validateEcReadBlockV2(const EcReadBlockResultV2 &result, const EcRe
                                 request.request.integrity,
                                 result.blockIndex,
                                 result.payload.data);
+}
+Result<Void> validateEcReadbackDescriptorV2(const EcFragmentIdentity &identity,
+                                            const EcIntegrityDescriptor &descriptor) {
+  RETURN_ON_ERROR(validateEcIntegrity(identity, descriptor));
+  // Format 1 stores finalized Castagnoli CRCs. The concatenation identity
+  // uses those values directly, starting with the finalized CRC of empty input.
+  uint32_t whole = 0;
+  for (size_t i = 0; i < descriptor.blockCount; ++i) {
+    const auto &block = descriptor.blocks[i];
+    whole = folly::crc32c_combine(whole, block.crc32c, block.validLength);
+  }
+  if (whole != descriptor.wholeCrc32c)
+    return makeError(StatusCode::kDataCorruption, "EC whole CRC32C disagrees with its blocks");
+  return Void{};
 }
 }  // namespace hf3fs::storage

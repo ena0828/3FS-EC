@@ -47,8 +47,7 @@ class EcSharedRepairPublicationVerifier {
     }
     for (size_t n = 0; n < targets.size(); ++n) {
       const auto &a = o.layout.allocations[targets[n]];
-      std::string data;
-      data.reserve(a.fragment.integrity.wholeLength);
+      CO_RETURN_ON_ERROR(storage::validateEcReadbackDescriptorV2(a.fragment.identity, a.fragment.integrity));
       for (uint32_t block = 0; block < a.fragment.integrity.blockCount; ++block) {
         CO_RETURN_ON_ERROR(ready(control));
         auto route = s.config.route(a.endpoint());
@@ -60,11 +59,7 @@ class EcSharedRepairPublicationVerifier {
         auto read = co_await s.storage->readEcBlockV2Controlled(req, control);
         CO_RETURN_ON_ERROR(read);
         CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*read, req));
-        data += read->payload.data;
       }
-      auto descriptor = storage::computeEcIntegrity(a.fragment.identity, data);
-      CO_RETURN_ON_ERROR(descriptor);
-      if (*descriptor != a.fragment.integrity) co_return makeError(StatusCode::kDataCorruption);
     }
     for (size_t n = 0; n < targets.size(); ++n) {
       CO_RETURN_ON_ERROR(ready(control));

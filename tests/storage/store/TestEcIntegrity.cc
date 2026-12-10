@@ -1,6 +1,7 @@
 #include <limits>
 
 #include "fbs/storage/EcIntegrity.h"
+#include "fbs/storage/EcStageValidationV2.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
@@ -60,6 +61,7 @@ TEST(TestEcIntegrity, IndependentGoldenVectors) {
     auto descriptor = computeEcIntegrity(identity(), vector.bytes);
     ASSERT_OK(descriptor);
     ASSERT_OK(validateEcIntegrity(identity(), *descriptor));
+    ASSERT_OK(validateEcReadbackDescriptorV2(identity(), *descriptor));
     ASSERT_EQ(descriptor->wholeLength, vector.bytes.size());
     ASSERT_EQ(descriptor->wholeCrc32c, vector.crc);
     ASSERT_EQ(hex(descriptor->root), vector.root);
@@ -74,6 +76,38 @@ TEST(TestEcIntegrity, IndependentGoldenVectors) {
     for (uint32_t index = 0; index != descriptor->blockCount; ++index) {
       auto bytes = std::string_view(vector.bytes).substr(index * kEcIntegrityBlockBytes, kEcIntegrityBlockBytes);
       ASSERT_OK(verifyEcIntegrityBlock(identity(), *descriptor, index, bytes));
+    }
+  }
+}
+
+TEST(TestEcIntegrity, ReadbackRejectsInconsistentWholeCrcEvenWithMatchingRoot) {
+  auto desc = computeEcIntegrity(identity(), "123456789");
+  ASSERT_OK(desc);
+  desc->wholeCrc32c ^= 1;
+  // Same independent wire encoding as the golden vectors, with the low bit
+  // flipped only in the root's whole-CRC input.
+  auto root = serde::SerdeMethod<EcSha256>::serdeFromReadable(
+      "6260f4eb55308479d71b7684acfe54cd03aaa17bcb25d3e133a606f03c7ff003");
+  ASSERT_OK(root);
+  desc->root = *root;
+  ASSERT_OK(verifyEcIntegrityBlock(identity(), *desc, 0, "123456789"));
+  ASSERT_ERROR(validateEcReadbackDescriptorV2(identity(), *desc), StatusCode::kDataCorruption);
+}
+
+TEST(TestEcIntegrity, ReadbackCombinesDistinctBlocksAndShortTails) {
+  std::string input(kEcFragmentRpcMaxBytes, '\0');
+  uint32_t word = 17;
+  for (char &byte : input) {
+    word = word * 1664525u + 1013904223u;
+    byte = static_cast<char>(word >> 24);
+  }
+  for (uint32_t blocks = 1; blocks <= kEcIntegrityMaxBlocks; ++blocks) {
+    const auto end = blocks * kEcIntegrityBlockBytes;
+    for (size_t length : {end - kEcIntegrityBlockBytes + 1, end - 1, end}) {
+      SCOPED_TRACE(length);
+      auto desc = computeEcIntegrity(identity(), std::string_view(input).substr(0, length));
+      ASSERT_OK(desc);
+      ASSERT_OK(validateEcReadbackDescriptorV2(identity(), *desc));
     }
   }
 }
