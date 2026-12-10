@@ -309,15 +309,19 @@ TEST(TestEcRepairPipeline, RegularStripeReadsEachBoundSourceOnceInStaggeredOrder
         }
         co_return Void{};
       };
+      EcRepairObservation observation;
       auto result = folly::coro::blockingWait(
-          EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+          EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, &observation,
                                 EcRepairDelivery::ClientAppend, order));
       ASSERT_OK(result);
+      std::array<uint64_t, 10> firstReads{};
       for (size_t block = 0; block < reads.size(); ++block) {
         const size_t start = order == EcClientSourceOrder::Staggered && window >= 3 ? (block % window) * 10 / window : 0;
         ASSERT_EQ(reads[block].size(), 10);
+        ++firstReads.at(reads[block].front());
         for (size_t i = 0; i < 10; ++i) EXPECT_EQ(reads[block][i], (start + i) % 10);
       }
+      EXPECT_EQ(observation.snapshot().clientFirstValidatedSource, firstReads);
       EXPECT_EQ(transport->written[0], data.shards[0]);
       EXPECT_EQ(transport->written[1], data.shards[11]);
     }

@@ -39,6 +39,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   const bool prepareOnly = command == "mode4-prepare-repair";
   const bool fresh = command == "mode4-repair" || prepareOnly;
   const bool transfers = command == "mode4-repair" || command == "mode4-resume-repair";
+  const auto &readOrderOption = cfg.repair_client_read_order();
+  const auto readOrder = readOrderOption == "staggered" ? EcClientSourceOrder::Staggered : EcClientSourceOrder::Plan;
   std::unique_ptr<EcTreeRepairJournal> journal;
   std::unique_ptr<EcFilePwriteJournal> session;
   EcTreeRepairOutcome result;
@@ -87,6 +89,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     }
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.version == 1)
       out["requested_healthy_copy_window"] = cfg.repair_copy_window();
+    if (transfers && cfg.repair_metrics() && journal && journal->record().intent.mode == meta::EcFileRepairMode::ClientPipeline)
+      out["requested_client_read_order"] = readOrder == EcClientSourceOrder::Staggered ? "staggered" : "plan";
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -118,6 +122,9 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   };
   try {
     if (!isMode4RepairCommand(command)) return fail(Status(StatusCode::kInvalidArg), 2);
+    if (!readOrderOption.empty() && (!transfers || (readOrderOption != "plan" && readOrderOption != "staggered")))
+      return fail(Status(StatusCode::kInvalidArg,
+                         "repair_client_read_order requires repair/resume and must be plan or staggered"), 2);
     if (transfers && (cfg.repair_copy_window() == 0 || cfg.repair_copy_window() > 4))
       return fail(Status(StatusCode::kInvalidArg, "repair_copy_window must be 1..4"), 2);
     if (cfg.run_dir().empty() || !std::filesystem::path(cfg.run_dir()).is_absolute())
@@ -163,6 +170,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       }
       if (!cfg.repair_layout().empty() && cfg.repair_layout() != "full" && cfg.repair_layout() != "shared")
         return fail(Status(StatusCode::kInvalidArg, "repair_layout must be full or shared"), 2);
+      if (!readOrderOption.empty() && mode != meta::EcFileRepairMode::ClientPipeline)
+        return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       auto order = repairSources(cfg.repair_source_order(), mask);
       if (!order) return fail(std::move(order.error()), 2);
       sources = *order;
@@ -186,6 +195,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto old = EcTreeRepairJournal::resume(cfg.run_dir());
       if (!old) return fail(std::move(old.error()));
       journal = std::move(*old);
+      if (!readOrderOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)
+        return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       if (journal->latest()) result.progress = journal->latest()->progress;
       ns = journal->record().intent.owner.client;
       if (!cluster.empty() && cluster != journal->record().cluster) return fail(Status(StatusCode::kTokenMismatch), 2);
@@ -258,7 +269,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     result = command == "mode4-query-repair"        ? client->query(*journal, control(cfg), cfg.repair_metrics())
              : command == "mode4-close-repair-debt" ? client->closeDebt(*journal, control(cfg), cfg.repair_metrics())
                                                     : client->repair(*journal, control(cfg), cfg.repair_metrics(),
-                                                                     cfg.repair_copy_window());
+                                                                     cfg.repair_copy_window(), readOrder);
     emit();
     if (result.failure) {
       std::cerr << "repair unconfirmed: " << result.failure->describe() << "; retain the original run and IDs\n";

@@ -80,6 +80,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_layout, "");
   CONFIG_ITEM(repair_delivery, "");
   CONFIG_ITEM(repair_source_order, "");
+  CONFIG_ITEM(repair_client_read_order, "");
   CONFIG_ITEM(repair_window_decimal, "");
   CONFIG_ITEM(repair_copy_window, uint32_t{1});
   CONFIG_ITEM(repair_metrics, false);
@@ -172,6 +173,7 @@ int execute(int argc, char **argv) {
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
+                 "Pipeline repair/resume: repair_client_read_order=plan|staggered (default plan, local to this call).\n"
                  "Optional repair_layout=full|shared (default full). Shared repairs replace only the missing shards.\n"
                  "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"
                  "Resume/query/close use only original run_dir; no repair_delivery override.\n"
@@ -208,6 +210,10 @@ int execute(int argc, char **argv) {
   // This outer guard outlives every command's manager, worker and network.
   // Arm it before start so a partial IB initialization is also cleaned up.
   const std::string command = argv[1];
+  if (!cfg.repair_client_read_order().empty() && !isMode4RepairCommand(command)) {
+    std::cerr << "repair_client_read_order applies only to pipeline repair or resume\n";
+    return 2;
+  }
   if (command == "mode4-export-output-identities") return executeMode4(cfg, command);
   // These exact commands inspect local journals and never create a network.
   const bool localOnly = command == "inspect" || command == "mode4-inspect" ||

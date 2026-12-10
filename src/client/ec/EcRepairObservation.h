@@ -44,6 +44,8 @@ struct EcRepairSample {
   bool cancellationRequested = false, deadlineExpired = false;
   bool overflow = false, clockAnomaly = false;
   std::array<EcRepairPointSample, size_t(EcRepairPoint::Count)> points{};
+  // Per plan slot, count block actors whose first source payload passed block validation.
+  std::array<uint64_t, 10> clientFirstValidatedSource{};
   // The original total is retained. Groups follow the explicit caller path,
   // not RPC method names; both paths use the same Storage primitives.
   storage::client::EcRpcSample storageRpc;
@@ -62,6 +64,7 @@ class EcRepairObservation {
     std::atomic<uint64_t> submittedPayloadBytes{}, validatedReturnedPayloadBytes{};
   };
   std::array<Counter, size_t(EcRepairPoint::Count)> counters_{};
+  std::array<std::atomic<uint64_t>, 10> clientFirstValidatedSource_{};
   std::atomic<bool> overflow_{false}, clockAnomaly_{false};
   // Declare the aggregate before its two borrowers; all live until local joins.
   storage::client::EcRpcObservation storageRpc_;
@@ -98,6 +101,7 @@ class EcRepairObservation {
   }
 
  public:
+  void noteClientFirstValidatedSource(uint8_t slot) noexcept { add(clientFirstValidatedSource_[slot], 1); }
   EcRepairObservation() = default;
   EcRepairObservation(const EcRepairObservation &) = delete;
   EcRepairObservation &operator=(const EcRepairObservation &) = delete;
@@ -155,6 +159,8 @@ class EcRepairObservation {
     out.storageRpc = storageRpc_.snapshot();
     out.selectedRepairRpc = selectedRepairRpc_.snapshot();
     out.healthyCopyRpc = healthyCopyRpc_.snapshot();
+    for (size_t i = 0; i != clientFirstValidatedSource_.size(); ++i)
+      out.clientFirstValidatedSource[i] = clientFirstValidatedSource_[i].load(std::memory_order_relaxed);
     out.overflow = overflow_.load(std::memory_order_relaxed) || out.storageRpc.overflow;
     out.clockAnomaly = clockAnomaly_.load(std::memory_order_relaxed) || out.storageRpc.clockAnomaly;
     for (size_t i = 0; i != counters_.size(); ++i) {

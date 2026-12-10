@@ -21,6 +21,9 @@ inline std::string repairMetricsJson(const EcRepairSample &m) {
       "server_queue_depth", nullptr)("persisted_in_business_journal", false)(
       "codec_scope", "local wall spans include validation; not pure arithmetic CPU time")(
       "helper_server_compute", nullptr)("points", folly::dynamic::object());
+  out["client_first_validated_blocks_by_source_slot_decimal"] = folly::dynamic::array();
+  for (auto count : m.clientFirstValidatedSource)
+    out["client_first_validated_blocks_by_source_slot_decimal"].push_back(std::to_string(count));
   for (size_t n = 0; n != m.points.size(); ++n) {
     const auto &p = m.points[n];
     out["points"][kEcRepairPointNames[n]] = folly::dynamic::object(

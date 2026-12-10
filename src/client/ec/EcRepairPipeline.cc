@@ -163,13 +163,14 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
     // slot in the plan, bound endpoint and code coefficient stay together.
     const bool stagger = state->sourceOrder == EcClientSourceOrder::Staggered && blocks >= window && window >= 3;
     const uint8_t start = stagger ? (blockIndex % window) * sources / window : 0;
-    const auto consume = [&](uint8_t step, Result<std::string> &bytes) -> Result<Void> {
+    const auto consume = [&](uint8_t step, uint8_t source, Result<std::string> &bytes) -> Result<Void> {
       RETURN_ON_ERROR(bytes);
       EcRepairObservation::Scope compute(state->observation, EcRepairPoint::ClientBlockAdvance);
       block = start ? advanceClientBlock(*state->plan, start, step, std::move(*block), *bytes)
                     : EcRepairBlockCore::advance(*state->plan, step, std::move(*block), *bytes);
       if (block) compute.success();
       RETURN_ON_ERROR(block);
+      if (step == 0 && state->observation) state->observation->noteClientFirstValidatedSource(source);
       return Void{};
     };
     for (uint8_t first = 0; first < sources; first += quota) {
@@ -179,7 +180,7 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
       if (count == 1) {
         const uint8_t source = (start + first) % sources;
         auto bytes = co_await state->transport->read(state->plan, source, blockIndex, state->control);
-        CO_RETURN_ON_ERROR(consume(first, bytes));
+        CO_RETURN_ON_ERROR(consume(first, source, bytes));
         continue;
       }
       std::vector<CoTryTask<std::string>> reads;
@@ -194,7 +195,8 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
           if (state->stopped()) co_return Void{};
           CO_RETURN_ON_ERROR(active(state->control));
         }
-        CO_RETURN_ON_ERROR(consume(first + offset, results[offset].value()));
+        const uint8_t source = first + offset;
+        CO_RETURN_ON_ERROR(consume(source, source, results[offset].value()));
       }
     }
   }
