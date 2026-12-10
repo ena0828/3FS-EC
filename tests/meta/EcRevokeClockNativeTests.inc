@@ -98,6 +98,17 @@ TEST_F(TestEcRevokeGrantClock, FrozenDistantAndShortBudgetCannotProduceADeny) {
     auto queried = exchange(record, control(), storage::EcScopeControlAction::Query);
     ASSERT_ERROR(queried, StorageClientCode::kResourceBusy);
   }
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  auto refused = [&](Duration rpcBudget, Duration metaBudget, status_code_t expected) {
+    arm(record, Mode::Frozen);
+    storageClientConfig_.retry().set_max_wait_time(rpcBudget);
+    auto observed = blockingWait(coordinator.observeDrain(record, 0, storage::EcScopeControlAction::Revoke,
+                                                          SteadyClock::now() + metaBudget));
+    ASSERT_ERROR(observed, expected);
+    EXPECT_EQ(calls().size(), 1u);
+  };
+  refused(5_s, 500_ms, MetaCode::kOperationTimeout);
+  refused(500_ms, 5_s, StorageClientCode::kTimeout);
 }
 
 TEST_F(TestEcRevokeGrantClock, PostCommitAuthenticationErrorDoesNotRedeliverRevoke) {
