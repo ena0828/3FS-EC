@@ -8,6 +8,7 @@
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcGcAbsentDiscovery.h"
 #include "fbs/storage/EcHelper.h"
+#include "fbs/storage/EcHelperClock.h"
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcRmwRpc.h"
 #include "fbs/storage/EcScopeControl.h"
@@ -59,6 +60,9 @@ SERDE_SERVICE(StorageSerde, 3) {
   SERDE_SERVICE_METHOD(executeEcHelperDirect, 50, EcHelperDirectHopReq, EcHelperDirectHopRsp);
   SERDE_SERVICE_METHOD(exchangeEcGcAbsent, 51, EcGcAbsentRequest, EcGcAbsentRsp);
   SERDE_SERVICE_METHOD(getEcGcAbsentCapability, 52, EcGcAbsentDiscoveryRequest, EcGcAbsentDiscoveryRsp);
+  SERDE_SERVICE_METHOD(prepareEcHelperClock, 53, EcHelperClockPrepareReq, EcHelperClockPrepareRsp);
+  SERDE_SERVICE_METHOD(executeClockedEcHelper, 54, EcClockedHelperReq, EcHelperHopRsp);
+  SERDE_SERVICE_METHOD(executeClockedEcHelperDirect, 55, EcClockedHelperDirectReq, EcHelperDirectHopRsp);
 };
 
 }  // namespace hf3fs::storage

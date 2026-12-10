@@ -129,7 +129,7 @@ uint64_t expires(const EcRepairPlan &plan, const EcHelperDirectHopReq &request) 
 Result<Void> requestTimes(const EcRepairPlan &plan, const EcHelperDirectHopReq &request, uint64_t now) {
   // Runtime enforces the finer millisecond/steady deadline, including after
   // waits. This second-resolution check must never extend the signed envelope.
-  if (request.deadlineUnixMillis / 1000 < now)
+  if (request.version == kEcHelperDirectVersion && request.deadlineUnixMillis / 1000 < now)
     return makeError(StorageClientCode::kTimeout, "direct helper deadline elapsed");
   for (size_t i = 0; i != 10; ++i) {
     RETURN_ON_ERROR(time(request.helpers[i].claims.issuedAtSeconds, request.helpers[i].claims.expiresAtSeconds, now));
@@ -302,7 +302,9 @@ Result<Void> verifyEcHelperDirectDelegation(const EcHelperKey &key,
 }
 
 Result<Void> validateEcHelperDirectRequest(const EcRepairPlan &plan, const EcHelperDirectHopReq &r) {
-  if (r.version != kEcHelperDirectVersion || !same(r.plan, plan.input()) || !r.deadlineUnixMillis ||
+  const bool wallDeadline = r.version == kEcHelperDirectVersion && r.deadlineUnixMillis != 0;
+  const bool sampledDeadline = r.version == kEcHelperClockedDirectVersion && r.deadlineUnixMillis == 0;
+  if ((!wallDeadline && !sampledDeadline) || !same(r.plan, plan.input()) ||
       !r.activeTargetMask || (uint32_t(r.activeTargetMask) >> plan.input().targetCount) != 0 ||
       r.packet.nextHelper >= 10)
     return makeError(StatusCode::kInvalidArg, "invalid direct request identity, mask or hop");

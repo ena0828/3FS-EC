@@ -6,6 +6,8 @@
 #include <mutex>
 #include <optional>
 
+#include "client/storage/EcHelperClockExchange.h"
+
 namespace hf3fs::client::ec {
 namespace {
 using namespace hf3fs::storage;
@@ -16,6 +18,9 @@ Result<Void> active(const EcRepairControl &control) {
     return makeError(StorageClientCode::kRequestCanceled, "EC repair cancellation requested");
   }
   if (Clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout, "EC repair deadline reached");
+  if (control.helperBootDeadlineMicros &&
+      !storage::client::ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros))
+    return makeError(StorageClientCode::kTimeout, "EC repair boot deadline reached");
   return Void{};
 }
 
@@ -323,6 +328,11 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
   }
 }
 
+CoTryTask<EcRepairSealed> runJoined(CoTryTask<EcRepairSealed> work, folly::CPUThreadPoolExecutor &executor) {
+  // Ignore ambient cancellation only for ownership/join. The explicit token
+  // and fixed deadline still stop admission of new operations.
+  co_return co_await folly::coro::co_withCancellation(CancellationToken{}, std::move(work).scheduleOn(&executor));
+}
 }  // namespace
 
 CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::EcRepairPlan> plan,
@@ -332,11 +342,13 @@ CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::E
                                                 folly::CPUThreadPoolExecutor &executor,
                                                 EcRepairObservation *observation,
                                                 EcRepairDelivery delivery) {
-  // Ignore ambient cancellation only for ownership/join. The explicit token
-  // and absolute deadline are checked before every new transport operation.
-  co_return co_await folly::coro::co_withCancellation(
-      CancellationToken{},
-      runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery).scheduleOn(&executor));
+  // This entry is eager. Capture once before enqueueing work or returning a
+  // lazy task: a later block may start after the entire system was suspended.
+  if (mode == EcRepairMode::HelperChain && transport && transport->usesHelperClockHandshake()) {
+    const auto bootDeadline = storage::client::ecHelperOriginBootDeadline(control.deadline);
+    control.helperBootDeadlineMicros = std::min(bootDeadline, control.helperBootDeadlineMicros.value_or(bootDeadline));
+  }
+  return runJoined(runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery), executor);
 }
 
 }  // namespace hf3fs::client::ec

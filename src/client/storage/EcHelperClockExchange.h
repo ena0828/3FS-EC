@@ -1,0 +1,58 @@
+#pragma once
+
+#include <chrono>
+#include <limits>
+
+#include "common/utils/Coroutine.h"
+#include "fbs/storage/EcHelperClock.h"
+
+namespace hf3fs::storage::client {
+
+inline uint64_t ecHelperOriginBootDeadline(std::chrono::steady_clock::time_point deadline) {
+  const auto boot = ecHelperBootMicros();
+  const auto now = std::chrono::steady_clock::now();
+  if (!boot || deadline <= now) return 0;
+  const auto left = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count());
+  if (!left || *boot > std::numeric_limits<uint64_t>::max() - left) return 0;
+  return *boot + left;
+}
+
+inline uint64_t ecHelperClockRemainingMicros(uint64_t deadline) {
+  const auto now = ecHelperBootMicros();
+  // The clock sample was rounded down. Reserve that last fractional tick when
+  // promising a whole number of microseconds to a separately clocked receiver.
+  return now && *now < deadline ? deadline - *now - 1 : 0;
+}
+
+// The confirmation can be released only after the same peer samples its clock
+// and the sender still has the whole proposed budget. Transit on the execution
+// leg consumes the receiver's fixed interval, even if the sender is suspended.
+template <class Prepare>
+CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
+    uint64_t bootDeadlineMicros, const EcSha256 &digest, uint32_t block, uint8_t position,
+    uint8_t mode, const EcHelperCapability &grant, Prepare prepare) {
+  uint64_t reserve = 0;
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const auto before = ecHelperClockRemainingMicros(bootDeadlineMicros);
+    if (before <= reserve) break;
+    auto binding = makeEcHelperClockBinding(digest, block, position, mode, before - reserve);
+    CO_RETURN_ON_ERROR(binding);
+    EcHelperClockPrepareReq request{*binding, grant};
+    auto response = co_await prepare(request);
+    CO_RETURN_ON_ERROR(response);
+    CO_RETURN_ON_ERROR(response->result);
+    const auto &reply = *response->result;
+    if (reply.binding != *binding || reply.ticket.is_nil()) co_return makeError(StatusCode::kTokenMismatch);
+    const auto after = ecHelperClockRemainingMicros(bootDeadlineMicros);
+    if (after > before) co_return makeError(StatusCode::kIOError, "helper sender boot clock regressed");
+    if (ecHelperClockCanConfirm(*binding, reply, after)) co_return std::move(*response->result);
+    // A well-formed reply arrived too late for this proposal. No execute has
+    // been sent. One fresh nonce may reserve twice the observed preparation time.
+    const auto spent = before - after;
+    if (!spent || spent >= after / 2) break;
+    reserve = spent * 2;
+  }
+  co_return makeError(StorageClientCode::kTimeout, "helper clock grant cannot be confirmed");
+}
+
+}  // namespace hf3fs::storage::client

@@ -96,6 +96,9 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcFragmentReceiptV2> sealEcStageV2Controlled(EcSealStageV2Req, EcRequestControl) override;
   CoTryTask<EcHelperHopResult> executeEcHelper(EcHelperHopReq, EcRequestControl) override;
   CoTryTask<EcHelperDirectHopResult> executeEcHelperDirect(EcHelperDirectHopReq, EcRequestControl) override;
+  CoTryTask<EcHelperHopResult> executeClockedEcHelper(EcHelperHopReq, EcRequestControl) override;
+  CoTryTask<EcHelperDirectHopResult> executeClockedEcHelperDirect(EcHelperDirectHopReq, EcRequestControl,
+                                                                  bool &dispatched) override;
   CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) override;
   CoTryTask<EcFragmentReceipt> authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &req) override;
 
@@ -211,6 +214,9 @@ class StorageClientImpl : public StorageClient {
   StorageMessenger &getStorageMessengerForUpdates() {
     return config_.create_net_client_for_updates() ? messengerForUpdates_ : messenger_;
   }
+
+  template <typename Req, typename Rsp, auto Method>
+  CoTryTask<Rsp> callClockedEcHelper(Req &, const EcSha256 &, ChainVer, EcRequestControl &, bool &dispatched);
 
   template <typename Req, typename Rsp, auto Method>
   CoTryTask<Rsp> callMessengerMethod(StorageMessenger &messenger,

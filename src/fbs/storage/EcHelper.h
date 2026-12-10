@@ -10,6 +10,7 @@ namespace hf3fs::storage {
 // Independent helper authority. These are not EcGrantRightV2 bits.
 enum class EcHelperRight : uint16_t { Compute = 1, Forward = 2 };
 inline constexpr uint16_t kEcHelperVersion = 1;
+inline constexpr uint16_t kEcHelperClockedStampVersion = 2;
 inline constexpr uint16_t kEcHelperAllRights = 3;
 inline constexpr uint64_t kEcHelperMaxTtlSeconds = 300;
 

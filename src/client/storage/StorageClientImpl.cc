@@ -10,6 +10,7 @@
 #include <memory>
 #include <random>
 
+#include "EcHelperClockExchange.h"
 #include "EcRpcObservation.h"
 #include "TargetSelection.h"
 #include "common/logging/LogHelper.h"
@@ -64,9 +65,13 @@ EcRpcMethod observedEcMethod(StorageClient::MethodType method) noexcept {
     case Method::sealEcStageV2:
       return EcRpcMethod::Seal;
     case Method::executeEcHelper:
+    case Method::executeClockedEcHelper:
       return EcRpcMethod::Helper;
     case Method::executeEcHelperDirect:
+    case Method::executeClockedEcHelperDirect:
       return EcRpcMethod::HelperDirect;
+    case Method::prepareEcHelperClock:
+      return EcRpcMethod::HelperClockPrepare;
     default:
       return EcRpcMethod::Count;
   }
@@ -3985,6 +3990,121 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
   } catch (...) {
     if (dispatched) co_return unknown();
     co_return makeError(StatusCode::kIOError);
+  }
+}
+
+template <typename Wire, typename Rsp, auto Method>
+CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256 &digest, ChainVer version,
+                                                     EcRequestControl &control, bool &dispatched) {
+  dispatched = false;
+  if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+  const auto boot = ecHelperBootMicros();
+  const auto now = std::chrono::steady_clock::now();
+  if (control.deadline <= now || !boot) co_return makeError(StorageClientCode::kTimeout);
+  if (control.deadline > now + std::chrono::hours(1) || !isExplicitEcTransportPolicy(control.transport))
+    co_return makeError(StatusCode::kInvalidArg);
+  // Read BOOTTIME first. A pause between the two samples shortens this
+  // interval; a suspend during either leg of the handshake consumes it.
+  const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(control.deadline - now).count();
+  const auto limit = std::min<uint64_t>(duration, kEcHelperClockMaxMicros);
+  if (!limit || *boot > std::numeric_limits<uint64_t>::max() - limit) co_return makeError(StorageClientCode::kTimeout);
+  const auto bootDeadline = std::min(*boot + limit, control.helperBootDeadlineMicros.value_or(*boot + limit));
+  const auto timeLeft = [&]() -> Result<Duration> {
+    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    const auto remaining = ecHelperClockRemainingMicros(bootDeadline);
+    if (!remaining || std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    return Duration(std::chrono::microseconds(remaining));
+  };
+  CO_RETURN_ON_ERROR(timeLeft());
+  auto &request = wire.request;
+  const auto position = request.packet.nextHelper;
+  if (position != 0 || request.deadlineUnixMillis) co_return makeError(StatusCode::kInvalidArg);
+  if (!ecHelperConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
+  auto release = folly::makeGuard([this] { ecHelperConcurrency_.signal(); });
+  const auto &source = request.plan.sources[position].endpoint;
+  const auto route = [&]() -> Result<flat::NodeInfo> {
+    auto node = getEcNodeInfo(getCurrentRoutingInfo(), {source.chainId, version}, source.targetId);
+    RETURN_ON_ERROR(node);
+    if (node->app.nodeId != source.nodeId) return makeError(StorageClientCode::kRoutingVersionMismatch);
+    return node;
+  };
+  auto node = route();
+  CO_RETURN_ON_ERROR(node);
+  const bool tcp = control.transport == EcTransportPolicy::TcpOnly;
+  const bool rdma = control.transport == EcTransportPolicy::RdmaOnly;
+  const DebugOptions debug;
+  auto prepare = [&](const EcHelperClockPrepareReq &proposal) -> CoTryTask<EcHelperClockPrepareRsp> {
+    auto remaining = timeLeft();
+    CO_RETURN_ON_ERROR(remaining);
+    ClientRequestContext context(MethodType::prepareEcHelperClock, flat::UserInfo(), debug, config_, 1, 0, *remaining);
+    co_return co_await folly::coro::co_withCancellation(control.cancellation,
+        callMessengerMethod<EcHelperClockPrepareReq, EcHelperClockPrepareRsp, &StorageMessenger::prepareEcHelperClock>(
+            messenger_, context, *node, proposal, 0, nullptr, true, tcp, control.observation, rdma));
+  };
+  constexpr bool direct = std::is_same_v<Wire, EcClockedHelperDirectReq>;
+  constexpr auto mode = direct ? kEcHelperClockDirect : kEcHelperClockReturn;
+  auto confirmation = co_await prepareEcHelperClockExchange(bootDeadline, digest, request.packet.blockIndex,
+                                                            position, mode, request.helpers[position], prepare);
+  CO_RETURN_ON_ERROR(confirmation);
+  wire.confirmation = std::move(*confirmation);
+  // Recheck the fixed route but use the same address snapshot as Prepare.
+  CO_RETURN_ON_ERROR(route());
+  auto remaining = timeLeft();
+  CO_RETURN_ON_ERROR(remaining);
+  constexpr auto method = direct ? MethodType::executeClockedEcHelperDirect : MethodType::executeClockedEcHelper;
+  ClientRequestContext context(method, flat::UserInfo(), debug, config_, 1, 0, *remaining);
+  auto result = co_await folly::coro::co_withCancellation(control.cancellation,
+      callMessengerMethod<Wire, Rsp, Method>(messenger_, context, *node, wire, 0, &dispatched, true, tcp,
+                                             control.observation, rdma));
+  CO_RETURN_ON_ERROR(result);
+  CO_RETURN_ON_ERROR(result->result);
+  CO_RETURN_ON_ERROR(timeLeft());
+  CO_RETURN_ON_ERROR(route());
+  co_return result;
+}
+
+CoTryTask<EcHelperHopResult> StorageClientImpl::executeClockedEcHelper(EcHelperHopReq request,
+                                                                      EcRequestControl control) {
+  EcClockedHelperReq wire{{}, std::move(request)};
+  const auto &inner = wire.request;
+  auto plan = EcRepairPlan::create(inner.plan);
+  CO_RETURN_ON_ERROR(plan);
+  CO_RETURN_ON_ERROR(EcRepairBlockCore::validate(**plan, inner.packet, 0));
+  bool dispatched = false;
+  auto response = co_await callClockedEcHelper<EcClockedHelperReq, EcHelperHopRsp,
+      &StorageMessenger::executeClockedEcHelper>(wire, (*plan)->digest(), inner.routeVersions[0], control, dispatched);
+  CO_RETURN_ON_ERROR(response);
+  if (response->result->packet.blockIndex != inner.packet.blockIndex) co_return makeError(StatusCode::kDataCorruption);
+  CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(**plan, response->result->packet));
+  co_return std::move(*response->result);
+}
+
+CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeClockedEcHelperDirect(
+    EcHelperDirectHopReq request, EcRequestControl control, bool &dispatched) {
+  dispatched = false;
+  const auto error = [&](Status status) {
+    return makeError(dispatched ? status.convert(StorageCode::kEcSealOutcomeUnknown) : std::move(status));
+  };
+  try {
+    EcClockedHelperDirectReq wire{{}, std::move(request)};
+    const auto &inner = wire.request;
+    if (inner.version != kEcHelperClockedDirectVersion) co_return makeError(StatusCode::kInvalidArg);
+    auto plan = EcRepairPlan::create(inner.plan);
+    CO_RETURN_ON_ERROR(plan);
+    CO_RETURN_ON_ERROR(validateEcHelperDirectRequest(**plan, inner));
+    auto response = co_await callClockedEcHelper<EcClockedHelperDirectReq, EcHelperDirectHopRsp,
+        &StorageMessenger::executeClockedEcHelperDirect>(
+            wire, (*plan)->digest(), inner.sourceRouteVersions[0], control, dispatched);
+    if (!response) co_return error(response.error());
+    auto valid = validateEcHelperDirectResult(**plan, inner, *response->result);
+    if (!valid) co_return error(valid.error());
+    co_return std::move(*response->result);
+  } catch (const std::bad_alloc &) {
+    co_return error(Status(StatusCode::kNotEnoughMemory));
+  } catch (const OperationCancelled &) {
+    co_return error(Status(StorageClientCode::kRequestCanceled));
+  } catch (...) {
+    co_return error(Status(StatusCode::kIOError));
   }
 }
 

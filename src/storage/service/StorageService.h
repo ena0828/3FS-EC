@@ -187,6 +187,21 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
     return storageOperator_.executeEcHelper(request, transportType);
   }
 
+  CoTryTask<EcHelperClockPrepareRsp> prepareEcHelperClock(serde::CallContext &ctx, const EcHelperClockPrepareReq &req) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.prepareEcHelperClock(req, ctx.transport() ? ctx.transport()->serverAddr().type : net::Address::LOCAL);
+  }
+
+  CoTryTask<EcHelperHopRsp> executeClockedEcHelper(serde::CallContext &ctx, const EcClockedHelperReq &req) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.executeClockedEcHelper(req, ctx.transport() ? ctx.transport()->serverAddr().type : net::Address::LOCAL);
+  }
+
+  CoTryTask<EcHelperDirectHopRsp> executeClockedEcHelperDirect(serde::CallContext &ctx, const EcClockedHelperDirectReq &req) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.executeClockedEcHelperDirect(req, ctx.transport() ? ctx.transport()->serverAddr().type : net::Address::LOCAL);
+  }
+
   CoTryTask<EcHelperDirectHopRsp> executeEcHelperDirect(serde::CallContext &ctx,
                                                      const EcHelperDirectHopReq &request) {
     reportDefaultQueueLatency(ctx);

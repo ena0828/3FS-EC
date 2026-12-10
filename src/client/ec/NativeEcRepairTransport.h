@@ -36,6 +36,7 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
       Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport);
   bool supportsHelperChain() const override { return helpers_.has_value(); }
+  bool usesHelperClockHandshake() const override { return client_->useEcHelperClockHandshake(); }
   bool supportsHelperDirect() const override { return helpers_.has_value() && direct_.has_value(); }
   CoTryTask<void> begin(Plan, uint8_t target, EcRepairControl) override;
   CoTryTask<std::string> read(Plan, uint8_t source, uint32_t block, EcRepairControl) override;

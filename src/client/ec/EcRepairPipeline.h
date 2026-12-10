@@ -3,6 +3,7 @@
 #include <chrono>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <memory>
+#include <optional>
 
 #include "EcRepairObservation.h"
 #include "common/utils/Coroutine.h"
@@ -17,6 +18,7 @@ enum class EcRepairDelivery { ClientAppend, HelperDirect };
 struct EcRepairControl {
   std::chrono::steady_clock::time_point deadline;
   CancellationToken cancellation;
+  std::optional<uint64_t> helperBootDeadlineMicros{};
 };
 
 // Every operation owns arguments until its actual local completion. A timeout
@@ -28,6 +30,7 @@ class EcRepairTransport {
   virtual ~EcRepairTransport() = default;
   virtual bool supportsHelperChain() const { return false; }
   virtual bool supportsHelperDirect() const { return false; }
+  virtual bool usesHelperClockHandshake() const { return false; }
   virtual CoTryTask<void> begin(Plan, uint8_t target, EcRepairControl) = 0;
   virtual CoTryTask<std::string> read(Plan, uint8_t source, uint32_t block, EcRepairControl) = 0;
   virtual CoTryTask<void> append(Plan, uint8_t target, uint32_t block, std::string data, EcRepairControl) = 0;

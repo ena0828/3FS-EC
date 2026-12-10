@@ -3,6 +3,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Sleep.h>
 
+#include "client/storage/EcHelperClockExchange.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
@@ -58,6 +59,14 @@ auto directUnknown() {
 CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcHelperDirectHopReq &request,
                                                                      net::Address::Type transportType) {
   const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
+  if (config_.require_ec_helper_clock_handshake() || request.version != kEcHelperDirectVersion)
+    co_return EcHelperDirectHopRsp{.result = makeError(StatusCode::kInvalidArg, "legacy direct method unavailable for this request")};
+  co_return co_await dispatchEcHelperDirect(request, budget, transportType);
+}
+
+CoTryTask<EcHelperDirectHopRsp> StorageOperator::dispatchEcHelperDirect(const EcHelperDirectHopReq &request,
+                                                                      std::optional<EcHelperDeadline> budget,
+                                                                      net::Address::Type transportType) {
   EcHelperDirectHopRsp response;
   if (transportType != net::Address::TCP && transportType != net::Address::RDMA) {
     response.result = makeError(StatusCode::kInvalidArg, "direct helper requires explicit TCP or RDMA ingress");
@@ -220,8 +229,27 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       auto opts = options();
       CO_RETURN_ON_ERROR(opts);
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
-      dispatchedMutation = true;
-      auto response = co_await ecHelpers_->messenger.executeEcHelperDirect(*nextAddress, forwarded, &*opts);
+      auto forward = [&]() -> CoTryTask<EcHelperDirectHopRsp> {
+        if (!budget.bootDeadlineMicros) {
+          dispatchedMutation = true;
+          co_return co_await ecHelpers_->messenger.executeEcHelperDirect(*nextAddress, forwarded, &*opts);
+        }
+        auto prepare = [&](const EcHelperClockPrepareReq &probe) {
+          return ecHelpers_->messenger.prepareEcHelperClock(*nextAddress, probe, &*opts);
+        };
+        auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
+            block, position + 1, kEcHelperClockDirect, forwarded.helpers[position + 1], prepare);
+        CO_RETURN_ON_ERROR(confirmation);
+        CO_RETURN_ON_ERROR(check());
+        auto mac = ec_helper_detail::clockForwardMac(*ecHelpers_->key, *confirmation, forwarded.predecessor);
+        CO_RETURN_ON_ERROR(mac);
+        auto execOptions = options();
+        CO_RETURN_ON_ERROR(execOptions);
+        EcClockedHelperDirectReq clocked{*confirmation, std::move(forwarded), *mac};
+        dispatchedMutation = true;
+        co_return co_await ecHelpers_->messenger.executeClockedEcHelperDirect(*nextAddress, clocked, &*execOptions);
+      };
+      auto response = co_await forward();
       CO_RETURN_ON_ERROR(response);
       CO_RETURN_ON_ERROR(response->result);
       result = std::move(*response->result);

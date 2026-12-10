@@ -6,11 +6,12 @@
 #include <limits>
 #include <optional>
 
+#include "fbs/storage/EcBootClock.h"
+
 namespace hf3fs::storage {
 
-// The absolute deadline on the wire is immutable across all helper hops.
-// The receiver subtracts the deployment's clock uncertainty before converting
-// to a local monotonic deadline. The bound must cover backward steps in transit.
+// Legacy requests carry one immutable wall-clock deadline. Clocked requests
+// use the receiver's own boot clock and a steady projection for local waits.
 struct EcHelperDeadline {
   using Clock = std::chrono::steady_clock;
   static constexpr uint64_t kMaximumMillis = 60000;
@@ -20,6 +21,17 @@ struct EcHelperDeadline {
   uint64_t localWallDeadline;
   Clock::time_point wallSampledBy;
   uint64_t receivedWall;
+  // Set only after this Storage has consumed its own single-use clock sample.
+  std::optional<uint64_t> bootDeadlineMicros{};
+
+  static std::optional<EcHelperDeadline> fromBootDeadline(uint64_t end) {
+    const auto arrival = Clock::now();
+    const auto boot = ecHelperBootMicros();
+    if (!boot || end <= *boot || end - *boot > kMaximumMillis * 1000) return std::nullopt;
+    // The steady projection bounds timers that use steady_clock. The boot clock
+    // remains authoritative across system suspend and is checked at admission.
+    return EcHelperDeadline{arrival, arrival + std::chrono::microseconds(end - *boot), 0, arrival, 0, end};
+  }
 
   static uint64_t wallMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -59,7 +71,13 @@ struct EcHelperDeadline {
   bool expired(Clock::time_point now, uint64_t wall) const {
     return now >= localDeadline || wall >= localWallDeadline;
   }
-  bool expired() const { return expired(Clock::now(), wallMillis()); }
+  bool expired() const {
+    if (bootDeadlineMicros) {
+      const auto boot = ecHelperBootMicros();
+      return !boot || *boot >= *bootDeadlineMicros || Clock::now() >= localDeadline;
+    }
+    return expired(Clock::now(), wallMillis());
+  }
 
   // An unchanged wire deadline must not regain a whole millisecond during
   // local processing. Use the inner pair of monotonic samples so preemption
@@ -70,6 +88,7 @@ struct EcHelperDeadline {
     return static_cast<uint64_t>(elapsed.count()) <= wall - receivedWall;
   }
   bool canForward() const {
+    if (bootDeadlineMicros) return !expired();
     const auto beforeWall = Clock::now();
     return canForward(beforeWall, wallMillis());
   }

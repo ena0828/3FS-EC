@@ -66,6 +66,7 @@ class StorageOperator {
     CONFIG_OBJ(ec_rmw_client, client::StorageClient::Config);
     CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
     CONFIG_ITEM(enable_ec_helpers, false);
+    CONFIG_ITEM(require_ec_helper_clock_handshake, false);
     // Bound how far this Storage's wall clock at admission can lag the sender's
     // wall time at dispatch plus elapsed transit time, including clock steps in flight.
     CONFIG_ITEM(ec_helper_clock_uncertainty_ms, 0u, [](auto value) { return value < EcHelperDeadline::kMaximumMillis; });
@@ -140,6 +141,9 @@ class StorageOperator {
                                            net::Address::Type transportType = net::Address::TCP);
   CoTryTask<EcHelperDirectHopRsp> executeEcHelperDirect(const EcHelperDirectHopReq &request,
                                                        net::Address::Type transportType = net::Address::TCP);
+  CoTryTask<EcHelperClockPrepareRsp> prepareEcHelperClock(const EcHelperClockPrepareReq &, net::Address::Type);
+  CoTryTask<EcHelperHopRsp> executeClockedEcHelper(const EcClockedHelperReq &, net::Address::Type);
+  CoTryTask<EcHelperDirectHopRsp> executeClockedEcHelperDirect(const EcClockedHelperDirectReq &, net::Address::Type);
   CoTryTask<EcRmwStatusRsp> installEcRmw(const EcRmwInstallReq &,
                                          net::Address::Type transportType = net::Address::TCP);
   CoTryTask<EcRmwStatusRsp> putEcRmw(const EcRmwPutReq &,
@@ -223,6 +227,9 @@ class StorageOperator {
   friend class StorageEcStageAuthorizationTestAccess;
 
   Result<Void> initEcHelpers();
+  CoTryTask<EcHelperHopRsp> dispatchEcHelper(const EcHelperHopReq &, std::optional<EcHelperDeadline>, net::Address::Type);
+  CoTryTask<EcHelperDirectHopRsp> dispatchEcHelperDirect(const EcHelperDirectHopReq &, std::optional<EcHelperDeadline>,
+                                                        net::Address::Type);
   CoTryTask<EcHelperHopResult> executeEcHelperOwned(EcHelperHopReq,
                                                    EcHelperDeadline deadline,
                                                    net::Address::Type transportType);

@@ -10,6 +10,7 @@
 
 #include "client/storage/StorageMessenger.h"
 #include "common/utils/Semaphore.h"
+#include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/update/EcWorkerSession.h"
 
@@ -31,6 +32,7 @@ class EcHelperRuntime {
   void notifySuccessor(const std::string &planAndHop, uint32_t block);
 
   std::unique_ptr<EcHelperKey> key;
+  EcHelperClockSamples clockSamples;
   Semaphore budget{64, 64};
   std::shared_ptr<EcWorkerSessions> sessions = std::make_shared<EcWorkerSessions>();
   folly::CPUThreadPoolExecutor executor{2};

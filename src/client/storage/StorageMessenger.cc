@@ -553,4 +553,26 @@ CoTryTask<EcHelperDirectHopRsp> StorageMessenger::executeEcHelperDirect(const ne
       client_, address, request, options, timestamp, sizes);
 }
 
+CoTryTask<EcHelperClockPrepareRsp> StorageMessenger::prepareEcHelperClock(
+    const net::Address &address, const EcHelperClockPrepareReq &request,
+    const net::UserRequestOptions *options, serde::Timestamp *timestamp, serde::RpcCallSizes *sizes) {
+  co_return co_await callSerdeRpcMethod<EcHelperClockPrepareReq, EcHelperClockPrepareRsp,
+      StorageSerde<>::prepareEcHelperClock<EcFrameSizeContext>>(client_, address, request, options, timestamp, sizes);
+}
+
+CoTryTask<EcHelperHopRsp> StorageMessenger::executeClockedEcHelper(
+    const net::Address &address, const EcClockedHelperReq &request,
+    const net::UserRequestOptions *options, serde::Timestamp *timestamp, serde::RpcCallSizes *sizes) {
+  co_return co_await callSerdeRpcMethod<EcClockedHelperReq, EcHelperHopRsp,
+      StorageSerde<>::executeClockedEcHelper<EcFrameSizeContext>>(client_, address, request, options, timestamp, sizes);
+}
+
+CoTryTask<EcHelperDirectHopRsp> StorageMessenger::executeClockedEcHelperDirect(
+    const net::Address &address, const EcClockedHelperDirectReq &request,
+    const net::UserRequestOptions *options, serde::Timestamp *timestamp, serde::RpcCallSizes *sizes) {
+  co_return co_await callSerdeRpcMethod<EcClockedHelperDirectReq, EcHelperDirectHopRsp,
+      StorageSerde<>::executeClockedEcHelperDirect<EcFrameSizeContext>>(
+          client_, address, request, options, timestamp, sizes);
+}
+
 }  // namespace hf3fs::storage::client

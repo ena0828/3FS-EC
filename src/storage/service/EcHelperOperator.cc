@@ -2,6 +2,7 @@
 #include <chrono>
 #include <folly/ScopeGuard.h>
 
+#include "client/storage/EcHelperClockExchange.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -61,6 +62,13 @@ Result<Void> StorageOperator::initEcHelpers() {
 CoTryTask<EcHelperHopRsp> StorageOperator::executeEcHelper(const EcHelperHopReq &request,
                                                          net::Address::Type transportType) {
   const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
+  if (config_.require_ec_helper_clock_handshake())
+    co_return EcHelperHopRsp{.result = makeError(StatusCode::kInvalidArg, "clock handshake required")};
+  co_return co_await dispatchEcHelper(request, budget, transportType);
+}
+
+CoTryTask<EcHelperHopRsp> StorageOperator::dispatchEcHelper(const EcHelperHopReq &request, std::optional<EcHelperDeadline> budget,
+                                                          net::Address::Type transportType) {
   EcHelperHopRsp response;
   if (transportType != net::Address::TCP && transportType != net::Address::RDMA) {
     response.result = makeError(StatusCode::kInvalidArg, "helper requires explicit TCP or RDMA ingress");
@@ -159,7 +167,8 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                                                  request.packet,
                                                  request.predecessor,
                                                  position,
-                                                 ecAuthorizationNow_()));
+                                                 ecAuthorizationNow_(),
+                                                 budget.bootDeadlineMicros.has_value()));
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
     const uint16_t blockBit = uint16_t{1} << block;
@@ -202,7 +211,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     auto expires = std::min(helper.claims.expiresAtSeconds, read.grant.claims.expiresAtSeconds);
     if (position != 0) expires = std::min(expires, request.predecessor.expiresAtSeconds);
     auto packet = helperPacket(std::move(*computed));
-    auto stamp = ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, expires);
+    auto stamp = ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, expires, budget.bootDeadlineMicros.has_value());
     CO_RETURN_ON_ERROR(stamp);
     EcHelperHopResult result;
     if (position == 9) {
@@ -228,12 +237,31 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       // Request and ticket stay on this coroutine frame until the selected transport Waiter
       // returns. Timeout can leave a downstream server running; Meta drains it.
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
-      auto response = co_await ecHelpers_->messenger.executeEcHelper(*address, request, &options);
+      auto forward = [&]() -> CoTryTask<EcHelperHopRsp> {
+        if (!budget.bootDeadlineMicros) co_return co_await ecHelpers_->messenger.executeEcHelper(*address, request, &options);
+        auto prepare = [&](const EcHelperClockPrepareReq &probe) {
+          return ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &options);
+        };
+        auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
+            block, position + 1, kEcHelperClockReturn, request.helpers[position + 1], prepare);
+        CO_RETURN_ON_ERROR(confirmation);
+        CO_RETURN_ON_ERROR(validate());
+        CO_RETURN_ON_ERROR(ticket->checkExecution());
+        auto mac = ec_helper_detail::clockForwardMac(*ecHelpers_->key, *confirmation, request.predecessor);
+        CO_RETURN_ON_ERROR(mac);
+        const auto remaining = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
+        if (!remaining) co_return makeError(StorageClientCode::kTimeout);
+        options.timeout = Duration(std::chrono::microseconds(remaining));
+        EcClockedHelperReq clocked{*confirmation, std::move(request), *mac};
+        co_return co_await ecHelpers_->messenger.executeClockedEcHelper(*address, clocked, &options);
+      };
+      auto response = co_await forward();
       CO_RETURN_ON_ERROR(response);
       CO_RETURN_ON_ERROR(response->result);
       result = std::move(*response->result);
       if (result.packet.blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
-      CO_RETURN_ON_ERROR(verifyEcHelperFinal(*ecHelpers_->key, *plan, result, ecAuthorizationNow_()));
+      CO_RETURN_ON_ERROR(verifyEcHelperFinal(*ecHelpers_->key, *plan, result, ecAuthorizationNow_(),
+                                           budget.bootDeadlineMicros.has_value()));
     }
     CO_RETURN_ON_ERROR(validate());
     CO_RETURN_ON_ERROR(ticket->checkExecution());

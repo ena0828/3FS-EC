@@ -1,0 +1,21 @@
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <time.h>
+
+namespace hf3fs::storage {
+
+// Only differences within one boot are meaningful. Never send this value to a peer.
+inline std::optional<uint64_t> ecHelperBootMicros() {
+  timespec value{};
+  if (::clock_gettime(CLOCK_BOOTTIME, &value) != 0 || value.tv_sec < 0 ||
+      value.tv_nsec < 0 || value.tv_nsec >= 1000000000L) return std::nullopt;
+  const auto micros = static_cast<uint64_t>(value.tv_nsec) / 1000;
+  const auto seconds = static_cast<uint64_t>(value.tv_sec);
+  if (seconds > (std::numeric_limits<uint64_t>::max() - micros) / 1000000) return std::nullopt;
+  return seconds * 1000000 + micros;
+}
+
+}  // namespace hf3fs::storage

@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "fbs/storage/EcAuthorizationCrypto.h"
+#include "fbs/storage/EcHelperClock.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -96,6 +97,20 @@ Result<std::unique_ptr<EcHelperKey>> EcHelperKey::loadFile(const std::filesystem
   return std::unique_ptr<EcHelperKey>(new EcHelperKey(std::move(key)));
 }
 
+Result<Void> verifyEcClockSampleGrant(const EcHelperKey &key, const EcHelperCapability &grant,
+                                      const EcHelperClockBinding &binding, NodeId localNode, uint64_t now) {
+  const auto &claims = grant.claims;
+  RETURN_ON_ERROR(shape(claims, now));
+  if (claims.recipient.nodeId != localNode || claims.planDigest != binding.planDigest ||
+      claims.helperPosition != binding.position || binding.block >= 16 ||
+      !(claims.blockMask & (uint16_t{1} << binding.block)) ||
+      !(claims.rights & uint16_t(EcHelperRight::Compute)))
+    return makeError(StatusCode::kAuthenticationFail, "clock sample differs from the authorized helper");
+  CHECK_RESULT(signature, ec_helper_detail::Access::mac(key, canonical(claims)));
+  if (!ec_helper_detail::Access::matches(grant, signature)) return makeError(StatusCode::kAuthenticationFail);
+  return Void{};
+}
+
 Result<EcHelperClaims> makeEcHelperClaims(const EcRepairPlan &plan,
                                           uint8_t position,
                                           uint16_t mask,
@@ -171,15 +186,34 @@ EcRepairBlock repairBlock(EcHelperPacket packet) {
 }
 
 namespace ec_helper_detail {
+template <class Stamp>
+Result<EcSha256> clockMac(const EcHelperKey &key, const EcHelperClockConfirmation &confirmation,
+                          const Stamp &predecessor, std::string_view domain) {
+  std::string input(domain);
+  input.append(serde::serialize(confirmation));
+  input.append(serde::serialize(predecessor));
+  return Access::mac(key, input);
+}
+Result<EcSha256> clockForwardMac(const EcHelperKey &key, const EcHelperClockConfirmation &confirmation,
+                                const EcHelperStamp &predecessor) {
+  return clockMac(key, confirmation, predecessor, "3FSEC-CLOCK-RETURN-1");
+}
+Result<EcSha256> clockForwardMac(const EcHelperKey &key, const EcHelperClockConfirmation &confirmation,
+                                const EcHelperDirectStamp &predecessor) {
+  return clockMac(key, confirmation, predecessor, "3FSEC-CLOCK-DIRECT-1");
+}
+
 Result<EcHelperStamp> stamp(const EcHelperKey &key,
                             const EcRepairPlan &plan,
                             const EcHelperPacket &packet,
                             uint64_t now,
-                            uint64_t expires) {
+                            uint64_t expires,
+                            bool clocked) {
   RETURN_ON_ERROR(time(now, expires, now));
   if (packet.nextHelper == 0 || packet.nextHelper > 10) return makeError(StatusCode::kInvalidArg);
   CHECK_RESULT(digest, EcRepairBlockCore::digestPacket(plan, packet));
   EcHelperStamp result;
+  result.version = clocked ? kEcHelperClockedStampVersion : kEcHelperVersion;
   result.packetDigest = digest;
   result.senderPosition = packet.nextHelper - 1;
   result.recipientPosition = packet.nextHelper == 10 ? 255 : packet.nextHelper;
@@ -196,14 +230,16 @@ Result<Void> verifyEcHelperPredecessor(const EcHelperKey &key,
                                        const EcHelperPacket &packet,
                                        const EcHelperStamp &stamp,
                                        uint8_t recipient,
-                                       uint64_t now) {
+                                       uint64_t now,
+                                       bool clocked) {
   RETURN_ON_ERROR(EcRepairBlockCore::validate(plan, packet, recipient));
   if (recipient == 0) {
     if (!ec_helper_detail::Access::empty(stamp))
       return makeError(StatusCode::kAuthenticationFail, "first helper stamp must be empty");
     return Void{};
   }
-  if (recipient >= 10 || stamp.version != kEcHelperVersion || stamp.senderPosition != recipient - 1 ||
+  if (recipient >= 10 || stamp.version != (clocked ? kEcHelperClockedStampVersion : kEcHelperVersion) ||
+      stamp.senderPosition != recipient - 1 ||
       stamp.recipientPosition != recipient)
     return makeError(StatusCode::kAuthenticationFail, "helper predecessor position mismatch");
   RETURN_ON_ERROR(time(stamp.issuedAtSeconds, stamp.expiresAtSeconds, now));
@@ -219,10 +255,12 @@ Result<Void> verifyEcHelperPredecessor(const EcHelperKey &key,
 Result<Void> verifyEcHelperFinal(const EcHelperKey &key,
                                  const EcRepairPlan &plan,
                                  const EcHelperHopResult &result,
-                                 uint64_t now) {
+                                 uint64_t now,
+                                 bool clocked) {
   RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, result.packet));
   const auto &stamp = result.finalStamp;
-  if (stamp.version != kEcHelperVersion || stamp.senderPosition != 9 || stamp.recipientPosition != 255) {
+  if (stamp.version != (clocked ? kEcHelperClockedStampVersion : kEcHelperVersion) ||
+      stamp.senderPosition != 9 || stamp.recipientPosition != 255) {
     return makeError(StatusCode::kAuthenticationFail, "helper final stamp has wrong endpoints");
   }
   RETURN_ON_ERROR(time(stamp.issuedAtSeconds, stamp.expiresAtSeconds, now));

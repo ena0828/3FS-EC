@@ -8,6 +8,7 @@
 namespace hf3fs::storage {
 
 inline constexpr uint16_t kEcHelperDirectVersion = 1;
+inline constexpr uint16_t kEcHelperClockedDirectVersion = 2;
 inline constexpr size_t kEcHelperDirectResultMaxBytes = 8192;
 namespace ec_helper_direct_detail {
 struct Access;

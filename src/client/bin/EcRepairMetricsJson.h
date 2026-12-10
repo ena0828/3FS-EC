@@ -61,6 +61,7 @@ inline std::string repairMetricsJson(const EcRepairSample &m) {
     folly::dynamic methods = folly::dynamic::object();
     for (size_t n = 0; n != sampled.methods.size(); ++n) {
       const auto &sample = sampled.methods[n];
+      if (n == size_t(storage::client::EcRpcMethod::HelperClockPrepare) && !sample.entered) continue;
       methods[storage::client::kEcRpcMethodNames[n]] = folly::dynamic::object(
           "frame_entered_decimal", std::to_string(sample.entered))(
           "frame_finished_decimal", std::to_string(sample.finished))(
@@ -84,7 +85,8 @@ inline std::string repairMetricsJson(const EcRepairSample &m) {
           "server", clockSample(sample.server, {"received_to_waked_ns_decimal", "waked_to_processed_ns_decimal",
                                                "processed_to_serialized_ns_decimal"}));
       if (n != size_t(storage::client::EcRpcMethod::Helper) &&
-          n != size_t(storage::client::EcRpcMethod::HelperDirect)) {
+          n != size_t(storage::client::EcRpcMethod::HelperDirect) &&
+          n != size_t(storage::client::EcRpcMethod::HelperClockPrepare)) {
         auto &limiters = methods[storage::client::kEcRpcMethodNames[n]]["limiters"];
         limiters = folly::dynamic::object();
         constexpr std::array<const char *, 2> names{"per_server", "global"};

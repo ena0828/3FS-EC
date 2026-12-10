@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 
 #include "common/utils/Coroutine.h"
 
@@ -18,6 +19,8 @@ struct EcRequestControl {
   TransportPolicy transport = TransportPolicy::TcpOnly;
   // Local joined-frame observation only; never retained by the network layer.
   EcRpcObservation *observation = nullptr;
+  // The native pipeline supplies its fixed origin across every helper block.
+  std::optional<uint64_t> helperBootDeadlineMicros{};
 };
 
 // Automatic is a legacy routing policy, never an implicit controlled-EC fallback.

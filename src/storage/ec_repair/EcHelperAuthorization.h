@@ -5,6 +5,10 @@
 
 namespace hf3fs::storage {
 
+struct EcHelperClockBinding;
+struct EcHelperClockConfirmation;
+struct EcHelperDirectStamp;
+
 namespace ec_helper_direct_detail {
 struct Access;
 }
@@ -25,6 +29,10 @@ class EcHelperKey final {
 };
 
 Result<EcHelperCapability> signEcHelperGrant(const EcHelperKey &, const EcHelperClaims &, uint64_t nowSeconds);
+// Authorizes a bounded, transient clock sample only. Execution still verifies
+// the entire plan, the source engine and both compute and read credentials.
+Result<Void> verifyEcClockSampleGrant(const EcHelperKey &, const EcHelperCapability &,
+                                      const EcHelperClockBinding &, NodeId localNode, uint64_t nowSeconds);
 Result<Void> verifyEcHelperGrant(const EcHelperKey &,
                                  const EcHelperCapability &,
                                  const EcRepairPlan &,
@@ -47,11 +55,13 @@ Result<Void> verifyEcHelperPredecessor(const EcHelperKey &,
                                        const EcHelperPacket &,
                                        const EcHelperStamp &,
                                        uint8_t recipientPosition,
-                                       uint64_t nowSeconds);
+                                       uint64_t nowSeconds,
+                                       bool clocked = false);
 Result<Void> verifyEcHelperFinal(const EcHelperKey &,
                                  const EcRepairPlan &,
                                  const EcHelperHopResult &,
-                                 uint64_t nowSeconds);
+                                 uint64_t nowSeconds,
+                                 bool clocked = false);
 
 // Internal key-holder API, called after actual source-byte verification and
 // contribution computation. It is not a generic public proof-of-execution API.
@@ -61,7 +71,10 @@ Result<EcHelperStamp> stamp(const EcHelperKey &,
                             const EcRepairPlan &,
                             const EcHelperPacket &,
                             uint64_t nowSeconds,
-                            uint64_t expiresAtSeconds);
+                            uint64_t expiresAtSeconds,
+                            bool clocked = false);
+Result<EcSha256> clockForwardMac(const EcHelperKey &, const EcHelperClockConfirmation &, const EcHelperStamp &);
+Result<EcSha256> clockForwardMac(const EcHelperKey &, const EcHelperClockConfirmation &, const EcHelperDirectStamp &);
 }
 
 }  // namespace hf3fs::storage

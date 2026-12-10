@@ -392,6 +392,9 @@ class StorageClient : public folly::MoveOnly {
     getEcGcCapability,
     exchangeEcGcAbsent,
     getEcGcAbsentCapability,
+    prepareEcHelperClock,
+    executeClockedEcHelper,
+    executeClockedEcHelperDirect,
   };
 
   class RetryConfig : public hf3fs::ConfigBase<RetryConfig> {
@@ -453,6 +456,7 @@ class StorageClient : public folly::MoveOnly {
     CONFIG_ITEM(implementation_type, ImplementationType::RPC);
     CONFIG_ITEM(chunk_checksum_type, ChecksumType::CRC32C);
     CONFIG_ITEM(create_net_client_for_updates, false);
+    CONFIG_ITEM(ec_helper_clock_handshake, false);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_read_buffers, true);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_write_buffers, false);
     CONFIG_HOT_UPDATED_ITEM(max_inline_read_bytes, Size{0});
@@ -469,6 +473,8 @@ class StorageClient : public folly::MoveOnly {
       : StorageClient(ClientId::random(), kDefaultConfig) {}
 
   virtual ~StorageClient() = default;
+
+  bool useEcHelperClockHandshake() const { return config_.ec_helper_clock_handshake(); }
 
   static std::shared_ptr<StorageClient> create(ClientId clientId,
                                                const Config &config,
@@ -663,6 +669,14 @@ class StorageClient : public folly::MoveOnly {
   }
   virtual CoTryTask<EcHelperDirectHopResult> executeEcHelperDirect(EcHelperDirectHopReq, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "native direct helper RPC is unavailable");
+  }
+  virtual CoTryTask<EcHelperHopResult> executeClockedEcHelper(EcHelperHopReq, EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented);
+  }
+  virtual CoTryTask<EcHelperDirectHopResult> executeClockedEcHelperDirect(EcHelperDirectHopReq, EcRequestControl,
+                                                                          bool &dispatched) {
+    dispatched = false;
+    co_return makeError(StatusCode::kNotImplemented);
   }
   virtual CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 read is unavailable in this client implementation");

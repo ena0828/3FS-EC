@@ -72,7 +72,7 @@ Result<Void> stage(const EcRepairFragment &expected,
 storage::client::EcRequestControl options(EcRepairControl control, EcRepairObservation *observation,
                                          EcStorageTransportPolicy transport) {
   return {control.deadline, control.cancellation, transport,
-          observation ? &observation->selectedRepairRpc() : nullptr};
+          observation ? &observation->selectedRepairRpc() : nullptr, control.helperBootDeadlineMicros};
 }
 }  // namespace
 
@@ -331,14 +331,19 @@ CoTryTask<storage::EcRepairBlock> NativeEcRepairTransport::helperBlock(Plan plan
     request.routeVersions[i] = bindings_.sources[i].request.vChainId.chainVer;
   }
   request.packet = helperPacket(std::move(*seed));
-  request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
-  if (!request.deadlineUnixMillis) co_return makeError(StorageClientCode::kTimeout);
+  const bool clocked = client_->useEcHelperClockHandshake();
+  if (!clocked) {
+    request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+    if (!request.deadlineUnixMillis) co_return makeError(StorageClientCode::kTimeout);
+  }
   storage::client::EcRequestControl options{control.deadline,
                                             control.cancellation,
                                             transport_,
-                                            observation_ ? &observation_->selectedRepairRpc() : nullptr};
+                                            observation_ ? &observation_->selectedRepairRpc() : nullptr,
+                                            control.helperBootDeadlineMicros};
   metric.noteInvocation();
-  auto response = co_await client_->executeEcHelper(std::move(request), options);
+  auto response = co_await (clocked ? client_->executeClockedEcHelper(std::move(request), options)
+                                    : client_->executeEcHelper(std::move(request), options));
   CO_RETURN_ON_ERROR(response);
   CO_RETURN_ON_ERROR(check(plan, control));
   if (response->packet.blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
@@ -360,6 +365,7 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (!alreadySealed_[target].load()) activeMask |= uint8_t{1} << target;
   }
   bool dispatched = false;
+  const bool clocked = client_->useEcHelperClockHandshake();
   const auto failure = [&](Status error) {
     bool unknown = dispatched;
     for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
@@ -405,16 +411,23 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
       request.targetRouteVersions[target] = bindings_.targets[target].request.vChainId.chainVer;
     }
     request.packet = helperPacket(std::move(*seed));
-    request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
-    if (!request.deadlineUnixMillis) co_return makeError(failure(Status(StorageClientCode::kTimeout)));
+    if (clocked) {
+      request.version = kEcHelperClockedDirectVersion;
+    } else {
+      request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+      if (!request.deadlineUnixMillis) co_return makeError(failure(Status(StorageClientCode::kTimeout)));
+    }
     if (auto valid = validateEcHelperDirectRequest(*plan_, request); !valid)
       co_return makeError(failure(valid.error()));
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
-    dispatched = true;
+    // The clocked RPC marks dispatch after its read-only preparation succeeds.
+    dispatched = !clocked;
     metric.noteInvocation();
     // Keep the bounded original request to validate the complete context. The
     // SDK owns its copy until the actual local RPC task completes.
-    auto response = co_await client_->executeEcHelperDirect(request, options(control, observation_, transport_));
+    auto opts = options(control, observation_, transport_);
+    auto response = co_await (clocked ? client_->executeClockedEcHelperDirect(request, opts, dispatched)
+                                      : client_->executeEcHelperDirect(request, opts));
     if (!response) co_return makeError(failure(response.error()));
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
     if (auto valid = validateEcHelperDirectResult(*plan_, request, *response); !valid)
@@ -424,7 +437,11 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     // True Seal and Meta's full readback/publication barriers remain required.
     metric.success();
     co_return Void{};
+  } catch (const std::bad_alloc &) {
+    if (clocked && !dispatched) co_return makeError(failure(Status(StatusCode::kNotEnoughMemory)));
+    co_return exception();
   } catch (...) {
+    if (clocked && !dispatched) co_return makeError(failure(Status(StatusCode::kIOError)));
     co_return exception();
   }
 }

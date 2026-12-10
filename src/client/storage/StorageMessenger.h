@@ -16,6 +16,7 @@
 #include "fbs/storage/EcGcAbsentDiscovery.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcHelper.h"
+#include "fbs/storage/EcHelperClock.h"
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcScopeControl.h"
 #include "fbs/storage/EcStageResultV2.h"
@@ -160,6 +161,20 @@ class StorageMessenger {
                                             const net::UserRequestOptions *options = nullptr,
                                             serde::Timestamp *timestamp = nullptr,
                                             serde::RpcCallSizes *sizes = nullptr);
+  CoTryTask<EcHelperClockPrepareRsp> prepareEcHelperClock(const net::Address &address,
+                                                          const EcHelperClockPrepareReq &request,
+                                                          const net::UserRequestOptions *options = nullptr,
+                                                          serde::Timestamp *timestamp = nullptr,
+                                                          serde::RpcCallSizes *sizes = nullptr);
+  CoTryTask<EcHelperHopRsp> executeClockedEcHelper(const net::Address &address, const EcClockedHelperReq &request,
+                                                   const net::UserRequestOptions *options = nullptr,
+                                                   serde::Timestamp *timestamp = nullptr,
+                                                   serde::RpcCallSizes *sizes = nullptr);
+  CoTryTask<EcHelperDirectHopRsp> executeClockedEcHelperDirect(const net::Address &address,
+                                                               const EcClockedHelperDirectReq &request,
+                                                               const net::UserRequestOptions *options = nullptr,
+                                                               serde::Timestamp *timestamp = nullptr,
+                                                               serde::RpcCallSizes *sizes = nullptr);
   CoTryTask<EcReadBlockV2Rsp> readEcBlockV2(const net::Address &address,
                                             const EcReadBlockV2Req &request,
                                             const net::UserRequestOptions *options = nullptr,
