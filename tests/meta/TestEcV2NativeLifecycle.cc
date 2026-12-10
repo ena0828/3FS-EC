@@ -2415,13 +2415,42 @@ void expectFlatRepairMetrics(
       EXPECT_EQ(limiter.entered, limiter.finished);
     }
     const auto *name = storage::client::kEcRpcMethodNames[i];
-    const auto &methodJson = rpcJson["methods"][name];
-    EXPECT_EQ(methodJson["frame_entered_decimal"].asString(), std::to_string(expectedCalls[i]));
-    EXPECT_EQ(methodJson["request_frame_bytes_decimal"].asString(), std::to_string(total.requestFrameBytes));
-    EXPECT_EQ(methodJson["response_frame_bytes_decimal"].asString(), std::to_string(total.responseFrameBytes));
-    EXPECT_EQ(rpcJson["by_phase"]["selected_repair"]["methods"][name]["frame_entered_decimal"].asString(),
-              std::to_string(expectedCalls[i]));
-    EXPECT_EQ(rpcJson["by_phase"]["healthy_copy"]["methods"][name]["frame_entered_decimal"].asString(), "0");
+    const auto expectMethod = [&](const char *scope, const folly::dynamic &methods,
+                                  const EcRpcMethodSample &sample, uint64_t calls) {
+      SCOPED_TRACE(scope);
+      // The opt-in clock handshake extends the schema only in scopes that used it.
+      const bool required = i != size_t(storage::client::EcRpcMethod::HelperClockPrepare) || calls != 0;
+      const auto *method = methods.get_ptr(name);
+      ASSERT_EQ(method != nullptr, required);
+      if (!method) return;
+      ASSERT_TRUE(method->isObject());
+      const auto expectDecimal = [&](const char *key, uint64_t value) {
+        SCOPED_TRACE(key);
+        const auto *encoded = method->get_ptr(key);
+        ASSERT_NE(encoded, nullptr);
+        ASSERT_TRUE(encoded->isString());
+        EXPECT_EQ(encoded->getString(), std::to_string(value));
+      };
+      expectDecimal("frame_entered_decimal", calls);
+      expectDecimal("frame_finished_decimal", sample.finished);
+      expectDecimal("frame_active_decimal", sample.active);
+      expectDecimal("outer_ok_decimal", sample.outerOk);
+      expectDecimal("outer_error_decimal", sample.outerError);
+      expectDecimal("without_outer_result_decimal", sample.withoutResult);
+      expectDecimal("messenger_invocations_decimal", sample.messengerInvocations);
+      expectDecimal("frames_without_messenger_decimal", sample.withoutMessenger);
+      expectDecimal("observed_encoded_request_frames_decimal", sample.observedEncodedRequestFrames);
+      expectDecimal("request_frame_bytes_decimal", sample.requestFrameBytes);
+      expectDecimal("missing_encoded_request_frames_decimal", sample.missingEncodedRequestFrames);
+      expectDecimal("compressed_request_frames_decimal", sample.compressedRequestFrames);
+      expectDecimal("observed_encoded_response_frames_decimal", sample.observedEncodedResponseFrames);
+      expectDecimal("response_frame_bytes_decimal", sample.responseFrameBytes);
+      expectDecimal("missing_encoded_response_frames_decimal", sample.missingEncodedResponseFrames);
+      expectDecimal("compressed_response_frames_decimal", sample.compressedResponseFrames);
+    };
+    expectMethod("total", rpcJson["methods"], total, expectedCalls[i]);
+    expectMethod("selected repair", rpcJson["by_phase"]["selected_repair"]["methods"], selected, expectedCalls[i]);
+    expectMethod("healthy copy", rpcJson["by_phase"]["healthy_copy"]["methods"], copy, 0);
   }
 }
 
