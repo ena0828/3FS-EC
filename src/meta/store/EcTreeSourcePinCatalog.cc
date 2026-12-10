@@ -204,7 +204,9 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinExactSource(Tx &tx
     CO_RETURN_ON_ERROR(replay);
     if (replay->state != State::Active)
       co_return makeError(StatusCode::kTokenStale, "closed source pin cannot reactivate");
-    co_return EcTreeSourcePinEvidence(std::move(*replay));
+    // Read, write, truncate and repair replay from their own business record.
+    // A new record must acquire its own pin, even for an identical snapshot.
+    co_return makeError(StatusCode::kTokenDuplicated, "source pin already belongs to a registered operation");
   }
   auto context = co_await EcFileTreeCatalog::open(txn, intent.object);
   CO_RETURN_ON_ERROR(context);
