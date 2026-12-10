@@ -9,6 +9,7 @@
 #include "client/storage/EcHelperClockExchange.h"
 #include "common/serde/Serde.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
+#include "storage/ec_helper/EcHelperProofActivation.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -258,6 +259,135 @@ TEST(TestEcHelperClockSamples, ActivationWaitHasABoundAndReturnsItsSlotOnCancell
   EXPECT_EQ(probes.load(), 2u);
   ASSERT_TRUE(slots.try_wait());
   ++held;
+}
+
+TEST(TestEcHelperClockSamples, FrozenProofClockStopsAtTheObservationHorizon) {
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  const auto budget = EcHelperDeadline::fromBootDeadline(*boot + 5'000'000);
+  ASSERT_TRUE(budget);
+  constexpr uint64_t issued = 1001;
+  size_t samples = 0;
+  const auto clock = [&] { ++samples; return uint64_t{1000}; };
+  std::vector<uint64_t> proofTimes, liveTimes;
+  const auto verify = [&](uint64_t at, uint64_t actual) -> Result<Void> {
+    EXPECT_EQ(actual, 1000u);
+    proofTimes.push_back(at);
+    if (at < issued) return makeError(StatusCode::kAuthenticationFail);
+    return Void{};
+  };
+  const auto live = [&](uint64_t at) -> Result<Void> {
+    liveTimes.push_back(at);
+    return Void{};
+  };
+  const auto result = folly::coro::blockingWait(verifyEcHelperProofWhenActive(*budget, issued, clock, verify, live));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code(), StatusCode::kAuthenticationFail);
+  EXPECT_GT(samples, 2u);
+  EXPECT_EQ(proofTimes, (std::vector<uint64_t>{issued}));
+  EXPECT_EQ(liveTimes, (std::vector<uint64_t>{1000}));
+}
+
+TEST(TestEcHelperClockSamples, ProofWaitRequiresLiveAuthorityAuthenticProofAndSharedCapacity) {
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  const auto budget = EcHelperDeadline::fromBootDeadline(*boot + 10'000'000);
+  ASSERT_TRUE(budget);
+  auto &slots = client::ecHelperClockActivationWaiters();
+  size_t held = 0;
+  SCOPE_EXIT { while (held) { --held; slots.signal(); } };
+  while (slots.try_wait()) ++held;
+  ASSERT_EQ(held, 8u);
+  const auto clock = [] { return uint64_t{1000}; };
+  bool authentic = true, live = true;
+  size_t verified = 0;
+  const auto verify = [&](uint64_t at, uint64_t) -> Result<Void> {
+    ++verified;
+    if (!authentic || at != 1001) return makeError(StatusCode::kAuthenticationFail);
+    return Void{};
+  };
+  const auto checkLive = [&](uint64_t) -> Result<Void> {
+    if (!live) return makeError(StorageCode::kTargetStateInvalid);
+    return Void{};
+  };
+  const auto run = [&](const EcHelperDeadline &d) {
+    return folly::coro::blockingWait(verifyEcHelperProofWhenActive(d, 1001, clock, verify, checkLive));
+  };
+  live = false;
+  const auto fenced = run(*budget);
+  ASSERT_FALSE(fenced);
+  EXPECT_EQ(fenced.error().code(), StorageCode::kTargetStateInvalid);
+  EXPECT_EQ(verified, 0u);
+  live = true;
+  authentic = false;
+  const auto invalid = run(*budget);
+  ASSERT_FALSE(invalid);
+  EXPECT_EQ(invalid.error().code(), StatusCode::kAuthenticationFail);
+  authentic = true;
+  const auto busy = run(*budget);
+  ASSERT_FALSE(busy);
+  EXPECT_EQ(busy.error().code(), StorageClientCode::kResourceBusy);
+  const auto legacy = EcHelperDeadline::receive(EcHelperDeadline::wallMillis() + 5'000, 0);
+  ASSERT_TRUE(legacy);
+  const auto old = run(*legacy);
+  ASSERT_FALSE(old);
+  EXPECT_EQ(old.error().code(), StatusCode::kAuthenticationFail);
+}
+
+TEST(TestEcHelperClockSamples, ShortProofBudgetMayCatchUpButNeverExtends) {
+  for (const bool catches : {false, true}) {
+    const auto boot = ecHelperBootMicros();
+    ASSERT_TRUE(boot);
+    const auto budget = EcHelperDeadline::fromBootDeadline(*boot + (catches ? 800'000 : 60'000));
+    ASSERT_TRUE(budget);
+    size_t samples = 0;
+    const auto clock = [&] { return ++samples >= 4 && catches ? uint64_t{1001} : uint64_t{1000}; };
+    std::vector<uint64_t> checked;
+    const auto verify = [&](uint64_t at, uint64_t actual) -> Result<Void> {
+      EXPECT_EQ(at, 1001u);
+      checked.push_back(actual);
+      return Void{};
+    };
+    const auto live = [](uint64_t) -> Result<Void> { return Void{}; };
+    auto result = folly::coro::blockingWait(verifyEcHelperProofWhenActive(*budget, 1001, clock, verify, live));
+    if (catches) {
+      ASSERT_TRUE(result);
+      EXPECT_EQ(checked, (std::vector<uint64_t>{1000, 1001}));
+    } else {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
+      EXPECT_EQ(checked, (std::vector<uint64_t>{1000}));
+    }
+  }
+}
+
+TEST(TestEcHelperClockSamples, ProofClockRollbackCancellationAndNewFenceStopAdmission) {
+  enum Event { rollback, cancellation, fence };
+  for (auto event : {rollback, cancellation, fence}) {
+    const auto boot = ecHelperBootMicros();
+    ASSERT_TRUE(boot);
+    const auto budget = EcHelperDeadline::fromBootDeadline(*boot + 3'000'000);
+    ASSERT_TRUE(budget);
+    CancellationSource cancel;
+    size_t samples = 0, proofChecks = 0;
+    const auto clock = [&] {
+      if (++samples <= 2) return uint64_t{1000};
+      if (event == cancellation) cancel.requestCancellation();
+      return event == rollback ? uint64_t{999} : event == fence ? uint64_t{1001} : uint64_t{1000};
+    };
+    const auto verify = [&](uint64_t, uint64_t) -> Result<Void> { ++proofChecks; return Void{}; };
+    const auto live = [&](uint64_t at) -> Result<Void> {
+      if (event == fence && at == 1001) return makeError(StorageCode::kTargetStateInvalid);
+      return Void{};
+    };
+    const auto result = folly::coro::blockingWait(
+        verifyEcHelperProofWhenActive(*budget, 1001, clock, verify, live, cancel.getToken()));
+    ASSERT_FALSE(result);
+    if (event == rollback) EXPECT_EQ(result.error().code(), StatusCode::kAuthenticationFail);
+    if (event == cancellation) EXPECT_EQ(result.error().code(), StorageClientCode::kRequestCanceled);
+    if (event == fence) EXPECT_EQ(result.error().code(), StorageCode::kTargetStateInvalid);
+    EXPECT_EQ(proofChecks, 1u);
+  }
 }
 
 TEST(TestEcHelperClockSamples, WireRoundTripPreservesTheBindingAndRedactsTheTicket) {
