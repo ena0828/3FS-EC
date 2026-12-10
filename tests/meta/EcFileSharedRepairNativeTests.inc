@@ -347,7 +347,7 @@ TEST_F(TestEcSharedRevokeClock, SharedPublicationAndAbortPersistExactReplacement
   }
 }
 
-TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {
+void TestEcFileNativeRepair::exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethod;
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
@@ -355,8 +355,16 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
   auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(client);
   constexpr uint32_t shardBytes = storage::kEcIntegrityBlockBytes + 4096;
-  for (const uint16_t mask : {1u, 2049u}) {
+  for (const auto &[mask, mode] : cases) {
     SCOPED_TRACE(mask);
+    const bool returned = mode == EcFileRepairMode::HelperChain;
+    const bool direct = mode == EcFileRepairMode::HelperChainDirect;
+    const bool helper = returned || direct;
+    if (helper) {
+      storageClientConfig_.set_ec_helper_clock_handshake(true);
+      storageConfig_.storage().set_require_ec_helper_clock_handshake(true);
+      ASSERT_TRUE(storageClient_->useEcHelperClockHandshake());
+    }
     auto open = request<OpenEcFileSessionReq>();
     open.createNew = true;
     open.path = PathAt(parent_, fmt::format("native-shared-{}", mask));
@@ -394,10 +402,10 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
     size_t selected = 0;
     for (uint8_t n = 0; n < 12 && selected < order.size(); ++n)
       if (!(mask & (1u << n))) order[selected++] = n;
-    const auto mode = mask == 1 ? EcFileRepairMode::CentralSerial : EcFileRepairMode::ClientPipeline;
     auto run = prepareEcTreeRepair(opened->session, opened->root, "shared-native", 0, mask, mode, order, 2);
     ASSERT_OK(run);
-    run->intent.version = kEcSharedFileRepairVersion;
+    // Preserve the explicit wire number so this table also compiles against the pre-v3 implementation.
+    run->intent.version = helper ? uint16_t{3} : kEcSharedFileRepairVersion;
     auto path = std::filesystem::path(traces_.path().string()) / fmt::format("shared-{}", mask);
     auto journal = EcTreeRepairJournal::create(path, *run);
     ASSERT_OK(journal);
@@ -414,9 +422,20 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
     ASSERT_EQ(completed.progress.record->state, EcFileRepairState::Published);
     EXPECT_TRUE(completed.progress.outputDrained);
     for (const auto &m : completed.metrics.healthyCopyRpc.methods) EXPECT_EQ(m.entered, 0);
-    EXPECT_EQ(completed.metrics.selectedRepairRpc.at(EcRpcMethod::Read).entered, 20);
-    EXPECT_EQ(completed.metrics.selectedRepairRpc.at(EcRpcMethod::Append).entered, 2u * std::popcount(mask));
-    EXPECT_EQ(completed.metrics.selectedRepairRpc.at(EcRpcMethod::Seal).entered, std::popcount(mask));
+    const auto &rpc = completed.metrics.selectedRepairRpc;
+    EXPECT_EQ(rpc.at(EcRpcMethod::Read).entered, helper ? 0u : 20u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Append).entered, direct ? 0u : 2u * std::popcount(mask));
+    EXPECT_EQ(rpc.at(EcRpcMethod::Seal).entered, std::popcount(mask));
+    EXPECT_EQ(rpc.at(EcRpcMethod::Helper).entered, returned ? 2u : 0u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::HelperDirect).entered, direct ? 2u : 0u);
+    if (helper) {
+      EXPECT_GE(rpc.at(EcRpcMethod::HelperClockPrepare).entered, 2u);
+      RecordProperty("erasure_mask", mask);
+      RecordProperty("client_block_reads", static_cast<int>(rpc.at(EcRpcMethod::Read).entered));
+      RecordProperty("client_appends", static_cast<int>(rpc.at(EcRpcMethod::Append).entered));
+      RecordProperty("helper_returns", static_cast<int>(rpc.at(EcRpcMethod::Helper).entered));
+      RecordProperty("helper_directs", static_cast<int>(rpc.at(EcRpcMethod::HelperDirect).entered));
+    }
 
     auto after = pin();
     ASSERT_OK(blockingWait(metaClient_->acquireEcTreeRead(after)));
@@ -457,7 +476,40 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
     auto closed = (*client)->closeDebt(**journal, ctl(), true);
     ASSERT_FALSE(closed.failure) << (closed.failure ? closed.failure->describe() : "");
     EXPECT_TRUE(closed.progress.sourceReleased);
+    if (helper) {
+      journal->reset();
+      auto reopened = EcTreeRepairJournal::resume(path);
+      ASSERT_OK(reopened);
+      auto replay = (*client)->repair(**reopened, ctl(), true);
+      ASSERT_FALSE(replay.failure) << (replay.failure ? replay.failure->describe() : "");
+      ASSERT_TRUE(replay.progress.record);
+      EXPECT_EQ(replay.progress.record->state, EcFileRepairState::Published);
+      EXPECT_TRUE(replay.progress.outputDrained && replay.progress.sourceReleased);
+      for (const auto &m : replay.metrics.storageRpc.methods) EXPECT_EQ(m.entered, 0u);
+      RecordProperty("verified_fragments", 12);
+      RecordProperty("inherited_allocations", 12 - std::popcount(mask));
+    }
   }
+}
+
+TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::CentralSerial}, {2049, EcFileRepairMode::ClientPipeline}});
+}
+
+TEST_F(TestEcFileNativeRepair, SharedHelperReturnPublishesOneReplacement) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::HelperChain}});
+}
+
+TEST_F(TestEcFileNativeRepair, SharedHelperReturnPublishesTwoReplacements) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChain}});
+}
+
+TEST_F(TestEcFileNativeRepair, SharedHelperDirectPublishesOneReplacement) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::HelperChainDirect}});
+}
+
+TEST_F(TestEcFileNativeRepair, SharedHelperDirectPublishesTwoReplacements) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChainDirect}});
 }
 
 TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndRetirements) {

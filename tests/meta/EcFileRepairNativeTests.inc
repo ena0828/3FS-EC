@@ -3,6 +3,7 @@
 class TestEcFileNativeRepair : public TestEcFileNativeWrite {
  protected:
   bool enableHelperIssuance() const override { return true; }
+  void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases);
 };
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
   using namespace hf3fs::client::ec;
