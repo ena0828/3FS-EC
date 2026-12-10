@@ -279,6 +279,8 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::abort(Tx &t,
   auto choice = co_await t.get(idKey(KeyPrefix::EcFileExecution, f, r->intent.child));
   CO_RETURN_ON_ERROR(choice);
   if (*choice && hasSharedLayoutTag(**choice)) {
+    if (r->intent.version != 1)
+      co_return makeError(StatusCode::kDataCorruption, "issued repair protocol cannot own a planning-only choice");
     auto layout = co_await recoverSharedLayout(t, *r, **choice);
     CO_RETURN_ON_ERROR(layout);
     for (size_t i = 0; layout->activeNewAllocations && i < layout->allocations.size(); ++i) {
@@ -532,6 +534,8 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::getSharedLayout(
   auto prior = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, id));
   CO_RETURN_ON_ERROR(prior);
   if (!*prior) co_return makeError(MetaCode::kNotFound, "repair execution choice is absent");
+  if (hasSharedLayoutTag(**prior) && repair->intent.version != 1)
+    co_return makeError(StatusCode::kDataCorruption, "issued repair protocol cannot own a planning-only choice");
   co_return co_await recoverSharedLayout(t, *repair, **prior);
 }
 

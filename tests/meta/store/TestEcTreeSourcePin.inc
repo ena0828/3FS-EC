@@ -248,6 +248,59 @@ TEST_F(TestEcFileTree, SharedHelperSourceReleaseRequiresEveryChildParticipant) {
   EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
 }
 
+// Read the genuine inner selection from the persisted execution envelope.
+struct SharedRepairTestEnvelope {
+  SERDE_STRUCT_FIELD(version, uint16_t{});
+  SERDE_STRUCT_FIELD(selection, std::string{});
+  SERDE_STRUCT_FIELD(authority, Uuid::zero());
+  SERDE_STRUCT_FIELD(issuance, uint64_t{});
+  SERDE_STRUCT_FIELD(state, EcSharedRepairState::Issued);
+  SERDE_STRUCT_FIELD(drain, (std::optional<EcV2DrainRecord>{}));
+};
+TEST_F(TestEcFileTree, IssuedSharedRepairRejectsPlanningChoiceAsItsOuterRecord) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  for (const auto version : {kEcSharedFileRepairVersion, kEcSharedHelperRepairVersion}) {
+    SCOPED_TRACE(version);
+    Fixture f;
+    detail::EcTreeTestMetadata original;
+    EcFileRepairIntent i;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, i, original));
+    i.version = version;
+    i.mode = version == kEcSharedHelperRepairVersion ? EcFileRepairMode::HelperChain : EcFileRepairMode::ClientPipeline;
+    auto run = [&](auto fn) { return f.runProfile(fn, Tx::Profile::Repair); };
+    ASSERT_OK(run([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }));
+    std::array<EcRepairLayoutProposal, 2> proposals{};
+    proposals[0].allocation = Uuid::random();
+    proposals[0].endpoint = original.allocations[0].endpoint();
+    const auto authority = Uuid::random();
+    auto issued = run([&](Tx &t) {
+      return EcSharedRepairCatalog::reserveIssuance(t, i.owner, i.object, i.child, authority, proposals);
+    });
+    ASSERT_OK(issued);
+    const auto key = idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child);
+    auto raw = run([&](Tx &t) { return t.get(key); });
+    ASSERT_OK(raw);
+    ASSERT_TRUE(*raw);
+    const auto tag = fmt::format("3FS-EC-SHARED-REPAIR-v{}:", version);
+    ASSERT_TRUE(std::string_view(**raw).starts_with(tag));
+    SharedRepairTestEnvelope envelope;
+    ASSERT_OK(serde::deserialize(envelope, std::string_view(**raw).substr(tag.size())));
+    ASSERT_EQ(envelope.version, version);
+    ASSERT_TRUE(EcFileRepairCatalog::hasSharedLayoutTag(envelope.selection));
+    ASSERT_OK(run([&](Tx &t) { return t.set(key, envelope.selection); }));
+    ASSERT_ERROR(run([&](Tx &t) { return EcFileRepairCatalog::getSharedLayout(t, i.owner, i.object, i.child); }),
+                 StatusCode::kDataCorruption);
+    ASSERT_ERROR(run([&](Tx &t) { return EcFileRepairCatalog::abort(t, i.owner, i.object, i.operation); }),
+                 StatusCode::kDataCorruption);
+    auto parent = run([&](Tx &t) { return EcFileRepairCatalog::byChild(t, i.owner, i.object, i.child); });
+    ASSERT_OK(parent);
+    EXPECT_EQ(parent->state, EcFileRepairState::Planned);
+    ASSERT_ERROR(run([&](Tx &t) {
+      return EcFileExecutionCatalog::requireUnheld(t, i.object, issued->layout.allocations[0].fragment.identity);
+    }), StatusCode::kTokenStale);
+  }
+}
+
 TEST_F(TestEcFileTree, AbortedSharedRepairRetainsItsChoiceAfterTwelveStorageRevocations) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;
