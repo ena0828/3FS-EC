@@ -4,6 +4,92 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
  protected:
   bool enableHelperIssuance() const override { return true; }
 };
+TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
+  using namespace hf3fs::client::ec;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "saturated-repair-journal");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 17, 86), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "saturated-repair", 0, 3,
+                                 EcFileRepairMode::CentralSerial, {2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+  ASSERT_OK(run);
+  const auto path = std::filesystem::path(traces_.path().string()) / "full";
+  auto created = EcTreeRepairJournal::create(path, *run);
+  ASSERT_OK(created);
+  created->reset();
+  EcTreeRepairState issued;
+  issued.issued = true;
+  ASSERT_NO_FATAL_FAILURE(hf3fs::test::fillLegacyRepairJournal(path, issued));
+  auto begin = request<BeginEcFileRepairReq>();
+  begin.intent = run->intent;
+  begin.uuid = run->intent.request;
+  ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+  auto prepare = request<AdvanceEcFileRepairReq>();
+  prepare.intent = run->intent;
+  prepare.uuid = run->prepareRequest;
+  prepare.action = EcFileRepairAdvance::Prepare;
+  auto reserved = blockingWait(metaClient_->advanceEcFileRepair(prepare));
+  ASSERT_OK(reserved);
+  ASSERT_TRUE(reserved->access);
+  // Neither genuine response was journaled. Resume uses the original IDs.
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  auto borrowed = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  auto writer = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(writer);
+  ASSERT_EQ((*writer)->latest()->sequence, 4095);
+  const auto observed = (*client)->query(**writer, ctl());
+  ASSERT_FALSE(observed.failure);
+  ASSERT_TRUE(observed.progress.record);
+  ASSERT_EQ(observed.progress.record->state, EcFileRepairState::Planned);
+  ASSERT_EQ((*writer)->latest()->sequence, 4096);
+  writer->reset();
+  // Commit the actual output and source drains and discard the response.
+  auto close = request<CloseEcFileRepairDebtReq>();
+  close.intent = run->intent;
+  close.uuid = run->closeRequest;
+  close.outputRevocation = run->outputRevocation;
+  close.sourceRevocation = run->sourceRevocation;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
+  auto recovered = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(recovered);
+  ASSERT_EQ((*recovered)->latest()->sequence, 4096);
+  ASSERT_FALSE((*recovered)->latest()->progress.sourceReleased);
+  const auto replay = (*client)->closeDebt(**recovered, ctl(), true);
+  ASSERT_FALSE(replay.failure);
+  ASSERT_TRUE(replay.revalidated);
+  ASSERT_TRUE(replay.progress.record);
+  EXPECT_EQ(replay.progress.record->state, EcFileRepairState::Aborted);
+  EXPECT_TRUE(replay.progress.outputDrained);
+  EXPECT_TRUE(replay.progress.sourceReleased);
+  EXPECT_EQ(replay.metrics.at(EcRepairPoint::CloseDebt).succeeded, 1);
+  EXPECT_EQ((*recovered)->latest()->sequence, 4097);
+  recovered->reset();
+  auto inspected = EcTreeRepairJournal::inspectExisting(path);
+  ASSERT_OK(inspected);
+  EXPECT_EQ(serde::serialize((*inspected)->record()), serde::serialize(*run));
+  EXPECT_EQ(serde::serialize((*inspected)->latest()->progress), serde::serialize(replay.progress));
+  const auto denied = (*client)->closeDebt(**inspected, ctl(), true);
+  ASSERT_TRUE(denied.failure);
+  EXPECT_EQ(denied.failure->code(), StatusCode::kInvalidArg);
+  EXPECT_EQ(denied.metrics.at(EcRepairPoint::Query).entered, 0);
+  EXPECT_EQ(denied.metrics.at(EcRepairPoint::CloseDebt).entered, 0);
+  EXPECT_EQ((*inspected)->latest()->sequence, 4097);
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = run->intent.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
 TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit) {
   using namespace hf3fs::client::ec;
   const auto directory = std::filesystem::path(traces_.path().string());

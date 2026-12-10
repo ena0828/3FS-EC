@@ -4,6 +4,7 @@
 
 #include "client/ec/EcTreeRepairJournal.h"
 #include "tests/GtestHelpers.h"
+#include "tests/client/EcLegacyRepairJournalFixture.h"
 namespace hf3fs::client::ec {
 namespace {
 // Frozen 2119 v1 field order. Deliberately independent of the production mode
@@ -179,5 +180,107 @@ TEST(TestEcTreeRepairJournal, FixedSelectionSurvivesUnknownAndExclusiveResume) {
   auto forged = state;
   forged.progress.sourceReleased = true;
   EXPECT_FALSE((*resumed)->append(forged));
+}
+TEST(TestEcTreeRepairJournal, FullLegacyPrefixCanPersistEveryRemainingTransitionExactlyOnce) {
+  meta::EcFileSessionRecord session;
+  session.intent.object = {meta::InodeId(714), Uuid::random()};
+  session.intent.birth = Uuid::random();
+  session.intent.owner = {flat::Uid(704), Uuid::random()};
+  session.intent.session = Uuid::random();
+  session.intent.rights = 3;
+  meta::EcTreeRoot root;
+  root.object = session.intent.object;
+  root.birth = session.intent.birth;
+  root.root = Uuid::random();
+  auto run = prepareEcTreeRepair(session, root, "saturated", 0, 3, meta::EcFileRepairMode::ClientPipeline,
+                                 {2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+  ASSERT_OK(run);
+  folly::test::TemporaryDirectory temp;
+  const auto path = std::filesystem::path(temp.path().string()) / "repair";
+  auto made = EcTreeRepairJournal::create(path, *run);
+  ASSERT_OK(made);
+  made->reset();
+  EcTreeRepairState state;
+  ASSERT_NO_FATAL_FAILURE(test::fillLegacyRepairJournal(path, state));
+  const auto lastV1 = path / "state-00000000000000004095.data";
+  const auto witness = path.parent_path() / "original-last-v1";
+  std::filesystem::create_hard_link(lastV1, witness);
+  auto resumed = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(resumed);
+  auto journal = std::move(*resumed);
+  ASSERT_EQ(journal->latest()->sequence, 4095);
+  EXPECT_FALSE(EcTreeRepairJournal::inspectExisting(path));
+  ASSERT_OK(journal->append(state));
+  ASSERT_EQ(journal->latest()->sequence, 4095);
+  state.issued = true;
+  ASSERT_OK(journal->append(state));
+  auto &record = state.progress.record.emplace();
+  record.intent = run->intent;
+  auto &child = record.child;
+  child.birth = run->birth;
+  child.owner = run->intent.owner;
+  child.session = run->intent.session;
+  child.intent.object = run->intent.object;
+  child.intent.parent = run->intent.operation;
+  child.intent.child = run->intent.child;
+  child.intent.sourcePin = run->intent.sourcePin;
+  child.intent.plan = run->intent.selection.planId;
+  child.intent.nodeIds = run->intent.nodeIds;
+  child.sourceRoot = run->intent.expectedRoot;
+  child.sourceSequence = run->intent.expectedSequence;
+  child.epoch = run->intent.expectedEpoch;
+  child.source.kind = meta::EcTreeSlotKind::Data;
+  child.targetRevision = 1;
+  ASSERT_OK(journal->append(state));
+  state.dataComplete = true;
+  ASSERT_OK(journal->append(state));
+  {
+    auto published = state;
+    published.progress.record->state = meta::EcFileRepairState::Published;
+    published.progress.record->child.state = meta::EcFileChildState::Published;
+    published.progress.record->child.publishedRoot = root;
+    published.progress.outputDrained = true;
+    auto changed = published;
+    changed.progress.record->child.publishedRoot->root = Uuid::random();
+    changed.progress.sourceReleased = true;
+    EXPECT_FALSE(changed.checkAdvance(published));
+  }
+  // An abort can logically fence the repair before T0 starts.
+  record.state = meta::EcFileRepairState::Aborted;
+  child.state = meta::EcFileChildState::Fenced;
+  ASSERT_OK(journal->append(state));
+  state.progress.outputClosing = true;
+  ASSERT_OK(journal->append(state));
+  auto stale = state;
+  stale.progress.outputClosing = false;
+  EXPECT_FALSE(journal->append(stale));
+  state.progress.outputDrained = true;
+  ASSERT_OK(journal->append(state));
+  state.progress.outputClosing = false;
+  ASSERT_OK(journal->append(state));
+  state.progress.sourceReleased = true;
+  ASSERT_OK(journal->append(state));
+  ASSERT_EQ(journal->latest()->sequence, 4103);
+  ASSERT_EQ(journal->latest()->version, 2);
+  for (int attempt = 0; attempt < 32; ++attempt) ASSERT_OK(journal->append(state));
+  ASSERT_EQ(journal->latest()->sequence, 4103);
+  EXPECT_FALSE(std::filesystem::exists(path / "state-00000000000000004104.data"));
+  journal.reset();
+  auto inspection = EcTreeRepairJournal::inspectExisting(path);
+  ASSERT_OK(inspection);
+  EXPECT_TRUE((*inspection)->latest()->sameObservation(state));
+  EXPECT_FALSE((*inspection)->append(state));
+  EXPECT_FALSE(EcTreeRepairJournal::resume(path));
+  inspection->reset();
+  auto reopened = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(reopened);
+  EXPECT_EQ(serde::serialize((*reopened)->record()), serde::serialize(*run));
+  EXPECT_TRUE((*reopened)->latest()->sameObservation(state));
+  EXPECT_TRUE(std::filesystem::equivalent(lastV1, witness));
+  EcTreeRepairState original;
+  original.sequence = 4095;
+  const auto bytes = std::string("ECTREEREPAIRSTATE1\n") + serde::serialize(original);
+  std::ifstream stream(witness, std::ios::binary);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), bytes);
 }
 }  // namespace hf3fs::client::ec

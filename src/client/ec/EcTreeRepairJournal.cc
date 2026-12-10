@@ -13,7 +13,6 @@
 
 namespace hf3fs::client::ec {
 namespace {
-constexpr uint64_t kMaximumStates = 4096;
 constexpr size_t kMaximumFileBytes = 160u << 10;
 struct Fd {
   int value = -1;
@@ -119,7 +118,7 @@ Result<std::unique_ptr<EcTreeRepairJournal>> EcTreeRepairJournal::open(const std
       uint64_t sequence = 0;
       const auto parsed = std::from_chars(name.data() + 6, name.data() + 26, sequence);
       if (parsed.ec != std::errc{} || parsed.ptr != name.data() + 26 || name != stateName(sequence) ||
-          ++count > kMaximumStates)
+          ++count > EcTreeRepairState::kMaximumStates)
         return makeError(StatusCode::kInvalidFormat, "invalid/excessive file run sequence");
       maximum = std::max(maximum, sequence);
       errno = 0;
@@ -188,10 +187,13 @@ Result<Void> EcTreeRepairJournal::append(EcTreeRepairState progress) {
   if (poisoned_)
     return makeError(StatusCode::kIOError, "file run requires close and explicit resume after persistence error");
   try {
-    if (latest_ && latest_->sequence >= kMaximumStates - 1)
-      return makeError(StatusCode::kInvalidArg, "file run observation limit");
+    if (progress.version != 1 && progress.version != 2)
+      return makeError(StatusCode::kInvalidFormat, "unknown repair journal state version");
+    if (latest_ && progress.sameObservation(*latest_)) return Void{};
     progress.sequence = latest_ ? latest_->sequence + 1 : 0;
+    progress.version = progress.sequence < EcTreeRepairState::kLegacyCapacity ? 1 : 2;
     RETURN_ON_ERROR(progress.validate(record_, latest_ ? &*latest_ : nullptr));
+    if (progress.version == 1 && latest_) RETURN_ON_ERROR(progress.checkAdvance(*latest_));
     CHECK_RESULT(encoded, encodeEcTreeRepairState(progress));
     poisoned_ = true;  // Any failure after publication may have left a new name.
     auto result = writeNew(stateName(progress.sequence), encoded);
