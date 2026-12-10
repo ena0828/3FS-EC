@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
+#include "storage/service/EcHelperDirectForward.h"
 #include "tests/EcRepairTestData.h"
 
 namespace hf3fs::storage {
@@ -135,6 +136,41 @@ TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreserve
     // The old V2 decoder must still reject a default unauthenticated token.
     EcCapabilityV2 invalid;
     EXPECT_FALSE(serde::deserialize(invalid, serde::serialize(EcCapabilityV2{})));
+  }
+}
+
+TEST(TestEcHelperDirectAuthorization, ForwardedRequestPreservesIncomingAndNextHopWireBytes) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(kEcIntegrityBlockBytes, {0, 11});
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (auto version : {kEcHelperDirectVersion, kEcHelperClockedDirectVersion}) {
+    auto r = request(data, **key);
+    ASSERT_OK(r);
+    r->version = version;
+    if (version == kEcHelperClockedDirectVersion) r->deadlineUnixMillis = 0;
+    // Start from an interior hop with two populated outputs and a signed predecessor.
+    auto first = advance(data, **plan, *r);
+    ASSERT_OK(first);
+    auto firstStamp = ec_helper_direct_detail::stamp(**key, **plan, *r, *first, 1001);
+    ASSERT_OK(firstStamp);
+    r->packet = std::move(*first);
+    r->predecessor = std::move(*firstStamp);
+    const auto incomingWire = serde::serialize(*r);
+    auto second = advance(data, **plan, *r);
+    ASSERT_OK(second);
+    auto nextStamp = ec_helper_direct_detail::stamp(**key, **plan, *r, *second, 1001);
+    ASSERT_OK(nextStamp);
+
+    auto reference = *r;
+    reference.packet = *second;
+    reference.predecessor = *nextStamp;
+    auto forwarded = makeForwardedEcHelperDirectRequest(*r, std::move(*second), std::move(*nextStamp));
+    EXPECT_EQ(serde::serialize(forwarded), serde::serialize(reference));
+    EXPECT_EQ(serde::serialize(*r), incomingWire);
+    ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, forwarded, 1001));
   }
 }
 

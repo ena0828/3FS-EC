@@ -8,6 +8,7 @@
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
+#include "storage/service/EcHelperDirectForward.h"
 #include "storage/service/StorageOperator.h"
 
 namespace hf3fs::storage {
@@ -228,9 +229,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       auto nextAddress = address(plan->input().sources[position + 1].endpoint,
                                   request.sourceRouteVersions[position + 1]);
       CO_RETURN_ON_ERROR(nextAddress);
-      auto forwarded = request;
-      forwarded.packet = std::move(packet);
-      forwarded.predecessor = std::move(*stamp);
+      auto forwarded = makeForwardedEcHelperDirectRequest(request, std::move(packet), std::move(*stamp));
       auto opts = options();
       CO_RETURN_ON_ERROR(opts);
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
