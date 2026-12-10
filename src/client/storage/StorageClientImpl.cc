@@ -4044,7 +4044,8 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
   constexpr bool direct = std::is_same_v<Wire, EcClockedHelperDirectReq>;
   constexpr auto mode = direct ? kEcHelperClockDirect : kEcHelperClockReturn;
   auto confirmation = co_await prepareEcHelperClockExchange(bootDeadline, digest, request.packet.blockIndex,
-                                                            position, mode, request.helpers[position], prepare);
+                                                            position, mode, request.helpers[position], prepare,
+                                                            control.cancellation);
   CO_RETURN_ON_ERROR(confirmation);
   wire.confirmation = std::move(*confirmation);
   // Recheck the fixed route but use the same address snapshot as Prepare.

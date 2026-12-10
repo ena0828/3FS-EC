@@ -100,7 +100,8 @@ Result<std::unique_ptr<EcHelperKey>> EcHelperKey::loadFile(const std::filesystem
 Result<Void> verifyEcClockSampleGrant(const EcHelperKey &key, const EcHelperCapability &grant,
                                       const EcHelperClockBinding &binding, NodeId localNode, uint64_t now) {
   const auto &claims = grant.claims;
-  RETURN_ON_ERROR(shape(claims, now));
+  const bool nextTick = claims.issuedAtSeconds > now && claims.issuedAtSeconds - now == 1;
+  RETURN_ON_ERROR(shape(claims, nextTick ? claims.issuedAtSeconds : now));
   if (claims.recipient.nodeId != localNode || claims.planDigest != binding.planDigest ||
       claims.helperPosition != binding.position || binding.block >= 16 ||
       !(claims.blockMask & (uint16_t{1} << binding.block)) ||
@@ -108,6 +109,10 @@ Result<Void> verifyEcClockSampleGrant(const EcHelperKey &key, const EcHelperCapa
     return makeError(StatusCode::kAuthenticationFail, "clock sample differs from the authorized helper");
   CHECK_RESULT(signature, ec_helper_detail::Access::mac(key, canonical(claims)));
   if (!ec_helper_detail::Access::matches(grant, signature)) return makeError(StatusCode::kAuthenticationFail);
+  if (!binding.valid()) return makeError(StatusCode::kInvalidArg);
+  // Verification at the signed start can only refuse this proposal. Only a
+  // fresh call that passes at the actual receiver time can allocate a ticket.
+  if (nextTick) return makeError(StorageCode::kEcGrantAwaitingActivation);
   return Void{};
 }
 

@@ -267,6 +267,105 @@ TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoS
   }
 }
 
+TEST_F(TestEcNativeRepairService, HelperClockActivationRepairsAfterTheActualReceiverTick) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  auto value = prepare({0, 11}, 257, 1);
+  ASSERT_OK(value);
+  auto wire = request(*value);
+  wire.deadlineUnixMillis = 0;
+  std::once_flag firstSample;
+  Clock::time_point anchor;
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    std::call_once(firstSample, [&] { anchor = Clock::now(); });
+    return Clock::now() - anchor < 500ms ? uint64_t{999} : uint64_t{1000};
+  });
+  SCOPE_EXIT {
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  client::EcRpcObservation observation;
+  auto ctl = control();
+  ctl.observation = &observation;
+  const auto start = Clock::now();
+  auto result = blockingWait(client_->executeClockedEcHelper(std::move(wire), ctl));
+  const auto attempts = observation.snapshot().at(client::EcRpcMethod::HelperClockPrepare).messengerInvocations;
+  RecordProperty("result_code", result ? StatusCode::kOK : result.error().code());
+  RecordProperty("first_hop_proposals", static_cast<int>(attempts));
+  RecordProperty("executed_hops", static_cast<int>(clockReturns_.load()));
+  ASSERT_OK(result);
+  EXPECT_GE(Clock::now() - start, 1s);
+  EXPECT_EQ(attempts, 2u);
+  EXPECT_EQ(clockReturns_.load(), 10u);
+  ASSERT_OK(verifyEcHelperFinal(*helperKey_, *value->plan, *result, 1000, true));
+  EXPECT_EQ(result->packet.outputs[0].data, value->data.shards[0]);
+  EXPECT_EQ(result->packet.outputs[1].data, value->data.shards[11]);
+}
+
+TEST_F(TestEcNativeRepairService, HelperClockActivationRefusesWithoutAllocatingOrDispatching) {
+  using namespace std::chrono_literals;
+  auto value = prepare({0}, 97, 1);
+  ASSERT_OK(value);
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  direct->version = kEcHelperClockedDirectVersion;
+  direct->deadlineUnixMillis = 0;
+  std::atomic<uint64_t> now{999};
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&] { return now.load(); });
+  SCOPE_EXIT {
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  const auto denied = [&](const EcHelperCapability &grant, std::chrono::milliseconds budget,
+                          status_code_t expected, unsigned attempts) {
+    auto wire = *direct;
+    wire.helpers[0] = grant;
+    auto ctl = control();
+    ctl.deadline = std::chrono::steady_clock::now() + budget;
+    const auto before = clockProbes_.load();
+    bool dispatched = true;
+    auto response = blockingWait(client_->executeClockedEcHelperDirect(std::move(wire), ctl, dispatched));
+    ASSERT_ERROR(response, expected);
+    EXPECT_FALSE(dispatched);
+    EXPECT_EQ(clockProbes_.load() - before, attempts);
+    EXPECT_EQ(clockDirects_.load(), 0u);
+  };
+  const auto grant = value->helpers[0];
+  ASSERT_NO_FATAL_FAILURE(denied(grant, 600ms, StorageClientCode::kTimeout, 1));
+  ASSERT_NO_FATAL_FAILURE(denied(grant, 5s, StatusCode::kAuthenticationFail, 2));  // Frozen receiver.
+  auto invalid = grant;
+  invalid.claims.grantId = Uuid::random();
+  ASSERT_NO_FATAL_FAILURE(denied(invalid, 5s, StatusCode::kAuthenticationFail, 1));
+  now.store(998);
+  ASSERT_NO_FATAL_FAILURE(denied(grant, 5s, StatusCode::kAuthenticationFail, 1));
+  now.store(grant.claims.expiresAtSeconds);
+  ASSERT_NO_FATAL_FAILURE(denied(grant, 5s, StatusCode::kAuthenticationFail, 1));
+
+  now.store(999);
+  EcHelperClockBinding binding{value->plan->digest(), 0, 0, kEcHelperClockReturn, 1'000'000, Uuid::random()};
+  const auto probe = [&] { return blockingWait(messenger_->prepareEcHelperClock(address_, {binding, grant}, &options_)); };
+  auto early = probe();
+  ASSERT_OK(early);
+  ASSERT_ERROR(early->result, StorageCode::kEcGrantAwaitingActivation);
+  binding.mode = kEcHelperClockDirect;  // A previous table entry would reject reuse of this nonce.
+  now.store(1000);
+  auto active = probe();
+  ASSERT_OK(active);
+  ASSERT_OK(active->result);
+  ASSERT_EQ(active->result->binding, binding);
+
+  now.store(999);
+  const auto before = clockProbes_.load();
+  auto legacy = blockingWait(client_->executeEcHelper(request(*value), control()));
+  ASSERT_ERROR(legacy, StatusCode::kAuthenticationFail);
+  EXPECT_EQ(clockProbes_.load(), before);
+  EXPECT_EQ(helperDispatches_.load(), 1u);
+
+  std::atomic<unsigned> samples{0};
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return samples.fetch_add(1) == 0 ? uint64_t{999} : grant.claims.expiresAtSeconds;
+  });
+  ASSERT_NO_FATAL_FAILURE(denied(grant, 5s, StatusCode::kAuthenticationFail, 2));
+}
+
 TEST_F(TestEcNativeRepairService, ClockedHelperDirectSeparatesPreparationFailureFromLostAppendReply) {
   auto value = prepare({0, 11}, 31, 1);
   ASSERT_OK(value);

@@ -3,7 +3,8 @@
 #include <chrono>
 #include <limits>
 
-#include "common/utils/Coroutine.h"
+#include "client/storage/EcGrantActivation.h"
+#include "common/utils/SemaphoreGuard.h"
 #include "fbs/storage/EcHelperClock.h"
 
 namespace hf3fs::storage::client {
@@ -24,15 +25,23 @@ inline uint64_t ecHelperClockRemainingMicros(uint64_t deadline) {
   return now && *now < deadline ? deadline - *now - 1 : 0;
 }
 
+// Shared across all callers in the process, including Storage forwarding.
+// Forwarders may still own their upstream call and two 64 KiB accumulators.
+inline Semaphore &ecHelperClockActivationWaiters() {
+  static Semaphore waiters{8, 8};
+  return waiters;
+}
+
 // The confirmation can be released only after the same peer samples its clock
 // and the sender still has the whole proposed budget. Transit on the execution
 // leg consumes the receiver's fixed interval, even if the sender is suspended.
 template <class Prepare>
 CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
     uint64_t bootDeadlineMicros, const EcSha256 &digest, uint32_t block, uint8_t position,
-    uint8_t mode, const EcHelperCapability &grant, Prepare prepare) {
+    uint8_t mode, const EcHelperCapability &grant, Prepare prepare, CancellationToken cancellation = {}) {
   uint64_t reserve = 0;
   for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    if (cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     const auto before = ecHelperClockRemainingMicros(bootDeadlineMicros);
     if (before <= reserve) break;
     auto binding = makeEcHelperClockBinding(digest, block, position, mode, before - reserve);
@@ -40,6 +49,23 @@ CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
     EcHelperClockPrepareReq request{*binding, grant};
     auto response = co_await prepare(request);
     CO_RETURN_ON_ERROR(response);
+    if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+      if (cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+      if (attempt != 0) co_return makeError(StatusCode::kAuthenticationFail, "helper grant is not active");
+      using Clock = std::chrono::steady_clock;
+      const auto waitStart = Clock::now();
+      const auto remaining = std::min(kEcHelperClockMaxMicros, ecHelperClockRemainingMicros(bootDeadlineMicros));
+      if (remaining <= 1'000'000) co_return makeError(StorageClientCode::kTimeout);
+      const auto interval = std::chrono::microseconds(remaining);
+      if (waitStart > Clock::time_point::max() - interval) co_return makeError(StorageClientCode::kTimeout);
+      SemaphoreGuard slot(ecHelperClockActivationWaiters());
+      if (!slot.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
+      const EcRequestControl control{waitStart + interval, cancellation};
+      CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control));
+      // The receiver refused before sampling. Repropose once with a fresh nonce
+      // and the remaining original BOOTTIME budget; no execute has been sent.
+      continue;
+    }
     CO_RETURN_ON_ERROR(response->result);
     const auto &reply = *response->result;
     if (reply.binding != *binding || reply.ticket.is_nil()) co_return makeError(StatusCode::kTokenMismatch);

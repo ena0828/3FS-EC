@@ -86,7 +86,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   const auto issued = wire.grant.claims.issuedAtSeconds;
   if (issued > now && issued - now == 1) {
     auto atIssue = validateAt(issued);
-    // Sole source of this response. No admission, durable job or queue item
+    // No V2 data admission, durable job or queue item
     // exists. Checking at the signed start time can only produce a refusal.
     if (atIssue) co_return makeError(StorageCode::kEcGrantAwaitingActivation);
     if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());

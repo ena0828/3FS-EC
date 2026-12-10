@@ -1,5 +1,7 @@
 #include <atomic>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <future>
 #include <gtest/gtest.h>
 #include <limits>
 #include <thread>
@@ -198,6 +200,64 @@ TEST(TestEcHelperClockSamples, FailedOrUnmatchedProbeDoesNotIssueAnotherProposal
     EXPECT_EQ(result.error().code(), busy ? StorageClientCode::kResourceBusy : StatusCode::kTokenMismatch);
     EXPECT_EQ(calls, 1u);
   }
+}
+
+TEST(TestEcHelperClockSamples, ActivationReproposalConsumesTheSameTwoAttemptBudget) {
+  const auto base = proposal();
+  std::vector<EcHelperClockBinding> seen;
+  auto prepare = [&](const EcHelperClockPrepareReq &r) -> CoTryTask<EcHelperClockPrepareRsp> {
+    seen.push_back(r.binding);
+    if (seen.size() == 1) co_return EcHelperClockPrepareRsp{.result = makeError(StorageCode::kEcGrantAwaitingActivation)};
+    // The second reply is genuine but too late to confirm. No third nonce.
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{r.binding, Uuid::random()}};
+  };
+  const auto now = ecHelperBootMicros();
+  ASSERT_TRUE(now);
+  auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
+      *now + 4'000'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, prepare));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_NE(seen[0].nonce, seen[1].nonce);
+  EXPECT_LT(seen[1].budgetMicros, seen[0].budgetMicros);
+}
+
+TEST(TestEcHelperClockSamples, ActivationWaitHasABoundAndReturnsItsSlotOnCancellation) {
+  const auto base = proposal();
+  auto &slots = client::ecHelperClockActivationWaiters();
+  size_t held = 0;
+  SCOPE_EXIT { while (held) { --held; slots.signal(); } };
+  while (slots.try_wait()) ++held;
+  ASSERT_EQ(held, 8u);
+  CancellationSource stop;
+  std::promise<void> refused;
+  auto entered = refused.get_future();
+  std::atomic<size_t> probes{0};
+  auto prepare = [&](const EcHelperClockPrepareReq &) -> CoTryTask<EcHelperClockPrepareRsp> {
+    if (++probes == 2) refused.set_value();
+    co_return EcHelperClockPrepareRsp{.result = makeError(StorageCode::kEcGrantAwaitingActivation)};
+  };
+  const auto now = ecHelperBootMicros();
+  ASSERT_TRUE(now);
+  auto run = [&] { return folly::coro::blockingWait(client::prepareEcHelperClockExchange(*now + 20'000'000,
+      base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, prepare, stop.getToken())); };
+  auto full = run();
+  ASSERT_FALSE(full);
+  EXPECT_EQ(full.error().code(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(probes.load(), 1u);
+  slots.signal();
+  --held;
+  auto pending = std::async(std::launch::async, run);
+  SCOPE_EXIT { stop.requestCancellation(); };
+  ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  stop.requestCancellation();
+  auto cancelled = pending.get();
+  ASSERT_FALSE(cancelled);
+  EXPECT_EQ(cancelled.error().code(), StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(probes.load(), 2u);
+  ASSERT_TRUE(slots.try_wait());
+  ++held;
 }
 
 TEST(TestEcHelperClockSamples, WireRoundTripPreservesTheBindingAndRedactsTheTicket) {
