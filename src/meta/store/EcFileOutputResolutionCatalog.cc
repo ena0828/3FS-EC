@@ -149,7 +149,7 @@ CoTryTask<EcUnreservedRepair> qualifyUnreservedRepair(Tx &tx, const EcFileOutput
   auto execution = co_await tx.get(idKey(KeyPrefix::EcFileExecution, identity.object, identity.child));
   CO_RETURN_ON_ERROR(execution);
   if (*execution) co_return makeError(StatusCode::kTokenStale, "repair has an output execution");
-  auto source = co_await EcTreeSourcePinCatalog::query(tx, sourceIntent(repair->child));
+  auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(*repair));
   CO_RETURN_ON_ERROR(source);
   if (source->issuanceSequence || source->state != EcTreeSourcePinState::Released || !source->drain ||
       source->drain->state != EcV2DrainState::ReadReleased)

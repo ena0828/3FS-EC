@@ -4,6 +4,7 @@
 #include "meta/store/EcV2DrainCatalog.h"
 
 namespace hf3fs::meta::server {
+inline constexpr uint16_t kEcSharedHelperSourcePinVersion = 2;
 
 // Internal metadata only. Never place this source snapshot or its eventual
 // ReadBlock bearer in a WRITE-only caller's response.
@@ -85,5 +86,13 @@ class EcTreeSourcePinCatalog {
   static CoTryTask<Void> requireUnheld(kv::IReadWriteTransaction &,
                                        const EcObjectRef &,
                                        const storage::EcFragmentIdentity &);
+
+ private:
+  friend class EcFileRepairCatalog;
+  friend class EcSharedRepairCatalog;
+  static CoTryTask<EcTreeSourcePinEvidence> pinSource(Tx &, const EcTreeSourcePinIntent &);
+  // Counts all grants using this protected source. Only the shared catalog can
+  // reserve a helper pin for its child's WriteOperation capability.
+  static CoTryTask<EcTreeSourcePinEvidence> reserveSource(Tx &, const EcTreeSourcePinIntent &);
 };
 }  // namespace hf3fs::meta::server

@@ -1,5 +1,4 @@
 #include "EcTreeSourcePinCatalog.h"
-#include "meta/store/EcTerminalEvidence.h"
 
 #include <limits>
 #include <set>
@@ -7,6 +6,8 @@
 
 #include "fbs/meta/EcV2Gc.h"
 #include "meta/store/EcCatalog.h"
+#include "meta/store/EcSharedRepairCatalog.h"
+#include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2LifecycleUtils.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 
@@ -19,7 +20,8 @@ using State = EcTreeSourcePinState;
 using kv::KeyPrefix;
 std::string pinKey(const EcTreeSourcePinIntent &i) { return idKey(KeyPrefix::EcTreeSourcePin, i.object, i.pin); }
 Result<Void> validIntent(const EcTreeSourcePinIntent &i) {
-  if (i.version != kEcFileTreeVersion || i.object.incarnation.is_nil() || i.object.inode.isTreeRoot() ||
+  if ((i.version != kEcFileTreeVersion && i.version != kEcSharedHelperSourcePinVersion) ||
+      i.object.incarnation.is_nil() || i.object.inode.isTreeRoot() ||
       i.object.inode > InodeId::normalMax() || i.owner.client.is_nil() || i.session.is_nil() || i.parent.is_nil() ||
       i.child.is_nil() || i.pin.is_nil() || i.pin == i.child || i.root.is_nil() || !i.sequence || !i.epoch ||
       i.slot.kind != EcTreeSlotKind::Data || !i.slot.revision || !i.slot.generation || !i.slot.logicalLength ||
@@ -174,6 +176,38 @@ CoTryTask<Void> activeAccounting(Tx &txn, const EcTreeSourcePinRecord &r) {
   }
   co_return Void{};
 }
+
+// The source pin protects physical input that the child can read with its
+// WriteOperation grants. Revoking ReadPin alone cannot discharge that work.
+CoTryTask<Void> requireHelperChildClosure(Tx &txn, const EcTreeSourcePinRecord &source, const Uuid &authority,
+                                          const storage::EcScopeControlKey *control) {
+  const auto &pin = source.intent;
+  auto repair = co_await EcFileRepairCatalog::byChild(txn, pin.owner, pin.object, pin.child);
+  CO_RETURN_ON_ERROR(repair);
+  if (repair->intent.version != kEcSharedHelperRepairVersion || !same(EcFileRepairCatalog::sourceIntent(*repair), pin))
+    co_return makeError(StatusCode::kTokenMismatch, "helper source belongs to another repair");
+  if (repair->state == EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
+  auto raw = co_await txn.get(idKey(KeyPrefix::EcFileExecution, pin.object, pin.child));
+  CO_RETURN_ON_ERROR(raw);
+  if (!*raw) {
+    // begin() created this physical hold before the first execution reservation.
+    // Every reservation increments its sequence in the same transaction as ECFE.
+    if (repair->state == EcFileRepairState::Aborted && !source.issuanceSequence) co_return Void{};
+    co_return makeError(StatusCode::kDataCorruption, "issued helper repair lost its execution");
+  }
+  auto output = co_await EcSharedRepairCatalog::get(txn, pin.owner, pin.object, pin.child);
+  CO_RETURN_ON_ERROR(output);
+  if (authority != output->authority || output->issuanceSequence != source.issuanceSequence)
+    co_return makeError(StatusCode::kTokenMismatch, "helper closure or issuance differs from its source");
+  const bool published = repair->state == EcFileRepairState::Published;
+  if (!output->drain || output->state != (published ? EcSharedRepairState::Published : EcSharedRepairState::Aborted))
+    co_return makeError(StatusCode::kTokenStale, "helper participants have not completed the operation drain");
+  if (control) {
+    CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *output->drain, *control,
+        published ? EcTerminalPurpose::Publication : EcTerminalPurpose::FencedAbort));
+  }
+  co_return Void{};
+}
 }  // namespace
 
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const EcTreeSourcePinIntent &intent) {
@@ -196,6 +230,12 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const Ec
 
 CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinExactSource(Tx &txn,
                                                                           const EcTreeSourcePinIntent &intent) {
+  if (intent.version == kEcSharedHelperSourcePinVersion)
+    co_return makeError(StatusCode::kTokenMismatch, "only a registered helper repair can create its source pin");
+  co_return co_await pinSource(txn, intent);
+}
+CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinSource(Tx &txn,
+                                                                    const EcTreeSourcePinIntent &intent) {
   CO_RETURN_ON_ERROR(validIntent(intent));
   auto prior = co_await load<EcTreeSourcePinRecord>(txn, pinKey(intent));
   CO_RETURN_ON_ERROR(prior);
@@ -263,6 +303,12 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinExactSource(Tx &tx
 
 CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::reserveIssuance(Tx &txn,
                                                                            const EcTreeSourcePinIntent &intent) {
+  if (intent.version == kEcSharedHelperSourcePinVersion)
+    co_return makeError(StatusCode::kTokenMismatch, "helper source does not issue ReadPin grants");
+  co_return co_await reserveSource(txn, intent);
+}
+CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::reserveSource(Tx &txn,
+                                                                        const EcTreeSourcePinIntent &intent) {
   auto r = co_await query(txn, intent);
   CO_RETURN_ON_ERROR(r);
   if (r->state != State::Active) co_return makeError(StatusCode::kTokenStale, "source issuance permanently closed");
@@ -279,6 +325,8 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::startClosing(Tx &txn,
   if (authority.is_nil() || revocation.is_nil()) co_return makeError(StatusCode::kInvalidArg);
   auto r = co_await query(txn, intent);
   CO_RETURN_ON_ERROR(r);
+  if (intent.version == kEcSharedHelperSourcePinVersion)
+    CO_RETURN_ON_ERROR(co_await requireHelperChildClosure(txn, *r, authority, nullptr));
   if (r->drain) {
     if (r->drain->identity.clusterAuthority != authority || r->drain->identity.revocationId != revocation)
       co_return makeError(StatusCode::kTokenMismatch, "source revocation identity cannot change");
@@ -329,6 +377,8 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::finishRelease(Tx &txn,
   auto r = co_await query(txn, intent);
   CO_RETURN_ON_ERROR(r);
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source has not closed");
+  if (intent.version == kEcSharedHelperSourcePinVersion)
+    CO_RETURN_ON_ERROR(co_await requireHelperChildClosure(txn, *r, r->drain->identity.clusterAuthority, &key));
   CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *r->drain, key, EcTerminalPurpose::ReadRelease));
   if (r->state == State::Released) co_return *r;
   auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);

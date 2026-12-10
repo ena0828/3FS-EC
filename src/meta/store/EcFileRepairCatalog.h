@@ -24,6 +24,7 @@ struct EcFileRepairLayout {
 class EcFileRepairCatalog {
  public:
   using Tx = EcFileTreeTxnBudget;
+  static EcTreeSourcePinIntent sourceIntent(const EcFileRepairRecord &);
   static CoTryTask<EcFileRepairRecord> begin(Tx &, const EcFileRepairIntent &);
   static CoTryTask<std::optional<EcFileRepairRecord>> query(Tx &,
                                                             const EcOwner &,

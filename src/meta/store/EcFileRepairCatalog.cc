@@ -47,21 +47,6 @@ EcFileExecutionAllocation heldOutput(const EcFileRepairRecord &r, const EcV2Allo
   hold.active = active;
   return hold;
 }
-EcTreeSourcePinIntent pin(const EcFileChildRecord &c) {
-  EcTreeSourcePinIntent p;
-  p.object = c.intent.object;
-  p.owner = c.owner;
-  p.session = c.session;
-  p.parent = c.intent.parent;
-  p.child = c.intent.child;
-  p.pin = c.intent.sourcePin;
-  p.root = c.sourceRoot;
-  p.sequence = c.sourceSequence;
-  p.epoch = c.epoch;
-  p.lengthAtPlan = c.lengthAtPlan;
-  p.slot = c.source;
-  return p;
-}
 Result<Void> valid(const EcFileRepairRecord &r) {
   RETURN_ON_ERROR(validateEcFileRepairIntent(r.intent));
   const auto &i = r.intent;
@@ -100,6 +85,23 @@ CoTryTask<Void> save(Tx &t, const EcFileRepairRecord &r) {
   co_return co_await store(t, idKey(KeyPrefix::EcFileRepair, r.intent.object, r.intent.operation), r);
 }
 }  // namespace
+EcTreeSourcePinIntent EcFileRepairCatalog::sourceIntent(const EcFileRepairRecord &repair) {
+  const auto &c = repair.child;
+  EcTreeSourcePinIntent p;
+  if (repair.intent.version == kEcSharedHelperRepairVersion) p.version = kEcSharedHelperSourcePinVersion;
+  p.object = c.intent.object;
+  p.owner = c.owner;
+  p.session = c.session;
+  p.parent = c.intent.parent;
+  p.child = c.intent.child;
+  p.pin = c.intent.sourcePin;
+  p.root = c.sourceRoot;
+  p.sequence = c.sourceSequence;
+  p.epoch = c.epoch;
+  p.lengthAtPlan = c.lengthAtPlan;
+  p.slot = c.source;
+  return p;
+}
 CoTryTask<EcTreeBirth> EcFileRepairCatalog::requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
   const auto &f = r.intent.object;
   if (r.state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
@@ -254,7 +256,7 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::begin(Tx &t, const EcFileRepa
   c.targetRevision = object->nextRevision++;
   CO_RETURN_ON_ERROR(valid(r));
   CO_RETURN_ON_ERROR(co_await EcFileSessionCatalog::retainStructural(t, i.object, i.session, i.owner, i.operation));
-  auto held = co_await EcTreeSourcePinCatalog::pinExactSource(t, pin(c));
+  auto held = co_await EcTreeSourcePinCatalog::pinSource(t, sourceIntent(r));
   CO_RETURN_ON_ERROR(held);
   EcFileRepairChildIndex index;
   index.object = i.object;
@@ -418,7 +420,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   const auto &object = repair.intent.object;
   const auto &owner = repair.intent.owner;
   const auto &id = repair.intent.child;
-  auto source = co_await EcTreeSourcePinCatalog::query(t, pin(c));
+  auto source = co_await EcTreeSourcePinCatalog::query(t, sourceIntent(repair));
   CO_RETURN_ON_ERROR(source);
   if (sources) *sources = source->allocations;
   if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
@@ -572,7 +574,7 @@ CoTryTask<Void> EcFileRepairCatalog::addHelperEndpoints(Tx &t,
                                                         EcV2OperationEndpoints &set) {
   auto r = co_await byChild(t, c.owner, c.intent.object, c.intent.child);
   CO_RETURN_ON_ERROR(r);
-  auto source = co_await EcTreeSourcePinCatalog::query(t, pin(c));
+  auto source = co_await EcTreeSourcePinCatalog::query(t, sourceIntent(*r));
   CO_RETURN_ON_ERROR(source);
   for (auto index : r->intent.selection.sourceOrder)
     CO_RETURN_ON_ERROR(ec_v2_lifecycle::addEndpoint(set, source->allocations[index].endpoint()));

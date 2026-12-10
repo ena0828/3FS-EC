@@ -1,6 +1,10 @@
 // Included by EcFileRepairCatalog.cc to share the fixed source and choice projection.
 namespace {
 constexpr std::string_view kIssuedLayoutTag = "3FS-EC-SHARED-REPAIR-v2:";
+constexpr std::string_view kIssuedHelperLayoutTag = "3FS-EC-SHARED-REPAIR-v3:";
+bool issuedSharedVersion(uint16_t version) {
+  return version == kEcSharedFileRepairVersion || version == kEcSharedHelperRepairVersion;
+}
 using SharedState = EcSharedRepairState;
 struct IssuedRepairRecord {
   SERDE_STRUCT_FIELD(version, uint16_t{2});
@@ -43,6 +47,9 @@ Result<Void> projectSharedPlan(EcSharedRepairObservation &o) {
     p.sources[n] = repairFragment(a);
     RETURN_ON_ERROR(ec_v2_lifecycle::addEndpoint(participants, a.endpoint()));
   }
+  // Every helper owns a child-scoped ticket. The selected source instances
+  // must drain even when only the last helper ever sends an Append.
+  if (r.intent.version == kEcSharedHelperRepairVersion) o.endpoints = participants;
   for (size_t n = 0; n < o.layout.allocations.size(); ++n) {
     const auto &a = o.layout.allocations[n];
     m.fragments[n] = a.fragment;
@@ -77,7 +84,7 @@ EcV2DrainRecord sharedDrain(const EcSharedRepairObservation &o, const Uuid &revo
 }
 Result<Void> validSharedState(const EcSharedRepairObservation &o, bool installing) {
   const auto state = o.state;
-  if (!o.issuanceSequence || o.authority.is_nil() || o.repair.intent.version != kEcSharedFileRepairVersion ||
+  if (!o.issuanceSequence || o.authority.is_nil() || !issuedSharedVersion(o.repair.intent.version) ||
       (state != SharedState::Issued && state != SharedState::Closing && state != SharedState::Drained &&
        state != SharedState::Aborted && state != SharedState::Published) ||
       (state == SharedState::Issued) == o.drain.has_value() ||
@@ -113,15 +120,18 @@ CoTryTask<Void> setSharedHolds(Tx &t, const EcSharedRepairObservation &o, bool a
 }
 }  // namespace
 
-bool EcSharedRepairCatalog::hasTag(std::string_view bytes) { return bytes.starts_with(kIssuedLayoutTag); }
+bool EcSharedRepairCatalog::hasTag(std::string_view bytes) {
+  return bytes.starts_with(kIssuedLayoutTag) || bytes.starts_with(kIssuedHelperLayoutTag);
+}
 CoTryTask<Void> EcSharedRepairCatalog::save(Tx &t, const EcSharedRepairObservation &o) {
   IssuedRepairRecord record;
+  record.version = o.repair.intent.version;
   record.selection = o.selection_;
   record.state = o.state;
   record.issuance = o.issuanceSequence;
   record.authority = o.authority;
   record.drain = o.drain;
-  std::string raw(kIssuedLayoutTag);
+  std::string raw(record.version == kEcSharedHelperRepairVersion ? kIssuedHelperLayoutTag : kIssuedLayoutTag);
   raw += serde::serialize(record);
   if (raw.size() > (64u << 10)) co_return makeError(StatusCode::kInvalidArg);
   co_return co_await t.set(idKey(KeyPrefix::EcFileExecution, o.repair.intent.object, o.repair.intent.child), raw);
@@ -170,9 +180,14 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound);
   if (!hasTag(**raw)) co_return makeError(StatusCode::kTokenMismatch, "execution uses a different repair protocol");
-  const auto bytes = std::string_view(**raw).substr(kIssuedLayoutTag.size());
+  if (!issuedSharedVersion(repair.intent.version)) co_return makeError(StatusCode::kTokenMismatch);
+  const auto tag = repair.intent.version == kEcSharedHelperRepairVersion ? kIssuedHelperLayoutTag : kIssuedLayoutTag;
+  if (!std::string_view(**raw).starts_with(tag))
+    co_return makeError(StatusCode::kDataCorruption, "shared execution protocol differs from its registered repair");
+  const auto bytes = std::string_view(**raw).substr(tag.size());
   IssuedRepairRecord r;
-  if (bytes.size() > (64u << 10) || !serde::deserialize(r, bytes) || serde::serialize(r) != bytes || r.version != 2)
+  if (bytes.size() > (64u << 10) || !serde::deserialize(r, bytes) || serde::serialize(r) != bytes ||
+      r.version != repair.intent.version)
     co_return makeError(StatusCode::kDataCorruption);
   EcSharedRepairObservation o;
   o.repair = std::move(repair);
@@ -204,7 +219,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
   if (authority.is_nil()) co_return makeError(StatusCode::kInvalidArg);
   auto repair = co_await EcFileRepairCatalog::byChild(t, owner, object, child);
   CO_RETURN_ON_ERROR(repair);
-  if (repair->intent.version != kEcSharedFileRepairVersion) co_return makeError(StatusCode::kTokenMismatch);
+  if (!issuedSharedVersion(repair->intent.version)) co_return makeError(StatusCode::kTokenMismatch);
   auto birth = co_await EcFileRepairCatalog::requireCurrentSource(t, *repair);
   CO_RETURN_ON_ERROR(birth);
   auto prior = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, child));
@@ -245,8 +260,11 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     out.layout.activeNewAllocations = out.plan->input().targetCount;
   }
   if (out.issuanceSequence == UINT64_MAX) co_return makeError(StorageClientCode::kResourceBusy);
-  auto reserved = co_await EcTreeSourcePinCatalog::reserveIssuance(t, pin(out.repair.child));
+  auto reserved = co_await EcTreeSourcePinCatalog::reserveSource(t, EcFileRepairCatalog::sourceIntent(out.repair));
   CO_RETURN_ON_ERROR(reserved);
+  if (out.repair.intent.version == kEcSharedHelperRepairVersion &&
+      reserved->record().issuanceSequence != out.issuanceSequence + 1)
+    co_return makeError(StatusCode::kDataCorruption, "helper source and output issuance sequences diverged");
   ++out.issuanceSequence;
   CO_RETURN_ON_ERROR(co_await save(t, out));
   co_return out;
