@@ -5,13 +5,14 @@
 
 namespace hf3fs::meta {
 Result<Void> validateEcFileRepairIntent(const EcFileRepairIntent &i) {
-  if (i.version != 1 && i.version != kEcSharedFileRepairVersion)
+  if (i.version != 1 && !isEcSharedRepairVersion(i.version))
     return makeError(StatusCode::kInvalidArg, "unsupported file repair protocol");
-  // Shared repair reads the existing source pin. Helper delegation uses a
-  // distinct child-scoped grant and is unavailable for this protocol.
   if (i.version == kEcSharedFileRepairVersion &&
       i.mode != EcFileRepairMode::CentralSerial && i.mode != EcFileRepairMode::ClientPipeline)
     return makeError(StatusCode::kInvalidArg, "shared file repair requires central or client pipeline mode");
+  if (i.version == kEcSharedHelperRepairVersion &&
+      i.mode != EcFileRepairMode::HelperChain && i.mode != EcFileRepairMode::HelperChainDirect)
+    return makeError(StatusCode::kInvalidArg, "shared helper repair requires a helper delivery mode");
   if (i.object.incarnation.is_nil() || i.object.inode.isTreeRoot() ||
       i.object.inode > InodeId::normalMax() || i.owner.client.is_nil() || i.session.is_nil() ||
       i.expectedRoot.is_nil() || !i.expectedEpoch || !i.expectedSequence || (i.replacementMask & ~uint16_t{4095}) ||

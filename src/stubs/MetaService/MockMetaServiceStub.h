@@ -97,6 +97,7 @@ class DummyMetaServiceStub : public IMetaServiceStub {
   NOT_IMPLEMENTED_FUNC(advanceEcFileRepair, AdvanceEcFileRepairReq, EcFileRepairRsp);
   NOT_IMPLEMENTED_FUNC(prepareEcFileRepairDirect, PrepareEcFileRepairDirectReq, EcFileRepairDirectRsp);
   NOT_IMPLEMENTED_FUNC(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  NOT_IMPLEMENTED_FUNC(prepareEcSharedHelperRepair, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   NOT_IMPLEMENTED_FUNC(queryEcSharedRepairOutputs, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
   NOT_IMPLEMENTED_FUNC(prepareEcRepairDirectV2, PrepareEcRepairDirectV2Req, PrepareEcRepairDirectV2Rsp);
   NOT_IMPLEMENTED_FUNC(queryEcFileOutput, QueryEcFileOutputReq, QueryEcFileOutputRsp);
@@ -243,6 +244,7 @@ class MetaServiceStub<hf3fs::stubs::StubMockContext<IMetaServiceStub>> : public 
   FORWARD_RPC_FUNC(advanceEcFileRepair, AdvanceEcFileRepairReq, EcFileRepairRsp);
   FORWARD_RPC_FUNC(prepareEcFileRepairDirect, PrepareEcFileRepairDirectReq, EcFileRepairDirectRsp);
   FORWARD_RPC_FUNC(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  FORWARD_RPC_FUNC(prepareEcSharedHelperRepair, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   FORWARD_RPC_FUNC(queryEcSharedRepairOutputs, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
   FORWARD_RPC_FUNC(prepareEcRepairDirectV2, PrepareEcRepairDirectV2Req, PrepareEcRepairDirectV2Rsp);
   FORWARD_RPC_FUNC(queryEcFileOutput, QueryEcFileOutputReq, QueryEcFileOutputRsp);

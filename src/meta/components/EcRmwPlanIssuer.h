@@ -19,10 +19,15 @@ struct EcRmwIssuedExecution {
   std::optional<std::array<storage::EcCapabilityV2, 2>> repairAppends;
   std::optional<std::array<storage::EcCapabilityV2, 2>> repairQueries;
 };
+struct EcSharedDirectTargetGrants {
+  std::array<storage::EcCapabilityV2, 2> appends{};
+  std::array<storage::EcCapabilityV2, 2> queries{};
+};
 struct EcSharedRepairAccess {
   EcSharedRepairObservation observed;
   std::array<storage::EcCapabilityV2, 10> reads;
   std::vector<storage::EcCapabilityV2> writes;
+  std::optional<EcSharedDirectTargetGrants> direct;
 };
 struct EcSharedRepairVerificationAccess {
   EcSharedRepairObservation observed;

@@ -1395,8 +1395,8 @@ struct AdvanceEcFileRepairReq : EcFileRepairReq {
     RETURN_ON_ERROR(EcFileRepairReq::valid());
     if (action != EcFileRepairAdvance::Prepare && action != EcFileRepairAdvance::Publish)
       return INVALID("unknown repair action");
-    if (action == EcFileRepairAdvance::Prepare && intent.version == kEcSharedFileRepairVersion)
-      return INVALID("shared repair requires prepareEcSharedFileRepair");
+    if (action == EcFileRepairAdvance::Prepare && isEcSharedRepairVersion(intent.version))
+      return INVALID("shared repair requires its versioned prepare method");
     if (action == EcFileRepairAdvance::Prepare && intent.mode == EcFileRepairMode::HelperChainDirect)
       return INVALID("direct repair requires prepareEcFileRepairDirect");
     return VALID;
@@ -1406,7 +1406,8 @@ struct PrepareEcFileRepairDirectReq : EcFileRepairReq {
  public:
   Result<Void> valid() const {
     RETURN_ON_ERROR(EcFileRepairReq::valid());
-    if (intent.mode != EcFileRepairMode::HelperChainDirect) return INVALID("direct repair mode required");
+    if (intent.version != 1 || intent.mode != EcFileRepairMode::HelperChainDirect)
+      return INVALID("full-layout direct repair required");
     return VALID;
   }
 };
@@ -1415,6 +1416,14 @@ struct PrepareEcSharedFileRepairReq : EcFileRepairReq {
   Result<Void> valid() const {
     RETURN_ON_ERROR(EcFileRepairReq::valid());
     if (intent.version != kEcSharedFileRepairVersion) return INVALID("shared file repair intent required");
+    return VALID;
+  }
+};
+struct PrepareEcSharedHelperRepairReq : EcFileRepairReq {
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(EcFileRepairReq::valid());
+    if (intent.version != kEcSharedHelperRepairVersion) return INVALID("shared helper repair intent required");
     return VALID;
   }
 };
@@ -1446,6 +1455,12 @@ struct PrepareEcSharedFileRepairRsp : RspBase {
   SERDE_STRUCT_FIELD(requestId, Uuid::zero());
   SERDE_STRUCT_FIELD(progress, EcFileRepairProgress{});
   SERDE_STRUCT_FIELD(access, (std::optional<EcSharedFileRepairAccess>{}));
+};
+
+struct PrepareEcSharedHelperRepairRsp : RspBase {
+  SERDE_STRUCT_FIELD(requestId, Uuid::zero());
+  SERDE_STRUCT_FIELD(progress, EcFileRepairProgress{});
+  SERDE_STRUCT_FIELD(access, (std::optional<EcSharedHelperRepairAccess>{}));
 };
 
 struct TestRpcReq : ReqBase {
@@ -1573,6 +1588,7 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(bindEcRmwOutput, 52, BindEcRmwOutputReq, BindEcRmwOutputRsp);
 
   META_SERVICE_METHOD(prepareEcSharedFileRepair, 80, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  META_SERVICE_METHOD(prepareEcSharedHelperRepair, 82, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   META_SERVICE_METHOD(queryEcSharedRepairOutputs, 81, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
 #undef META_SERVICE_METHOD
 

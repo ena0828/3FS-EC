@@ -127,6 +127,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<EcFileRepairRsp> advanceEcFileRepair(AdvanceEcFileRepairReq req);
   CoTryTask<EcFileRepairDirectRsp> prepareEcFileRepairDirect(PrepareEcFileRepairDirectReq req);
   CoTryTask<PrepareEcSharedFileRepairRsp> prepareEcSharedFileRepair(PrepareEcSharedFileRepairReq req);
+  CoTryTask<PrepareEcSharedHelperRepairRsp> prepareEcSharedHelperRepair(PrepareEcSharedHelperRepairReq req);
   CoTryTask<QueryEcSharedRepairOutputsRsp> queryEcSharedRepairOutputs(QueryEcSharedRepairOutputsReq req);
   CoTryTask<PrepareEcRepairDirectV2Rsp> prepareEcRepairDirectV2(PrepareEcRepairDirectV2Req req);
   CoTryTask<QueryEcFileOutputRsp> queryEcFileOutput(QueryEcFileOutputReq req);
@@ -174,6 +175,8 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<Rsp> resolveOutput(Req req, Resolve resolve);
 
   // Both authenticated Prepare methods share the same committed issuance path.
+  template <class Rsp>
+  CoTryTask<Rsp> prepareSharedRepair(const EcFileRepairReq &req);
   CoTryTask<EcFileRepairDirectRsp> prepareEcFileRepair(const EcFileRepairReq &req);
   friend class MockMeta;
 

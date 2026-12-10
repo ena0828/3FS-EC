@@ -96,6 +96,7 @@ class MetaServiceStub : public IMetaServiceStub {
   META_STUB_METHOD(closeEcFileRepairDebt, CloseEcFileRepairDebtReq, EcFileRepairRsp);
 
   META_STUB_METHOD(prepareEcSharedFileRepair, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
+  META_STUB_METHOD(prepareEcSharedHelperRepair, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   META_STUB_METHOD(queryEcSharedRepairOutputs, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
 #undef META_STUB_METHOD
 

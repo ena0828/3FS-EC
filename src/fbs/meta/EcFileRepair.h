@@ -4,6 +4,10 @@
 
 namespace hf3fs::meta {
 inline constexpr uint16_t kEcSharedFileRepairVersion = 2;
+inline constexpr uint16_t kEcSharedHelperRepairVersion = 3;
+constexpr bool isEcSharedRepairVersion(uint16_t version) {
+  return version == kEcSharedFileRepairVersion || version == kEcSharedHelperRepairVersion;
+}
 enum class EcFileRepairMode : uint8_t { CentralSerial = 1, ClientPipeline = 2, HelperChain = 3, HelperChainDirect = 4 };
 enum class EcFileRepairState : uint8_t { Planned = 1, Published = 2, Aborted = 3 };
 struct EcFileRepairIntent {

@@ -154,8 +154,13 @@ CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef o
   EcSharedRepairAccess out;
   const auto &p = o->plan->input();
   const auto now = config_.now();
+  const auto &intent = o->repair.intent;
+  const bool helper = intent.version == kEcSharedHelperRepairVersion;
+  const auto sourceScope = helper ? EcGrantScope::WriteOperation : EcGrantScope::ReadPin;
+  const auto &sourceId = helper ? child : intent.sourcePin;
+  if (helper && intent.mode == EcFileRepairMode::HelperChainDirect) out.direct.emplace();
   for (size_t n = 0; n < p.sources.size(); ++n) {
-    auto g = dataGrant(p.sources[n], owner, object.incarnation, EcGrantScope::ReadPin, o->repair.intent.sourcePin,
+    auto g = dataGrant(p.sources[n], owner, object.incarnation, sourceScope, sourceId,
                        uint16_t(EcGrantRightV2::ReadBlock), now);
     CO_RETURN_ON_ERROR(g);
     out.reads[n] = std::move(*g);
@@ -165,6 +170,16 @@ CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef o
                        kEcSharedRepairTargetRights, now);
     CO_RETURN_ON_ERROR(g);
     out.writes.push_back(std::move(*g));
+    if (out.direct) {
+      auto append = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
+                              uint16_t(EcGrantRightV2::Append), now);
+      CO_RETURN_ON_ERROR(append);
+      out.direct->appends[n] = std::move(*append);
+      auto query = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
+                             uint16_t(EcGrantRightV2::Query), now);
+      CO_RETURN_ON_ERROR(query);
+      out.direct->queries[n] = std::move(*query);
+    }
   }
   out.observed = std::move(*o);
   co_return out;
