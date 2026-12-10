@@ -304,7 +304,9 @@ class TreeService final : public meta::MockMetaService {
     rsp.record = calls_->record;
     if (req.stripeIndex) {
       ++calls_->refresh;
-      if (*req.stripeIndex != 0 || !calls_->data) co_return makeError(StatusCode::kInvalidArg);
+      if (*req.stripeIndex >= calls_->record.stripeCount || !calls_->data ||
+          calls_->data->manifest.stripe != calls_->record.stripes[*req.stripeIndex].slot.stripe)
+        co_return makeError(StatusCode::kInvalidArg);
       rsp.read = calls_->data;
     } else {
       ++calls_->acquire;
@@ -439,8 +441,8 @@ class TestEcTreeReadClient : public ::testing::Test {
     journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*opened));
     calls_->record = zeroRecord(*run, eof);
   }
-  void installData(std::string logical = "0123456789abcdefXYZ") {
-    ASSERT_EQ(calls_->record.stripeCount, 1);
+  void installData(std::string logical = "0123456789abcdefXYZ", size_t index = 0) {
+    ASSERT_LT(index, calls_->record.stripeCount);
     const auto width = calls_->record.shardBytes;
     auto encoded = storage::EcCodec::encode(logical, width);
     ASSERT_OK(encoded);
@@ -451,7 +453,7 @@ class TestEcTreeReadClient : public ::testing::Test {
     auto &read = *calls_->data;
     auto &m = read.manifest;
     m.object = session_.intent.object;
-    m.stripe = r.stripes[0].slot.stripe;
+    m.stripe = r.stripes[index].slot.stripe;
     m.revision = 3;
     m.generation = 4;
     m.logicalLength = logical.size();
@@ -463,7 +465,7 @@ class TestEcTreeReadClient : public ::testing::Test {
     auto &s = read.snapshot;
     s.object = m.object;
     s.owner = session_.intent.owner;
-    s.pin = journal_->record().intent.selection.pins[0].pin;
+    s.pin = journal_->record().intent.selection.pins[index].pin;
     s.stripe = m.stripe;
     s.revision = m.revision;
     s.generation = m.generation;
@@ -533,13 +535,13 @@ class TestEcTreeReadClient : public ::testing::Test {
     ASSERT_OK(digest);
     s.endpointSetDigest = *digest;
     mgmtd_->setRoutingInfo(routing);
-    auto &slot = r.stripes[0].slot;
+    auto &slot = r.stripes[index].slot;
     slot.kind = meta::EcTreeSlotKind::Data;
     slot.revision = m.revision;
     slot.generation = m.generation;
     slot.logicalLength = m.logicalLength;
     slot.contentSha256 = *hash;
-    r.stripes[0].snapshot = s;
+    r.stripes[index].snapshot = s;
     ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), r));
   }
   folly::test::TemporaryDirectory temporary_;
@@ -561,6 +563,7 @@ TEST_F(TestEcTreeReadClient, ZeroRangeClipsEofAndReleasesThrough55Only) {
   auto output = blockingWait(client_->readTree(journal_, control()));
   ASSERT_OK(output);
   ASSERT_EQ(output->data.size(), 75);
+  EXPECT_EQ(output->contiguousDataBytes, 0u);
   EXPECT_TRUE(std::all_of(output->data.bytes().begin(), output->data.bytes().end(), [](auto b) { return b == 0; }));
   EXPECT_EQ(storage_->calls, 0);
   auto released = blockingWait(client_->releaseTree(journal_, control()));
@@ -606,6 +609,7 @@ TEST_F(TestEcTreeReadClient, DataUsesNativeQuorumParityAndZeroFillsLogicalTail) 
   installData();
   auto output = blockingWait(client_->readTree(journal_, control()));
   ASSERT_OK(output);
+  EXPECT_EQ(output->contiguousDataBytes, 19u);
   std::string expected = "0123456789abcdefXYZ";
   expected.resize(80, '\0');
   EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(output->data.bytes().data()), output->data.size()),
@@ -751,6 +755,7 @@ TEST_F(TestEcTreeReadClient, ExtentInDataSlotsLogicalHoleReturnsZerosWithoutStor
   auto read = blockingWait(client_->readTree(journal_, control()));
   ASSERT_OK(read);
   EXPECT_EQ(read->data.size(), 16u);
+  EXPECT_EQ(read->contiguousDataBytes, 0u);
   EXPECT_TRUE(std::all_of(read->data.bytes().begin(), read->data.bytes().end(), [](uint8_t b) { return b == 0; }));
   EXPECT_EQ(calls_->refresh, 1u);
   EXPECT_EQ(storage_->calls.load(), 0u);
@@ -796,6 +801,40 @@ TEST_F(TestEcTreeReadClient, WholeStripeDigestFailureDoesNotDeliverAPartialRange
   EXPECT_FALSE(journal_->latest()->dataReady);
   EXPECT_GT(storage_->calls.load(), 0u);
   EXPECT_EQ(storage_->active.load(), 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, ZeroLeafFollowedByExplicitlyWrittenZerosHasInteriorHole) {
+  // Each stripe has 80 logical bytes. The last two bytes of stripe zero are sparse.
+  create(78, 6, 84);
+  installData(std::string(4, '\0'), 1);
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_FALSE(read->contiguousDataBytes.has_value());
+  ASSERT_EQ(read->data.size(), 6u);
+  EXPECT_TRUE(std::all_of(read->data.bytes().begin(), read->data.bytes().end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_GT(read->verifiedPayloadBytes, 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, WrittenZerosStayDataAndTrailingZeroLeafStopsThePrefix) {
+  create(78, 6, 84);
+  installData(std::string(80, '\0'));
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  ASSERT_EQ(read->data.size(), 6u);
+  EXPECT_EQ(read->contiguousDataBytes, 2u);
+  EXPECT_TRUE(std::all_of(read->data.bytes().begin(), read->data.bytes().end(), [](uint8_t b) { return b == 0; }));
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, EofHasEmptyVerifiedPrefix) {
+  create(84, 6, 84);
+  auto read = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->contiguousDataBytes, 0u);
+  EXPECT_EQ(read->data.size(), 0u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 

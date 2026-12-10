@@ -33,6 +33,7 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
                             bool forRead,
                             uint64_t offset,
                             std::span<uint8_t> buffer,
+                            bool forbidReadHoles,
                             ObserveLength observe,
                             ReportCloseFailure report) {
   auto opened = co_await mount.open(inode, user, forRead ? O_RDONLY : O_WRONLY);
@@ -44,12 +45,16 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
       auto read = co_await mount.read(opened->handle, user, offset, buffer.size(), false);
       if (!read) {
         result = -ssize_t(read.error().code());
-      } else if (read->data.size() > buffer.size()) {
+      } else if (read->data.size() > buffer.size() ||
+                 (read->contiguousDataBytes && *read->contiguousDataBytes > read->data.size())) {
         result = -ssize_t(StatusCode::kDataCorruption);
+      } else if (forbidReadHoles && !read->contiguousDataBytes) {
+        result = -ssize_t(ClientAgentCode::kHoleInIoOutcome);
       } else {
-        if (read->data.size()) std::memcpy(buffer.data(), read->data.bytes().data(), read->data.size());
+        const auto count = forbidReadHoles ? *read->contiguousDataBytes : read->data.size();
+        if (count) std::memcpy(buffer.data(), read->data.bytes().data(), count);
         observedLength = read->length;
-        result = ssize_t(read->data.size());
+        result = ssize_t(count);
       }
       // The payload holds a mount admission lease; destroy it before release.
     } else {

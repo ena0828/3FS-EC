@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "EcFileMountState.h"
@@ -30,6 +31,7 @@ struct EcMountReadResult {
   // Declare the lease first: bytes are destroyed before admission is released.
   std::shared_ptr<void> admission;
   client::ec::EcFilePayload data;
+  std::optional<size_t> contiguousDataBytes = 0;
   uint64_t length = 0;
   bool allReleased = false;
   EcMountReadResult() = default;
@@ -41,6 +43,7 @@ struct EcMountReadResult {
       admission.reset();
       admission = std::move(other.admission);
       data = std::move(other.data);
+      contiguousDataBytes = other.contiguousDataBytes;
       length = other.length;
       allReleased = other.allReleased;
     }

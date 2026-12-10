@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 
@@ -19,6 +20,8 @@ class RingMount {
   std::weak_ptr<int> payloadLease;
   bool closedAfterPayload = false;
   uint8_t seenWrite = 0;
+  std::optional<size_t> trailingDataLimit;
+  bool interiorHole = false;
 
   CoTryTask<EcMountOpenResult> open(const meta::Inode &, const flat::UserInfo &user, int) {
     ++opens;
@@ -42,6 +45,10 @@ class RingMount {
     payloadLease = lease;
     result.admission = std::move(lease);
     result.data = std::move(*bytes);
+    if (interiorHole)
+      result.contiguousDataBytes.reset();
+    else
+      result.contiguousDataBytes = trailingDataLimit.value_or(result.data.size());
     result.length = 4096;
     co_return result;
   }
@@ -70,8 +77,8 @@ struct RingJob {
   unsigned maintenance = 0, observed = 0;
   std::optional<uint64_t> length;
   std::array<uint8_t, 8> buffer{};
-  ssize_t run(bool read, size_t off, std::span<uint8_t> span) {
-    return blockingWait(runEcRingSqe(mount, inode, user, read, off, span,
+  ssize_t run(bool read, size_t off, std::span<uint8_t> span, bool forbidReadHoles = false) {
+    return blockingWait(runEcRingSqe(mount, inode, user, read, off, span, forbidReadHoles,
         [&](std::optional<uint64_t> value) { length = value; ++observed; }, [&] { ++maintenance; }));
   }
 };
@@ -135,6 +142,39 @@ TEST(TestEcRingIo, CorruptReadKeepsRegisteredBytesAndClosesOriginalSession) {
   EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](uint8_t byte) { return byte == 42; }));
   EXPECT_EQ(job.mount.releases, 1u);
   EXPECT_EQ(job.observed, 0u);
+}
+
+TEST(TestEcRingIo, InteriorHoleReturnsNoDataWithoutTouchingDestinationOrLosingClose) {
+  RingJob job;
+  job.mount.interiorHole = true;
+  job.buffer.fill(42);
+  auto result = job.run(true, 0, job.buffer, true);
+  ASSERT_EQ(result, -ssize_t(ClientAgentCode::kHoleInIoOutcome));
+  EXPECT_EQ(StatusCode::toErrno(-result), ENODATA);
+  EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](uint8_t b) { return b == 42; }));
+  EXPECT_EQ(job.observed, 0u);
+  EXPECT_EQ(job.mount.releases, 1u);
+  EXPECT_TRUE(job.mount.closedAfterPayload);
+  EXPECT_EQ(job.run(true, 0, job.buffer), 8);
+  EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](uint8_t b) { return b == 0; }));
+}
+
+TEST(TestEcRingIo, TrailingHoleCopiesOnlyTheDataPrefixAndAllHoleCopiesNothing) {
+  RingJob job;
+  job.buffer.fill(42);
+  job.mount.trailingDataLimit = 3;
+  EXPECT_EQ(job.run(true, 0, job.buffer, true), 3);
+  const std::array<uint8_t, 8> expected{0, 0, 0, 42, 42, 42, 42, 42};
+  EXPECT_EQ(job.buffer, expected);
+  EXPECT_EQ(job.length, 4096u);
+  job.mount.trailingDataLimit = 0;
+  EXPECT_EQ(job.run(true, 9, job.buffer, true), 0);
+  EXPECT_EQ(job.buffer, expected);
+  job.mount.trailingDataLimit.reset();
+  EXPECT_EQ(job.run(true, 0, job.buffer, true), 8);
+  EXPECT_TRUE(std::all_of(job.buffer.begin(), job.buffer.end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_EQ(job.mount.opens, 3u);
+  EXPECT_EQ(job.mount.releases, 3u);
 }
 }  // namespace
 }  // namespace hf3fs::fuse

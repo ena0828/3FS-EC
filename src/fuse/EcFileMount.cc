@@ -407,6 +407,7 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
         EcMountReadResult out;
         out.admission = std::move(lease);
         out.data = std::move(read->data);
+        out.contiguousDataBytes = read->contiguousDataBytes;
         out.length = read->snapshot.root.visibleLength;
         out.allReleased = released;
         return out;

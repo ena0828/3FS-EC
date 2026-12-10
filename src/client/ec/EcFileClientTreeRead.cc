@@ -181,8 +181,13 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
                part->contentSha256 != entry.slot.contentSha256)
         error.emplace(StatusCode::kDataCorruption, "decoded stripe differs from fixed tree slot");
       else {
-        if (range->length)
+        if (range->length) {
           std::memcpy(output.data.bytes().data() + copied, part->logicalData.data(), range->length);
+          if (output.contiguousDataBytes == copied)
+            *output.contiguousDataBytes += range->length;
+          else
+            output.contiguousDataBytes.reset();
+        }
         // Data's logical tail through the captured stripe/EOF is a hole.
         copied += slice.length;
       }
