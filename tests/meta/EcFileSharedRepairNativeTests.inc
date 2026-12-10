@@ -127,7 +127,7 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
         }
         ASSERT_OK(blockingWait(tx->commit()));
       };
-      for (const auto [parentPresent, childPresent] : {std::pair{true, false}, {false, true}, {false, false}}) {
+      for (const auto &[parentPresent, childPresent] : {std::pair{true, false}, {false, true}, {false, false}}) {
         SCOPED_TRACE(::testing::Message() << "parent=" << parentPresent << " child=" << childPresent);
         ASSERT_NO_FATAL_FAILURE(records(parentPresent, childPresent));
         ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(query)), StatusCode::kDataCorruption);
