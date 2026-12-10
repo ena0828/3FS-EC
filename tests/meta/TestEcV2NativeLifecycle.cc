@@ -50,6 +50,7 @@
 #include "fuse/EcFileMount.h"
 #include "meta/components/NativeEcGcTransport.h"
 #include "meta/components/EcV2Coordinator.h"
+#include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaSerdeService.h"
 #include "meta/store/EcCatalog.h"
 #include "meta/store/EcFileExecutionCatalog.h"
@@ -475,6 +476,7 @@ struct ControlFailure {
   std::mutex mutex;
   Uuid scope = Uuid::zero();
   bool fail = false;
+  status_code_t failureCode = StatusCode::kNotImplemented;
   size_t actualRevokes = 0;
   Uuid observedRepair = Uuid::zero();
   std::array<size_t, 12> actualPartialReconciles{};
@@ -515,14 +517,14 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcScopeControlRsp> revokeEcScope(serde::CallContext &ctx,
                                                       const storage::EcScopeControlRequest &req) {
-    if (fault_.rmwClock) fault_.rmwClock->observeRevoke(req.claims);
+    if (fault_.rmwClock) fault_.rmwClock->observeRevoke(req);
     auto response = co_await storage::StorageService::revokeEcScope(ctx, req);
     if (response && response->result) {
       if (fault_.rmwClock) fault_.rmwClock->observeRevokeAck(req.claims, response->result->claims);
       std::lock_guard lock(fault_.mutex);
       ++fault_.actualRevokes;
       if (fault_.fail && fault_.scope == req.claims.scopeId)
-        co_return makeError(StatusCode::kNotImplemented, "test fault after actual durable revoke");
+        co_return makeError(fault_.failureCode, "test fault after actual durable revoke");
     }
     co_return response;
   }
@@ -1536,6 +1538,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 // The following fragments require TestEcFileNativeWrite to be defined first.
 #include "EcFileNativeWriteTests.inc"
 #include "EcRmwClockNativeTests.inc"
+#include "EcRevokeClockNativeTests.inc"
 #include "EcRmwBindConflictNativeTests.inc"
 #include "EcFileOutputNativeTests.inc"
 #include "EcFileOutputResolutionNativeTests.inc"
