@@ -5,6 +5,7 @@
 #include <functional>
 #include <fcntl.h>
 #include <folly/ScopeGuard.h>
+#include <folly/io/async/Request.h>
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
@@ -59,6 +60,91 @@ void smallClient(net::Client::Config &config) {
 }
 
 struct StageReplyDropState {
+  // A single-block request visits just one recipient at a time. Expose a
+  // neighbouring authorization tick only across the selected real RPC boundary.
+  struct StampClock {
+    enum class Boundary { Predecessor, Final };
+    enum class Conditions { CatchUp, Frozen, ShortDeadline, ShortCatchUp };
+    struct Node : folly::RequestData {
+      explicit Node(uint8_t position) : position(position) {}
+      static const folly::RequestToken &token() {
+        static const folly::RequestToken token("TestEcNativeRepairService::StampClock::Node");
+        return token;
+      }
+      bool hasCallback() override { return false; }
+      uint8_t position;
+    };
+    // Network forwarding creates a new request context. A suspended parent
+    // resumes in its own context, including after switching helper executors.
+    struct ScopedNode {
+      ScopedNode(const StampClock &clock, uint8_t position) {
+        if (clock.enabled.load(std::memory_order_relaxed)) guard.emplace(Node::token(), std::make_unique<Node>(position));
+      }
+      std::optional<folly::ShallowCopyRequestContextScopeGuard> guard;
+    };
+    std::atomic<bool> enabled{false};
+    std::mutex mutex;
+    Uuid operation = Uuid::zero();
+    Boundary selected = Boundary::Predecessor;
+    bool frozen = false;
+    std::chrono::milliseconds untilTick{500};
+    unsigned observations = 0, earlySamples = 0, caughtUpSamples = 0;
+    uint64_t issued = 0, expires = 0;
+    uint64_t receiverBudgetMicros = 0;
+    std::array<uint64_t, 10> incomingIssued{};
+    std::array<uint64_t, 10> lastTick{};
+    unsigned regressions = 0;
+    std::optional<std::chrono::steady_clock::time_point> firstSample, firstCaughtUp;
+
+    void recordBudget(const Uuid &id, uint8_t position, uint64_t budget) {
+      if (!enabled.load(std::memory_order_relaxed)) return;
+      std::lock_guard lock(mutex);
+      // Position 4 receives the selected predecessor. Position 8 receives the
+      // terminal's successful reply and owns the budget for checking that reply.
+      if (id == operation && position == (selected == Boundary::Predecessor ? 4 : 8))
+        receiverBudgetMicros = budget;
+    }
+
+    void observe(const Uuid &id, uint8_t position, Boundary boundary, uint64_t stamp, uint64_t expiry) {
+      if (!enabled.load(std::memory_order_relaxed)) return;
+      std::lock_guard lock(mutex);
+      if (id != operation) return;
+      if (boundary == Boundary::Predecessor && position < incomingIssued.size())
+        incomingIssued[position] = stamp;
+      if (selected == boundary && position == (boundary == Boundary::Predecessor ? 4 : 9)) {
+        ++observations;
+        issued = stamp;
+        expires = expiry;
+      }
+    }
+    uint64_t now() {
+      auto context = folly::RequestContext::try_get();
+      auto *node = context ? dynamic_cast<Node *>(context->getContextData(Node::token())) : nullptr;
+      if (!node || node->position >= lastTick.size()) return 1001;  // Separate target/data request.
+      std::lock_guard lock(mutex);
+      const auto remember = [&](uint64_t tick) {
+        auto &previous = lastTick[node->position];
+        if (tick < previous) ++regressions;
+        previous = tick;
+        return tick;
+      };
+      if (node->position == (selected == Boundary::Predecessor ? 3 : 9)) return remember(1002);
+      if (!observations) return remember(1001);
+      const bool receiver = node->position == (selected == Boundary::Predecessor ? 4 : 8);
+      const auto current = std::chrono::steady_clock::now();
+      if (receiver && !firstSample) firstSample = current;
+      if (frozen || !firstSample || current - *firstSample < untilTick) {
+        if (receiver) ++earlySamples;
+        return remember(1001);
+      }
+      if (receiver) {
+        ++caughtUpSamples;
+        if (!firstCaughtUp) firstCaughtUp = current;
+      }
+      return remember(1002);
+    }
+  } stampClock;
+
   struct DirectBudgetHold {
     struct Snapshot {
       size_t held = 0, entered = 0, finished = 0, duplicatePositionFour = 0;
@@ -212,6 +298,7 @@ struct StageReplyDropState {
   std::shared_ptr<ReadDelay> delayedHelper;
   std::vector<std::shared_ptr<ReadDelay>> delayedBegins;
   std::function<void(const EcBeginStageV2Req &, EcStageV2Rsp &, serde::CallContext &)> observeBegin;
+  std::function<void(const EcHelperClockBinding &)> observeConfirmedClock;
   size_t beginCalls = 0;
   size_t queryCalls = 0;
   size_t reconcileCalls = 0;
@@ -238,14 +325,54 @@ class StageReplyDropStorageService : public StorageService {
       : StorageService(storageOperator),
         fault_(fault) {}
 
+  template <class Request>
+  void observeIncoming(const Request &r) {
+    fault_.stampClock.observe(r.plan.operationId, r.packet.nextHelper,
+                              StageReplyDropState::StampClock::Boundary::Predecessor,
+                              r.predecessor.issuedAtSeconds, r.predecessor.expiresAtSeconds);
+  }
+  template <class Request, class Response>
+  void observeFinal(const Request &r, const Response &response) {
+    if (response && response->result)
+      fault_.stampClock.observe(r.plan.operationId, r.packet.nextHelper,
+                                StageReplyDropState::StampClock::Boundary::Final,
+                                response->result->finalStamp.issuedAtSeconds, response->result->finalStamp.expiresAtSeconds);
+  }
+
+  CoTryTask<EcHelperClockPrepareRsp> prepareEcHelperClock(serde::CallContext &ctx, const EcHelperClockPrepareReq &r) {
+    StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, r.binding.position);
+    auto result = co_await StorageService::prepareEcHelperClock(ctx, r);
+    if (result && result->result) {
+      std::lock_guard lock(fault_.mutex);
+      if (fault_.observeConfirmedClock) fault_.observeConfirmedClock(result->result->binding);
+    }
+    co_return result;
+  }
+
+  CoTryTask<EcHelperHopRsp> executeClockedEcHelper(serde::CallContext &ctx, const EcClockedHelperReq &request) {
+    StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, request.request.packet.nextHelper);
+    fault_.stampClock.recordBudget(request.request.plan.operationId, request.request.packet.nextHelper,
+                                   request.confirmation.binding.budgetMicros);
+    observeIncoming(request.request);
+    auto result = co_await StorageService::executeClockedEcHelper(ctx, request);
+    observeFinal(request.request, result);
+    co_return result;
+  }
+
   CoTryTask<EcHelperDirectHopRsp> executeClockedEcHelperDirect(serde::CallContext &ctx,
                                                                const EcClockedHelperDirectReq &request) {
+    StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, request.request.packet.nextHelper);
+    fault_.stampClock.recordBudget(request.request.plan.operationId, request.request.packet.nextHelper,
+                                   request.confirmation.binding.budgetMicros);
     auto finished = folly::makeGuard([&] {
       std::lock_guard lock(fault_.mutex);
       ++fault_.clockedDirectFinished;
       fault_.directChanged.notify_all();
     });
-    co_return co_await StorageService::executeClockedEcHelperDirect(ctx, request);
+    observeIncoming(request.request);
+    auto result = co_await StorageService::executeClockedEcHelperDirect(ctx, request);
+    observeFinal(request.request, result);
+    co_return result;
   }
 
   void disconnectDirect(const net::TransportPtr &transport) {
@@ -267,6 +394,8 @@ class StageReplyDropStorageService : public StorageService {
 
   CoTryTask<EcHelperDirectHopRsp> executeEcHelperDirect(serde::CallContext &ctx,
                                                       const EcHelperDirectHopReq &request) {
+    StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, request.packet.nextHelper);
+    observeIncoming(request);
     const auto position = request.packet.nextHelper;
     bool tracked = false;
     std::shared_ptr<StageReplyDropState::ReadDelay> delay;
@@ -302,6 +431,7 @@ class StageReplyDropStorageService : public StorageService {
     // permits are still owned. This handler has not entered its Operator yet.
     if (budgetTracked && position == 4) co_await budget->release;
     auto result = co_await StorageService::executeEcHelperDirect(ctx, request);
+    observeFinal(request, result);
     bool drop = false;
     if (tracked && result && result->result) {
       const auto size = serde::serialize(*result).size();
@@ -364,6 +494,8 @@ class StageReplyDropStorageService : public StorageService {
   }
 
   CoTryTask<EcHelperHopRsp> executeEcHelper(serde::CallContext &ctx, const EcHelperHopReq &request) {
+    StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, request.packet.nextHelper);
+    observeIncoming(request);
     std::shared_ptr<StageReplyDropState::ConcurrentWindow> window;
     {
       std::lock_guard lock(fault_.mutex);
@@ -412,7 +544,9 @@ class StageReplyDropStorageService : public StorageService {
       delay->entered.set_value();
       co_await delay->resume;
     }
-    co_return co_await StorageService::executeEcHelper(ctx, request);
+    auto result = co_await StorageService::executeEcHelper(ctx, request);
+    observeFinal(request, result);
+    co_return result;
   }
   CoTryTask<EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const EcBeginStageV2Req &request) {
     {
@@ -1530,12 +1664,16 @@ class TestEcNativeRepairService : public TestEcStageService {
       EXPECT_EQ(*after, *before);
     }
   }
+  void exerciseStampBoundary(StageReplyDropState::StampClock::Boundary boundary, bool direct, bool clocked,
+                             StageReplyDropState::StampClock::Conditions conditions =
+                                 StageReplyDropState::StampClock::Conditions::CatchUp);
   std::unique_ptr<EcHelperKey> helperKey_;
   std::array<EcScopeEndpoint, 12> endpoints_;
 };
 
 #include "EcHelperDirectNativeTests.inc"
 #include "EcHelperTransportNativeTests.inc"
+#include "EcHelperStampNativeTests.inc"
 
 TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) {
   using namespace hf3fs::client::ec;

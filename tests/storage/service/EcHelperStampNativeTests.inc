@@ -1,0 +1,221 @@
+// Included by the native TCP/Rust fixture.
+using StampBoundary = StageReplyDropState::StampClock::Boundary;
+using StampConditions = StageReplyDropState::StampClock::Conditions;
+
+void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bool direct, bool clocked,
+                                                      StampConditions conditions) {
+  auto value = prepare({0, 11}, 257, 1);
+  ASSERT_OK(value);
+  if (direct) {
+    ASSERT_OK(beginDirect(*value));
+  }
+  armDirect(*value);
+  auto &watch = replyDrop_.stampClock;
+  {
+    std::lock_guard lock(watch.mutex);
+    watch.operation = value->plan->input().operationId;
+    watch.selected = boundary;
+    watch.frozen = conditions == StampConditions::Frozen || conditions == StampConditions::ShortDeadline;
+    if (conditions == StampConditions::ShortCatchUp) watch.untilTick = std::chrono::milliseconds(100);
+    watch.enabled.store(true, std::memory_order_relaxed);
+  }
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&watch] { return watch.now(); });
+  SCOPE_EXIT {
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  config_.storage().set_require_ec_helper_clock_handshake(clocked);
+  auto code = StatusCode::kOK;
+  uint64_t finalIssued = 0;
+  size_t hops = 0;
+  const auto requestControl = [&] {
+    auto ctl = control();
+    if (conditions == StampConditions::ShortDeadline || conditions == StampConditions::ShortCatchUp)
+      ctl.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(950);
+    return ctl;
+  };
+  if (direct) {
+    auto wire = directRequest(*value);
+    ASSERT_OK(wire);
+    bool dispatched = false;
+    if (clocked) {
+      wire->version = kEcHelperClockedDirectVersion;
+      wire->deadlineUnixMillis = 0;
+    }
+    auto result = clocked ? blockingWait(client_->executeClockedEcHelperDirect(*wire, requestControl(), dispatched))
+                          : blockingWait(client_->executeEcHelperDirect(*wire, requestControl()));
+    if (clocked) {
+      EXPECT_TRUE(dispatched);
+    }
+    code = result ? StatusCode::kOK : result.error().code();
+    if (result) {
+      finalIssued = result->finalStamp.issuedAtSeconds;
+      EXPECT_EQ(result->appendedTargetMask, 3);
+      EXPECT_TRUE(verifyEcHelperDirectResult(*helperKey_, *value->plan, *wire, *result, 1002));
+    }
+    hops = clocked ? clockDirects_.load() : directTrace().entered;
+  } else {
+    auto wire = request(*value);
+    if (clocked) wire.deadlineUnixMillis = 0;
+    auto result = clocked ? blockingWait(client_->executeClockedEcHelper(std::move(wire), requestControl()))
+                          : blockingWait(client_->executeEcHelper(std::move(wire), requestControl()));
+    code = result ? StatusCode::kOK : result.error().code();
+    if (result) {
+      finalIssued = result->finalStamp.issuedAtSeconds;
+      EXPECT_TRUE(verifyEcHelperFinal(*helperKey_, *value->plan, *result, 1002, clocked));
+      EXPECT_EQ(result->packet.outputs[0].data, value->data.shards[0]);
+      EXPECT_EQ(result->packet.outputs[1].data, value->data.shards[11]);
+    }
+    hops = clocked ? clockReturns_.load() : helperDispatches_.load();
+  }
+  const auto trace = directTrace();
+  const bool catchUp = conditions == StampConditions::CatchUp || conditions == StampConditions::ShortCatchUp;
+  RecordProperty("business_status", code);
+  RecordProperty("helper_calls", static_cast<int>(hops));
+  RecordProperty("successful_appends", static_cast<int>(trace.appends.size()));
+  {
+    std::lock_guard lock(watch.mutex);
+    EXPECT_EQ(watch.observations, 1u);
+    EXPECT_EQ(watch.issued, 1002u);
+    // Actual authenticated RPCs show that all predecessors arriving at the
+    // faster signer were issued on 1001. In particular position 8's own
+    // predecessor was live before it receives a newly issued final proof.
+    const size_t signer = boundary == StampBoundary::Predecessor ? 3 : 9;
+    for (size_t pos = 1; pos <= signer; ++pos) EXPECT_EQ(watch.incomingIssued[pos], 1001u) << pos;
+    RecordProperty("signer_incoming_issued", static_cast<int>(watch.incomingIssued[signer]));
+    RecordProperty("observed_proof_issued", static_cast<int>(watch.issued));
+    RecordProperty("node_clock_regressions", static_cast<int>(watch.regressions));
+    EXPECT_EQ(watch.regressions, 0u);
+    if (boundary == StampBoundary::Final) {
+      RecordProperty("returning_verifier_incoming_issued", static_cast<int>(watch.incomingIssued[8]));
+    }
+    EXPECT_GT(watch.earlySamples, 0u);
+    RecordProperty("slow_samples", static_cast<int>(watch.earlySamples));
+    RecordProperty("caught_up_samples", static_cast<int>(watch.caughtUpSamples));
+    RecordProperty("scheduled_tick_ms", watch.frozen ? -1 : static_cast<int>(watch.untilTick.count()));
+    if (watch.firstCaughtUp && watch.firstSample)
+      RecordProperty("observed_tick_us", static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(
+          *watch.firstCaughtUp - *watch.firstSample).count()));
+    if (conditions == StampConditions::ShortDeadline || conditions == StampConditions::ShortCatchUp) {
+      RecordProperty("receiver_budget_us", static_cast<int>(watch.receiverBudgetMicros));
+      EXPECT_GT(watch.receiverBudgetMicros, 0u);
+      EXPECT_LT(watch.receiverBudgetMicros, 1'000'000u);
+    }
+    if (clocked && catchUp) {
+      EXPECT_GT(watch.caughtUpSamples, 0u);
+    }
+  }
+  // Even when the previous implementation loses the small final response,
+  // inspect the *original* two physical allocations and verify their contents.
+  if (direct && (boundary == StampBoundary::Final || code == StatusCode::kOK)) {
+    ASSERT_EQ(trace.appendAttempts.size(), 2u);
+    ASSERT_EQ(trace.appends, trace.appendAttempts);
+    EXPECT_NE(trace.appends[0].first, trace.appends[1].first);
+    EXPECT_EQ(trace.appends[0].second, 0u);
+    EXPECT_EQ(trace.appends[1].second, 0u);
+    ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+  } else {
+    EXPECT_TRUE(trace.appendAttempts.empty());
+  }
+  if (clocked && catchUp) {
+    EXPECT_EQ(code, StatusCode::kOK);
+    EXPECT_EQ(finalIssued, 1002u);
+    EXPECT_EQ(hops, 10u);
+  } else {
+    const auto expected = conditions == StampConditions::ShortDeadline ? StorageClientCode::kTimeout
+                                                                        : StatusCode::kAuthenticationFail;
+    EXPECT_EQ(code, direct ? StorageCode::kEcSealOutcomeUnknown : expected);
+    EXPECT_EQ(hops, boundary == StampBoundary::Final ? 10u : 5u);
+  }
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnAcceptsPredecessorAfterReceiverTick) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, true);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnAcceptsFinalAfterReceiverTick) {
+  exerciseStampBoundary(StampBoundary::Final, false, true);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectAcceptsPredecessorAfterReceiverTick) {
+  exerciseStampBoundary(StampBoundary::Predecessor, true, true);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectAcceptsFinalAfterBothTargetsAppend) {
+  exerciseStampBoundary(StampBoundary::Final, true, true);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectFrozenFinalKeepsOriginalAppendsUnknown) {
+  exerciseStampBoundary(StampBoundary::Final, true, true, StampConditions::Frozen);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnShortDeadlineStopsAtPredecessor) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, true, StampConditions::ShortDeadline);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectShortDeadlineKeepsFinalAppendsUnknown) {
+  exerciseStampBoundary(StampBoundary::Final, true, true, StampConditions::ShortDeadline);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnShortBudgetObservesPredecessorInTime) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, true, StampConditions::ShortCatchUp);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectShortBudgetObservesFinalWithoutAnotherAppend) {
+  exerciseStampBoundary(StampBoundary::Final, true, true, StampConditions::ShortCatchUp);
+}
+
+TEST_F(TestEcNativeRepairService, LegacyReturnStillRejectsAnAdjacentPredecessor) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, false);
+}
+
+TEST_F(TestEcNativeRepairService, LegacyDirectAdjacentFinalKeepsOriginalAppendsUnknown) {
+  exerciseStampBoundary(StampBoundary::Final, true, false);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnRechecksAcceptedPredecessorAfterNextPrepare) {
+  auto value = prepare({0, 11}, 257, 1);
+  ASSERT_OK(value);
+  auto wire = request(*value);
+  wire.deadlineUnixMillis = 0;
+  // Position 3 legitimately holds a shorter grant. Its stamped result at
+  // position 4 expires at 1003, while position 4's own grant is still live.
+  auto claims = makeEcHelperClaims(*value->plan, 3, 1, 1000, 3);
+  ASSERT_OK(claims);
+  auto grant = signEcHelperGrant(*helperKey_, *claims, 1000);
+  ASSERT_OK(grant);
+  wire.helpers[3] = *grant;
+  auto &watch = replyDrop_.stampClock;
+  {
+    std::lock_guard lock(watch.mutex);
+    watch.operation = value->plan->input().operationId;
+    watch.enabled.store(true, std::memory_order_relaxed);
+  }
+  std::atomic<uint64_t> now{1002};
+  std::atomic<unsigned> confirmations{0};
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeConfirmedClock = [&](const EcHelperClockBinding &b) {
+      if (b.planDigest == value->plan->digest() && b.mode == kEcHelperClockReturn && b.block == 0 && b.position == 5) {
+        ++confirmations;
+        now.store(1003);
+      }
+    };
+  }
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&now] { return now.load(); });
+  SCOPE_EXIT {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeConfirmedClock = {};
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  config_.storage().set_require_ec_helper_clock_handshake(true);
+  auto result = blockingWait(client_->executeClockedEcHelper(std::move(wire), control()));
+  RecordProperty("helper_calls", static_cast<int>(clockReturns_.load()));
+  RecordProperty("next_prepare_receipts", static_cast<int>(confirmations.load()));
+  ASSERT_ERROR(result, StatusCode::kAuthenticationFail);
+  EXPECT_GT(confirmations.load(), 0u);
+  EXPECT_EQ(clockReturns_.load(), 5u);
+  std::lock_guard lock(watch.mutex);
+  EXPECT_EQ(watch.observations, 1u);
+  EXPECT_EQ(watch.issued, 1002u);
+  EXPECT_EQ(watch.expires, 1003u);
+}
