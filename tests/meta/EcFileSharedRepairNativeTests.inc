@@ -169,6 +169,184 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
 }
 
+class TestEcSharedRevokeClock : public TestEcFileNativeRepair {
+ protected:
+  bool enableRmwClockFault() const override { return true; }
+
+  auto issuedLayout(const EcFileRepairIntent &i) {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+    return blockingWait(EcSharedRepairCatalog::get(tx, i.owner, i.object, i.child));
+  }
+};
+
+TEST_F(TestEcSharedRevokeClock, SharedPublicationAndAbortPersistExactReplacementAcks) {
+  using namespace hf3fs::client::ec;
+  using Clock = detail::EcRmwClockFault;
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(key);
+  enum class Scenario { PublishEarly, AbortEarly, AbortLostAck };
+  for (auto scenario : {Scenario::PublishEarly, Scenario::AbortEarly, Scenario::AbortLostAck}) {
+    const bool publish = scenario == Scenario::PublishEarly;
+    const bool lost = scenario == Scenario::AbortLostAck;
+    const auto label = publish ? "shared-clock-publish" : lost ? "shared-clock-lost-ack" : "shared-clock-abort";
+    SCOPED_TRACE(label);
+    auto open = request<OpenEcFileSessionReq>();
+    open.createNew = true;
+    open.path = PathAt(parent_, label);
+    open.session = Uuid::random();
+    open.shardBytes = kShardBytes;
+    open.rights = 3;
+    open.perm = Permission{0600};
+    auto opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    AdvanceEcFilePwriteReq write;
+    ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 17, 53), false, write));
+    opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    const uint16_t mask = scenario == Scenario::AbortEarly ? 1 : 2049;
+    auto run = prepareEcTreeRepair(opened->session, opened->root, label, 0, mask,
+                                   EcFileRepairMode::ClientPipeline, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    ASSERT_OK(run);
+    run->intent.version = kEcSharedFileRepairVersion;
+    const auto &intent = run->intent;
+    auto begin = request<BeginEcFileRepairReq>();
+    begin.intent = intent;
+    begin.uuid = intent.request;
+    ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+    auto prepare = request<PrepareEcSharedFileRepairReq>();
+    prepare.intent = intent;
+    prepare.uuid = run->prepareRequest;
+    auto issued = blockingWait(metaClient_->prepareEcSharedFileRepair(prepare));
+    ASSERT_OK(issued);
+    ASSERT_TRUE(issued->access);
+    const auto &grants = *issued->access;
+    const auto &first = grants.firstWrite.claims;
+    ASSERT_EQ(first.scopeKind, storage::EcGrantScope::WriteOperation);
+    ASSERT_EQ(first.scopeId, intent.child);
+    ASSERT_EQ(grants.secondWrite.has_value(), mask == 2049);
+    auto &probe = *controlFault_.rmwClock;
+    {
+      std::lock_guard lock(probe.mutex);
+      probe.revokeScope = first.scopeId;
+      probe.revokeTarget = first.targetId;
+      probe.revokeMode = lost ? Clock::Mode::Normal : Clock::Mode::CatchUp;
+      probe.revokeCalls.clear();
+      probe.until = {};
+    }
+    auto deliveries = [&] {
+      std::lock_guard lock(probe.mutex);
+      return probe.revokeCalls;
+    };
+    auto close = request<CloseEcFileRepairDebtReq>();
+    close.intent = intent;
+    close.uuid = run->closeRequest;
+    close.outputRevocation = run->outputRevocation;
+    close.sourceRevocation = run->sourceRevocation;
+    if (publish) {
+      auto path = std::filesystem::path(traces_.path().string()) / label;
+      auto journal = EcTreeRepairJournal::create(path, *run);
+      ASSERT_OK(journal);
+      auto completed = (*client)->repair(**journal, EcStripeControl{SteadyClock::now() + 120_s, {}});
+      ASSERT_FALSE(completed.failure) << (completed.failure ? completed.failure->describe() : "");
+      ASSERT_TRUE(completed.progress.record);
+      ASSERT_EQ(completed.progress.record->state, EcFileRepairState::Published);
+    } else if (lost) {
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.scope = first.scopeId;
+        controlFault_.failureCode = StatusCode::kAuthenticationFail;
+        controlFault_.fail = true;
+      }
+      ASSERT_ERROR(blockingWait(metaClient_->closeEcFileRepairDebt(close)), StatusCode::kAuthenticationFail);
+      ASSERT_EQ(deliveries().size(), 1u);
+      auto pending = issuedLayout(intent);
+      ASSERT_OK(pending);
+      ASSERT_TRUE(pending->drain);
+      ASSERT_EQ(pending->state, EcSharedRepairState::Closing);
+      ASSERT_EQ(pending->layout.activeNewAllocations, 2u);
+      for (const auto &ack : pending->drain->observations) ASSERT_FALSE(ack);
+      auto query = blockingWait(exchangeEcDrain(*storageClient_, *pending->drain, 0, **key, Clock::wall, control(),
+                                                storage::EcScopeControlAction::Query));
+      ASSERT_OK(query);
+      ASSERT_TRUE(query->ack.claims.durable);
+      ASSERT_EQ(query->ack.claims.state, storage::EcScopeControlState::Drained);
+      std::lock_guard lock(controlFault_.mutex);
+      controlFault_.fail = false;
+    }
+
+    auto closed = blockingWait(metaClient_->closeEcFileRepairDebt(close));
+    ASSERT_OK(closed);
+    ASSERT_TRUE(closed->progress.outputDrained && closed->progress.sourceReleased);
+    auto saved = issuedLayout(intent);
+    ASSERT_OK(saved);
+    ASSERT_EQ(saved->state, publish ? EcSharedRepairState::Published : EcSharedRepairState::Aborted);
+    ASSERT_TRUE(saved->drain);
+    ASSERT_EQ(saved->layout.activeNewAllocations, 0u);
+    const auto &drain = *saved->drain;
+    ASSERT_EQ(drain.identity.endpoints.count, std::popcount(mask));
+    if (!publish) EXPECT_EQ(drain.identity.revocationId, close.outputRevocation);
+    const auto calls = deliveries();
+    ASSERT_EQ(calls.size(), 2u);
+    storage::EcScopeControlRequest initial, last;
+    ASSERT_OK(serde::deserialize(initial, calls.front().second));
+    ASSERT_OK(serde::deserialize(last, calls.back().second));
+    EXPECT_FALSE(initial.claims.nonce.is_nil());
+    EXPECT_EQ(initial.claims.revocationId, last.claims.revocationId);
+    if (lost) {
+      EXPECT_NE(initial.claims.nonce, last.claims.nonce);
+    } else {
+      EXPECT_EQ(calls.front().second, calls.back().second);
+      EXPECT_GE(calls.back().first - calls.front().first, std::chrono::seconds(1));
+    }
+    for (size_t n = 0; n < drain.observations.size(); ++n) {
+      ASSERT_FALSE(drain.retirements[n]);
+      if (n >= drain.identity.endpoints.count) {
+        ASSERT_FALSE(drain.observations[n]);
+        continue;
+      }
+      ASSERT_TRUE(drain.observations[n]);
+      const auto &ack = *drain.observations[n];
+      const auto &grant = n == 0 ? first : grants.secondWrite->claims;
+      const auto &claims = ack.request.claims;
+      EXPECT_EQ(claims.scopeId, grant.scopeId);
+      EXPECT_EQ(claims.scopeKind, grant.scopeKind);
+      EXPECT_EQ(claims.nodeId, grant.nodeId);
+      EXPECT_EQ(claims.chainId, grant.chainId);
+      EXPECT_EQ(claims.targetId, grant.targetId);
+      EXPECT_EQ(claims.engineUuid, grant.engineUuid);
+      EXPECT_EQ(claims.targetIncarnation, grant.targetIncarnation);
+      EXPECT_EQ(claims.revocationId, drain.identity.revocationId);
+      EXPECT_EQ(claims.action, storage::EcScopeControlAction::Revoke);
+      ASSERT_OK(EcVerifiedDrainAck::verify(**key, drain, n, ack.request, ack.ack));
+      EXPECT_TRUE(ack.ack.claims.durable);
+      EXPECT_EQ(ack.ack.claims.state, storage::EcScopeControlState::Drained);
+      EXPECT_EQ(ack.ack.claims.inflight, 0u);
+      if (!n) EXPECT_EQ(serde::serialize(ack.request), calls.back().second);
+    }
+    if (publish) {
+      auto repeat = request<AdvanceEcFileRepairReq>();
+      repeat.intent = intent;
+      repeat.uuid = run->publishRequest;
+      repeat.action = EcFileRepairAdvance::Publish;
+      ASSERT_OK(blockingWait(metaClient_->advanceEcFileRepair(repeat)));
+    }
+    ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
+    auto replay = issuedLayout(intent);
+    ASSERT_OK(replay);
+    ASSERT_TRUE(replay->drain);
+    EXPECT_EQ(serde::serialize(*replay->drain), serde::serialize(drain));
+    EXPECT_EQ(deliveries().size(), calls.size());
+    auto end = request<CloseEcFileSessionReq>();
+    end.object = intent.object;
+    end.session = intent.session;
+    ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+  }
+}
+
 TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethod;
