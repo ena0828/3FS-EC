@@ -689,9 +689,10 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     ASSERT_OK(blockingWait(reset->commit()));
     reset.reset();
     RecordProperty("private_fdb_reset", "user keys [empty, 0xff), before Meta initialization");
+    if (enableRmwClockFault())
+      controlFault_.rmwClock = replyDrop_.rmwClock = std::make_shared<detail::EcRmwClockFault>();
     if (enableFileRmw()) {
       txnObservation_ = std::make_shared<detail::EcNativeTxnObservation>();
-      if (enableRmwClockFault()) controlFault_.rmwClock = replyDrop_.rmwClock = std::make_shared<detail::EcRmwClockFault>();
       if (enableMountedTruncateFault()) replyDrop_.mountedTruncate = std::make_shared<detail::EcMountedTruncateFault>();
       if (enableRmwBindConflictFault()) replyDrop_.bindConflict = std::make_shared<detail::EcRmwBindConflictFault>();
       kv_ = std::make_shared<detail::EcObservedNativeEngine>(

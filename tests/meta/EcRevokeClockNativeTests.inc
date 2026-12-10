@@ -1,4 +1,4 @@
-class TestEcRevokeGrantClock : public TestEcFileNativeWrite {
+class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
  protected:
   using Mode = detail::EcRmwClockFault::Mode;
   bool enableRmwClockFault() const override { return true; }
