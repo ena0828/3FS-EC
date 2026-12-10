@@ -422,7 +422,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   const auto &object = repair.intent.object;
   const auto &owner = repair.intent.owner;
   const auto &id = repair.intent.child;
-  auto source = co_await EcTreeSourcePinCatalog::query(t, sourceIntent(repair));
+  auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(t, sourceIntent(repair), &birth);
   CO_RETURN_ON_ERROR(source);
   if (sources) *sources = source->allocations;
   if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);

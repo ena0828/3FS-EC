@@ -90,6 +90,9 @@ class EcTreeSourcePinCatalog {
  private:
   friend class EcFileRepairCatalog;
   friend class EcSharedRepairCatalog;
+  // A shared layout may reuse the birth it just validated in this same
+  // transaction. All mutable pin, manifest and allocation reads still run.
+  static CoTryTask<EcTreeSourcePinRecord> queryWithBirth(Tx &, const EcTreeSourcePinIntent &, const EcTreeBirth *);
   static CoTryTask<EcTreeSourcePinEvidence> pinSource(Tx &, const EcTreeSourcePinIntent &);
   // Counts all grants using this protected source. Only the shared catalog can
   // reserve a helper pin for its child's WriteOperation capability.

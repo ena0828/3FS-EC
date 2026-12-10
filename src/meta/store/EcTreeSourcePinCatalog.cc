@@ -211,14 +211,26 @@ CoTryTask<Void> requireHelperChildClosure(Tx &txn, const EcTreeSourcePinRecord &
 }  // namespace
 
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const EcTreeSourcePinIntent &intent) {
+  return queryWithBirth(txn, intent, nullptr);
+}
+
+CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(Tx &txn,
+                                                                       const EcTreeSourcePinIntent &intent,
+                                                                       const EcTreeBirth *checkedBirth) {
   CO_RETURN_ON_ERROR(validIntent(intent));
-  auto b = co_await birth(txn, intent.object);
-  CO_RETURN_ON_ERROR(b);
+  EcTreeBirth localBirth;
+  if (!checkedBirth) {
+    auto b = co_await birth(txn, intent.object);
+    CO_RETURN_ON_ERROR(b);
+    localBirth = std::move(*b);
+    checkedBirth = &localBirth;
+  }
+  if (checkedBirth->object != intent.object) co_return makeError(StatusCode::kDataCorruption);
   auto r = co_await require<EcTreeSourcePinRecord>(txn, pinKey(intent));
   CO_RETURN_ON_ERROR(r);
   if (!same(r->intent.owner, intent.owner)) co_return makeError(MetaCode::kNoPermission);
   if (!same(r->intent, intent)) co_return makeError(StatusCode::kTokenMismatch, "exact source intent changed");
-  CO_RETURN_ON_ERROR(validRecord(*r, *b));
+  CO_RETURN_ON_ERROR(validRecord(*r, *checkedBirth));
   if (r->drain) CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
   auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);
   CO_RETURN_ON_ERROR(m);

@@ -484,6 +484,38 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
     tickets[n].reset();
     ack = blockingWait(phys.control->execute(EcScopeControlAction::Revoke, *request, outputs[n]));
     ASSERT_OK(ack);
+    if (!n) {
+      const auto enrollment = ec_tree_detail::objectKey(kv::KeyPrefix::EcGcEnrollment, i.object);
+      auto accounting = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation,
+                                                     original.allocations.back().fragment.identity);
+      ASSERT_OK(accounting);
+      for (const auto &key : {enrollment, *accounting}) {
+        auto candidate = f.engine->createReadWriteTransaction();
+        Tx observed(*candidate, Tx::Profile::Repair);
+        ASSERT_OK(blockingWait(observe(observed)));
+
+        auto writer = f.engine->createReadWriteTransaction();
+        auto before = blockingWait(writer->get(key));
+        ASSERT_OK(before);
+        ASSERT_EQ(before->has_value(), key == *accounting);
+        ASSERT_OK(blockingWait(writer->set(key, "invalid")));
+        ASSERT_OK(blockingWait(writer->commit()));
+        ASSERT_ERROR(blockingWait(observed.commit()), TransactionCode::kConflict);
+        ASSERT_ERROR(run(observe), StatusCode::kDataCorruption);
+
+        auto restore = f.engine->createReadWriteTransaction();
+        if (*before) {
+          ASSERT_OK(blockingWait(restore->set(key, **before)));
+        } else {
+          ASSERT_OK(blockingWait(restore->clear(key)));
+        }
+        ASSERT_OK(blockingWait(restore->commit()));
+      }
+      auto unchanged = run([&](Tx &t) { return EcSharedRepairCatalog::get(t, i.owner, i.object, i.child); });
+      ASSERT_OK(unchanged);
+      ASSERT_TRUE(unchanged->drain);
+      EXPECT_FALSE(unchanged->drain->observations[n]);
+    }
     ASSERT_OK(run(observe));
     if (!n) {
       ASSERT_ERROR(run(finish), StatusCode::kTokenStale);
