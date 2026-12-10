@@ -42,7 +42,10 @@ CoTryTask<EcScopeControlRsp> StorageOperator::controlEcScope(const EcScopeContro
     response.result = makeError(StatusCode::kAuthenticationFail, "EC scope control is disabled");
     co_return response;
   }
-  auto valid = ecScopeControl_->validateRequest(action, request);
+  auto valid = ecScopeControl_->validateRequest(action, request, [this](TargetId id) -> std::shared_ptr<StorageTarget> {
+    auto target = components_.targetMap.getByTargetId(id);
+    return target ? (*target)->storageTarget : nullptr;
+  });
   if (!valid) {
     response.result = makeError(valid.error());
     co_return response;

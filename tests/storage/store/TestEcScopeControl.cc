@@ -382,6 +382,82 @@ TEST_F(TestEcScopeControlExecutor, MissingDenyAndWrongInstanceNeverProduceAck) {
   ASSERT_ERROR(execute(*request, EcScopeControlAction::Query), StatusCode::kTokenMismatch);
 }
 
+TEST_F(TestEcScopeControlExecutor, EarlyRefusalBindsSignedRequestAndCannotCloseAdmission) {
+  using ec_scope_control_detail::Codec;
+  auto intent = original;
+  intent.issuedAtSeconds = issued + 2;  // The fixture clock stays at issued + 1.
+  auto request = signEcScopeControl(*key, intent, intent.issuedAtSeconds);
+  ASSERT_OK(request);
+  auto targetLookup = [&](TargetId id) { return id == original.targetId ? target : nullptr; };
+  auto check = [&](const EcScopeControlRequest &req) {
+    return control->validateRequest(req.claims.action, req, targetLookup);
+  };
+  auto early = check(*request);
+  ASSERT_ERROR(early, StatusCode::kAuthenticationFail);
+  ASSERT_TRUE(Codec::matchesEarlyRevoke(*key, *request, early.error()));
+  Status transported = Status::OK;
+  ASSERT_OK(serde::deserialize(transported, serde::serialize(early.error())));
+  EXPECT_TRUE(Codec::matchesEarlyRevoke(*key, *request, transported));
+  auto invalidProof = std::string(transported.message());
+  invalidProof.back() = invalidProof.back() == '0' ? '1' : '0';
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *request, Status(StatusCode::kAuthenticationFail, invalidProof)));
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *request, Status(StorageClientCode::kTimeout, transported.message())));
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *request, Status(StatusCode::kAuthenticationFail)));
+  auto otherKey = testKey(keys.path(), 1);
+  ASSERT_OK(otherKey);
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(**otherKey, *request, transported));
+
+  auto changed = *request;
+  changed.claims.nonce = Uuid::random();
+  auto invalid = check(changed);
+  ASSERT_ERROR(invalid, StatusCode::kAuthenticationFail);
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, changed, invalid.error()));
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, changed, transported));
+  auto rejectsWithoutProof = [&](const char *caseName, auto changeClaims) {
+    SCOPED_TRACE(caseName);
+    auto claims = intent;
+    changeClaims(claims);
+    auto signedRequest = signEcScopeControl(*key, claims, claims.issuedAtSeconds);
+    ASSERT_OK(signedRequest);
+    auto rejected = check(*signedRequest);
+    ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+    EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *signedRequest, rejected.error()));
+    EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *signedRequest, transported));
+  };
+  rejectsWithoutProof("two seconds ahead", [](auto &c) { ++c.issuedAtSeconds; });
+  rejectsWithoutProof("replaced physical instance", [](auto &c) { c.targetIncarnation = Uuid::random(); });
+  rejectsWithoutProof("query", [](auto &c) { c.action = EcScopeControlAction::Query; });
+  rejectsWithoutProof("expired", [](auto &c) { c.issuedAtSeconds = issued - 1; c.expiresAtSeconds = issued; });
+  ASSERT_OK(scope->prepare(binding));
+  ASSERT_OK(scope->tryAdmit(binding));  // An early refusal did not install a deny.
+}
+
+TEST_F(TestEcScopeControlExecutor, ExpiryAfterDurableRevokeReturnsOrdinaryErrorUntilExactQuery) {
+  std::atomic<unsigned> samples{0};
+  auto timed = EcScopeControlExecutor::create(key, original.clusterAuthority, original.nodeId, [&] {
+    // Admission and the worker's precheck see an active request. Only its
+    // post-registry ACK check sees expiry.
+    return samples.fetch_add(1) < 2 ? issued : original.expiresAtSeconds;
+  });
+  ASSERT_OK(timed);
+  auto revoke = signEcScopeControl(*key, original, issued);
+  ASSERT_OK(revoke);
+  auto rejected = folly::coro::blockingWait((*timed)->execute(EcScopeControlAction::Revoke, *revoke, target));
+  ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+  EXPECT_EQ(samples.load(), 3u);
+  EXPECT_FALSE(ec_scope_control_detail::Codec::matchesEarlyRevoke(*key, *revoke, rejected.error()));
+  auto claims = original;
+  claims.action = EcScopeControlAction::Query;
+  claims.nonce = Uuid::random();
+  auto query = signEcScopeControl(*key, claims, issued);
+  ASSERT_OK(query);
+  auto observation = execute(*query, EcScopeControlAction::Query);
+  ASSERT_OK(observation);
+  ASSERT_OK(verifyEcScopeControlAck(*key, *observation, *query));
+  EXPECT_TRUE(observation->claims.durable);
+  EXPECT_EQ(observation->claims.state, EcScopeControlState::Drained);
+}
+
 TEST_F(TestEcScopeControlExecutor, DifferentRevocationCannotReplaceExistingFence) {
   auto request = signEcScopeControl(*key, original, issued);
   ASSERT_OK(request);

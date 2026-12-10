@@ -6,6 +6,9 @@
 #include <folly/ScopeGuard.h>
 #include <set>
 
+#include "EcDrainExchange.h"
+#include "client/storage/EcGrantActivation.h"
+#include "common/utils/SemaphoreGuard.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
@@ -26,6 +29,37 @@ storage::EcFragmentAccessV2 accessFor(const EcV2AllocationBinding &allocation, s
   return request;
 }
 }  // namespace
+CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &client,
+                                               const EcV2DrainRecord &record,
+                                               size_t index,
+                                               const storage::EcScopeControlKey &key,
+                                               std::function<uint64_t()> clock,
+                                               storage::client::EcRequestControl control,
+                                               storage::EcScopeControlAction action) {
+  using namespace hf3fs::storage;
+  control.deadline = client.scopeControlDeadline(control.deadline);
+  auto request = EcV2DrainCatalog::makeRequest(record, index, action, key, clock());
+  CO_RETURN_ON_ERROR(request);
+  auto ack = co_await client.controlEcScopeBefore(*request, control);
+  if (!ack && ec_scope_control_detail::Codec::matchesEarlyRevoke(key, *request, ack.error())) {
+    // The first native request has returned, releasing its I/O permit. No
+    // proof or ordinary error from the second request can start another call.
+    {
+      constexpr size_t maxWaitingRevokes = 32;
+      static Semaphore activationSlots{maxWaitingRevokes, maxWaitingRevokes};
+      SemaphoreGuard waiting(activationSlots);
+      if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
+      CO_RETURN_ON_ERROR(co_await storage::client::waitOneGrantTick(control));
+    }
+    const auto &c = request->claims;
+    CO_RETURN_ON_ERROR(verifyEcScopeControl(key, *request, c.clusterAuthority, c.nodeId, action, clock()));
+    ack = co_await client.controlEcScopeBefore(*request, control);
+  }
+  CO_RETURN_ON_ERROR(ack);
+  CO_RETURN_ON_ERROR(verifyEcScopeControlAck(key, *ack, *request));
+  co_return EcV2DrainObservation{std::move(*request), std::move(*ack)};
+}
+
 EcV2Coordinator::EcV2Coordinator(const Config &config,
                                  std::shared_ptr<client::ICommonMgmtdClient> mgmtd,
                                  std::shared_ptr<storage::client::StorageClient> storage)
@@ -377,19 +411,19 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
   co_return std::shared_ptr<const EcV2PublishEvidence>(
       new EcV2PublishEvidence(snapshot.record, std::move(manifest), *content));
 }
-CoTryTask<std::optional<EcVerifiedDrainAck>> EcV2Coordinator::observeDrain(const EcV2DrainRecord &record,
-                                                                           size_t index,
-                                                                           storage::EcScopeControlAction action) {
+CoTryTask<std::optional<EcVerifiedDrainAck>> EcV2Coordinator::observeDrain(
+    const EcV2DrainRecord &record,
+    size_t index,
+    storage::EcScopeControlAction action,
+    std::chrono::steady_clock::time_point deadline) {
   CO_RETURN_ON_ERROR(checkEnabled());
-  auto request = EcV2DrainCatalog::makeRequest(record, index, action, *controlKey_, wallSeconds());
-  CO_RETURN_ON_ERROR(request);
-  auto ack = action == storage::EcScopeControlAction::Revoke ? co_await storage_->revokeEcScope(*request)
-                                                             : co_await storage_->queryEcScopeDrain(*request);
-  CO_RETURN_ON_ERROR(ack);
-  // Pending is not evidence, but still must authenticate the complete reply.
-  CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(*controlKey_, *ack, *request));
-  if (ack->claims.state != storage::EcScopeControlState::Drained) co_return std::nullopt;
-  auto evidence = EcVerifiedDrainAck::verify(*controlKey_, record, index, *request, *ack);
+  storage::client::EcRequestControl control;
+  control.deadline = deadline;
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
+  auto observation = co_await exchangeEcDrain(*storage_, record, index, *controlKey_, wallSeconds, control, action);
+  CO_RETURN_ON_ERROR(observation);
+  if (observation->ack.claims.state != storage::EcScopeControlState::Drained) co_return std::nullopt;
+  auto evidence = EcVerifiedDrainAck::verify(*controlKey_, record, index, observation->request, observation->ack);
   CO_RETURN_ON_ERROR(evidence);
   co_return std::move(*evidence);
 }

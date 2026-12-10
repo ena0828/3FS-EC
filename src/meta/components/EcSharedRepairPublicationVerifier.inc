@@ -115,16 +115,13 @@ class EcSharedRepairPublicationVerifier {
         for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
           if (drain.observations[n]) continue;
           CO_RETURN_ON_ERROR(ready(control));
-          auto req = EcV2DrainCatalog::makeRequest(drain, n, storage::EcScopeControlAction::Revoke,
-                                                    *s->controlKey, s->config.now());
-          CO_RETURN_ON_ERROR(req);
-          auto ack = co_await s->storage->revokeEcScope(*req);
-          CO_RETURN_ON_ERROR(ack);
-          CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(*s->controlKey, *ack, *req));
-          if (ack->claims.state != storage::EcScopeControlState::Drained)
+          auto observation = co_await exchangeEcDrain(*s->storage, drain, n, *s->controlKey, s->config.now, control);
+          CO_RETURN_ON_ERROR(observation);
+          if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
             co_return makeError(StorageClientCode::kResourceBusy);
           auto saved = co_await transaction<EcV2DrainRecord>(*s, [&](Tx &tx) {
-            return EcSharedRepairCatalog::recordAck(tx, owner, object, child, n, *s->controlKey, *req, *ack);
+            return EcSharedRepairCatalog::recordAck(
+                tx, owner, object, child, n, *s->controlKey, observation->request, observation->ack);
           });
           CO_RETURN_ON_ERROR(saved);
         }

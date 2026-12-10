@@ -724,6 +724,17 @@ class StorageClient : public folly::MoveOnly {
 
   virtual CoTryTask<ChunkMetaVector> getAllChunkMetadata(const ChainId &chainId, const TargetId &targetId) = 0;
 
+  // One delivery under the caller's absolute deadline. Ordinary transport errors
+  // give no information about whether the target committed its durable deny.
+  CoTryTask<EcScopeControlAck> controlEcScopeBefore(const EcScopeControlRequest &, const EcRequestControl &);
+  std::chrono::steady_clock::time_point scopeControlDeadline(std::chrono::steady_clock::time_point outer) const {
+    const auto now = std::chrono::steady_clock::now();
+    if (outer <= now) return outer;
+    const auto rpcLimit = config_.retry().max_wait_time();
+    if (rpcLimit <= Duration::zero()) return now;
+    return outer - now <= rpcLimit ? outer : now + rpcLimit;
+  }
+
  protected:
   static const Config kDefaultConfig;
   const ClientId clientId_;

@@ -1,3 +1,4 @@
+#include "meta/components/EcDrainExchange.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include <chrono>
 
@@ -206,16 +207,9 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
       CO_RETURN_ON_ERROR(retired);
       if (ecTerminalAt(*retired, i)) continue;
       CO_RETURN_ON_ERROR(ready(control));
-      auto request = EcV2DrainCatalog::makeRequest(frozen,
-                                                   i,
-                                                   storage::EcScopeControlAction::Revoke,
-                                                   coordinator.controlKey(),
-                                                   wallSeconds());
-      CO_RETURN_ON_ERROR(request);
-      auto ack = co_await storage.revokeEcScope(*request);
-      CO_RETURN_ON_ERROR(ack);
-      CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(coordinator.controlKey(), *ack, *request));
-      if (ack->claims.state != storage::EcScopeControlState::Drained)
+      auto observation = co_await exchangeEcDrain(storage, frozen, i, coordinator.controlKey(), wallSeconds, control);
+      CO_RETURN_ON_ERROR(observation);
+      if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy,
                             "candidate drain is pending; retry the same child and revocations");
       CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
@@ -225,8 +219,8 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
                                                                  req.child,
                                                                  i,
                                                                  coordinator.controlKey(),
-                                                                 *request,
-                                                                 *ack);
+                                                                 observation->request,
+                                                                 observation->ack);
         CO_RETURN_ON_ERROR(stored);
         co_return Void{};
       }));
@@ -254,20 +248,14 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
       CO_RETURN_ON_ERROR(retired);
       if (ecTerminalAt(*retired, i)) continue;
       CO_RETURN_ON_ERROR(ready(control));
-      auto request = EcV2DrainCatalog::makeRequest(*closing,
-                                                   i,
-                                                   storage::EcScopeControlAction::Revoke,
-                                                   coordinator.controlKey(),
-                                                   wallSeconds());
-      CO_RETURN_ON_ERROR(request);
-      auto ack = co_await storage.revokeEcScope(*request);
-      CO_RETURN_ON_ERROR(ack);
-      CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(coordinator.controlKey(), *ack, *request));
-      if (ack->claims.state != storage::EcScopeControlState::Drained)
+      auto observation = co_await exchangeEcDrain(storage, *closing, i, coordinator.controlKey(), wallSeconds, control);
+      CO_RETURN_ON_ERROR(observation);
+      if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy,
                             "source drain is pending; retry the same child and revocations");
       CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
-        auto stored = co_await EcTreeSourcePinCatalog::recordAck(txn, pin, i, coordinator.controlKey(), *request, *ack);
+        auto stored = co_await EcTreeSourcePinCatalog::recordAck(
+            txn, pin, i, coordinator.controlKey(), observation->request, observation->ack);
         CO_RETURN_ON_ERROR(stored);
         co_return Void{};
       }));

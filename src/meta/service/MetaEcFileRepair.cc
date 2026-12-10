@@ -1,3 +1,4 @@
+#include "meta/components/EcDrainExchange.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include <chrono>
 
@@ -199,21 +200,17 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
       CO_RETURN_ON_ERROR(retired);
       if (ecTerminalAt(*retired, n)) continue;
       CO_RETURN_ON_ERROR(ready(control));
-      auto request = EcV2DrainCatalog::makeRequest(frozen,
-                                                   n,
-                                                   storage::EcScopeControlAction::Revoke,
-                                                   coordinator.controlKey(),
-                                                   wallSeconds());
-      CO_RETURN_ON_ERROR(request);
-      auto ack = co_await storage.revokeEcScope(*request);
-      CO_RETURN_ON_ERROR(ack);
-      CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(coordinator.controlKey(), *ack, *request));
-      if (ack->claims.state != storage::EcScopeControlState::Drained)
+      auto observation = co_await exchangeEcDrain(storage, frozen, n, coordinator.controlKey(), wallSeconds, control);
+      CO_RETURN_ON_ERROR(observation);
+      if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy);
       CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
+        const auto &key = coordinator.controlKey();
+        const auto &request = observation->request;
+        const auto &ack = observation->ack;
         auto stored = i.version == kEcSharedFileRepairVersion
-                          ? co_await EcSharedRepairCatalog::recordAck(tx, owner, i.object, i.child, n, coordinator.controlKey(), *request, *ack)
-                          : co_await EcFileExecutionCatalog::recordAck(tx, owner, i.object, i.child, n, coordinator.controlKey(), *request, *ack);
+                          ? co_await EcSharedRepairCatalog::recordAck(tx, owner, i.object, i.child, n, key, request, ack)
+                          : co_await EcFileExecutionCatalog::recordAck(tx, owner, i.object, i.child, n, key, request, ack);
         CO_RETURN_ON_ERROR(stored);
         co_return Void{};
       }));
@@ -248,19 +245,13 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     CO_RETURN_ON_ERROR(retired);
     if (ecTerminalAt(*retired, n)) continue;
     CO_RETURN_ON_ERROR(ready(control));
-    auto request = EcV2DrainCatalog::makeRequest(*source,
-                                                 n,
-                                                 storage::EcScopeControlAction::Revoke,
-                                                 coordinator.controlKey(),
-                                                 wallSeconds());
-    CO_RETURN_ON_ERROR(request);
-    auto ack = co_await storage.revokeEcScope(*request);
-    CO_RETURN_ON_ERROR(ack);
-    CO_RETURN_ON_ERROR(storage::verifyEcScopeControlAck(coordinator.controlKey(), *ack, *request));
-    if (ack->claims.state != storage::EcScopeControlState::Drained)
+    auto observation = co_await exchangeEcDrain(storage, *source, n, coordinator.controlKey(), wallSeconds, control);
+    CO_RETURN_ON_ERROR(observation);
+    if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
       co_return makeError(StorageClientCode::kResourceBusy);
     CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
-      auto stored = co_await EcTreeSourcePinCatalog::recordAck(tx, pin, n, coordinator.controlKey(), *request, *ack);
+      auto stored = co_await EcTreeSourcePinCatalog::recordAck(
+          tx, pin, n, coordinator.controlKey(), observation->request, observation->ack);
       CO_RETURN_ON_ERROR(stored);
       co_return Void{};
     }));

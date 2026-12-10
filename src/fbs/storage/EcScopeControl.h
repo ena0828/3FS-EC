@@ -136,9 +136,13 @@ class Codec {
                                     EcScopeControlAction,
                                     uint64_t);
   static Result<Void> verifyAck(const EcScopeControlKey &, const EcScopeControlAck &, const EcScopeControlRequest &);
+  // A pre-admission refusal is not a registry observation or a drain ACK.
+  // Its fixed diagnostic is carried by the existing AuthenticationFail response.
+  static bool matchesEarlyRevoke(const EcScopeControlKey &, const EcScopeControlRequest &, const Status &);
 
  private:
   friend class ::hf3fs::storage::EcScopeControlExecutor;
+  static Result<std::string> earlyRevokeProof(const EcScopeControlKey &, const EcScopeControlRequest &);
   // No public receipt factory accepts caller-supplied "drained" claims. The
   // disk executor alone calls this after a real registry observation.
   static Result<EcScopeControlAck> signObserved(const EcScopeControlKey &,

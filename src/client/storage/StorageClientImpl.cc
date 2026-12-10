@@ -3791,9 +3791,14 @@ CoTryTask<EcGcDiscoveryObservation> StorageClientImpl::getEcGcCapabilityControll
 }
 
 CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScope(const EcScopeControlRequest &request,
-                                                               EcScopeControlAction action) {
+                                                               EcScopeControlAction action,
+                                                               const EcRequestControl *control) {
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
-  if (request.claims.action != action) co_return makeError(StatusCode::kInvalidArg, "EC control action mismatch");
+  if ((action != EcScopeControlAction::Revoke && action != EcScopeControlAction::Query) ||
+      request.claims.action != action)
+    co_return makeError(StatusCode::kInvalidArg, "EC control action mismatch");
+  if (control && control->cancellation.isCancellationRequested())
+    co_return makeError(StorageClientCode::kRequestCanceled);
   if (!ecControlConcurrency_.try_wait())
     co_return makeError(StorageClientCode::kResourceBusy, "EC control client limit reached");
   auto budget = folly::makeGuard([this] { ecControlConcurrency_.signal(); });
@@ -3810,6 +3815,12 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScope(const EcScopeCont
   if (!routing || !routing->raw()) co_return makeError(StorageClientCode::kRoutingError);
   auto node = getNodeInfo(routing, flat::NodeId(request.claims.nodeId));
   CO_RETURN_ON_ERROR(node);
+  if (control) {
+    if (control->cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    const auto now = std::chrono::steady_clock::now();
+    if (control->deadline <= now) co_return makeError(StorageClientCode::kTimeout);
+    context.requestTimeout = std::min(context.requestTimeout, Duration(control->deadline - now));
+  }
   // Resolve only the exact signed node's address. Do not replace the persisted
   // instance using a chain's current owner or require SERVING/heartbeat state.
   Result<EcScopeControlRsp> response = makeError(StorageClientCode::kNotInitialized);
@@ -3841,6 +3852,18 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScope(const EcScopeCont
 }
 CoTryTask<EcScopeControlAck> StorageClientImpl::revokeEcScope(const EcScopeControlRequest &request) {
   return controlEcScope(request, EcScopeControlAction::Revoke);
+}
+CoTryTask<EcScopeControlAck> StorageClient::controlEcScopeBefore(const EcScopeControlRequest &request,
+                                                                const EcRequestControl &control) {
+  // Only the native RPC implementation can impose the remaining TCP budget.
+  // Keep the public StorageClient virtual table compatible with old callers.
+  if (auto *rpc = dynamic_cast<StorageClientImpl *>(this))
+    co_return co_await rpc->sendEcScopeControlBefore(request, control);
+  co_return makeError(StatusCode::kNotImplemented, "bounded EC scope control requires the RPC storage client");
+}
+CoTryTask<EcScopeControlAck> StorageClientImpl::sendEcScopeControlBefore(const EcScopeControlRequest &request,
+                                                                        const EcRequestControl &control) {
+  return controlEcScope(request, request.claims.action, &control);
 }
 CoTryTask<EcScopeControlAck> StorageClientImpl::queryEcScopeDrain(const EcScopeControlRequest &request) {
   return controlEcScope(request, EcScopeControlAction::Query);
