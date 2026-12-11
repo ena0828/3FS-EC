@@ -196,6 +196,43 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
     ASSERT_OK(ack);
     auto evidence = EcVerifiedDrainAck::verify(*target.key, *drain, n, *request, *ack);
     ASSERT_OK(evidence);
+    if (n == 0) {
+      // A valid endpoint receipt cannot certify a different metadata snapshot.
+      auto differentRevision = *drain;
+      ++differentRevision.identity.revision;
+      auto other = EcVerifiedDrainAck::verify(*target.key, differentRevision, n, *request, *ack);
+      ASSERT_OK(other);
+      ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, 0, *target.key, *other); }),
+                   StatusCode::kTokenMismatch);
+      auto wrongBinding = runTreeRead(f, [&](Tx &t) -> CoTryTask<EcV2DrainRecord> {
+        auto id = idKey(kv::KeyPrefix::EcFileTreeReadRange, intent.selection.object, intent.range);
+        auto range = co_await require<EcTreeReadRecord>(t, id);
+        CO_RETURN_ON_ERROR(range);
+        range->revocations[0] = Uuid::random();
+        CO_RETURN_ON_ERROR(co_await store(t, std::move(id), *range));
+        co_return co_await TreeReads::recordVerifiedAck(t, intent, 0, *target.key, *evidence);
+      });
+      ASSERT_ERROR(wrongBinding, StatusCode::kDataCorruption);
+
+      // Updating even the final protection account invalidates an in-flight
+      // receipt transaction. The same signed ACK must be admissible on retry.
+      auto attempt = f.engine->createReadWriteTransaction();
+      Tx pending(*attempt, TreeReads::transactionProfile());
+      ASSERT_OK(blockingWait(TreeReads::recordVerifiedAck(pending, intent, 0, *target.key, *evidence)));
+      auto account = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, metadata->allocations.back().fragment.identity);
+      ASSERT_OK(account);
+      ASSERT_OK(runTreeRead(f, [&](Tx &t) -> CoTryTask<Void> {
+        auto count = co_await require<EcTreeSourceAllocationRecord>(t, *account);
+        CO_RETURN_ON_ERROR(count);
+        ++count->registered;
+        ++count->released;
+        co_return co_await store(t, *account, *count);
+      }));
+      ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+      auto unchanged = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); });
+      ASSERT_OK(unchanged);
+      EXPECT_FALSE(unchanged->observations[n]);
+    }
     ASSERT_OK(
         runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, 0, *target.key, *evidence); }));
   }

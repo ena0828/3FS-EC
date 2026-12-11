@@ -10,6 +10,7 @@
 #include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2LifecycleUtils.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
+#include "meta/store/detail/EcTreeSourceAck.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -369,8 +370,25 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::recordAck(Tx &txn,
                                                              const storage::EcScopeControlKey &key,
                                                              const storage::EcScopeControlRequest &request,
                                                              const storage::EcScopeControlAck &ack) {
-  auto r = co_await query(txn, intent);
+  return ec_tree_detail::recordSourceAck(txn, intent, index, key, request, ack, nullptr);
+}
+
+CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAck(EcFileTreeTxnBudget &txn,
+                                                          const EcTreeSourcePinIntent &intent,
+                                                          size_t index,
+                                                          const storage::EcScopeControlKey &key,
+                                                          const storage::EcScopeControlRequest &request,
+                                                          const storage::EcScopeControlAck &ack,
+                                                          const ReadRangeAckBinding *range) {
+  auto r = co_await EcTreeSourcePinCatalog::query(txn, intent);
   CO_RETURN_ON_ERROR(r);
+  if (range) {
+    if (!r->drain || r->drain->identity.clusterAuthority != range->authority ||
+        r->drain->identity.revocationId != range->revocation)
+      co_return makeError(StatusCode::kDataCorruption, "tree source lost its exact drain record");
+    if (range->verifiedIdentity && !same(r->drain->identity, *range->verifiedIdentity))
+      co_return makeError(StatusCode::kTokenMismatch, "verified ACK belongs to a different tree read scope");
+  }
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source T0 is not durable");
   auto verified = EcVerifiedDrainAck::verify(key, *r->drain, index, request, ack);
   CO_RETURN_ON_ERROR(verified);

@@ -4,6 +4,7 @@
 #include <set>
 
 #include "meta/store/detail/EcFileMutationKeys.h"
+#include "meta/store/detail/EcTreeSourceAck.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -271,6 +272,25 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::closingSource(Tx &txn,
   co_return *source->drain;
 }
 
+namespace {
+CoTryTask<EcV2DrainRecord> recordRangeAck(Tx &txn,
+                                         const EcTreeReadIntent &intent,
+                                         size_t stripeIndex,
+                                         size_t endpointIndex,
+                                         const storage::EcScopeControlKey &key,
+                                         const storage::EcScopeControlRequest &request,
+                                         const storage::EcScopeControlAck &ack,
+                                         const EcV2DrainIdentity *verifiedIdentity) {
+  auto r = co_await retainedRange(txn, intent);
+  CO_RETURN_ON_ERROR(r);
+  CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
+  if (r->state == State::Active) co_return makeError(StatusCode::kInvalidArg, "tree range has not entered Closing");
+  const auto source = sourceIntent(*r, stripeIndex);
+  const ec_tree_detail::ReadRangeAckBinding binding{r->closeAuthority, r->revocations[stripeIndex], verifiedIdentity};
+  co_return co_await ec_tree_detail::recordSourceAck(txn, source, endpointIndex, key, request, ack, &binding);
+}
+}  // namespace
+
 CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordAck(Tx &txn,
                                                             const EcTreeReadIntent &intent,
                                                             size_t stripeIndex,
@@ -278,18 +298,7 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordAck(Tx &txn,
                                                             const storage::EcScopeControlKey &key,
                                                             const storage::EcScopeControlRequest &request,
                                                             const storage::EcScopeControlAck &ack) {
-  auto r = co_await retainedRange(txn, intent);
-  CO_RETURN_ON_ERROR(r);
-  CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
-  if (r->state == State::Active) co_return makeError(StatusCode::kInvalidArg, "tree range has not entered Closing");
-  auto drain = co_await closingSource(txn, intent, stripeIndex);
-  CO_RETURN_ON_ERROR(drain);
-  co_return co_await EcTreeSourcePinCatalog::recordAck(txn,
-                                                       sourceIntent(*r, stripeIndex),
-                                                       endpointIndex,
-                                                       key,
-                                                       request,
-                                                       ack);
+  return recordRangeAck(txn, intent, stripeIndex, endpointIndex, key, request, ack, nullptr);
 }
 
 CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordRetirement(Tx &txn,
@@ -328,16 +337,7 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordVerifiedAck(Tx &txn,
                                                                     size_t stripeIndex,
                                                                     const storage::EcScopeControlKey &key,
                                                                     const EcVerifiedDrainAck &evidence) {
-  auto drain = co_await closingSource(txn, intent, stripeIndex);
-  CO_RETURN_ON_ERROR(drain);
-  if (!same(drain->identity, evidence.identity_))
-    co_return makeError(StatusCode::kTokenMismatch, "verified ACK belongs to a different tree read scope");
-  co_return co_await recordAck(txn,
-                               intent,
-                               stripeIndex,
-                               evidence.index_,
-                               key,
-                               evidence.observation_.request,
-                               evidence.observation_.ack);
+  return recordRangeAck(txn, intent, stripeIndex, evidence.index_, key, evidence.observation_.request,
+                        evidence.observation_.ack, &evidence.identity_);
 }
 }  // namespace hf3fs::meta::server
