@@ -575,8 +575,7 @@ CoTryTask<uint64_t> EcFileMount::truncate(EcMountHandle h, flat::UserInfo u, uin
   });
 }
 Result<Void> EcFileMount::closeSession(Session &s, flat::UserInfo u) {
-  RETURN_ON_ERROR(recoverSession(s, u));
-  CHECK_RESULT(writer, this->writer(u));
+  CHECK_RESULT(writer, recoverSession(s, std::move(u)));
   CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
   if (closed.state != meta::EcFileSessionState::Closed) return makeError(StorageClientCode::kResourceBusy);
   auto old = state_->read(s.directory, "closed");
@@ -607,7 +606,8 @@ CoTryTask<Void> EcFileMount::flush(EcMountHandle h, flat::UserInfo u) {
   auto self = shared_from_this();
   return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
     CHECK_RESULT(s, self->find(h, u));
-    return self->recoverSession(*s, std::move(u));
+    RETURN_ON_ERROR(self->recoverSession(*s, std::move(u)));
+    return Void{};
   });
 }
 CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::UserInfo u) {
@@ -637,7 +637,7 @@ CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::User
         return std::move(*result);
       });
 }
-Result<Void> EcFileMount::recoverSession(Session &s, flat::UserInfo u) {
+Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session &s, flat::UserInfo u) {
   // Only ACTIVE indices are enumerated, never the unbounded audit history.
   // Missing or incomplete identity journals remain charged and fail closed.
   if (s.pendingRead)
@@ -713,7 +713,7 @@ Result<Void> EcFileMount::recoverSession(Session &s, flat::UserInfo u) {
       return makeError(StatusCode::kInvalidFormat);
   }
   s.debt = false;
-  return Void{};
+  return std::move(writer);
 }
 CoTryTask<Void> EcFileMount::recoverState() {
   auto held = admit();

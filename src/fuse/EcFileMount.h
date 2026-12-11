@@ -186,7 +186,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   Result<Void> closeReader(std::shared_ptr<client::ec::EcFileClient> &);
   Result<meta::OpenEcFileSessionRsp> reopen(Session &, flat::UserInfo);
   Result<EcMountOpenResult> openOwned(EcMountOpenRecord, flat::UserInfo);
-  Result<Void> recoverSession(Session &, flat::UserInfo);
+  Result<std::unique_ptr<client::ec::EcFilePwriteClient>> recoverSession(Session &, flat::UserInfo);
   Result<Void> closeSession(Session &, flat::UserInfo);
   Result<std::filesystem::path> next(Session &, std::string_view, uint64_t inputBytes = 0);
   Result<Void> reapCompleted();
