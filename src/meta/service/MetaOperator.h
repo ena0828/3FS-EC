@@ -107,6 +107,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<EcRangeRsp> queryEcRangeV2(QueryEcRangeV2Req req);
   CoTryTask<EcOwnedMutationRsp> queryEcOwnedMutationV2(QueryEcOwnedMutationV2Req req);
   CoTryTask<OpenEcFileSessionRsp> openEcFileSession(OpenEcFileSessionReq req);
+  CoTryTask<ResolveEcFileOpenRsp> resolveEcFileOpen(ResolveEcFileOpenReq req);
   CoTryTask<EcFilePwriteRsp> beginEcFilePwrite(BeginEcFilePwriteReq req);
   CoTryTask<EcFilePwriteRsp> queryEcFilePwrite(QueryEcFilePwriteReq req);
   CoTryTask<EcFilePwriteRsp> advanceEcFilePwrite(AdvanceEcFilePwriteReq req);

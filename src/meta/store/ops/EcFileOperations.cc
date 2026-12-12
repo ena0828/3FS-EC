@@ -118,19 +118,7 @@ class OpenEcFileSessionOp final : public Operation<OpenEcFileSessionRsp> {
     auto session = req_.createNew ? co_await EcFileSessionCatalog::open(txn, req_.user, intent)
                                   : co_await EcFileSessionCatalog::openExisting(txn, req_.user, req_);
     CO_RETURN_ON_ERROR(session);
-    auto root = co_await EcFileLifecycleCatalog::historicalRoot(txn, ref);
-    CO_RETURN_ON_ERROR(root);
-    auto object = co_await EcCatalog::getObject(txn, ref);
-    CO_RETURN_ON_ERROR(object);
-    auto inode = co_await Inode::load(txn, ref.inode);
-    CO_RETURN_ON_ERROR(inode);
-    if (!*inode) co_return makeError(StatusCode::kDataCorruption);
-    OpenEcFileSessionRsp rsp;
-    rsp.session = std::move(*session);
-    rsp.root = std::move(*root);
-    rsp.object = std::move(*object);
-    rsp.inode = std::move(**inode);
-    co_return rsp;
+    co_return co_await describeEcFileSession(txn, std::move(*session));
   }
 
  private:
@@ -139,6 +127,24 @@ class OpenEcFileSessionOp final : public Operation<OpenEcFileSessionRsp> {
   Uuid incarnation_ = Uuid::random();
 };
 }  // namespace
+
+CoTryTask<OpenEcFileSessionRsp> describeEcFileSession(EcFileTreeTxnBudget &txn, EcFileSessionRecord session) {
+  const auto ref = session.intent.object;
+  auto root = co_await EcFileLifecycleCatalog::historicalRoot(txn, ref);
+  CO_RETURN_ON_ERROR(root);
+  auto object = co_await EcCatalog::getObject(txn, ref);
+  CO_RETURN_ON_ERROR(object);
+  auto inode = co_await Inode::load(txn, ref.inode);
+  CO_RETURN_ON_ERROR(inode);
+  if (!*inode) co_return makeError(StatusCode::kDataCorruption);
+  OpenEcFileSessionRsp rsp;
+  rsp.session = std::move(session);
+  rsp.root = std::move(*root);
+  rsp.object = std::move(*object);
+  rsp.inode = std::move(**inode);
+  co_return rsp;
+}
+
 MetaStore::OpPtr<OpenEcFileSessionRsp> makeOpenEcFileSessionOp(MetaStore &meta, const OpenEcFileSessionReq &req) {
   return std::make_unique<OpenEcFileSessionOp>(meta, req);
 }

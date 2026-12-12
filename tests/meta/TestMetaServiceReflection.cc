@@ -13,10 +13,10 @@ namespace {
 using VoidMethods = refl::Helper::FieldInfoList<MetaSerde<>>;
 using BoundMethods = refl::Helper::FieldInfoList<MetaSerde<server::MetaSerdeService>>;
 using WrappedMethods = refl::Helper::FieldInfoList<server::MetaSerdeService>;
-static_assert(std::tuple_size_v<VoidMethods> == 82);
-static_assert(std::tuple_size_v<BoundMethods> == 82);
+static_assert(std::tuple_size_v<VoidMethods> == 83);
+static_assert(std::tuple_size_v<BoundMethods> == 83);
 static_assert(std::is_same_v<BoundMethods, WrappedMethods>);
-static_assert(serde::MaxMethodId<VoidMethods> == 82);
+static_assert(serde::MaxMethodId<VoidMethods> == 83);
 static_assert(MetaSerde<>::testRpcMethodId == 50);
 static_assert(MetaSerde<>::bindEcRmwOutputMethodId == 52);
 static_assert(MetaSerde<>::closeEcFileRepairDebtMethodId == 67);
@@ -36,9 +36,10 @@ static_assert(MetaSerde<>::resolveEcFragmentRetiredMethodId == 79);
 static_assert(MetaSerde<>::prepareEcSharedFileRepairMethodId == 80);
 static_assert(MetaSerde<>::queryEcSharedRepairOutputsMethodId == 81);
 static_assert(MetaSerde<>::prepareEcSharedHelperRepairMethodId == 82);
+static_assert(MetaSerde<>::resolveEcFileOpenMethodId == 83);
 
 // Expected wire mapping, independent of declaration order.
-constexpr std::array<std::string_view, 82> kNamesByWireId{
+constexpr std::array<std::string_view, 83> kNamesByWireId{
     "statFs",                       // 1
     "stat",                         // 2
     "create",                       // 3
@@ -121,6 +122,7 @@ constexpr std::array<std::string_view, 82> kNamesByWireId{
     "prepareEcSharedFileRepair",     // 80
     "queryEcSharedRepairOutputs",    // 81
     "prepareEcSharedHelperRepair",   // 82
+    "resolveEcFileOpen",             // 83
 };
 template <class... M>
 consteval bool exactWireMap(std::tuple<M...> *) {
@@ -170,6 +172,7 @@ TEST(TestMetaServiceReflection, RegistersAllMethodsIncludingBeyondDefaultFieldRa
   EXPECT_EQ(Extractor::get(kNamesByWireId.size() + 1), nullptr);
   EXPECT_EQ(Extractor::get(65535), nullptr);
   EXPECT_EQ(MetaSerde<>::getRpcName(PrepareEcSharedHelperRepairReq{}), "prepareEcSharedHelperRepair");
+  EXPECT_EQ(MetaSerde<>::getRpcName(ResolveEcFileOpenReq{}), "resolveEcFileOpen");
   EXPECT_EQ(MetaSerde<>::getRpcName(TestRpcReq{}), "testRpc");
   EXPECT_EQ(MetaSerde<>::getRpcName(BindEcRmwOutputReq{}), "bindEcRmwOutput");
   EXPECT_EQ(MetaSerde<>::getRpcName(CloseEcFileRepairDebtReq{}), "closeEcFileRepairDebt");

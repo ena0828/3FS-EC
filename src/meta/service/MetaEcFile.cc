@@ -295,6 +295,29 @@ CoTryTask<OpenEcFileSessionRsp> MetaOperator::openEcFileSession(OpenEcFileSessio
       OperationDriver(*operation, req, std::optional<SteadyTime>{SteadyClock::now() + config_.ec_verify_timeout()});
   co_return co_await driver.run(std::move(raw), createRetryConfig(), false, config_.grv_cache());
 }
+CoTryTask<ResolveEcFileOpenRsp> MetaOperator::resolveEcFileOpen(ResolveEcFileOpenReq req) {
+  CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
+  CO_RETURN_ON_ERROR(req.valid());
+  // As with Close51, recovery remains possible while new writes are disabled.
+  // The negative outcome becomes visible only after the W0 transaction commits.
+  co_return co_await transaction<ResolveEcFileOpenRsp>(
+      *kvEngine_,
+      [&](Tx &txn) -> CoTryTask<ResolveEcFileOpenRsp> {
+        auto resolved = co_await EcFileSessionCatalog::resolveOpen(txn, req.user, req);
+        CO_RETURN_ON_ERROR(resolved);
+        ResolveEcFileOpenRsp rsp;
+        rsp.request = canonicalEcFileOpen(req);
+        if (*resolved) {
+          auto accepted = co_await describeEcFileSession(txn, std::move(**resolved));
+          CO_RETURN_ON_ERROR(accepted);
+          rsp.accepted = std::move(*accepted);
+        } else {
+          rsp.canceled = true;
+        }
+        co_return rsp;
+      },
+      Tx::Profile::W0);
+}
 CoTryTask<EcFilePwriteRsp> MetaOperator::beginEcFilePwrite(BeginEcFilePwriteReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   CO_RETURN_ON_ERROR(req.valid());

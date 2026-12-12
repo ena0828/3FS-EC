@@ -68,6 +68,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   IMETA_STUB_METHOD(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   IMETA_STUB_METHOD(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  IMETA_STUB_METHOD(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   IMETA_STUB_METHOD(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   IMETA_STUB_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   IMETA_STUB_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);

@@ -65,6 +65,7 @@ IMPL_META_STUB_METHOD(acquireEcRangeV2, AcquireEcRangeV2Req, EcRangeRsp);
 IMPL_META_STUB_METHOD(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
 IMPL_META_STUB_METHOD(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
 IMPL_META_STUB_METHOD(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+IMPL_META_STUB_METHOD(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
 IMPL_META_STUB_METHOD(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
 IMPL_META_STUB_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
 IMPL_META_STUB_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);

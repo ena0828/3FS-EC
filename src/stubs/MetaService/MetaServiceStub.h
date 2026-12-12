@@ -65,6 +65,7 @@ class MetaServiceStub : public IMetaServiceStub {
   META_STUB_METHOD(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   META_STUB_METHOD(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   META_STUB_METHOD(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  META_STUB_METHOD(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   META_STUB_METHOD(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   META_STUB_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   META_STUB_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);

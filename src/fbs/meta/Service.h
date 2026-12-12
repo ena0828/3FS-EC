@@ -1205,6 +1205,21 @@ struct OpenEcFileSessionRsp : RspBase {
   SERDE_STRUCT_FIELD(root, EcTreeRoot{});
   SERDE_STRUCT_FIELD(session, EcFileSessionRecord{});
 };
+// Recovery has a separate method ID. An older server must reject the method,
+// never treat a recovery request as an ordinary open or create.
+struct ResolveEcFileOpenReq : OpenEcFileSessionReq {};
+inline OpenEcFileSessionReq canonicalEcFileOpen(OpenEcFileSessionReq req) {
+  req.user.token.clear();
+  req.user.groups.clear();  // Resolved by UserStore at authentication time.
+  req.client.hostname.clear();
+  req.forward = flat::NodeId{};
+  return req;
+}
+struct ResolveEcFileOpenRsp : RspBase {
+  SERDE_STRUCT_FIELD(request, OpenEcFileSessionReq{});
+  SERDE_STRUCT_FIELD(canceled, false);
+  SERDE_STRUCT_FIELD(accepted, (std::optional<OpenEcFileSessionRsp>{}));
+};
 struct EcFilePwriteReq : EcOperationReq {
   SERDE_STRUCT_FIELD(session, Uuid::zero());
 
@@ -1590,6 +1605,7 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(prepareEcSharedFileRepair, 80, PrepareEcSharedFileRepairReq, PrepareEcSharedFileRepairRsp);
   META_SERVICE_METHOD(queryEcSharedRepairOutputs, 81, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
   META_SERVICE_METHOD(prepareEcSharedHelperRepair, 82, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
+  META_SERVICE_METHOD(resolveEcFileOpen, 83, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
 #undef META_SERVICE_METHOD
 
  private:

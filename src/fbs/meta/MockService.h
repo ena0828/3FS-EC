@@ -65,6 +65,7 @@ class MockMetaService : public serde::ServiceWrapper<MockMetaService, MetaSerde>
   META_MOCK_SERVICE_METHOD(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   META_MOCK_SERVICE_METHOD(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   META_MOCK_SERVICE_METHOD(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  META_MOCK_SERVICE_METHOD(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   META_MOCK_SERVICE_METHOD(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   META_MOCK_SERVICE_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   META_MOCK_SERVICE_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);

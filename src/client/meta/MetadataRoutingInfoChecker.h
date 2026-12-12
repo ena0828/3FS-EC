@@ -22,6 +22,11 @@ struct MetadataRoutingInfoChecker {
       return invalid();
     return true;
   }
+  static Result<bool> check(const ResolveEcFileOpenRsp &rsp, const flat::RoutingInfo &routing) {
+    if (rsp.canceled == rsp.accepted.has_value()) return invalid();
+    if (rsp.accepted) return check(*rsp.accepted, routing);
+    return true;
+  }
   static Result<bool> check(const StatRsp &rsp, const flat::RoutingInfo &routing) { return inode(rsp.stat, routing); }
   static Result<bool> check(const RenameRsp &rsp, const flat::RoutingInfo &routing) {
     return rsp.stat ? inode(*rsp.stat, routing) : Result<bool>(true);

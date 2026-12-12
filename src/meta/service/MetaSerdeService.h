@@ -63,6 +63,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
   META_SERVICE_METHOD(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   META_SERVICE_METHOD(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   META_SERVICE_METHOD(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  META_SERVICE_METHOD(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   META_SERVICE_METHOD(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   META_SERVICE_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   META_SERVICE_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);

@@ -20,6 +20,10 @@ struct EcCreateRecord {
 // Permanent create identity, separate from the expiring generic Idempotent
 // table and from mutable directory entries/permissions. No storage I/O.
 class EcCreateCatalog {
+  friend class EcFileSessionCatalog;
+  static std::string key(const CreateEcFileReq &);
+  static Result<EcCreateRecord> decode(std::string_view, const CreateEcFileReq &);
+
  public:
   static CoTryTask<std::optional<EcCreateRecord>> load(kv::IReadWriteTransaction &, const CreateEcFileReq &);
   static CoTryTask<void> store(kv::IReadWriteTransaction &,

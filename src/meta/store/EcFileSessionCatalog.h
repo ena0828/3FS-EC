@@ -14,6 +14,12 @@ class EcFileMutationCatalog;
 // No method commits, signs a capability, or reaps a session by elapsed time.
 class EcFileSessionCatalog {
  public:
+  // Null means the same transaction installed or verified a permanent
+  // cancellation. The caller must commit before reporting that result.
+  static CoTryTask<std::optional<EcFileSessionRecord>> resolveOpen(EcFileTreeTxnBudget &,
+                                                                  const flat::UserInfo &authenticated,
+                                                                  const OpenEcFileSessionReq &);
+  static bool isCanceledOpen(std::string_view);
   // Full semantic request (without bearer token/transport forwarding) is bound
   // permanently before an implicit birth can be used by a retry.
   static CoTryTask<EcFileSessionRecord> openExisting(EcFileTreeTxnBudget &,

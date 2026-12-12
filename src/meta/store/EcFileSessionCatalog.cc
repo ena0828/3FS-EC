@@ -3,6 +3,7 @@
 #include <limits>
 #include <linux/fs.h>
 
+#include "EcCreateCatalog.h"
 #include "EcFileLifecycleCatalog.h"
 #include "Inode.h"
 #include "common/kv/ITransaction.h"
@@ -14,6 +15,15 @@ namespace {
 using namespace ec_file_mutation_detail;
 using kv::KeyPrefix;
 using Tx = EcFileTreeTxnBudget;
+// Both original-key formats begin with a uint16_t version of 1. This tag
+// cannot decode as either, including on servers predating ResolveEcFileOpen.
+constexpr std::string_view kCanceledOpenTag = "3FS-EC-OPEN-CANCELED-v1:";
+std::string existingKey(const OpenEcFileSessionReq &req) {
+  std::string key(kv::toStr(KeyPrefix::EcFileOriginalOpen));
+  key.append(req.client.uuid.asStringView());
+  key.append(req.uuid.asStringView());
+  return key;
+}
 struct ExistingOpenRecord {
   SERDE_STRUCT_FIELD(version, uint16_t{1});
   // Binary serialization of sanitized semantic request, not a token or readable JSON.
@@ -82,17 +92,74 @@ CoTryTask<EcFileSessionIndex> index(Tx &txn, const EcTreeBirth &birth, bool init
 }
 }  // namespace
 
+bool EcFileSessionCatalog::isCanceledOpen(std::string_view bytes) { return bytes.starts_with(kCanceledOpenTag); }
+
+CoTryTask<std::optional<EcFileSessionRecord>> EcFileSessionCatalog::resolveOpen(
+    Tx &txn, const flat::UserInfo &authenticated, const OpenEcFileSessionReq &req) {
+  CO_RETURN_ON_ERROR(req.valid());
+  if (authenticated.uid != req.user.uid || authenticated.gid != req.user.gid)
+    co_return makeError(MetaCode::kNoPermission);
+  // This is the exact key Open46 conflict-reads before it can change the
+  // namespace or increment the session count. Never resolve a path here.
+  const auto key = req.createNew ? EcCreateCatalog::key(req) : existingKey(req);
+  auto bytes = co_await txn.get(key);
+  CO_RETURN_ON_ERROR(bytes);
+  const auto expected = canonicalEcFileOpen(req);
+  if (!*bytes || isCanceledOpen(**bytes)) {
+    std::string canceled(kCanceledOpenTag);
+    canceled.append(std::string_view(serde::serialize(expected)));
+    if (canceled.size() > (64u << 10)) co_return makeError(StatusCode::kInvalidArg);
+    if (*bytes && **bytes != canceled) co_return makeError(StatusCode::kTokenMismatch);
+    if (!req.createNew) {
+      // A missing original row must not hide a surviving session or its
+      // permanent per-object request. Do not synthesize missing history.
+      auto session = co_await txn.get(idKey(KeyPrefix::EcFileSession, req.object, req.session));
+      CO_RETURN_ON_ERROR(session);
+      auto request = co_await txn.get(idKey(KeyPrefix::EcFileOpenRequest, req.object, req.uuid));
+      CO_RETURN_ON_ERROR(request);
+      if (*session || *request) co_return makeError(StatusCode::kDataCorruption, "incomplete open history");
+    }
+    if (!*bytes) CO_RETURN_ON_ERROR(co_await txn.set(key, canceled));
+    co_return std::nullopt;
+  }
+
+  EcFileOpenIntent intent;
+  intent.owner = {authenticated.uid, req.client.uuid};
+  intent.session = req.session;
+  intent.openRequest = req.uuid;
+  intent.rights = req.rights;
+  if (req.createNew) {
+    auto created = EcCreateCatalog::decode(**bytes, req);
+    CO_RETURN_ON_ERROR(created);
+    intent.object = created->result.object.object;
+    intent.birth = req.uuid;
+  } else {
+    auto original = decodeTreeRecord<ExistingOpenRecord>(**bytes);
+    CO_RETURN_ON_ERROR(original);
+    OpenEcFileSessionReq recorded;
+    if (!serde::deserialize(recorded, original->input) ||
+        originalOpen(recorded, recorded.user) != original->input)
+      co_return makeError(StatusCode::kDataCorruption);
+    if (!same(canonicalEcFileOpen(recorded), expected)) co_return makeError(StatusCode::kTokenMismatch);
+    intent.object = req.object;
+    intent.birth = req.resolveBirth ? original->resolved.birth : req.birth;
+    if (!same(intent, original->resolved)) co_return makeError(StatusCode::kDataCorruption);
+  }
+  auto historical = co_await get(txn, intent.object, intent.session, intent.owner);
+  CO_RETURN_ON_ERROR(historical);
+  if (!same(historical->intent, intent)) co_return makeError(StatusCode::kTokenMismatch);
+  co_return std::move(*historical);
+}
+
 CoTryTask<EcFileSessionRecord> EcFileSessionCatalog::openExisting(Tx &txn,
                                                                   const flat::UserInfo &authenticated,
                                                                   const OpenEcFileSessionReq &req) {
   CO_RETURN_ON_ERROR(req.valid());
   if (req.createNew || authenticated.uid != req.user.uid) co_return makeError(MetaCode::kNoPermission);
   const auto input = originalOpen(req, authenticated);
-  std::string key(kv::toStr(KeyPrefix::EcFileOriginalOpen));
-  key.append(req.client.uuid.asStringView());
-  key.append(req.uuid.asStringView());
-  auto old = co_await load<ExistingOpenRecord>(txn, key);
-  CO_RETURN_ON_ERROR(old);
+  const auto key = existingKey(req);
+  auto bytes = co_await txn.get(key);
+  CO_RETURN_ON_ERROR(bytes);
   EcFileOpenIntent intent;
   intent.object = req.object;
   intent.birth = req.birth;
@@ -100,11 +167,14 @@ CoTryTask<EcFileSessionRecord> EcFileSessionCatalog::openExisting(Tx &txn,
   intent.session = req.session;
   intent.openRequest = req.uuid;
   intent.rights = req.rights;
-  if (*old) {
-    if ((**old).input != input)
+  if (*bytes) {
+    if (isCanceledOpen(**bytes)) co_return makeError(StatusCode::kTokenStale, "file open was canceled");
+    auto old = decodeTreeRecord<ExistingOpenRecord>(**bytes);
+    CO_RETURN_ON_ERROR(old);
+    if (old->input != input)
       co_return makeError(StatusCode::kTokenMismatch, "existing-open original request changed");
-    intent.birth = (**old).resolved.birth;
-    if (!same(intent, (**old).resolved))
+    intent.birth = old->resolved.birth;
+    if (!same(intent, old->resolved))
       co_return makeError(StatusCode::kDataCorruption, "existing-open resolved intent changed");
     auto historical = co_await get(txn, intent.object, intent.session, intent.owner);
     CO_RETURN_ON_ERROR(historical);

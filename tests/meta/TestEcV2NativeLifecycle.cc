@@ -54,7 +54,9 @@
 #include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaSerdeService.h"
 #include "meta/store/EcCatalog.h"
+#include "meta/store/DirEntry.h"
 #include "meta/store/EcFileExecutionCatalog.h"
+#include "meta/store/EcFileSessionCatalog.h"
 #include "meta/store/EcTreeGcCatalog.h"
 #include "meta/store/EcFileOutputResolutionCatalog.h"
 #include "meta/store/EcFileRepairCatalog.h"
@@ -1601,6 +1603,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 // clang-format off
 // The following fragments require TestEcFileNativeWrite to be defined first.
 #include "EcFileNativeWriteTests.inc"
+#include "EcFileOpenResolutionNativeTests.inc"
 #include "EcRmwClockNativeTests.inc"
 #include "EcRevokeClockNativeTests.inc"
 #include "EcPublicationAdmissionNativeTests.inc"

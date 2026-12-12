@@ -361,7 +361,8 @@ auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::fun
                                   retryConfig.retry_total_time().asMs());
   auto options = net::UserRequestOptions();
   options.timeout = retryConfig.rpc_timeout();
-  if constexpr (std::is_same_v<std::remove_cvref_t<Req>, PrepareEcTargetRetirementReq> ||
+  if constexpr (std::is_same_v<std::remove_cvref_t<Req>, ResolveEcFileOpenReq> ||
+                std::is_same_v<std::remove_cvref_t<Req>, PrepareEcTargetRetirementReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, QueryEcTargetRetirementReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, PrepareEcSharedFileRepairReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, PrepareEcFileRepairDirectReq> ||
@@ -1205,6 +1206,29 @@ CoTryTask<OpenEcFileSessionRsp> MetaClient::openEcFileSession(OpenEcFileSessionR
   auto once = config_.retry_default();
   once.set_retry_init_wait(0_ms);
   co_return co_await retry(&IMetaServiceStub::openEcFileSession, req, std::move(once));
+}
+CoTryTask<ResolveEcFileOpenRsp> MetaClient::resolveEcFileOpen(ResolveEcFileOpenReq req) {
+  CO_RETURN_ON_ERROR(req.valid());
+  if (req.client.uuid != clientId_.uuid) co_return makeError(StatusCode::kTokenMismatch);
+  const auto expected = canonicalEcFileOpen(req);
+  auto once = config_.retry_default();
+  once.set_retry_init_wait(0_ms);
+  auto result = co_await retry(&IMetaServiceStub::resolveEcFileOpen, req, std::move(once));
+  CO_RETURN_ON_ERROR(result);
+  if (result->canceled == result->accepted.has_value() ||
+      std::string_view(serde::serialize(result->request)) != std::string_view(serde::serialize(expected)))
+    co_return makeError(StatusCode::kTokenMismatch, "unbound file-open recovery result");
+  if (result->accepted) {
+    const auto &intent = result->accepted->session.intent;
+    if (intent.owner.uid != expected.user.uid || intent.owner.client != expected.client.uuid ||
+        intent.session != expected.session || intent.openRequest != expected.uuid || intent.rights != expected.rights ||
+        (!expected.createNew && intent.object != expected.object) ||
+        (expected.createNew &&
+         (intent.birth != expected.uuid || result->accepted->object.shardBytes != expected.shardBytes)) ||
+        (!expected.createNew && !expected.resolveBirth && intent.birth != expected.birth))
+      co_return makeError(StatusCode::kTokenMismatch, "recovered session differs from original open");
+  }
+  co_return std::move(*result);
 }
 CoTryTask<EcFilePwriteRsp> MetaClient::beginEcFilePwrite(BeginEcFilePwriteReq req) {
   if (req.uuid.is_nil())

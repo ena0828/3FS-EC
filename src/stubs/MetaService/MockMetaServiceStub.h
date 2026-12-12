@@ -77,6 +77,7 @@ class DummyMetaServiceStub : public IMetaServiceStub {
   NOT_IMPLEMENTED_FUNC(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   NOT_IMPLEMENTED_FUNC(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   NOT_IMPLEMENTED_FUNC(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  NOT_IMPLEMENTED_FUNC(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   NOT_IMPLEMENTED_FUNC(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   NOT_IMPLEMENTED_FUNC(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   NOT_IMPLEMENTED_FUNC(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
@@ -224,6 +225,7 @@ class MetaServiceStub<hf3fs::stubs::StubMockContext<IMetaServiceStub>> : public 
   FORWARD_RPC_FUNC(queryEcRangeV2, QueryEcRangeV2Req, EcRangeRsp);
   FORWARD_RPC_FUNC(queryEcOwnedMutationV2, QueryEcOwnedMutationV2Req, EcOwnedMutationRsp);
   FORWARD_RPC_FUNC(openEcFileSession, OpenEcFileSessionReq, OpenEcFileSessionRsp);
+  FORWARD_RPC_FUNC(resolveEcFileOpen, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
   FORWARD_RPC_FUNC(beginEcFilePwrite, BeginEcFilePwriteReq, EcFilePwriteRsp);
   FORWARD_RPC_FUNC(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
   FORWARD_RPC_FUNC(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
