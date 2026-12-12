@@ -40,7 +40,9 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   const bool fresh = command == "mode4-repair" || prepareOnly;
   const bool transfers = command == "mode4-repair" || command == "mode4-resume-repair";
   const auto &readOrderOption = cfg.repair_client_read_order();
-  const auto readOrder = readOrderOption == "staggered" ? EcClientSourceOrder::Staggered : EcClientSourceOrder::Plan;
+  const auto readOrder = readOrderOption == "block-first" ? EcClientSourceOrder::BlockFirst
+                        : readOrderOption == "staggered"  ? EcClientSourceOrder::Staggered
+                                                          : EcClientSourceOrder::Plan;
   std::unique_ptr<EcTreeRepairJournal> journal;
   std::unique_ptr<EcFilePwriteJournal> session;
   EcTreeRepairOutcome result;
@@ -90,7 +92,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.version == 1)
       out["requested_healthy_copy_window"] = cfg.repair_copy_window();
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.mode == meta::EcFileRepairMode::ClientPipeline)
-      out["requested_client_read_order"] = readOrder == EcClientSourceOrder::Staggered ? "staggered" : "plan";
+      out["requested_client_read_order"] = readOrderOption.empty() ? "plan" : readOrderOption;
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -122,9 +124,10 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   };
   try {
     if (!isMode4RepairCommand(command)) return fail(Status(StatusCode::kInvalidArg), 2);
-    if (!readOrderOption.empty() && (!transfers || (readOrderOption != "plan" && readOrderOption != "staggered")))
+    if (!readOrderOption.empty() &&
+        (!transfers || (readOrderOption != "plan" && readOrderOption != "staggered" && readOrderOption != "block-first")))
       return fail(Status(StatusCode::kInvalidArg,
-                         "repair_client_read_order requires repair/resume and must be plan or staggered"), 2);
+                         "repair_client_read_order requires repair/resume and must be plan, staggered or block-first"), 2);
     if (transfers && (cfg.repair_copy_window() == 0 || cfg.repair_copy_window() > 4))
       return fail(Status(StatusCode::kInvalidArg, "repair_copy_window must be 1..4"), 2);
     if (cfg.run_dir().empty() || !std::filesystem::path(cfg.run_dir()).is_absolute())

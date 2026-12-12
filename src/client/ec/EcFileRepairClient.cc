@@ -449,8 +449,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     auto ok = check(j, c);
     if (!ok) return fail(std::move(ok.error()));
     const auto &r = j.record();
-    if (sourceOrder != EcClientSourceOrder::Plan &&
-        (sourceOrder != EcClientSourceOrder::Staggered || r.intent.mode != meta::EcFileRepairMode::ClientPipeline))
+    if (!validClientSourceOrder(sourceOrder, r.intent.mode == meta::EcFileRepairMode::ClientPipeline))
       return fail(Status(StatusCode::kInvalidArg));
     auto state = j.latest().value_or(EcTreeRepairState{});
     auto remember = [&](const auto &rsp, Uuid id) -> Result<Void> {

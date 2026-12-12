@@ -1,6 +1,7 @@
 #include "EcRepairPipeline.h"
 
 #include <algorithm>
+#include <atomic>
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/Collect.h>
 #include <mutex>
@@ -97,7 +98,9 @@ struct Window {
   }
 };
 
-CoTryTask<void> appendBlock(std::shared_ptr<Window> state, EcRepairBlock block) {
+CoTryTask<void> appendBlock(std::shared_ptr<Window> state,
+                             EcRepairBlock block,
+                             EcRepairObservation::Scope *actor = nullptr) {
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*state->plan, block));
   {
     EcRepairObservation::Scope waiting(state->observation, EcRepairPoint::OrderedAppendWait);
@@ -118,6 +121,10 @@ CoTryTask<void> appendBlock(std::shared_ptr<Window> state, EcRepairBlock block) 
     });
     if (!appended) co_return makeError(std::move(appended.error()));
   }
+  if (actor) {
+    actor->success();
+    actor->finish();
+  }
   state->writeTurn[block.blockIndex + 1].post();
   co_return Void{};
 }
@@ -128,6 +135,67 @@ CoTryTask<std::string> readBatchSource(Window &state, uint8_t source, uint32_t b
   if (state.stopped()) co_return makeError(StorageClientCode::kRequestCanceled, "EC repair stopped before source read");
   CO_RETURN_ON_ERROR(active(state.control));
   co_return co_await state.transport->read(state.plan, source, block, state.control);
+}
+
+// At most W workers own one source buffer each. Claim (block, source)
+// in block-major order and refill just the worker whose read completed.
+// A worker waiting to append owns a complete block. All earlier sources
+// have already been claimed, so none can depend on a later worker waking.
+struct SourceQueue {
+  struct Slot {
+    std::mutex mutex;
+    std::optional<EcRepairObservation::Scope> actor;
+    Result<EcRepairBlock> block = makeError(StorageClientCode::kNotInitialized);
+  };
+  std::array<Slot, kEcIntegrityMaxBlocks> slots;
+  std::atomic<uint32_t> next{0};
+};
+
+CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue &queue) {
+  const uint32_t width = state->plan->input().maxBlocksInFlight;
+  const uint32_t sources = state->plan->input().sources.size();
+  while (!state->stopped()) {
+    const auto ticket = queue.next.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t index = ticket / sources;
+    if (index >= state->plan->blockCount()) break;
+    const uint8_t source = ticket % sources;
+    // Do not start block b until b-W has committed both target appends.
+    // The baton also wakes on failure. Check the shared result before I/O.
+    if (index >= width) co_await state->writeTurn[index + 1 - width];
+    if (state->stopped()) break;
+    CO_RETURN_ON_ERROR(active(state->control));
+    auto &slot = queue.slots[index];
+    {
+      std::lock_guard lock(slot.mutex);
+      if (!slot.actor) {
+        slot.actor.emplace(state->observation, EcRepairPoint::BlockActor);
+        slot.block = EcRepairBlockCore::begin(*state->plan, index);
+      }
+      if (!slot.block) co_return makeError(slot.block.error());
+    }
+    std::optional<EcRepairBlock> complete;
+    {
+      auto bytes = co_await readBatchSource(*state, source, index);
+      CO_RETURN_ON_ERROR(bytes);
+      if (state->stopped()) break;
+      CO_RETURN_ON_ERROR(active(state->control));
+      // No lock spans an RPC or a suspension. Each plan position contributes
+      // at most once. The final contributor takes both outputs for append.
+      std::lock_guard lock(slot.mutex);
+      if (!slot.block) co_return makeError(slot.block.error());
+      EcRepairObservation::Scope compute(state->observation, EcRepairPoint::ClientBlockAdvance);
+      slot.block = accumulateClientSource(*state->plan, source, std::move(*slot.block), *bytes);
+      if (!slot.block) co_return makeError(slot.block.error());
+      compute.success();
+      if (slot.block->nextHelper == 1 && state->observation)
+        state->observation->noteClientFirstValidatedSource(source);
+      if (slot.block->nextHelper == sources) complete.emplace(std::move(*slot.block));
+    }
+    if (complete) {
+      CO_RETURN_ON_ERROR(co_await appendBlock(state, std::move(*complete), &*slot.actor));
+    }
+  }
+  co_return Void{};
 }
 
 CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
@@ -206,9 +274,10 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
   co_return appended;
 }
 
-CoTask<void> ownedBlock(std::shared_ptr<Window> state, uint32_t index) {
+CoTask<void> ownedWorker(std::shared_ptr<Window> state, uint32_t index, SourceQueue *queue) {
   try {
-    auto result = co_await oneBlock(state, index);
+    auto work = queue ? readBlockFirst(state, *queue) : oneBlock(state, index);
+    auto result = co_await std::move(work);
     if (!result) state->fail(std::move(result.error()));
   } catch (const std::bad_alloc &) {
     state->fail(Status(StatusCode::kNotEnoughMemory));
@@ -267,8 +336,7 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
                                    EcRepairDelivery delivery, EcClientSourceOrder sourceOrder) {
   try {
     if (!plan || !transport ||
-        (sourceOrder != EcClientSourceOrder::Plan &&
-         (sourceOrder != EcClientSourceOrder::Staggered || mode != EcRepairMode::ClientPipeline)) ||
+        !validClientSourceOrder(sourceOrder, mode == EcRepairMode::ClientPipeline) ||
         (mode != EcRepairMode::CentralSerial && mode != EcRepairMode::ClientPipeline &&
          mode != EcRepairMode::HelperChain) ||
         (delivery != EcRepairDelivery::ClientAppend && delivery != EcRepairDelivery::HelperDirect) ||
@@ -300,12 +368,15 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
       auto completed = co_await central(state);
       if (!completed) co_return makeError(std::move(completed.error()));
     } else {
+      const auto width = state->plan->input().maxBlocksInFlight;
+      auto queue = sourceOrder == EcClientSourceOrder::BlockFirst ? std::make_unique<SourceQueue>() : nullptr;
+      const uint32_t count = queue ? width : state->plan->blockCount();
       std::vector<CoTask<void>> tasks;
-      tasks.reserve(state->plan->blockCount());
-      for (uint32_t block = 0; block != state->plan->blockCount(); ++block) tasks.push_back(ownedBlock(state, block));
+      tasks.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) tasks.push_back(ownedWorker(state, i, queue.get()));
       // collectAllWindowed joins all started children; no task returns early on
       // another task's failure. Payload allocation happens only inside its slot.
-      co_await folly::coro::collectAllWindowed(std::move(tasks), state->plan->input().maxBlocksInFlight);
+      co_await folly::coro::collectAllWindowed(std::move(tasks), width);
       if (state->error) co_return makeError(std::move(*state->error));
     }
     EcRepairSealed result;

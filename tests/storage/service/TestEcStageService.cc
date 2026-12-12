@@ -1781,6 +1781,60 @@ TEST_F(TestEcNativeRepairFullWindow, ClientPipelineResumesBothFixedTargetsAfterR
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations) {
+  using namespace hf3fs::client::ec;
+  folly::CPUThreadPoolExecutor executor(4);
+  auto value = prepare({0, 11}, 7 * kEcIntegrityBlockBytes + 103, 4);
+  ASSERT_OK(value);
+  std::array<uint64_t, 2> before{};
+  for (uint8_t target = 0; target != 2; ++target) {
+    auto used = committedBytes(value->plan->input().targets[target]);
+    ASSERT_OK(used);
+    before[target] = *used;
+  }
+  // Recreate the transport on every attempt. The successful retry must
+  // reconstruct the original operation from persistent records alone.
+  auto run = [&](EcRepairObservation &observation) -> Result<EcRepairSealed> {
+    CHECK_RESULT(transport, NativeEcRepairTransport::create(value->plan, client_, value->bindings,
+                                                           value->helpers, &observation));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    return blockingWait(EcRepairPipeline::run(value->plan, transport, EcRepairMode::ClientPipeline, {deadline, {}},
+                                             executor, &observation, EcRepairDelivery::ClientAppend,
+                                             EcClientSourceOrder::BlockFirst));
+  };
+  replyDrop_.armAppend(value->bindings.targets[1].request, 1);
+  EcRepairObservation attempted;
+  ASSERT_ERROR(run(attempted), StorageCode::kEcSealOutcomeUnknown);
+  auto lost = replyDrop_.snapshot();
+  ASSERT_TRUE(lost.droppedAppend);
+  ASSERT_EQ(lost.droppedAppend->prefixBytes, 2 * kEcIntegrityBlockBytes);
+  ASSERT_EQ(lost.appendCalls, 4u);
+  ASSERT_EQ(lost.sealCalls, 0u);
+  for (const auto &point : attempted.snapshot().points) EXPECT_EQ(point.entered, point.finished);
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  for (const auto &fixed : value->bindings.targets) {
+    auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+    ASSERT_OK(state);
+    ASSERT_TRUE(state->needsReconcile);
+    ASSERT_EQ(state->prefixBytes, 2 * kEcIntegrityBlockBytes);
+  }
+  EcRepairObservation recovered;
+  auto repaired = run(recovered);
+  ASSERT_OK(repaired);
+  const auto sample = recovered.snapshot();
+  EXPECT_EQ(sample.at(EcRepairPoint::NativeRead).succeeded, 80u);
+  EXPECT_LE(sample.at(EcRepairPoint::NativeRead).peakActive, 4u);
+  EXPECT_LE(sample.at(EcRepairPoint::BlockActor).peakActive, 4u);
+  EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Reconcile).entered, 2u);
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repaired, before));
+  const auto count = replyDrop_.snapshot().appendCalls;
+  EcRepairObservation replay;
+  auto repeated = run(replay);
+  ASSERT_OK(repeated);
+  EXPECT_EQ(replyDrop_.snapshot().appendCalls, count);
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repeated, before));
+}
+
 TEST_F(TestEcNativeRepairService, ThreeNativeStrategiesRepairSingleAndDoubleTargetsThroughTcp) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);

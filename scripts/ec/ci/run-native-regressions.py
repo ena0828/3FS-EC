@@ -114,6 +114,10 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.ShortStripesShareWindowAndUsePlanSourceOrder",
     "TestEcRepairPipeline.BatchedReadExceptionJoinsBothActorsAndPreservesSourceErrorOrder",
     "TestEcRepairPipeline.BatchedReadCancellationJoinsSubmittedReadsWithoutRefill",
+    "TestEcRepairPipeline.BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWindowBounded",
+    "TestEcRepairPipeline.BlockFirstAllErasureSetsAndWindowsMatchIndependentCodewords",
+    "TestEcRepairPipeline.LocalCompletionOrderCannotWeakenHelperPrefixChecks",
+    "TestEcRepairPipeline.BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends",
 }
 CLIENT_MANDATORY |= {
     "TestEcRepairPipeline." + name for name in (
@@ -169,6 +173,8 @@ SERVICE_MANDATORY = {
     "TestEcNativeRepairService.ThreeStrategiesRecoverLostAppendReplyOnOriginalStages",
     "TestEcNativeRepairService.ThreeStrategiesRecoverLostSealReplyAfterEngineReopen",
     "TestEcNativeRepairService.WindowTwoLostAppendReplyRecoversBothOriginalTargets",
+    "TestEcNativeRepairFullWindow.ClientPipelineResumesBothFixedTargetsAfterReopen",
+    "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
 }
 SERVICE_MANDATORY |= {
     "TestEcNativeRepairService." + name for name in (

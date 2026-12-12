@@ -1,6 +1,7 @@
 #include "EcRepairPlan.h"
 
 #include <algorithm>
+#include <bit>
 #include <folly/lang/Bits.h>
 #include <new>
 #include <openssl/evp.h>
@@ -172,26 +173,33 @@ BlockView view(const EcHelperPacket &p) {
           {p.outputs[0].data, p.outputs[1].data}};
 }
 
-Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uint8_t expectedNextHelper,
-                           uint8_t firstSource = 0) {
+Result<Void> validateAccumulator(const EcRepairPlan &plan, const BlockView &block) {
   CHECK_RESULT(length, plan.blockLength(block.blockIndex));
-  if (expectedNextHelper > 10 || firstSource >= 10) return makeError(StatusCode::kInvalidArg, "invalid source range");
-  const uint16_t prefix = (1u << expectedNextHelper) - 1;
-  const uint16_t expectedMask = ((prefix << firstSource) | (prefix >> (10 - firstSource))) & 0x3ff;
-  if (block.nextHelper != expectedNextHelper || block.planDigest != plan.digest() ||
-      block.targetCount != plan.input().targetCount || block.contributorMask != expectedMask) {
-    return makeError(StatusCode::kInvalidArg, "repair block violates plan, hop or contribution prefix");
+  if (block.planDigest != plan.digest() || block.targetCount != plan.input().targetCount ||
+      block.contributorMask > 0x3ff || std::popcount(block.contributorMask) != block.nextHelper) {
+    return makeError(StatusCode::kInvalidArg, "repair accumulator differs from the plan or contribution count");
   }
   for (size_t i = 0; i != block.outputs.size(); ++i) {
     if (block.outputs[i].size() != (i < block.targetCount ? length : 0)) {
       return makeError(StatusCode::kInvalidArg, "repair accumulator has wrong output extent");
     }
-    if (expectedNextHelper == 0 &&
+    if (block.nextHelper == 0 &&
         std::any_of(block.outputs[i].begin(), block.outputs[i].end(), [](char value) { return value != 0; })) {
       return makeError(StatusCode::kInvalidArg, "first repair accumulator must be zero");
     }
   }
   return Void{};
+}
+
+Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uint8_t expectedNextHelper,
+                           uint8_t firstSource = 0) {
+  if (expectedNextHelper > 10 || firstSource >= 10) return makeError(StatusCode::kInvalidArg, "invalid source range");
+  const uint16_t prefix = (1u << expectedNextHelper) - 1;
+  const uint16_t expectedMask = ((prefix << firstSource) | (prefix >> (10 - firstSource))) & 0x3ff;
+  if (block.nextHelper != expectedNextHelper || block.contributorMask != expectedMask) {
+    return makeError(StatusCode::kInvalidArg, "repair block violates plan, hop or contribution prefix");
+  }
+  return validateAccumulator(plan, block);
 }
 
 Result<Void> validateCompleteBlock(const EcRepairPlan &plan, const BlockView &block) {
@@ -260,6 +268,29 @@ Result<EcRepairBlock> EcRepairBlockCore::advance(const EcRepairPlan &plan,
   return advanceClientBlock(plan, 0, position, std::move(incoming), localBlock);
 }
 
+namespace {
+Result<EcRepairBlock> addContribution(const EcRepairPlan &plan,
+                                      uint8_t position,
+                                      EcRepairBlock incoming,
+                                      std::string_view localBlock) {
+  const auto &source = plan.input().sources[position];
+  RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, incoming.blockIndex, localBlock));
+  const auto &format = source.integrity;
+  RETURN_ON_ERROR(EcCodec::accumulateContribution(
+      plan.healthy(),
+      plan.targets(),
+      source.identity.shard,
+      localBlock,
+      std::span(incoming.outputs).first(incoming.targetCount),
+      {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
+  ++incoming.nextHelper;
+  incoming.contributorMask |= uint16_t{1} << position;
+  if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
+  return incoming;
+}
+
+}  // namespace
+
 Result<EcRepairBlock> advanceClientBlock(const EcRepairPlan &plan,
                                         uint8_t firstSource,
                                         uint8_t step,
@@ -268,21 +299,21 @@ Result<EcRepairBlock> advanceClientBlock(const EcRepairPlan &plan,
   try {
     if (step >= 10) return makeError(StatusCode::kInvalidArg, "repair helper position is out of range");
     RETURN_ON_ERROR(validateBlock(plan, view(incoming), step, firstSource));
-    const uint8_t position = (firstSource + step) % 10;
-    const auto &source = plan.input().sources[position];
-    RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, incoming.blockIndex, localBlock));
-    const auto &format = source.integrity;
-    RETURN_ON_ERROR(EcCodec::accumulateContribution(
-        plan.healthy(),
-        plan.targets(),
-        source.identity.shard,
-        localBlock,
-        std::span(incoming.outputs).first(incoming.targetCount),
-        {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
-    incoming.nextHelper = step + 1;
-    incoming.contributorMask |= uint16_t{1} << position;
-    if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
-    return incoming;
+    return addContribution(plan, (firstSource + step) % 10, std::move(incoming), localBlock);
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  }
+}
+
+Result<EcRepairBlock> accumulateClientSource(const EcRepairPlan &plan,
+                                             uint8_t position,
+                                             EcRepairBlock incoming,
+                                             std::string_view localBlock) {
+  try {
+    if (position >= 10 || (incoming.contributorMask & (uint16_t{1} << position)))
+      return makeError(StatusCode::kInvalidArg, "invalid or repeated local repair source");
+    RETURN_ON_ERROR(validateAccumulator(plan, view(incoming)));
+    return addContribution(plan, position, std::move(incoming), localBlock);
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);
   }

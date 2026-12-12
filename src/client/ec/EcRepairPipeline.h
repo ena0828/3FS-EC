@@ -14,7 +14,12 @@ namespace hf3fs::client::ec {
 
 enum class EcRepairMode { CentralSerial, ClientPipeline, HelperChain };
 // Local read order. Source identities, coefficients and the signed plan remain fixed.
-enum class EcClientSourceOrder { Plan, Staggered };
+enum class EcClientSourceOrder { Plan, Staggered, BlockFirst };
+
+constexpr bool validClientSourceOrder(EcClientSourceOrder order, bool pipeline) {
+  return order == EcClientSourceOrder::Plan ||
+         (pipeline && (order == EcClientSourceOrder::Staggered || order == EcClientSourceOrder::BlockFirst));
+}
 enum class EcRepairDelivery { ClientAppend, HelperDirect };
 
 struct EcRepairControl {

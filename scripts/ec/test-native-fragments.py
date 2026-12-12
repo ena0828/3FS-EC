@@ -26,6 +26,7 @@ STORAGE_FILTER += ":TestEcTargetRetirementControl.*:TestEcTargetRetirementExecut
 STORAGE_FILTER += ":TestEcHelperDirectAuthorization.*"
 STORAGE_FILTER += ":TestEcGcAbsentExecutor.*"
 SERVICE_FILTER += ":TestEcTargetRetirementService.*:TestEcTargetRetirementDisabledService.*"
+SERVICE_FILTER += ":TestEcNativeRepairFullWindow.*"
 CLIENT_FILTER += ":TestEcTargetRetirementCommands.*"
 CLIENT_FILTER += ":TestEcExternalFenceCommands.*"
 CLIENT_FILTER += ":TestEcRpcFrameSizes.*"

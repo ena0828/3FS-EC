@@ -12,4 +12,11 @@ Result<EcRepairBlock> advanceClientBlock(const EcRepairPlan &plan,
                                         EcRepairBlock incoming,
                                         std::string_view localBlock);
 
+// Only for an in-process accumulator. Responses may finish in any order.
+// Helpers still require a canonical verified prefix on the wire.
+Result<EcRepairBlock> accumulateClientSource(const EcRepairPlan &plan,
+                                             uint8_t position,
+                                             EcRepairBlock incoming,
+                                             std::string_view localBlock);
+
 }  // namespace hf3fs::storage
