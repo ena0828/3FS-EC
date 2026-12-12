@@ -296,6 +296,7 @@ struct StageReplyDropState {
   uint32_t appendBlock = 0;
   Snapshot state;
   std::shared_ptr<ReadDelay> delayedRead;
+  std::shared_ptr<ReadDelay> delayedAppend;
   std::array<size_t, 10> helperHopCalls{};
   std::optional<uint8_t> helperDelayPosition;
   std::shared_ptr<ReadDelay> delayedHelper;
@@ -598,11 +599,18 @@ class StageReplyDropStorageService : public StorageService {
   }
 
   CoTryTask<EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const EcAppendStageV2Req &req) {
+    std::shared_ptr<StageReplyDropState::ReadDelay> delay;
     {
       std::lock_guard lock(fault_.mutex);
+      delay = std::move(fault_.delayedAppend);
       ++fault_.state.appendCalls;
       if (req.grant.claims.scopeId == fault_.direct.operation)
         fault_.direct.appendAttempts.emplace_back(req.request.targetId, req.blockIndex);
+    }
+    if (delay) {
+      delay->started = true;
+      delay->entered.set_value();
+      co_await delay->resume;
     }
     auto response = co_await StorageService::appendEcStageV2(ctx, req);
     bool drop = false;
@@ -2675,6 +2683,7 @@ TEST_F(TestEcStageService, BlockQuorumReadyPrecedesRealTcpLateCleanup) {
 }
 
 #include "EcStageClockNativeTests.inc"
+#include "EcRetiredWriteNativeTests.inc"
 #include "EcRmwNativeTests.inc"
 
 }  // namespace

@@ -176,6 +176,7 @@ SERVICE_MANDATORY = {
     "TestEcNativeRepairService.WindowTwoLostAppendReplyRecoversBothOriginalTargets",
     "TestEcNativeRepairFullWindow.ClientPipelineResumesBothFixedTargetsAfterReopen",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
+    "TestEcRetiredWrite.DelayedAppendAndOldRequestsStayRejectedAfterEngineReopen",
 }
 SERVICE_MANDATORY |= {
     "TestEcNativeRepairService." + name for name in (
@@ -433,6 +434,7 @@ def main():
         source / "tests/storage/service/EcAdmissionDeadline.h",
         source / "tests/EcRepairTestData.h",
         source / "tests/storage/service/EcStageClockNativeTests.inc",
+        source / "tests/storage/service/EcRetiredWriteNativeTests.inc",
         source / "tests/storage/service/EcHelperDirectNativeTests.inc",
         source / "tests/storage/service/EcHelperTransportNativeTests.inc",
         source / "tests/storage/service/EcRmwNativeTests.inc",
