@@ -58,6 +58,7 @@ struct State {
   size_t opens = 0, begins = 0, queries = 0, advances = 0;
   bool lostBegin = true, completeOnBegin = true, wrongOwner = false, queryMissing = false, t0AlreadyClosed = false;
   bool failCleanup = false;
+  bool omitFencedQuery = false, omitCleanupChild = false;
   std::set<Uuid> cleaned;
   std::vector<Uuid> beginIds, operations, queryIds;
 };
@@ -140,6 +141,14 @@ class Service : public meta::MockMetaService {
           c.targetLogicalLength = c.patchOffset + c.patchLength;
           c.state = state_->parent->confirmedPrefix >= end ? meta::EcFileChildState::Published
                                                            : meta::EcFileChildState::Planned;
+          if (!state_->parent->fencedChild.is_nil() && start >= state_->parent->confirmedPrefix) {
+            if (child != state_->parent->fencedChild) return rsp;
+            c.state = meta::EcFileChildState::Fenced;
+            // A zero source and a drained candidate do not prove allocation retirement.
+            rsp.progress.child = c;
+            rsp.progress.outputDrained = rsp.progress.sourceReleased = true;
+            return rsp;
+          }
           rsp.progress.child = c;
           rsp.progress.outputDrained = c.state == meta::EcFileChildState::Published;
           rsp.progress.sourceReleased = state_->cleaned.contains(child);
@@ -154,11 +163,16 @@ class Service : public meta::MockMetaService {
     if (state_->run && (r.client.uuid != state_->run->owner.client || r.user.uid != state_->run->owner.uid ||
                         r.operation != state_->run->operation))
       co_return makeError(StatusCode::kTokenMismatch);
+    if (state_->omitFencedQuery && state_->parent && r.child == state_->parent->fencedChild)
+      co_return observed(Uuid::zero());
     co_return observed(r.child);
   }
   CoTryTask<meta::EcFilePwriteRsp> advanceEcFilePwrite(serde::CallContext &,
                                                        const meta::AdvanceEcFilePwriteReq &r) override {
     ++state_->advances;
+    if (r.action == meta::EcFileAdvanceAction::SealPrefix && state_->parent &&
+        state_->parent->state == meta::EcFileMutationState::ClosedLogical && r.uuid == state_->run->sealRequest)
+      co_return observed(Uuid::zero());
     if (state_->t0AlreadyClosed && r.action == meta::EcFileAdvanceAction::Plan)
       co_return makeError(StatusCode::kTokenStale);
     if (state_->t0AlreadyClosed && r.action == meta::EcFileAdvanceAction::Publish) {
@@ -180,6 +194,7 @@ class Service : public meta::MockMetaService {
         if (r.uuid != c.cleanup || r.outputRevocation != c.outputRevocation || r.sourceRevocation != c.sourceRevocation)
           co_return makeError(StatusCode::kTokenMismatch);
         state_->cleaned.insert(r.child);
+        if (state_->omitCleanupChild) co_return observed(Uuid::zero());
         co_return observed(r.child);
       }
     }
@@ -245,6 +260,31 @@ class TestEcFilePwriteClient : public ::testing::Test {
     client_ = std::move(*c);
   }
   EcStripeControl control() { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
+  void restoreFencedChild(bool legacyBit) {
+    state_->completeOnBegin = false;
+    auto first = write();
+    ASSERT_TRUE(first.failure);
+    ASSERT_EQ(first.failure->code(), TransactionCode::kMaybeCommitted);
+    ASSERT_TRUE(state_->parent);
+    state_->parent->state = meta::EcFileMutationState::ClosedLogical;
+    state_->parent->fencedChild = state_->run->children[0].intent.child;
+    auto progress = *journal_->latest();
+    if (!legacyBit) {
+      for (auto n = progress.sequence + 1; n < kEcPwriteMaxStates - 2; ++n) {
+        progress.errorCode = progress.errorCode ? 0 : StatusCode::kIOError;
+        ASSERT_OK(journal_->append(progress));
+        ASSERT_EQ(journal_->latest()->sequence, n);
+      }
+    }
+    progress.parent = state_->parent;
+    progress.cleanedMask = legacyBit ? 1 : 0;
+    progress.errorCode = StatusCode::kIOError;
+    ASSERT_OK(journal_->append(progress));
+    journal_.reset();
+    auto resumed = EcFilePwriteJournal::resume(path("write"));
+    ASSERT_OK(resumed);
+    journal_ = std::move(*resumed);
+  }
   std::filesystem::path path(const char *name) { return std::filesystem::path(temp_.path().string()) / name; }
   EcPwriteOutcome write() {
     auto input = client_->readInput(inputPath_);
@@ -291,6 +331,49 @@ TEST_F(TestEcFilePwriteClient, UnknownBeginReopensSameIdentityAndObservesPublish
   EXPECT_EQ(state_->advances, 2u);  // No new Plan/Publish; only each original source debt.
   EXPECT_EQ(state_->beginIds.front(), journal_->record().beginRequest);
   EXPECT_EQ(state_->operations.front(), journal_->record().operation);
+}
+TEST_F(TestEcFilePwriteClient, LastSlotIsReservedForFencedCleanupAfterSealReplay) {
+  ASSERT_NO_FATAL_FAILURE(restoreFencedChild(false));
+  ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 2);
+  state_->failCleanup = true;
+  auto failed = client_->sealAndCleanup(*journal_, control());
+  ASSERT_TRUE(failed.failure);
+  ASSERT_EQ(failed.failure->code(), StatusCode::kIOError);
+  ASSERT_FALSE(failed.allCleanupComplete);
+  ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 2);
+  state_->failCleanup = false;
+  auto retried = client_->sealAndCleanup(*journal_, control());
+  ASSERT_FALSE(retried.failure);
+  ASSERT_TRUE(retried.logicalClosed);
+  EXPECT_TRUE(retried.allCleanupComplete);
+  EXPECT_EQ(retried.confirmedPrefix, 0u);
+  EXPECT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 1);
+  EXPECT_EQ(journal_->latest()->errorCode, 0u);
+  EXPECT_EQ(journal_->latest()->cleanedMask, 1u);
+  EXPECT_TRUE(state_->cleaned.contains(state_->parent->fencedChild));
+  EXPECT_EQ(state_->begins, 1u);
+  EXPECT_EQ(state_->advances, 4u);
+}
+TEST_F(TestEcFilePwriteClient, LegacyCleanupBitCannotReplaceMissingFencedChild) {
+  ASSERT_NO_FATAL_FAILURE(restoreFencedChild(true));
+  state_->omitFencedQuery = true;
+  auto missing = client_->sealAndCleanup(*journal_, control());
+  EXPECT_FALSE(missing.allCleanupComplete);
+  ASSERT_TRUE(missing.failure);
+  EXPECT_EQ(missing.failure->code(), StatusCode::kDataCorruption);
+  EXPECT_TRUE(state_->cleaned.empty());
+  state_->omitFencedQuery = false;
+  state_->omitCleanupChild = true;
+  auto lost = client_->sealAndCleanup(*journal_, control());
+  EXPECT_FALSE(lost.allCleanupComplete);
+  ASSERT_TRUE(lost.failure);
+  EXPECT_EQ(lost.failure->code(), StatusCode::kDataCorruption);
+  state_->omitCleanupChild = false;
+  auto complete = client_->sealAndCleanup(*journal_, control());
+  ASSERT_FALSE(complete.failure);
+  EXPECT_TRUE(complete.allCleanupComplete);
+  EXPECT_TRUE(state_->cleaned.contains(state_->parent->fencedChild));
+  EXPECT_EQ(state_->begins, 1u);
 }
 TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipts) {
   auto first = write();
