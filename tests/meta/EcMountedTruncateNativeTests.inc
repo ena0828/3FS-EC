@@ -228,8 +228,61 @@ TEST_F(TestEcMountedTruncateRecovery, FixedDeadlineStopsConflictRecovery) {
   ASSERT_NO_FATAL_FAILURE(checkDebt());
 }
 
+TEST_F(TestEcMountedTruncateRecovery, FailedTruncatingOpenFencesLateBeginWithoutChangingBytes) {
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  const auto original = bytes(2 * kShardBytes + 7, 71);
+  auto written = blockingWait(mount_->write(handle_, user_, 0,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(original.data()), original.size())));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, original.size());
+  auto txn = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*txn, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto before = state_->sessions();
+  ASSERT_OK(before);
+  ASSERT_EQ(before->size(), 1u);
+  replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Planned, 8);
+  auto failed = blockingWait(mount_->open(**inode, user_, O_WRONLY | O_TRUNC));
+  ASSERT_ERROR(failed, TransactionCode::kConflict);
+  const auto trace = replyDrop_.mountedTruncate->snapshot();
+  ASSERT_TRUE(trace.intent);
+  EXPECT_FALSE(trace.changed);
+  EXPECT_FALSE(trace.overflow);
+  EXPECT_EQ(trace.conflicts, 8u);
+  EXPECT_EQ(calls(trace, Method::Begin), 8u);
+  EXPECT_EQ(calls(trace, Method::Advance), 0u);
+  EXPECT_EQ(calls(trace, Method::Close), 0u);
+  EXPECT_EQ(trace.intent->length, 0u);
+  EXPECT_NE(trace.intent->session, handle_.session);
+  auto after = state_->sessions();
+  ASSERT_OK(after);
+  ASSERT_EQ(*before, *after);
+  auto late = request<BeginEcFileTruncateReq>();
+  late.intent = *trace.intent;
+  late.uuid = trace.requests[static_cast<size_t>(Method::Begin)];
+  ASSERT_ERROR(blockingWait(metaClient_->beginEcFileTruncate(late)), StatusCode::kTokenStale);
+  ASSERT_NO_FATAL_FAILURE(checkBytes(original));
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  ASSERT_OK(mount_->stop());
+  ASSERT_TRUE(mount_->remoteCleanupComplete());
+  mount_.reset();
+  state_.reset();
+  ASSERT_NO_FATAL_FAILURE(attachState(false));
+  ASSERT_OK(blockingWait(mount_->recoverState()));
+  auto reopened = blockingWait(mount_->open(**inode, user_, O_RDONLY));
+  ASSERT_OK(reopened);
+  handle_ = reopened->handle;
+  ASSERT_NO_FATAL_FAILURE(checkBytes(original));
+}
+
 TEST_F(TestEcMountedTruncateRecovery, LostCommittedBeginReplyIsNotRetried) {
   ASSERT_NO_FATAL_FAILURE(startMount());
+  const auto original = bytes(2 * kShardBytes + 7, 107);
+  auto written = blockingWait(mount_->write(handle_, user_, 0,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(original.data()), original.size())));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, original.size());
   replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Planned, 0);
   {
     std::lock_guard lock(replyDrop_.mutex);
@@ -262,6 +315,35 @@ TEST_F(TestEcMountedTruncateRecovery, LostCommittedBeginReplyIsNotRetried) {
   ASSERT_TRUE(*persisted);
   EXPECT_EQ((**persisted).state, EcFileTruncateState::Planned);
   EXPECT_EQ(serde::serialize((**persisted).intent), serde::serialize((*saved)->record().intent));
+  const auto record = (*saved)->record();
   saved->reset();
   ASSERT_NO_FATAL_FAILURE(checkDebt());
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  const auto retired = replyDrop_.mountedTruncate->snapshot();
+  EXPECT_FALSE(retired.changed);
+  EXPECT_FALSE(retired.overflow);
+  EXPECT_EQ(calls(retired, Method::Begin), 1u);
+  EXPECT_EQ(calls(retired, Method::Advance), 0u);
+  EXPECT_EQ(calls(retired, Method::Close), 1u);
+  auto delayed = request<AdvanceEcFileTruncateReq>();
+  delayed.intent = record.intent;
+  delayed.uuid = record.advanceRequest;
+  ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileTruncate(delayed)), StatusCode::kTokenStale);
+  auto query = request<QueryEcFileTruncateReq>();
+  query.intent = record.intent;
+  query.uuid = record.queryRequest;
+  auto final = blockingWait(metaClient_->queryEcFileTruncate(query));
+  ASSERT_OK(final);
+  ASSERT_TRUE(final->progress.observed);
+  EXPECT_EQ(final->progress.observed->state, EcFileTruncateState::Aborted);
+  EXPECT_TRUE(final->progress.observed->outputDrained);
+  EXPECT_TRUE(final->progress.observed->sourceReleased);
+  auto fresh = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*fresh, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto reopened = blockingWait(mount_->open(**inode, user_, O_RDONLY));
+  ASSERT_OK(reopened);
+  handle_ = reopened->handle;
+  ASSERT_NO_FATAL_FAILURE(checkBytes(original));
 }

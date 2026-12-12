@@ -234,8 +234,8 @@ Result<Void> EcFileMount::closeReader(std::shared_ptr<EcFileClient> &c) {
 }
 Result<EcFileMount::Session *> EcFileMount::find(const EcMountHandle &h, const flat::UserInfo &u) {
   auto it = sessions_.find(h.session);
-  if (it == sessions_.end() || it->second.archived || !it->second.accepted || u.uid != h.owner.uid ||
-      h.owner.client != state_->clientNamespace())
+  if (it == sessions_.end() || it->second.archived || it->second.recovering || !it->second.confirmed ||
+      !it->second.accepted || u.uid != h.owner.uid || h.owner.client != state_->clientNamespace())
     return makeError(MetaCode::kNoPermission);
   auto &s = it->second;
   const auto &r = s.accepted->record();
@@ -345,7 +345,8 @@ Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSession
   }
 
   const auto &accepted = s.accepted->record();
-  if (accepted.object != i.object || accepted.birth != i.birth || accepted.owner.uid != i.owner.uid ||
+  if (accepted.kind != EcPwriteRunKind::Session || accepted.cluster != state_->cluster() ||
+      accepted.object != i.object || accepted.birth != i.birth || accepted.owner.uid != i.owner.uid ||
       accepted.owner.client != i.owner.client || accepted.session != i.session ||
       accepted.openRequest != i.openRequest || accepted.rights != i.rights ||
       accepted.shardBytes != rsp.object.shardBytes)
@@ -417,7 +418,7 @@ Result<EcMountOpenResult> EcFileMount::openOwned(EcMountOpenRecord original, fla
     if (!trunc) {
       // No kernel handle will issue release. Never replay an uncertain
       // truncate here just to force the session to close.
-      if (!it->second.debt && !closeSession(it->second, user)) reportEcLocalMaintenanceFailure();
+      if (retainedReader_ || state_->poisoned() || !closeSession(it->second, user)) reportEcLocalMaintenanceFailure();
       return makeError(std::move(trunc.error()));
     }
   }
@@ -609,10 +610,10 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
     CHECK_RESULT(observed, resolveOpen(s, u));
     if (!observed) return makeError(StatusCode::kDataCorruption);
     const auto &current = *observed;
-    stage = "reserve";
-    CHECK_RESULT(path, next(s, "truncate"));
     stage = "prepare";
     CHECK_RESULT(record, prepareEcFileTruncate(current.session, current.root, state_->cluster(), length));
+    stage = "reserve";
+    CHECK_RESULT(path, next(s, "truncate"));
     stage = "journal";
     CHECK_RESULT(j, EcTruncateJournal::create(path, std::move(record)));
     auto journal = std::shared_ptr<EcTruncateJournal>(std::move(j));
@@ -698,7 +699,7 @@ CoTryTask<uint64_t> EcFileMount::truncate(EcMountHandle h, flat::UserInfo u, uin
   });
 }
 Result<Void> EcFileMount::closeSession(Session &s, flat::UserInfo u) {
-  CHECK_RESULT(writer, recoverSession(s, std::move(u)));
+  CHECK_RESULT(writer, recoverSession(s, std::move(u), Recovery::Retire));
   CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
   if (closed.state != meta::EcFileSessionState::Closed) return makeError(StorageClientCode::kResourceBusy);
   auto old = state_->read(s.directory, "closed");
@@ -746,7 +747,7 @@ CoTryTask<Void> EcFileMount::flush(EcMountHandle h, flat::UserInfo u, AdmissionM
   auto self = shared_from_this();
   return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
     CHECK_RESULT(s, self->find(h, u));
-    RETURN_ON_ERROR(self->recoverSession(*s, std::move(u)));
+    RETURN_ON_ERROR(self->recoverSession(*s, std::move(u), Recovery::Flush));
     return Void{};
   });
 }
@@ -777,7 +778,7 @@ CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::User
         return std::move(*result);
       });
 }
-Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session &s, flat::UserInfo u) {
+Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session &s, flat::UserInfo u, Recovery mode) {
   // Only ACTIVE indices are enumerated, never the unbounded audit history.
   // Missing or incomplete identity journals remain charged and fail closed.
   if (s.pendingRead)
@@ -828,23 +829,40 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("read", journal->record(), *released)));
     } else if (name.starts_with("truncate-")) {
       CHECK_RESULT(j, EcTruncateJournal::resume(path));
-      if (j->record().session.session != s.original.request.session) return makeError(StatusCode::kTokenMismatch);
+      if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
+          encode(j->record().session) != encode(s.accepted->latest()->session->intent))
+        return makeError(StatusCode::kTokenMismatch);
+      // A failed syscall no longer authorizes Begin or Advance. Closing
+      // conflicts with a late Begin on the session key. An already accepted
+      // truncate keeps the session Closing until its structural pin is gone.
+      std::optional<meta::EcFileSessionRecord> fence;
+      if (mode == Recovery::Retire) {
+        CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
+        if (closed.state != meta::EcFileSessionState::Closing && closed.state != meta::EcFileSessionState::Closed)
+          return makeError(StatusCode::kDataCorruption);
+        fence = std::move(closed);
+      } else if (j->remainingStates() < 16) {
+        // A live handle cannot be fenced by flush. Reserve eight states for
+        // the eventual final Query and CloseDebt, even after repeated flushes.
+        return makeError(StorageClientCode::kResourceBusy);
+      }
       auto journal = std::shared_ptr<EcTruncateJournal>(std::move(j));
       CHECK_RESULT(client, reader(u));
       auto observed = blockingWait(client->queryTruncate(journal, control()));
-      if (observed && (!observed->observed || observed->observed->state == meta::EcFileTruncateState::Planned) &&
-          !client->localJoinUnconfirmed()) {
-        if (readonly(u))
-          observed = makeError(StatusCode::kReadOnlyMode);
-        else
-          observed = blockingWait(client->truncate(journal, control()));
-      }
-      if (observed && observed->observed && observed->observed->state != meta::EcFileTruncateState::Planned &&
-          !client->localJoinUnconfirmed())
+      if (observed && observed->observed && !client->localJoinUnconfirmed() &&
+          (observed->observed->state == meta::EcFileTruncateState::Planned || !observed->observed->outputDrained ||
+           !observed->observed->sourceReleased))
         observed = blockingWait(client->closeTruncateDebt(journal, control()));
       RETURN_ON_ERROR(closeReader(client));
       if (!observed) return makeError(std::move(observed.error()));
-      if (!observed->observed || observed->observed->state == meta::EcFileTruncateState::Planned ||
+      if (!observed->observed) {
+        if (!fence || fence->state != meta::EcFileSessionState::Closed)
+          return makeError(StorageClientCode::kResourceBusy);
+        RETURN_ON_ERROR(state_->archiveOperation(
+            s.directory, name, evidence("truncate-absent-after-close", journal->record(), *fence)));
+        continue;
+      }
+      if (observed->observed->state == meta::EcFileTruncateState::Planned ||
           !observed->observed->outputDrained || !observed->observed->sourceReleased)
         return makeError(StorageClientCode::kResourceBusy);
       RETURN_ON_ERROR(
