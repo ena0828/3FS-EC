@@ -28,7 +28,7 @@ META_FILTER = ":".join((
     "TestEcStorageTransportConfig.*", "TestEcFileOutputResolution.*", "TestEcFileNativeAbsent.*",
     "TestEcRmwBindConflict.*", *META_SINGLE_CASES,
 ))
-FUSE_FILTER = "TestEcFuseRead.*:TestEcFuseShutdown.*:TestEcFileMount.*:TestEcFuseTransportConfig.*"
+FUSE_FILTER = "TestEcFuseRead.*:TestEcFuseShutdown.*:TestEcFileMount.*:TestEcFuseTransportConfig.*:TestEcRingIo.*"
 META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "AppendLostAcceptanceUsesSameEofAndFsyncRequiresPublishedData",
     "CommittedSourceChildWithoutExecutionCanBeFencedAndReleased",
@@ -45,10 +45,13 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "PublishedConflictAfterDataTailReplaysOriginalIntent",
     "EightConflictsKeepDebtAndRecoveryCapacity",
     "FixedDeadlineStopsConflictRecovery",
+    "FailedTruncatingOpenFencesLateBeginWithoutChangingBytes",
     "LostCommittedBeginReplyIsNotRetried",
 )) + tuple("TestEcMountedOpenRecovery." + name for name in (
     "RejectedCreatesReleaseQuotaBeforePermissionsReturn",
     "RestartResolvesBothSidesOfTheOpenCommitBoundary",
+    "RestartPublishesOnlyCompleteAcceptanceJournals",
+    "ContendedRingCloseRetiresOnlyItsOwnSession",
     "TimedOutReleaseClosesOnlyAfterTheLastReadLease",
 )) + ("TestEcStorageTransportConfig.RejectsImplicitModesAndHotTransportChanges",) + tuple(
     "TestEcFileOutputResolution." + name for name in (
@@ -116,6 +119,13 @@ FUSE_CASES = (
     "TestEcFileMount.TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepeat",
     "TestEcFileMount.OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsRejected",
     "TestEcFuseTransportConfig.ExplicitPolicyCannotChangeDuringAMount",
+    "TestEcRingIo.OpenDenialHasNoTransferOrRelease",
+    "TestEcRingIo.ThrownReadAndWriteStillReleaseAndKeepTheirActualStatus",
+    "TestEcRingIo.CloseErrorsPreserveDeliveredBytesAndOverlappingReadsKeepSubmissionOrder",
+    "TestEcRingIo.RejectsOversizedDataWithoutTouchingDestination",
+    "TestEcRingIo.CorruptReadKeepsRegisteredBytesAndClosesOriginalSession",
+    "TestEcRingIo.InteriorHoleReturnsNoDataWithoutTouchingDestinationOrLosingClose",
+    "TestEcRingIo.TrailingHoleCopiesOnlyTheDataPrefixAndAllHoleCopiesNothing",
 )
 COMMAND_TIMEOUT = 1800
 META_DEADLINE = 4200  # Two commands plus bounded FDB bootstrap and owned cleanup.
