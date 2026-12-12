@@ -133,6 +133,7 @@ CoTask<void> IoRing::process(
       truncateVers.resize(toProc, 0);
     }
 
+    int completedThrough = 0;
     for (int i = 0; i < toProc; ++i) {
       if (!validIndex[i]) {
         res[i] = -static_cast<ssize_t>(StatusCode::kInvalidArg);
@@ -150,6 +151,8 @@ CoTask<void> IoRing::process(
 
       ioSizeDist.addSample(args.ioLen, monitor::TagSet{{"io", ioType}, {"uid", uids}});
 
+      // Each SQE still contributes to accounting and gets its own CQE.
+      if (i < completedThrough) continue;
       if (!inodes[i]) {
         res[i] = -static_cast<ssize_t>(MetaCode::kNotFile);
         continue;
@@ -167,6 +170,18 @@ CoTask<void> IoRing::process(
             res[i] = -static_cast<ssize_t>(StatusCode::kNotImplemented);
             continue;
           }
+          EcRingReadBatch group;
+          const auto limit = clients.config->ec_usrbio_read_batch();
+          if (forRead_ && limit > 1 && !(flags_ & HF3FS_IOR_FORBID_READ_HOLES)) {
+            const auto *layout = inodes[i]->inode.asFile().layout.ecLayout();
+            for (int j = i; layout && j < toProc && group.count() < limit; ++j) {
+              const auto &next = arguments[j];
+              if (!validIndex[j] || inodes[j] != inodes[i] || next.fileIid != args.fileIid || !bufs[j] ||
+                  !group.append(next.fileOff, {bufs[j]->ptr(), next.ioLen}, layout->shardBytes))
+                break;
+            }
+          }
+          const auto *batch = group.count() > 1 ? &group : nullptr;
           try {
             res[i] = co_await runEcRingSqe(*clients.ecFiles,
                                            inodes[i]->inode,
@@ -178,10 +193,15 @@ CoTask<void> IoRing::process(
                                            [&](std::optional<uint64_t> length) {
                                              inodes[i]->dynamicAttr.wlock()->ecObservedLength = length;
                                            },
-                                           reportEcLocalMaintenanceFailure);
+                                           reportEcLocalMaintenanceFailure,
+                                           batch);
           } catch (...) {
             // Task creation or open failed before a handle became available.
             res[i] = ecRingExceptionResult();
+          }
+          if (batch) {
+            batch->complete(res[i], std::span(res).subspan(i, batch->count()));
+            completedThrough = i + static_cast<int>(batch->count());
           }
           continue;
         }

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <gtest/gtest.h>
+#include <vector>
 
 #include "fuse/EcRingIo.h"
 #include "tests/GtestHelpers.h"
@@ -22,6 +23,11 @@ class RingMount {
   uint8_t seenWrite = 0;
   std::optional<size_t> trailingDataLimit;
   bool interiorHole = false;
+  bool sequence = false;
+  uint32_t shard = 4096;
+  uint64_t fileLength = 4096;
+  std::optional<uint64_t> returnedBytes;
+  unsigned reads = 0;
 
   CoTryTask<EcMountOpenResult> open(const meta::Inode &, const flat::UserInfo &user, int) {
     ++opens;
@@ -29,17 +35,21 @@ class RingMount {
     active = Uuid::random();
     EcMountOpenResult result;
     result.handle.session = active;
+    result.handle.shardBytes = shard;
     co_return result;
   }
 
   CoTryTask<EcMountReadResult> read(const EcMountHandle &, const flat::UserInfo &, uint64_t off, uint64_t len, bool) {
+    ++reads;
     if (dataFault == ReadCorrupt) co_return makeError(StatusCode::kDataCorruption);
     if (dataFault == ReadThrow) throw StatusException(Status(StatusCode::kTokenStale));
     auto budget = client::ec::EcFilePayloadBudget::create();
     CO_RETURN_ON_ERROR(budget);
-    auto bytes = (*budget)->allocate(dataFault == ReadOversize ? len + 1 : len);
+    auto bytes = (*budget)->allocate(dataFault == ReadOversize ? len + 1 : returnedBytes.value_or(len));
     CO_RETURN_ON_ERROR(bytes);
     std::fill(bytes->bytes().begin(), bytes->bytes().end(), uint8_t(off));
+    if (sequence)
+      for (size_t i = 0; i < bytes->size(); ++i) bytes->bytes()[i] = uint8_t(off + i);
     EcMountReadResult result;
     auto lease = std::make_shared<int>(0);
     payloadLease = lease;
@@ -49,7 +59,7 @@ class RingMount {
       result.contiguousDataBytes.reset();
     else
       result.contiguousDataBytes = trailingDataLimit.value_or(result.data.size());
-    result.length = 4096;
+    result.length = fileLength;
     co_return result;
   }
 
@@ -81,7 +91,118 @@ struct RingJob {
     return blockingWait(runEcRingSqe(mount, inode, user, read, off, span, forbidReadHoles,
         [&](std::optional<uint64_t> value) { length = value; ++observed; }, [&] { ++maintenance; }));
   }
+  std::vector<ssize_t> batch(const EcRingReadBatch &group, bool forbid = false, bool read = true) {
+    const auto delivered = blockingWait(runEcRingSqe(mount, inode, user, read, group.offset(), {}, forbid,
+        [&](std::optional<uint64_t> value) { length = value; ++observed; }, [&] { ++maintenance; }, &group));
+    std::vector<ssize_t> results(group.count());
+    group.complete(delivered, results);
+    return results;
+  }
 };
+
+TEST(TestEcRingIo, BatchStopsAtGapsOverflowLimitsAndStripeBoundaries) {
+  EcRingReadBatch group;
+  std::array<uint8_t, 8> dst{};
+  EXPECT_FALSE(group.append(UINT64_MAX - 1, dst, 4096));
+  EXPECT_FALSE(group.append(0, {}, 4096));
+  EXPECT_FALSE(group.append(0, dst, 0));
+  EXPECT_FALSE(group.append(40959, dst, 4096));
+  ASSERT_TRUE(group.append(40944, dst, 4096));
+  EXPECT_FALSE(group.append(40953, dst, 4096));
+  EXPECT_FALSE(group.append(40951, dst, 4096));
+  EXPECT_FALSE(group.append(40952, dst, 8192));
+  ASSERT_TRUE(group.append(40952, dst, 4096));
+  EXPECT_FALSE(group.append(40960, dst, 4096));
+  EXPECT_EQ(group.bytes(), 16u);
+  EXPECT_EQ(group.count(), 2u);
+  EcRingReadBatch items;
+  for (size_t i = 0; i < 16; ++i) ASSERT_TRUE(items.append(i * dst.size(), dst, 4096));
+  EXPECT_FALSE(items.append(128, dst, 4096));
+  std::vector<uint8_t> bytes(1u << 20);
+  EcRingReadBatch large;
+  ASSERT_TRUE(large.append(0, bytes, 1u << 20));
+  EXPECT_FALSE(large.append(bytes.size(), dst, 1u << 20));
+}
+
+TEST(TestEcRingIo, BatchScattersShortReadsInOrderAndLeavesEveryTailIntact) {
+  RingJob job;
+  job.mount.sequence = true;
+  EcRingReadBatch group;
+  ASSERT_TRUE(group.append(5, std::span(job.buffer).first(3), job.mount.shard));
+  ASSERT_TRUE(group.append(8, std::span(job.buffer).subspan(3, 3), job.mount.shard));
+  ASSERT_TRUE(group.append(11, std::span(job.buffer).last(2), job.mount.shard));
+  for (size_t n = 0; n <= 8; ++n) {
+    job.buffer.fill(88);
+    job.mount.fileLength = 5 + n;
+    job.mount.returnedBytes = n;
+    const auto result = job.batch(group);
+    ASSERT_EQ(result.size(), 3u);
+    for (ssize_t i = 0; i < 3; ++i)
+      EXPECT_EQ(result[i], std::clamp<ssize_t>(static_cast<ssize_t>(n) - 3 * i, 0, i == 2 ? 2 : 3));
+    for (size_t i = 0; i < 8; ++i) EXPECT_EQ(job.buffer[i], i < n ? 5 + i : 88u);
+    EXPECT_TRUE(job.mount.closedAfterPayload);
+    EXPECT_EQ(job.length, 5 + n);
+  }
+  EXPECT_EQ(job.mount.opens, 9u);
+  EXPECT_EQ(job.mount.reads, 9u);
+  EXPECT_EQ(job.mount.releases, 9u);
+}
+
+TEST(TestEcRingIo, BatchSharesOneSnapshotButReauthorizesTheNextGroup) {
+  RingJob job;
+  job.mount.sequence = true;
+  job.mount.closeFault = RingMount::CloseFail;
+  EcRingReadBatch group;
+  ASSERT_TRUE(group.append(9, std::span(job.buffer).first(5), job.mount.shard));
+  ASSERT_TRUE(group.append(14, std::span(job.buffer).subspan(3, 4), job.mount.shard));
+  EXPECT_EQ(job.batch(group), (std::vector<ssize_t>{5, 4}));
+  const std::array<uint8_t, 8> expected{9, 10, 11, 14, 15, 16, 17, 0};
+  EXPECT_EQ(job.buffer, expected);
+  EXPECT_EQ(job.maintenance, 1u);
+  EXPECT_TRUE(job.mount.closedAfterPayload);
+  job.mount.dataFault = RingMount::RejectOpen;
+  EXPECT_EQ(job.batch(group), std::vector<ssize_t>(2, -ssize_t(MetaCode::kNoPermission)));
+  EXPECT_EQ(job.mount.opens, 2u);
+  EXPECT_EQ(job.mount.reads, 1u);
+  EXPECT_EQ(job.mount.releases, 1u);
+  EXPECT_EQ(job.buffer, expected);
+}
+
+TEST(TestEcRingIo, BatchRejectsUnverifiedRangesBeforeAnyCopy) {
+  RingJob job;
+  EcRingReadBatch group;
+  job.buffer.fill(77);
+  const auto before = job.buffer;
+  ASSERT_TRUE(group.append(0, std::span(job.buffer).first(4), job.mount.shard));
+  ASSERT_TRUE(group.append(4, std::span(job.buffer).last(4), job.mount.shard));
+  job.mount.returnedBytes = 7;
+  for (auto fault : {RingMount::None, RingMount::ReadOversize, RingMount::ReadCorrupt, RingMount::ReadThrow}) {
+    job.mount.dataFault = fault;
+    const auto status = fault == RingMount::ReadThrow ? StatusCode::kTokenStale : StatusCode::kDataCorruption;
+    EXPECT_EQ(job.batch(group), std::vector<ssize_t>(2, -ssize_t(status)));
+    EXPECT_EQ(job.buffer, before);
+  }
+  job.mount.shard *= 2;
+  EXPECT_EQ(job.batch(group), std::vector<ssize_t>(2, -ssize_t(StatusCode::kTokenMismatch)));
+  EXPECT_EQ(job.mount.opens, 5u);
+  EXPECT_EQ(job.mount.reads, 4u);
+  EXPECT_EQ(job.mount.releases, 5u);
+  EXPECT_EQ(job.observed, 0u);
+}
+
+TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
+  RingJob job;
+  EcRingReadBatch group;
+  ASSERT_TRUE(group.append(0, std::span(job.buffer).first(4), job.mount.shard));
+  ASSERT_TRUE(group.append(4, std::span(job.buffer).last(4), job.mount.shard));
+  EXPECT_EQ(job.batch(group, false, false), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.mount.opens, 0u);
+  job.mount.interiorHole = true;
+  job.buffer.fill(16);
+  EXPECT_EQ(job.batch(group), (std::vector<ssize_t>{4, 4}));
+  EXPECT_EQ(job.buffer, (std::array<uint8_t, 8>{}));
+}
 TEST(TestEcRingIo, OpenDenialHasNoTransferOrRelease) {
   RingJob job;
   job.mount.dataFault = RingMount::RejectOpen;

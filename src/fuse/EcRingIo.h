@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <fcntl.h>
 #include <new>
@@ -24,8 +26,64 @@ inline ssize_t ecRingExceptionResult() noexcept {
   }
 }
 
-// The ring job retains the registered buffer and inode through this await.
-// Opening each SQE independently preserves its ACL check and snapshot boundary.
+// A group is formed from already claimed reads on the same inode, user and
+// job. It lives in the ring coroutine. The mount never borrows user memory.
+class EcRingReadBatch {
+ public:
+  static constexpr size_t kMaxItems = 16;
+  static constexpr size_t kMaxBytes = 1u << 20;
+
+  bool append(uint64_t pos, std::span<uint8_t> out, uint32_t shard) {
+    if (!shard || !out.data() || out.empty() || count_ == kMaxItems || out.size() > kMaxBytes - bytes_ ||
+        pos > UINT64_MAX - out.size())
+      return false;
+    const uint64_t stripe = uint64_t(shard) * 10;
+    if (count_ && (shard_ != shard || pos != start_ + bytes_)) return false;
+    const auto start = count_ ? start_ : pos;
+    if (start % stripe + bytes_ + out.size() > stripe) return false;
+    start_ = start;
+    shard_ = shard;
+    outputs_[count_++] = out;
+    bytes_ += out.size();
+    return true;
+  }
+
+  size_t count() const { return count_; }
+  size_t bytes() const { return bytes_; }
+  uint64_t offset() const { return start_; }
+  uint32_t shardBytes() const { return shard_; }
+
+  // The whole range has passed verification before the first copy. Scatter
+  // in SQ order even if destinations overlap. Short reads leave tails intact.
+  void scatter(std::span<const uint8_t> data) const {
+    for (size_t i = 0; i < count_ && !data.empty(); ++i) {
+      const auto n = std::min(data.size(), outputs_[i].size());
+      std::memcpy(outputs_[i].data(), data.data(), n);
+      data = data.subspan(n);
+    }
+  }
+
+  void complete(ssize_t result, std::span<ssize_t> results) const {
+    for (size_t i = 0; i < count_; ++i) {
+      if (result < 0) {
+        results[i] = result;
+      } else {
+        results[i] = std::min(result, static_cast<ssize_t>(outputs_[i].size()));
+        result -= results[i];
+      }
+    }
+  }
+
+ private:
+  std::array<std::span<uint8_t>, kMaxItems> outputs_{};
+  size_t count_ = 0;
+  size_t bytes_ = 0;
+  uint64_t start_ = 0;
+  uint32_t shard_ = 0;
+};
+
+// The default independently opens each SQE. A read batch explicitly shares
+// one open, snapshot and close. Both retain registered buffers through join.
 template <class Mount, class ObserveLength, class ReportCloseFailure>
 CoTask<ssize_t> runEcRingSqe(Mount &mount,
                             const meta::Inode &inode,
@@ -35,24 +93,34 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
                             std::span<uint8_t> buffer,
                             bool forbidReadHoles,
                             ObserveLength observe,
-                            ReportCloseFailure report) {
+                            ReportCloseFailure report,
+                            const EcRingReadBatch *batch = nullptr) {
+  if (batch && (!forRead || forbidReadHoles || batch->count() < 2 || batch->offset() != offset))
+    co_return -ssize_t(StatusCode::kInvalidArg);
   auto opened = co_await mount.open(inode, user, forRead ? O_RDONLY : O_WRONLY);
   if (!opened) co_return -ssize_t(opened.error().code());
   ssize_t result;
   std::optional<uint64_t> observedLength;
   try {
-    if (forRead) {
-      auto read = co_await mount.read(opened->handle, user, offset, buffer.size(), false);
+    if (batch && opened->handle.shardBytes != batch->shardBytes()) {
+      result = -ssize_t(StatusCode::kTokenMismatch);
+    } else if (forRead) {
+      const auto requested = batch ? batch->bytes() : buffer.size();
+      auto read = co_await mount.read(opened->handle, user, offset, requested, false);
       if (!read) {
         result = -ssize_t(read.error().code());
-      } else if (read->data.size() > buffer.size() ||
+      } else if (read->data.size() > requested ||
+                 (batch && read->data.size() != std::min<uint64_t>(requested, read->length > offset ? read->length - offset : 0)) ||
                  (read->contiguousDataBytes && *read->contiguousDataBytes > read->data.size())) {
         result = -ssize_t(StatusCode::kDataCorruption);
       } else if (forbidReadHoles && !read->contiguousDataBytes) {
         result = -ssize_t(ClientAgentCode::kHoleInIoOutcome);
       } else {
         const auto count = forbidReadHoles ? *read->contiguousDataBytes : read->data.size();
-        if (count) std::memcpy(buffer.data(), read->data.bytes().data(), count);
+        if (batch)
+          batch->scatter(read->data.bytes());
+        else if (count)
+          std::memcpy(buffer.data(), read->data.bytes().data(), count);
         observedLength = read->length;
         result = ssize_t(count);
       }
