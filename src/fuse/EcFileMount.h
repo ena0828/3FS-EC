@@ -97,6 +97,9 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                             AdmissionMode = AdmissionMode::Try);
   CoTryTask<uint64_t> truncate(EcMountHandle, flat::UserInfo, uint64_t length, AdmissionMode = AdmissionMode::Try);
   CoTryTask<Void> release(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
+  // A completed ring entry has no caller that can retry this handle. Never
+  // block its executor, but hand a contended close to the mount worker.
+  CoTryTask<Void> releaseRing(EcMountHandle, flat::UserInfo);
   CoTryTask<Void> flush(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
   CoTryTask<meta::EcFileSyncRecord> fsync(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
   // Caller first joins all ring/watch/request users. Local uncertainty returns
@@ -156,6 +159,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
     flat::UserInfo user;
   };
   void drainClose(DeferredClose &);
+  CoTryTask<Void> releaseImpl(EcMountHandle, flat::UserInfo, AdmissionMode, bool consumed);
   template <class T>
   static CoTryTask<T> failed(Status s) {
     co_return makeError(std::move(s));

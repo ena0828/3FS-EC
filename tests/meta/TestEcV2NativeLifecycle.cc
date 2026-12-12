@@ -49,6 +49,7 @@
 #include "fbs/storage/EcStageValidationV2.h"
 #include "fdb/FDBKVEngine.h"
 #include "fuse/EcFileMount.h"
+#include "fuse/EcRingIo.h"
 #include "meta/components/NativeEcGcTransport.h"
 #include "meta/components/EcV2Coordinator.h"
 #include "meta/components/EcDrainExchange.h"

@@ -60,7 +60,7 @@ class RingMount {
     co_return bytes.size();
   }
 
-  CoTryTask<Void> release(const EcMountHandle &handle, const flat::UserInfo &user) {
+  CoTryTask<Void> releaseRing(const EcMountHandle &handle, const flat::UserInfo &user) {
     ++releases;
     EXPECT_EQ(user.uid, expectUid);
     EXPECT_EQ(handle.session, active);

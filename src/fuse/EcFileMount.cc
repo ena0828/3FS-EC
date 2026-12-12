@@ -141,8 +141,8 @@ void EcFileMount::beginShutdown() noexcept {
   changed_.notify_all();
 }
 void EcFileMount::drainClose(DeferredClose &pending) {
-  // The kernel no longer owns a handle. One ordinary close attempt uses the
-  // same session and journal, with no borrowed FUSE request or payload.
+  // Neither FUSE nor the ring can retry this handle. Use the same session
+  // and journal, without borrowing a request or a payload.
   if (state_->poisoned() || !reapCompleted()) return reportEcLocalMaintenanceFailure();
   auto session = find(pending.handle, pending.user);
   if (!session || !(*session)->confirmed || !closeSession(**session, std::move(pending.user)))
@@ -715,12 +715,17 @@ Result<Void> EcFileMount::closeSession(Session &s, flat::UserInfo u) {
   return Void{};
 }
 CoTryTask<Void> EcFileMount::release(EcMountHandle h, flat::UserInfo u, AdmissionMode mode) {
+  return releaseImpl(std::move(h), std::move(u), mode, mode == AdmissionMode::Wait);
+}
+CoTryTask<Void> EcFileMount::releaseRing(EcMountHandle h, flat::UserInfo u) {
+  return releaseImpl(std::move(h), std::move(u), AdmissionMode::Try, true);
+}
+CoTryTask<Void> EcFileMount::releaseImpl(EcMountHandle h, flat::UserInfo u, AdmissionMode mode, bool consumed) {
   auto held = admit(mode);
   if (!held) {
-    if (mode == AdmissionMode::Wait) {
-      // FUSE_RELEASE consumes the handle even on timeout. Hand off exactly
-      // one attempt, bounded by the mount's active session quota. The caller
-      // still receives the admission failure, never an invented completion.
+    if (consumed) {
+      // Hand off one attempt within the session quota. The caller still
+      // observes the original failure, not a premature close receipt.
       std::lock_guard lock(mutex_);
       if (!closing_ && deferredCloses_.size() < state_->config_.maximumRuns) {
         deferredCloses_.push_back({std::move(h), std::move(u)});

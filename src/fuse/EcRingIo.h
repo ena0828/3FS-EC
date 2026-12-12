@@ -75,7 +75,7 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
   // Success and data errors alike close the same opened session. Closing is
   // separate from delivery: report cleanup debt even when the CQE is positive.
   try {
-    auto closed = co_await folly::coro::co_withCancellation(CancellationToken{}, mount.release(opened->handle, user));
+    auto closed = co_await folly::coro::co_withCancellation(CancellationToken{}, mount.releaseRing(opened->handle, user));
     if (!closed) report();
   } catch (...) {
     report();

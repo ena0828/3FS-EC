@@ -172,6 +172,71 @@ TEST_F(TestEcMountedOpenRecovery, RestartPublishesOnlyCompleteAcceptanceJournals
   }
 }
 
+TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
+  using hf3fs::fuse::EcMountReadResult;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  const std::array<uint8_t, 3> expected{31, 0, 255};
+  auto written = blockingWait(mount_->write(handle_, user_, 0, expected));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, expected.size());
+  auto raw = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*raw, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto initial = state_->sessions();
+  ASSERT_OK(initial);
+  ASSERT_EQ(initial->size(), 1u);
+  std::optional<CoTryTask<EcMountReadResult>> competing;
+  std::array<uint8_t, 3> buffer{};
+  unsigned maintenance = 0;
+  auto observe = [&](std::optional<uint64_t> length) {
+    EXPECT_EQ(length, expected.size());
+    // Acquire the slot after copy-out and before the SQE releases its handle.
+    // Hold the other read's result without blocking the ring executor.
+    competing.emplace(mount_->read(handle_, user_, 0, expected.size(), true));
+  };
+  auto count = blockingWait(hf3fs::fuse::runEcRingSqe(
+      *mount_, **inode, user_, true, 0, buffer, false, observe, [&] { ++maintenance; }));
+  ASSERT_EQ(count, ssize_t(expected.size()));
+  EXPECT_EQ(buffer, expected);
+  ASSERT_TRUE(competing);
+  auto output = blockingWait(std::move(*competing));
+  ASSERT_OK(output);
+  ASSERT_TRUE(output->allReleased);
+  ASSERT_EQ(output->data.size(), expected.size());
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), output->data.bytes().begin()));
+  EXPECT_EQ(maintenance, 1u);
+  auto active = state_->sessions();
+  ASSERT_OK(active);
+  ASSERT_EQ(active->size(), 2u);
+  const auto ring = active->front() == initial->front() ? active->back() : active->front();
+  const auto marker = state_->directory() / "active-sessions" / ring.filename();
+  auto sessionCount = [&]() -> Result<uint64_t> {
+    auto read = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*read);
+    CHECK_RESULT(index, blockingWait(ec_tree_detail::require<EcFileSessionIndex>(
+                            tx, ec_tree_detail::objectKey(kv::KeyPrefix::EcFileSessionIndex, handle_.object))));
+    return index.openCount;
+  };
+  auto before = sessionCount();
+  ASSERT_OK(before);
+  ASSERT_EQ(*before, 2u);
+  *output = EcMountReadResult{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  while (std::filesystem::exists(marker) && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ASSERT_FALSE(std::filesystem::exists(marker));
+  EXPECT_TRUE(std::filesystem::exists(ring / "closed"));
+  EXPECT_TRUE(std::filesystem::exists(ring / "terminal-session"));
+  auto after = sessionCount();
+  ASSERT_OK(after);
+  EXPECT_EQ(*after, 1u);
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_, hf3fs::fuse::EcFileMount::AdmissionMode::Wait)));
+  auto remaining = sessionCount();
+  ASSERT_OK(remaining);
+  EXPECT_EQ(*remaining, 0u);
+}
+
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
   using hf3fs::fuse::EcFileMount;
   ASSERT_NO_FATAL_FAILURE(startMount(std::chrono::seconds(3)));
