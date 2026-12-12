@@ -8,11 +8,11 @@ import sqlite3
 from uuid import UUID
 
 if __package__:
-    from .adaptive_stripes import AdaptiveStripePlanner
+    from .adaptive_stripes import AdaptiveStripePlanner, WeightedStripePlanner
     from .stripe_planner import StripePlanner
     from .timed_risk_planner import TimedRiskPlanner
 else:
-    from adaptive_stripes import AdaptiveStripePlanner
+    from adaptive_stripes import AdaptiveStripePlanner, WeightedStripePlanner
     from stripe_planner import StripePlanner
     from timed_risk_planner import TimedRiskPlanner
 
@@ -23,11 +23,12 @@ _IDS = ("operation", "child", "plan", "source_pin")
 _ROOT = ("captured_root", "captured_sequence_decimal", "captured_epoch_decimal")
 _SOURCE = ("revision_decimal", "generation_decimal", "content_sha256", "endpoint_set_sha256")
 _STRIPES = "bounded-stripes-v1"
+_WEIGHTED = "weighted-stripes-v1"
 _ADAPTIVE = "adaptive-stripes-v2"
 
 
 def is_stripe_policy(cfg):
-    return cfg.get("policy") in (_STRIPES, _ADAPTIVE)
+    return cfg.get("policy") in (_STRIPES, _WEIGHTED, _ADAPTIVE)
 
 
 def encode(value):
@@ -37,6 +38,8 @@ def encode(value):
 def _new_planner(cfg):
     if cfg.get("policy") == _ADAPTIVE:
         return AdaptiveStripePlanner(cfg)
+    if cfg.get("policy") == _WEIGHTED:
+        return WeightedStripePlanner(cfg)
     if cfg.get("policy") == _STRIPES:
         return StripePlanner(cfg)
     prior = {tuple(p): n for p, n in cfg["prior"]}

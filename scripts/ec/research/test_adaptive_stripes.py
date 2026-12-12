@@ -3,7 +3,7 @@ from itertools import permutations
 import random
 import unittest
 
-from adaptive_stripes import AdaptiveStripePlanner
+from adaptive_stripes import AdaptiveStripePlanner, WeightedStripePlanner
 from exact_prefix import solve_exact
 from prefix_queue import RepairQueue, requirements
 
@@ -137,6 +137,27 @@ class AdaptiveStripeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             planner.decide(101)
         self.assertFalse(planner.delays)
+
+    def test_weighted_uses_cumulative_demand_and_fixed_service_times(self):
+        cfg = config()
+        del cfg["service_class"]
+        cfg["prior"] = [([0], 20), ([3], 4)]
+        cfg["marginal_work"]["3"] = 10
+        planner = WeightedStripePlanner(cfg)
+        first = planner.decide(0)
+        self.assertEqual(first["selected"], 3)
+        self.assertEqual(first["lower"], first["upper"])
+        for ns in range(30):
+            planner.observe(ns, [2])
+        planner.complete(3, 900)
+        policy = planner.decide(900)
+        self.assertEqual(policy["selected"], 2)
+        self.assertEqual(policy["predicted_ns"], [12] * 4)
+        self.assertEqual(policy["prediction_den"], (16 + 30) * (2 * 24 + 5))
+        self.assertNotIn("forecast_mass", policy)
+        self.assertEqual(policy["upper"], min(
+            loss(p, policy["predicted_ns"], dict(policy["terms"]), 1 << 3)
+            for p in permutations([0, 1, 2])))
 
     def test_marginal_cost_breaks_popularity_order(self):
         cfg = config()

@@ -118,6 +118,22 @@ class StripeDispatchTest(unittest.TestCase):
                         service_class={str(i): i % 2 for i in range(8)},
                         repair_ns={str(i): 100 for i in range(8)})
 
+    def test_weighted_dispatch_survives_reopen_without_service_samples(self):
+        self.cfg.update(policy="weighted-stripes-v1", marginal_work={str(i): 1 for i in range(8)})
+        self.cfg["marginal_work"]["3"] = 50
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(self.prepared), ("dispatch", 3))
+            self.assertEqual(q.reconcile(lambda _: self.receipt(3, "Published"), lambda: 100,
+                                         lambda *_: [(i, [2]) for i in range(40)]), "Published")
+            plan = q.restore().decide(100)
+            self.assertEqual(plan["selected"], 2)
+            self.assertEqual(plan["predicted_ns"], [1] * 8)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.restore().decide(100), plan)
+            self.assertEqual(q.next_action(self.prepared), ("dispatch", 2))
+        with self.assertRaises(ValueError), open_queue(self.path, {**self.cfg, "policy": "bounded-stripes-v1"}):
+            pass
+
     def test_adaptive_reopen_replays_only_published_observations(self):
         self.enable_adaptive()
         for job in self.cfg["jobs"].values():

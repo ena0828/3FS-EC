@@ -29,29 +29,43 @@ def _update(mass, likelihood):
     return tuple(result)
 
 
-class AdaptiveStripePlanner(StripePlanner):
-    """Select a pending repair. Only native receipts may advance the frontier.
+def _column(cfg, name, size):
+    values = cfg.get(name)
+    if not isinstance(values, dict) or set(values) != {str(i) for i in range(size)}:
+        raise ValueError("missing or noncanonical " + name)
+    return tuple(values[str(i)] for i in range(size))
+
+
+class WeightedStripePlanner(StripePlanner):
+    """Use cumulative demand and calibrated durations with exact prefix weights.
 
     marginal_work[i] is the additional benefit of reaching node i, excluding
-    its ancestors. service_class defines which jobs share a delay estimate.
-    Both maps and the original times are part of the immutable registration.
+    its ancestors. Counts and clock boundaries follow the original planner.
     """
 
     def __init__(self, cfg):
         super().__init__(cfg)
-        size = len(self.reference)
+        self.marginal = _column(cfg, "marginal_work", len(self.reference))
+        if not all(_timestamp(w) for w in self.marginal + self.queue.cost):
+            raise ValueError("invalid work or duration")
 
-        def column(name):
-            values = cfg.get(name)
-            if not isinstance(values, dict) or set(values) != {str(i) for i in range(size)}:
-                raise ValueError("missing or noncanonical " + name)
-            return tuple(values[str(i)] for i in range(size))
+    def _solve(self, demand, confirmed, queue):
+        terms = requirements(demand, self.scenarios, len(self.reference), marginal=self.marginal)
+        plan = solve_exact(queue, terms, confirmed=confirmed)
+        return terms, dict(**plan, predicted_ns=list(queue.cost))
 
-        self.marginal = column("marginal_work")
-        self.classes = column("service_class")
-        if (not all(_timestamp(w) for w in self.marginal + self.queue.cost)
-                or not all(_timestamp(g) and g < 16 for g in self.classes)):
-            raise ValueError("invalid work, service class or duration")
+    def _plan(self, demand, confirmed):
+        return self._solve(demand, confirmed, self.queue)
+
+
+class AdaptiveStripePlanner(WeightedStripePlanner):
+    """Mix demand forecasts and share published delay samples by service_class."""
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.classes = _column(cfg, "service_class", len(self.reference))
+        if not all(_timestamp(g) and g < 16 for g in self.classes):
+            raise ValueError("invalid service class")
         self.mass = (_UNITS // 3,) * 3
         self.recent = deque(maxlen=16)
         self.counts = Counter()
@@ -93,8 +107,6 @@ class AdaptiveStripePlanner(StripePlanner):
         return max(1, (2 * value.numerator + value.denominator) // (2 * value.denominator))
 
     def _plan(self, demand, confirmed):
-        size = len(self.reference)
-        terms = requirements(demand, self.scenarios, size, marginal=self.marginal)
-        durations = [self._duration(i) for i in range(size)]
-        schedule = solve_exact(RepairQueue(durations, self.reference), terms, confirmed=confirmed)
-        return terms, dict(**schedule, forecast_mass=list(self.mass), predicted_ns=durations)
+        durations = [self._duration(i) for i in range(len(self.reference))]
+        terms, plan = self._solve(demand, confirmed, RepairQueue(durations, self.reference))
+        return terms, dict(**plan, forecast_mass=list(self.mass))
