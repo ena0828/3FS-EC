@@ -820,7 +820,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     }
     // All service workers have joined before reading the fixed observation
     // array. This includes callbacks from real worker Bind and verifier RPCs.
-    if (txnObservation_) txnObservation_->report(!HasFatalFailure());
+    if (txnObservation_) txnObservation_->report(!HasFatalFailure(), expectedWork_);
     // Private database ownership and cleanup belong to the runner. Live pins
     // remain live; this fixture does not invent a drain or physical GC proof.
   }
@@ -1579,6 +1579,8 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   CPUExecutorGroup loader_{1, "EcNativeDisk"};
   std::shared_ptr<kv::IKVEngine> kv_;
   std::shared_ptr<detail::EcNativeTxnObservation> txnObservation_;
+  using ExpectedWork = detail::EcNativeTxnObservation::Work;
+  ExpectedWork expectedWork_ = ExpectedWork::Rmw;
   std::shared_ptr<flat::RoutingInfo> routing_;
   std::shared_ptr<hf3fs::test::FakeMgmtdClient> fakeMgmtd_;
   std::shared_ptr<hf3fs::client::ICommonMgmtdClient> mgmtd_;

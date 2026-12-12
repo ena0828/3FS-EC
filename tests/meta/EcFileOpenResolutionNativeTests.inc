@@ -1,6 +1,7 @@
 // A real TCP client and Meta service share the fixture's private FDB database.
 // Do not call Open46 to observe a missing session: that would create it.
 TEST_F(TestEcFileNativeWrite, DeniedOpenAndCreateCannotBeResurrectedAfterResolution) {
+  expectedWork_ = ExpectedWork::Session;
   auto resolve = [&](const OpenEcFileSessionReq &original) {
     ResolveEcFileOpenReq req;
     static_cast<OpenEcFileSessionReq &>(req) = original;
@@ -127,6 +128,7 @@ TEST_F(TestEcFileNativeWrite, DeniedOpenAndCreateCannotBeResurrectedAfterResolut
 }
 
 TEST_F(TestEcFileNativeWrite, OpenAndCancellationConflictOnTheOriginalKey) {
+  expectedWork_ = ExpectedWork::Session;
   auto create = request<OpenEcFileSessionReq>();
   create.createNew = true;
   create.path = PathAt(parent_, "open-race");

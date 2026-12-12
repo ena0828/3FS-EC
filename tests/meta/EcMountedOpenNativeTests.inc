@@ -3,6 +3,7 @@
 class TestEcMountedOpenRecovery : public TestEcMountedTruncateRecovery {};
 
 TEST_F(TestEcMountedOpenRecovery, RejectedCreatesReleaseQuotaBeforePermissionsReturn) {
+  expectedWork_ = ExpectedWork::Session;
   ASSERT_NO_FATAL_FAILURE(startMount());
   ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
   auto invalid = blockingWait(mount_->create(PathAt(parent_, "invalid"), user_, O_WRONLY, 0600, 0));
@@ -37,6 +38,7 @@ TEST_F(TestEcMountedOpenRecovery, RejectedCreatesReleaseQuotaBeforePermissionsRe
 }
 
 TEST_F(TestEcMountedOpenRecovery, RestartResolvesBothSidesOfTheOpenCommitBoundary) {
+  expectedWork_ = ExpectedWork::Session;
   ASSERT_NO_FATAL_FAILURE(startMount());
   ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
   ASSERT_OK(mount_->stop());
@@ -112,6 +114,7 @@ TEST_F(TestEcMountedOpenRecovery, RestartResolvesBothSidesOfTheOpenCommitBoundar
 }
 
 TEST_F(TestEcMountedOpenRecovery, RestartPublishesOnlyCompleteAcceptanceJournals) {
+  expectedWork_ = ExpectedWork::Session;
   using namespace hf3fs::client::ec;
   ASSERT_NO_FATAL_FAILURE(startMount());
   ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
@@ -173,6 +176,7 @@ TEST_F(TestEcMountedOpenRecovery, RestartPublishesOnlyCompleteAcceptanceJournals
 }
 
 TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
+  expectedWork_ = ExpectedWork::SessionReadWrite;
   using hf3fs::fuse::EcMountReadResult;
   ASSERT_NO_FATAL_FAILURE(startMount());
   const std::array<uint8_t, 3> expected{31, 0, 255};
@@ -238,6 +242,7 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
 }
 
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
+  expectedWork_ = ExpectedWork::SessionRead;
   using hf3fs::fuse::EcFileMount;
   ASSERT_NO_FATAL_FAILURE(startMount(std::chrono::seconds(3)));
   auto dirs = state_->sessions();

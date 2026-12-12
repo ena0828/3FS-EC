@@ -25,6 +25,8 @@ namespace hf3fs::meta::server::detail {
 class EcNativeTxnObservation {
  public:
   using Budget = EcFileTreeTxnBudget;
+  enum class Work { Rmw, Session, SessionRead, SessionReadWrite };
+  static constexpr uint32_t kSessionBit = uint32_t{1} << 4;
   enum class RawCommit : uint8_t { NotCalled, Unconfirmed, Succeeded, Failed };
   struct Event {
     uint64_t rawId = 0;
@@ -57,7 +59,7 @@ class EcNativeTxnObservation {
     events_[i] = event;
     completed_.fetch_add(1, std::memory_order_release);
   }
-  void report(bool expectRmw) const {
+  void report(bool expectWork, Work work = Work::Rmw) const {
     const auto count = reserved_.load(std::memory_order_acquire);
     const auto active = active_.load(std::memory_order_acquire);
     const auto complete = completed_.load(std::memory_order_acquire);
@@ -70,7 +72,7 @@ class EcNativeTxnObservation {
       ::testing::Test::RecordProperty("ec_txn_observation_trace_incomplete", "true");
       return;
     }
-    size_t rmw = 0;
+    size_t rmw = 0, sessions = 0, ranges = 0;
     std::array<size_t, 5> totals{}, operations{}, mutationsAndConflicts{};
     std::array<int64_t, 5> approximate{};
     approximate.fill(-1);
@@ -98,6 +100,10 @@ class EcNativeTxnObservation {
       EXPECT_LE(b.usage.totalBytes(), b.limits.bytes);
       EXPECT_LE(b.usage.keyOperations, b.limits.keyOperations);
       if (b.commitOutcome == Budget::CommitOutcome::Succeeded) {
+        if (e.rawCommit == RawCommit::Succeeded && (e.writtenFamilies & kSessionBit)) {
+          sessions += b.profile == Budget::Profile::W0;
+          ranges += b.profile == Budget::Profile::Range;
+        }
         EXPECT_FALSE(e.deliberatelyLostCommitAck);
         EXPECT_EQ(e.rawCommitCalls, 1u);
         EXPECT_EQ(e.rawCommit, RawCommit::Succeeded);
@@ -127,7 +133,21 @@ class EcNativeTxnObservation {
             << e.rawLifetimeMicros << ',' << e.approximateMicros << ',' << e.commitMicros << ',' << e.writtenFamilies
             << ',' << e.deliberatelyLostCommitAck << '\n';
     }
-    if (expectRmw) EXPECT_GT(rmw, 0u) << "no actual outer Rmw wrapper was observed";
+    if (expectWork) {
+      if (work == Work::Rmw || work == Work::SessionReadWrite) {
+        EXPECT_GT(rmw, 0u) << "no actual outer Rmw wrapper was observed";
+      } else {
+        EXPECT_EQ(rmw, 0u) << "unexpected data mutation wrapper during session recovery";
+      }
+      if (work != Work::Rmw) {
+        EXPECT_GT(sessions, 0u) << "no committed W0 session write";
+        if (work != Work::Session) {
+          EXPECT_GE(ranges, 2u) << "missing committed read acquisition or release";
+        }
+      }
+    }
+    ::testing::Test::RecordProperty("ec_txn_w0_session_commits", std::to_string(sessions));
+    ::testing::Test::RecordProperty("ec_txn_range_session_commits", std::to_string(ranges));
     ::testing::Test::RecordProperty("ec_txn_observation_event_count", std::to_string(count));
     ::testing::Test::RecordProperty("ec_txn_observation_events_dropped", std::to_string(dropped_.load()));
     ::testing::Test::RecordProperty("ec_txn_observation_rmw_events", std::to_string(rmw));
@@ -325,6 +345,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
                                   kv::KeyPrefix::EcTreeRoot,
                                   kv::KeyPrefix::EcFileSession,
                                   kv::KeyPrefix::EcTreeSourcePin};
+    static_assert(families[4] == kv::KeyPrefix::EcFileSession && EcNativeTxnObservation::kSessionBit == (1u << 4));
     for (size_t i = 0; i < families.size(); ++i)
       if (key.starts_with(kv::toStr(families[i]))) event_.writtenFamilies |= uint32_t{1} << i;
   }
