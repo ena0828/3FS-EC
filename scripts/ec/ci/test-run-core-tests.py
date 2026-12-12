@@ -2,6 +2,7 @@
 """Pure acceptance-contract tests; no ELF, FDB, WSL or service is executed."""
 
 import copy
+from fnmatch import fnmatchcase
 import importlib.util
 import json
 from pathlib import Path
@@ -59,7 +60,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 bad[field]["cleanup"]["leader_reaped"] = False
             with self.subTest(field=field), self.assertRaises(ValueError):
                 RUNNER.check_meta_receipt(bad, binary, output, cases, test_filter)
-        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 38)
+        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 49)
         combined, combined_filter, combined_fuse = RUNNER.selection("service-contracts")
         self.assertEqual(combined, expected + (
             "TestMetaServiceReflection.RegistersAllMethodsIncludingBeyondDefaultFieldRank",))
@@ -269,7 +270,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 RUNNER.check_meta_receipt(invalid, binary, output, cases, test_filter)
 
     def test_fixed_sets_and_required_cli(self):
-        self.assertEqual(len(set(RUNNER.META_CASES)), 23)
+        self.assertEqual(len(set(RUNNER.META_CASES)), 31)
         source = (Path(__file__).resolve().parents[3] / "tests/meta/EcRmwBindConflictNativeTests.inc").read_text(encoding="utf-8")
         bind_cases = tuple("TestEcRmwBindConflict." + name for name in (
             "OneConflictBindsOriginalComputedOutput", "FourConflictsStopWithoutBinding",
@@ -285,7 +286,15 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             next(case for case in failed["cases"] if case["name"] == name)["failed"] = True
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
-        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 15)
+        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 18)
+        for cases, test_filter in ((RUNNER.META_CASES, RUNNER.META_FILTER),
+                                   (RUNNER.FUSE_CASES, RUNNER.FUSE_FILTER)):
+            for name in cases:
+                with self.subTest(case=name):
+                    self.assertEqual(sum(fnmatchcase(name, pat) for pat in test_filter.split(":")), 1)
+                    with self.assertRaises(ValueError):
+                        RUNNER.check_listing([{"name": case, "disabled": False}
+                                              for case in cases if case != name], cases)
         parsed = RUNNER.parser().parse_args(["--source", "/source", "--build", "/build",
                                             "--fdb-bin-dir", "/fdb", "--work", "/private/new"])
         self.assertEqual(parsed.work, Path("/private/new"))

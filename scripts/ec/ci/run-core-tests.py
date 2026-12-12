@@ -17,7 +17,17 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-META_FILTER = "TestEcFileNativeWrite.*:TestEcMountedTruncateRecovery.*:TestEcStorageTransportConfig.*:TestEcFileOutputResolution.*:TestEcFileNativeAbsent.*:TestEcRmwBindConflict.*"
+# Select individual cases from suites that also cover unrelated workflows.
+META_SINGLE_CASES = (
+    "TestEcLayoutGuards.InodeChmodRetriesAgainstCurrentOwnerAndRejectsLegacyBatchPeers",
+    "TestEcV2NativeLifecycle.InodeChmodRevokesNewAccessAndPreservesPublishedFragments",
+    "TestEcFileLifecycle.RecoverOriginalOpenChecksIdentityAndNeverSynthesizesMissingHistory",
+)
+META_FILTER = ":".join((
+    "TestEcFileNativeWrite.*", "TestEcMountedTruncateRecovery.*", "TestEcMountedOpenRecovery.*",
+    "TestEcStorageTransportConfig.*", "TestEcFileOutputResolution.*", "TestEcFileNativeAbsent.*",
+    "TestEcRmwBindConflict.*", *META_SINGLE_CASES,
+))
 FUSE_FILTER = "TestEcFuseRead.*:TestEcFuseShutdown.*:TestEcFileMount.*:TestEcFuseTransportConfig.*"
 META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "AppendLostAcceptanceUsesSameEofAndFsyncRequiresPublishedData",
@@ -28,12 +38,18 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "TruncateTailLostReplyAndExtensionDoNotResurrectBytes",
     "TruncatePublicationSurvivesClosingLastUnlinkedSession",
     "OutputObservationAuthenticatesExactOwnerAndRetainsCandidateDebt",
+    "DeniedOpenAndCreateCannotBeResurrectedAfterResolution",
+    "OpenAndCancellationConflictOnTheOriginalKey",
 )) + tuple("TestEcMountedTruncateRecovery." + name for name in (
     "BeginConflictReplaysOriginalIntent",
     "PublishedConflictAfterDataTailReplaysOriginalIntent",
     "EightConflictsKeepDebtAndRecoveryCapacity",
     "FixedDeadlineStopsConflictRecovery",
     "LostCommittedBeginReplyIsNotRetried",
+)) + tuple("TestEcMountedOpenRecovery." + name for name in (
+    "RejectedCreatesReleaseQuotaBeforePermissionsReturn",
+    "RestartResolvesBothSidesOfTheOpenCommitBoundary",
+    "TimedOutReleaseClosesOnlyAfterTheLastReadLease",
 )) + ("TestEcStorageTransportConfig.RejectsImplicitModesAndHotTransportChanges",) + tuple(
     "TestEcFileOutputResolution." + name for name in (
         "UnissuedZeroAndIssuedDataCloseBeforePermanentQualification",
@@ -47,7 +63,7 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
         "FourConflictsStopWithoutBinding",
         "CommittedUnknownIsNotRetried",
         "ClosingDuringConflictPreventsIssuance",
-    ))
+    )) + META_SINGLE_CASES
 # The two flat manager cases also verify opt-in repair metrics, joined failure
 # scopes and history/default-off isolation against real Meta/FDB + Storage.
 REPAIR_CASES = (
@@ -94,6 +110,9 @@ FUSE_CASES = (
     "TestEcFuseShutdown.FullClaimedBatchDrainsBeforeOwnedJoinAndStopsFurtherClaims",
     "TestEcFileMount.DurableNamespaceExclusiveStateAndUnsupportedFlags",
     "TestEcFileMount.DroppedWaiterStillJoinsOwnedWorkerAndHeldOutputKeepsAdmission",
+    "TestEcFileMount.SynchronousWaitersRespectPayloadLifetimeAndQueueOrder",
+    "TestEcFileMount.ShutdownWakesAllWaitersWithoutReclaimingHeldOutput",
+    "TestEcFileMount.TimeoutDoesNotStealTheSlotOrLeaveAWaiter",
     "TestEcFileMount.TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepeat",
     "TestEcFileMount.OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsRejected",
     "TestEcFuseTransportConfig.ExplicitPolicyCannotChangeDuringAMount",
@@ -109,7 +128,8 @@ def parser():
     for name in ("source", "build", "fdb-bin-dir", "work"):
         result.add_argument("--" + name, required=True, type=Path)
     result.add_argument("--profile", choices=("core", "repair", "target-meta", "external-host-fence", "auth-user", "service-contracts"), default="core",
-                        help="core: 23 Meta + 15 FUSE; repair: file and flat repair, Direct delivery and recovery fixtures; "
+                        help=f"core: {len(META_CASES)} Meta + {len(FUSE_CASES)} FUSE; "
+                             "repair: file and flat repair, Direct delivery and recovery fixtures; "
                              "target-meta: 9 retirement catalogue, RPC and evidence cases; "
                              "external-host-fence: 2 independent-proof and mixed terminal evidence cases; "
                              "auth-user: default and explicit primary GID with MemKV and FDB; "
