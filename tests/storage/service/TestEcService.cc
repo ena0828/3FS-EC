@@ -509,7 +509,7 @@ TEST_F(TestEcAuthorizedService, ControlledTcpReadKeepsAuthorizationAndFiniteQueu
 TEST_F(TestEcAuthorizedService, LegacyFragmentDeadlinesIncludeBothAdmissionQueues) {
   const auto create = createRequest(4097, 461);
   const auto token = grantFor(create);
-  test::checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
+  checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
     timeout(queued->authorizedCreateEcFragment({create, token}));
     timeout(queued->authorizedReadEcFragment({readFor(create), token}));
     timeout(queued->authorizedReconcileEcFragment({reconcileFor(create), token}));

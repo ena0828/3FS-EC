@@ -8,7 +8,7 @@
 #include "client/storage/StorageClient.h"
 #include "tests/GtestHelpers.h"
 
-namespace hf3fs::storage::test {
+namespace hf3fs::storage {
 
 template <class Mgmtd, class Configure, class Exercise>
 void checkEcAdmissionDeadlines(Mgmtd &mgmtd, Configure configure, Exercise exercise) {
@@ -39,4 +39,4 @@ void checkEcAdmissionDeadlines(Mgmtd &mgmtd, Configure configure, Exercise exerc
   }
 }
 
-}  // namespace hf3fs::storage::test
+}  // namespace hf3fs::storage

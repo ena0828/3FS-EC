@@ -7,7 +7,7 @@ TEST_F(TestEcStageService, AutomaticTransportDeadlinesIncludeBothAdmissionQueues
   append.request = request;
   append.grant = token;
   append.payload.data = bytes;
-  test::checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
+  checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
     timeout(queued->beginEcStageV2({request, token}));
     timeout(queued->appendEcStageV2(append));
     timeout(queued->queryEcStageV2({request, token}));
