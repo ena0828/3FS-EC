@@ -477,6 +477,94 @@ TEST_F(TestEcNativeRepairService, PartialPredecessorDoesNotReleaseTheOtherTarget
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcNativeRepairService, DirectRetriesProbeTheLaggingTargetAndRecheckBothBeforeAppend) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 2);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto high = directRequest(*value, 1);
+  ASSERT_OK(high);
+  auto waiter = std::async(std::launch::async, [&] {
+    return blockingWait(client_->executeEcHelperDirect(*high, control()));
+  });
+  SCOPE_EXIT { if (waiter.valid()) waiter.wait(); };
+  ASSERT_TRUE(replyDrop_.waitDirect([](const auto &t) { return t.prefixQueries.size() >= 6; }));
+  const auto left = value->plan->input().targets[0].endpoint.targetId;
+  const auto right = value->plan->input().targets[1].endpoint.targetId;
+  const auto before = directTrace();
+  ASSERT_TRUE(before.appendAttempts.empty());
+  for (size_t i = 0; i < before.prefixQueries.size(); ++i) {
+    EXPECT_EQ(before.prefixQueries[i].first, i == 1 ? right : left);
+    EXPECT_EQ(before.prefixQueries[i].second, 0u);
+  }
+
+  auto first = directRequest(*value, 0, 1);
+  ASSERT_OK(first);
+  ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*first, control())));
+  const auto offset = directTrace().prefixQueries.size();
+  ASSERT_TRUE(replyDrop_.waitDirect([&](const auto &t) { return t.prefixQueries.size() >= offset + 5; }));
+  const auto blocked = directTrace();
+  ASSERT_EQ(blocked.appendAttempts.size(), 1u);
+  // Allow one in-flight observation and the switch to the other target.
+  for (size_t i = offset + 2; i < blocked.prefixQueries.size(); ++i)
+    EXPECT_EQ(blocked.prefixQueries[i].first, right);
+  auto second = directRequest(*value, 0, 2);
+  ASSERT_OK(second);
+  ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*second, control())));
+  ASSERT_OK(waiter.get());
+  const auto completed = directTrace();
+  const auto count = completed.prefixQueries.size();
+  ASSERT_GE(count, blocked.prefixQueries.size() + 2);
+  EXPECT_EQ(completed.prefixQueries[count - 2].first, right);
+  EXPECT_EQ(completed.prefixQueries[count - 1].first, left);
+  EXPECT_EQ(completed.prefixQueries[count - 2].second, kEcIntegrityBlockBytes);
+  EXPECT_EQ(completed.prefixQueries[count - 1].second, kEcIntegrityBlockBytes);
+  ASSERT_EQ(completed.appendAttempts.size(), 4u);
+  EXPECT_EQ(completed.appendAttempts[2], std::make_pair(left, 1u));
+  EXPECT_EQ(completed.appendAttempts[3], std::make_pair(right, 1u));
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectStopsWhenAnEarlierHelperGrantExpiresWhileWaitingForPrefix) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 2);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto high = directRequest(*value, 1);
+  ASSERT_OK(high);
+  auto claims = makeEcHelperClaims(*value->plan, 3, 3, 1000, 3);
+  ASSERT_OK(claims);
+  auto shorter = signEcHelperGrant(*helperKey_, *claims, 1000);
+  ASSERT_OK(shorter);
+  high->helpers[3] = *shorter;
+  high->version = kEcHelperClockedDirectVersion;
+  high->deadlineUnixMillis = 0;
+  config_.storage().set_require_ec_helper_clock_handshake(true);
+  auto now = std::make_shared<std::atomic<uint64_t>>(1002);
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [now] { return now->load(); });
+  SCOPE_EXIT {
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  bool dispatched = false;
+  auto waiter = std::async(std::launch::async, [&] {
+    return blockingWait(client_->executeClockedEcHelperDirect(*high, control(), dispatched));
+  });
+  SCOPE_EXIT { if (waiter.valid()) waiter.wait(); };
+  ASSERT_TRUE(replyDrop_.waitDirect([](const auto &t) { return t.zeroPrefixQueries >= 4; }));
+  now->store(1003);
+  ASSERT_ERROR(waiter.get(), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_TRUE(dispatched);
+  {
+    std::unique_lock lock(replyDrop_.mutex);
+    ASSERT_TRUE(replyDrop_.directChanged.wait_for(lock, std::chrono::seconds(15),
+        [&] { return replyDrop_.clockedDirectFinished == 10; }));
+  }
+  EXPECT_EQ(clockDirects_.load(), 10u);
+  const auto stopped = directTrace();
+  EXPECT_TRUE(stopped.appendAttempts.empty());
+  EXPECT_LT(stopped.zeroPrefixQueries, 64u);
+}
+
 TEST_F(TestEcNativeRepairService, MissingPrefixStopsOnTheWireDeadlineBeforePollExhaustion) {
   auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 2);
   ASSERT_OK(value);

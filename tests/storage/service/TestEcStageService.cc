@@ -193,6 +193,7 @@ struct StageReplyDropState {
     Uuid operation = Uuid::zero();
     std::array<uint16_t, 10> enteredBlocks{};
     size_t entered = 0, finished = 0, zeroPrefixQueries = 0;
+    std::vector<std::pair<TargetId, uint64_t>> prefixQueries;
     std::vector<std::pair<TargetId, uint32_t>> appendAttempts;
     std::vector<std::pair<TargetId, uint32_t>> appends;
     std::vector<size_t> successfulResponseBytes;
@@ -577,10 +578,11 @@ class StageReplyDropStorageService : public StorageService {
       ++fault_.queryCalls;
     }
     auto result = co_await StorageService::queryEcStageV2(ctx, request);
-    if (result && result->result && result->result->prefixBytes == 0) {
+    if (result && result->result) {
       std::lock_guard lock(fault_.mutex);
       if (request.grant.claims.scopeId == fault_.direct.operation) {
-        ++fault_.direct.zeroPrefixQueries;
+        if (result->result->prefixBytes == 0) ++fault_.direct.zeroPrefixQueries;
+        fault_.direct.prefixQueries.emplace_back(request.request.targetId, result->result->prefixBytes);
         fault_.directChanged.notify_all();
       }
     }

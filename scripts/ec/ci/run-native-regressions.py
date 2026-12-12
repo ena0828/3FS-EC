@@ -75,6 +75,9 @@ CLIENT_MANDATORY |= {
 MANDATORY |= {
     "TestEcHelperDirectAuthorization." + name for name in (
         "SingleAndDoubleDelegationRoundtripPreservesUnusedSlots",
+        "SourceCheckRetainsOnlyTheAuthenticatedReadAndItsLiveWindow",
+        "TemporalRecheckIncludesAllGrantsPredecessorAndLegacyDeadline",
+        "ForwardedRequestPreservesIncomingAndNextHopWireBytes",
         "IndependentDomainMacExactRightsAndLifetime",
         "ContextBindsRoutesMaskDeadlineAndEveryCredential",
         "SmallResultAllowsAdvancedPrefixButRejectsUnknownAndTampering",
@@ -164,6 +167,10 @@ SERVICE_MANDATORY |= {
     "TestEcNativeRepairService." + name for name in (
         "HelperDirectW1W2W4WriteOriginalTargetsWithSmallReplies",
         "HelperDirectReverseArrivalWaitsForDurablePrefixAcrossWindows",
+        "DirectRetriesProbeTheLaggingTargetAndRecheckBothBeforeAppend",
+        "ClockedDirectStopsWhenAnEarlierHelperGrantExpiresWhileWaitingForPrefix",
+        "PartialPredecessorDoesNotReleaseTheOtherTarget",
+        "MissingPrefixStopsOnTheWireDeadlineBeforePollExhaustion",
         "HelperDirectLostSecondAppendReplyReconcilesOriginalAllocations",
         "HelperDirectLostFinalAndIntermediateSmallRepliesRemainUnknown",
         "HelperDirectMissingPredecessorAndDuplicateHaveFiniteOwnedLifetime",

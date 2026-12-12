@@ -279,9 +279,13 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       // the actual original Append, including when its prefix is already ahead.
       // At most 64 rounds; sleep yields the helper executor, never a disk worker
       // or window mutex. Missing lower blocks fail instead of creating new IDs.
+      uint8_t lagging = 0;
       for (uint32_t round = 0; round != 64; ++round) {
         bool allReady = true;
-        for (uint8_t i = 0; i != plan->input().targetCount; ++i) {
+        const auto first = lagging;
+        const auto count = plan->input().targetCount;
+        for (uint8_t n = 0; n != count; ++n) {
+          const auto i = uint8_t((first + n) % count);
           if (!(request.activeTargetMask & (uint8_t{1} << i))) continue;
           const auto &fragment = plan->input().targets[i];
           EcQueryStageV2Req query;
@@ -299,8 +303,14 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           CO_RETURN_ON_ERROR(check());
           CO_RETURN_ON_ERROR(address(fragment.endpoint, request.targetRouteVersions[i]));
           if (observed->result->state != 1 || observed->result->needsReconcile) co_return directUnknown();
-          // A pending prefix block is replayable; a higher block must wait.
-          if (observed->result->prefixBytes < start) allReady = false;
+          // Probe all active allocations once. On retries, a single lagging
+          // prefix vetoes the round. Probe that target first next time. No
+          // positive observation carries over to the round allowing Append.
+          if (observed->result->prefixBytes < start) {
+            if (allReady) lagging = i;
+            allReady = false;
+            if (round != 0) break;
+          }
         }
         if (allReady) {
           ready = true;
