@@ -116,6 +116,8 @@ struct PublishReplyDrop {
   size_t bindReplies = 0;
   status_code_t bindStatus = StorageClientCode::kNotInitialized;
   bool mountedDropBegin = false;
+  Uuid withholdResolution = Uuid::zero();
+  bool canceledBeforeError = false;
   size_t mountedBeginDrops = 0;
   int mountedShutdownResult = -1;
   bool mountedShutdownFinished = false;
@@ -193,6 +195,18 @@ class DropPublishMetaService : public MetaSerdeService {
       if (fault_.bindTrackedChild == req.child) {
         ++fault_.bindReplies;
         fault_.bindStatus = response ? StatusCode::kOK : response.error().code();
+      }
+    }
+    co_return response;
+  }
+  CoTryTask<ResolveEcFileOpenRsp> resolveEcFileOpen(serde::CallContext &ctx, const ResolveEcFileOpenReq &req) {
+    auto response = co_await MetaSerdeService::resolveEcFileOpen(ctx, req);
+    if (response && response->canceled) {
+      std::lock_guard lock(fault_.mutex);
+      if (fault_.withholdResolution == req.uuid) {
+        fault_.withholdResolution = Uuid::zero();
+        fault_.canceledBeforeError = true;
+        co_return makeError(StatusCode::kIOError, "withheld committed cancellation");
       }
     }
     co_return response;

@@ -371,7 +371,12 @@ Result<EcMountOpenResult> EcFileMount::openOwned(EcMountOpenRecord original, fla
   if (rsp.session.state != meta::EcFileSessionState::Open) return makeError(StatusCode::kTokenStale);
   if (it->second.original.flags & O_TRUNC) {
     auto trunc = truncateOwned(it->second, user, 0);
-    if (!trunc) return makeError(std::move(trunc.error()));
+    if (!trunc) {
+      // No kernel handle will issue release. Never replay an uncertain
+      // truncate here just to force the session to close.
+      if (!it->second.debt && !closeSession(it->second, user)) reportEcLocalMaintenanceFailure();
+      return makeError(std::move(trunc.error()));
+    }
   }
   EcMountOpenResult out;
   out.handle = {rsp.session.intent.session,
@@ -806,10 +811,13 @@ Result<Void> EcFileMount::recover(flat::Token token) {
     Session s;
     s.original = std::move(record);
     s.directory = dir;
+    s.recovering = true;
     auto user = s.original.request.user;
     user.token = token;
-    auto [it, inserted] = sessions_.emplace(s.original.request.session, std::move(s));
-    if (!inserted) return makeError(StatusCode::kTokenDuplicated);
+    const auto id = s.original.request.session;
+    auto [it, inserted] = sessions_.try_emplace(id, std::move(s));
+    if (!inserted && (!it->second.recovering || it->second.directory != dir || encode(it->second.original) != *raw))
+      return makeError(StatusCode::kTokenDuplicated);
     RETURN_ON_ERROR(retireOpen(it->second, user));
     sessions_.erase(it);
   }

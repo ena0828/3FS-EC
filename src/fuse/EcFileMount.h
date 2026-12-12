@@ -111,6 +111,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
     std::filesystem::path directory;
     std::shared_ptr<client::ec::EcFilePwriteJournal> accepted;
     bool confirmed = false;  // Both Meta and the local journal agreed on this session.
+    bool recovering = false;  // Only recovery may resume this entry, never a live handle.
     bool debt = false;
     bool archived = false;
     struct PendingRead {

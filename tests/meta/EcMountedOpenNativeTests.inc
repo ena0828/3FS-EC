@@ -66,6 +66,21 @@ TEST_F(TestEcMountedOpenRecovery, RestartResolvesBothSidesOfTheOpenCommitBoundar
   ASSERT_FALSE(std::filesystem::exists(*second / "accepted"));
   state_.reset();
   ASSERT_NO_FATAL_FAILURE(attachState(false));
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.withholdResolution = unissued.uuid;
+  }
+  // Meta commits the negative decision. Withhold the result once, then
+  // retry recovery on the same worker and require the original identity.
+  ASSERT_ERROR(blockingWait(mount_->recoverState()), StatusCode::kIOError);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_TRUE(replyDrop_.canceledBeforeError);
+  }
+  auto retained = state_->sessions();
+  ASSERT_OK(retained);
+  EXPECT_NE(std::find(retained->begin(), retained->end(), *first), retained->end());
+  EXPECT_FALSE(std::filesystem::exists(*first / "terminal-session"));
   ASSERT_OK(blockingWait(mount_->recoverState()));
   auto remaining = state_->sessions();
   ASSERT_OK(remaining);
