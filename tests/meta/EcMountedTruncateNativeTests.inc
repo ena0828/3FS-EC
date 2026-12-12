@@ -188,6 +188,72 @@ TEST_F(TestEcMountedTruncateRecovery, PublishedConflictAfterDataTailReplaysOrigi
   ASSERT_NO_FATAL_FAILURE(checkBytes(std::string_view(original).substr(0, kShardBytes + 7)));
 }
 
+TEST_F(TestEcMountedTruncateRecovery, DrainedTailCannotPublishDuringFailedTruncateRetirement) {
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  const auto original = bytes(2 * kShardBytes + 7, 113);
+  auto written = blockingWait(mount_->write(handle_, user_, 0,
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(original.data()), original.size())));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, original.size());
+  replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Published, 8);
+  auto result = blockingWait(mount_->truncate(handle_, user_, kShardBytes + 7));
+  ASSERT_ERROR(result, TransactionCode::kConflict);
+  const auto trace = replyDrop_.mountedTruncate->snapshot();
+  auto saved = journal();
+  ASSERT_OK(saved);
+  ASSERT_NO_FATAL_FAILURE(checkTrace(trace, **saved));
+  ASSERT_EQ(trace.conflicts, 8u);
+  const auto record = (*saved)->record();
+  saved->reset();
+  auto verify = [&](EcFileTruncateState state, EcFileExecutionState executionState) {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+    auto plan = blockingWait(EcFileTruncateCatalog::query(tx, record.intent.owner, handle_.object,
+                                                         record.intent.operation));
+    ASSERT_OK(plan);
+    ASSERT_TRUE(*plan);
+    EXPECT_EQ((**plan).state, state);
+    EXPECT_FALSE((**plan).publishedRoot);
+    auto exec = blockingWait(EcFileExecutionCatalog::get(tx, record.intent.owner, handle_.object, record.intent.child));
+    ASSERT_OK(exec);
+    EXPECT_EQ(exec->record.state, executionState);
+    ASSERT_TRUE(exec->record.allocations);
+    EXPECT_EQ(exec->record.allocations->size(), 12u);
+    ASSERT_TRUE(exec->record.drain);
+    for (size_t n = 0; n < exec->record.drain->identity.endpoints.count; ++n)
+      EXPECT_TRUE(ecTerminalAt(*exec->record.drain, n));
+  };
+  ASSERT_NO_FATAL_FAILURE(verify(EcFileTruncateState::Planned, EcFileExecutionState::Drained));
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  auto final = replyDrop_.mountedTruncate->snapshot();
+  EXPECT_EQ(calls(final, Method::Begin), calls(trace, Method::Begin));
+  EXPECT_EQ(calls(final, Method::Advance), calls(trace, Method::Advance));
+  EXPECT_EQ(calls(final, Method::Close), 1u);
+  EXPECT_FALSE(final.changed);
+  EXPECT_FALSE(final.overflow);
+  ASSERT_NO_FATAL_FAILURE(verify(EcFileTruncateState::Aborted, EcFileExecutionState::Aborted));
+  auto query = request<QueryEcFileTruncateReq>();
+  query.uuid = record.queryRequest;
+  query.intent = record.intent;
+  auto response = blockingWait(metaClient_->queryEcFileTruncate(query));
+  ASSERT_OK(response);
+  ASSERT_TRUE(response->progress.observed);
+  EXPECT_TRUE(response->progress.observed->outputDrained);
+  EXPECT_TRUE(response->progress.observed->sourceReleased);
+  auto late = request<AdvanceEcFileTruncateReq>();
+  late.uuid = record.advanceRequest;
+  late.intent = record.intent;
+  ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileTruncate(late)), StatusCode::kTokenStale);
+  auto read = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*read, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto reopened = blockingWait(mount_->open(**inode, user_, O_RDONLY));
+  ASSERT_OK(reopened);
+  handle_ = reopened->handle;
+  ASSERT_NO_FATAL_FAILURE(checkBytes(original));
+}
+
 TEST_F(TestEcMountedTruncateRecovery, EightConflictsKeepDebtAndRecoveryCapacity) {
   ASSERT_NO_FATAL_FAILURE(startMount());
   replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Planned, 8);

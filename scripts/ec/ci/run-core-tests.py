@@ -43,6 +43,7 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
 )) + tuple("TestEcMountedTruncateRecovery." + name for name in (
     "BeginConflictReplaysOriginalIntent",
     "PublishedConflictAfterDataTailReplaysOriginalIntent",
+    "DrainedTailCannotPublishDuringFailedTruncateRetirement",
     "EightConflictsKeepDebtAndRecoveryCapacity",
     "FixedDeadlineStopsConflictRecovery",
     "FailedTruncatingOpenFencesLateBeginWithoutChangingBytes",
@@ -52,6 +53,7 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "RestartResolvesBothSidesOfTheOpenCommitBoundary",
     "RestartPublishesOnlyCompleteAcceptanceJournals",
     "ContendedRingCloseRetiresOnlyItsOwnSession",
+    "RetiringFailedWritesNeverUploadsTheSavedPayload",
     "TimedOutReleaseClosesOnlyAfterTheLastReadLease",
 )) + ("TestEcStorageTransportConfig.RejectsImplicitModesAndHotTransportChanges",) + tuple(
     "TestEcFileOutputResolution." + name for name in (
