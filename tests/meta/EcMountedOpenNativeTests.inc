@@ -105,3 +105,41 @@ TEST_F(TestEcMountedOpenRecovery, RestartResolvesBothSidesOfTheOpenCommitBoundar
   EXPECT_FALSE(*entry);
   ASSERT_OK(blockingWait(mount_->recoverState()));
 }
+
+TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
+  using hf3fs::fuse::EcFileMount;
+  ASSERT_NO_FATAL_FAILURE(startMount(std::chrono::seconds(3)));
+  auto dirs = state_->sessions();
+  ASSERT_OK(dirs);
+  ASSERT_EQ(dirs->size(), 1u);
+  const auto dir = dirs->front();
+  auto read = blockingWait(mount_->read(handle_, user_, 0, 1, true));
+  ASSERT_OK(read);
+  ASSERT_TRUE(read->allReleased);
+  ASSERT_TRUE(read->admission);
+  ASSERT_ERROR(blockingWait(mount_->release(handle_, user_, EcFileMount::AdmissionMode::Wait)),
+               StorageClientCode::kResourceBusy);
+  ASSERT_FALSE(std::filesystem::exists(dir / "closed"));
+  auto sessionCount = [&]() -> Result<uint64_t> {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw);
+    CHECK_RESULT(index, blockingWait(ec_tree_detail::require<EcFileSessionIndex>(
+                            tx, ec_tree_detail::objectKey(kv::KeyPrefix::EcFileSessionIndex, handle_.object))));
+    return index.openCount;
+  };
+  auto before = sessionCount();
+  ASSERT_OK(before);
+  ASSERT_EQ(*before, 1u);
+  *read = hf3fs::fuse::EcMountReadResult{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  const auto marker = state_->directory() / "active-sessions" / dir.filename();
+  while (std::filesystem::exists(marker) && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  // No second release, new request or shutdown triggered the cleanup.
+  ASSERT_FALSE(std::filesystem::exists(marker));
+  ASSERT_TRUE(std::filesystem::exists(dir / "terminal-session"));
+  ASSERT_TRUE(std::filesystem::exists(dir / "closed"));
+  auto after = sessionCount();
+  ASSERT_OK(after);
+  EXPECT_EQ(*after, 0u);
+}

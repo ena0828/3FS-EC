@@ -110,11 +110,13 @@ Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit(AdmissionMode
     if (pos != waiters_.end()) waiters_.erase(pos);
     if (!active_ && !waiters_.empty()) waiters_.front().notify_one();
   });
-  if (active_ || !waiters_.empty()) {
+  if (active_ || !deferredCloses_.empty() || !waiters_.empty()) {
     if (mode != AdmissionMode::Wait) return makeError(StorageClientCode::kResourceBusy);
     const auto deadline = std::chrono::steady_clock::now() + time_;
     pos = waiters_.emplace(waiters_.end());
-    pos->wait_until(lock, deadline, [&] { return closing_ || (!active_ && pos == waiters_.begin()); });
+    pos->wait_until(lock, deadline, [&] {
+      return closing_ || (!active_ && deferredCloses_.empty() && pos == waiters_.begin());
+    });
     if (closing_ || std::chrono::steady_clock::now() >= deadline) return makeError(StorageClientCode::kResourceBusy);
   }
   // A journal update can temporarily mark the state uncertain. Only the
@@ -127,7 +129,10 @@ Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit(AdmissionMode
 void EcFileMount::relinquish() noexcept {
   std::lock_guard lock(mutex_);
   active_ = false;
-  if (!waiters_.empty()) waiters_.front().notify_one();
+  if (!deferredCloses_.empty())
+    changed_.notify_one();
+  else if (!waiters_.empty())
+    waiters_.front().notify_one();
 }
 void EcFileMount::beginShutdown() noexcept {
   std::lock_guard lock(mutex_);
@@ -135,16 +140,42 @@ void EcFileMount::beginShutdown() noexcept {
   for (auto &waiter : waiters_) waiter.notify_one();
   changed_.notify_all();
 }
+void EcFileMount::drainClose(DeferredClose &pending) {
+  // The kernel no longer owns a handle. One ordinary close attempt uses the
+  // same session and journal, with no borrowed FUSE request or payload.
+  if (state_->poisoned() || !reapCompleted()) return reportEcLocalMaintenanceFailure();
+  auto session = find(pending.handle, pending.user);
+  if (!session || !(*session)->confirmed || !closeSession(**session, std::move(pending.user)))
+    return reportEcLocalMaintenanceFailure();
+  pruneArchived();
+}
 void EcFileMount::loop() noexcept {
   for (;;) {
     std::shared_ptr<JobBase> job;
+    std::list<DeferredClose> closing;
     {
       std::unique_lock l(mutex_);
-      changed_.wait(l, [&] { return closing_ || queued_; });
-      if (!queued_) break;
-      job = std::move(queued_);
+      changed_.wait(l, [&] { return closing_ || queued_ || (!active_ && !deferredCloses_.empty()); });
+      if (queued_) {
+        job = std::move(queued_);
+      } else if (closing_) {
+        break;  // Shutdown already visits every session on this worker.
+      } else {
+        active_ = true;
+        closing.splice(closing.end(), deferredCloses_, deferredCloses_.begin());
+      }
     }
-    job->run();
+    if (job) {
+      job->run();
+    } else {
+      try {
+        drainClose(closing.front());
+      } catch (...) {
+        beginShutdown();
+        reportEcLocalMaintenanceFailure();
+      }
+      relinquish();
+    }
   }
   // All accepted jobs have actually returned. Try original remote cleanup on
   // the same ordinary worker, without equating a timeout to released scopes.
@@ -673,7 +704,19 @@ Result<Void> EcFileMount::closeSession(Session &s, flat::UserInfo u) {
 }
 CoTryTask<Void> EcFileMount::release(EcMountHandle h, flat::UserInfo u, AdmissionMode mode) {
   auto held = admit(mode);
-  if (!held) return failed<Void>(std::move(held.error()));
+  if (!held) {
+    if (mode == AdmissionMode::Wait) {
+      // FUSE_RELEASE consumes the handle even on timeout. Hand off exactly
+      // one attempt, bounded by the mount's active session quota. The caller
+      // still receives the admission failure, never an invented completion.
+      std::lock_guard lock(mutex_);
+      if (!closing_ && deferredCloses_.size() < state_->config_.maximumRuns) {
+        deferredCloses_.push_back({std::move(h), std::move(u)});
+        changed_.notify_one();
+      }
+    }
+    return failed<Void>(std::move(held.error()));
+  }
   auto self = shared_from_this();
   return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
     CHECK_RESULT(s, self->find(h, u));

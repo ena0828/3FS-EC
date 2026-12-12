@@ -151,6 +151,11 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   Result<std::shared_ptr<Admission>> admit(AdmissionMode = AdmissionMode::Try);
   void relinquish() noexcept;
   void beginShutdown() noexcept;
+  struct DeferredClose {
+    EcMountHandle handle;
+    flat::UserInfo user;
+  };
+  void drainClose(DeferredClose &);
   template <class T>
   static CoTryTask<T> failed(Status s) {
     co_return makeError(std::move(s));
@@ -226,6 +231,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   // mutex_ protects admission, shutdown and job publication together.
   bool active_ = false, closing_ = false;
   std::list<std::condition_variable> waiters_;
+  std::list<DeferredClose> deferredCloses_;
   std::condition_variable changed_;
   std::shared_ptr<JobBase> queued_;
   std::thread thread_;
