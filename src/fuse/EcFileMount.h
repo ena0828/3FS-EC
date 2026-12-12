@@ -69,7 +69,8 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                                                     std::chrono::seconds maximumTime,
                                                     storage::client::EcRequestControl::TransportPolicy transport =
                                                         storage::client::EcRequestControl::TransportPolicy::TcpOnly,
-                                                    bool readQuorumFirst = false);
+                                                    bool readQuorumFirst = false,
+                                                    bool waitRmwCompletion = false);
   ~EcFileMount();
   // Only synchronous FUSE callbacks may wait here. Ring coroutines must
   // never block the executor that delivers the outstanding result.
@@ -195,12 +196,14 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   EcFileMount(std::shared_ptr<EcFileMountState> s, Dependencies d, std::chrono::seconds t,
               storage::client::EcRequestControl::TransportPolicy transport =
                   storage::client::EcRequestControl::TransportPolicy::TcpOnly,
-              bool readQuorumFirst = false)
+              bool readQuorumFirst = false,
+              bool waitRmwCompletion = false)
       : state_(std::move(s)),
         deps_(std::move(d)),
         time_(t),
         transport_(transport),
         readQuorumFirst_(readQuorumFirst),
+        waitRmwCompletion_(waitRmwCompletion),
         executor_(std::make_unique<folly::CPUThreadPoolExecutor>(2)) {}
   client::ec::EcStripeControl control() const;
   bool readonly(const flat::UserInfo &u) const { return deps_.readonly && deps_.readonly(u); }
@@ -227,6 +230,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   std::chrono::seconds time_;
   const storage::client::EcRequestControl::TransportPolicy transport_;
   const bool readQuorumFirst_;
+  const bool waitRmwCompletion_;
   // Written/read only by the owned worker after accepted jobs have completed.
   std::optional<std::chrono::steady_clock::time_point> shutdownDeadline_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;

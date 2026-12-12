@@ -35,6 +35,11 @@ struct AuthorizationTestAccess {
   }
 };
 struct RuntimeTestAccess {
+  static std::optional<folly::CancellationToken> observer(EcRmwRuntime &runtime) {
+    std::lock_guard lock(runtime.mutex_);
+    if (auto wake = runtime.activeObserver_.lock()) return wake->getToken();
+    return {};
+  }
   static Result<Void> install(EcRmwRuntime &runtime,
                               std::shared_ptr<const EcRmwPlan> plan,
                               const EcRmwGrant &grant,

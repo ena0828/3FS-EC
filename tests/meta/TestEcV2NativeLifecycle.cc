@@ -648,7 +648,13 @@ struct SharedReadTrace {
   size_t returningAtFirstSeal = 0;
 };
 
+struct RmwActionTrace {
+  enum class Mode { Observe, BusyOnce, LoseCompletion, WrongCompletion };
+  Mode mode = Mode::Observe;
+  size_t submitted = 0, queried = 0, waited = 0, completed = 0, injected = 0;
+};
 struct ControlFailure {
+  std::optional<RmwActionTrace> rmwActions;
   std::shared_ptr<ReplacementReadbackTrace> readback;
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::mutex mutex;
@@ -811,6 +817,38 @@ class ControlFailureStorageService : public storage::StorageService {
   CoTryTask<storage::EcRmwStatusRsp> installEcRmw(serde::CallContext &ctx, const storage::EcRmwInstallReq &req) {
     if (fault_.rmwClock) fault_.rmwClock->installStarted(req);
     co_return co_await storage::StorageService::installEcRmw(ctx, req);
+  }
+  CoTryTask<storage::EcRmwStatusRsp> actionEcRmw(serde::CallContext &ctx, const storage::EcRmwActionReq &req) {
+    using Action = storage::EcRmwActionRequest;
+    using Mode = RmwActionTrace::Mode;
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (auto &record = fault_.rmwActions) {
+        record->submitted += req.action == Action::Submit;
+        record->queried += req.action == Action::Query;
+        record->waited += req.action == Action::Wait;
+        if (req.action == Action::Wait && record->mode == Mode::BusyOnce && !record->injected) {
+          ++record->injected;
+          co_return makeError(StorageClientCode::kResourceBusy);
+        }
+      }
+    }
+    auto response = co_await storage::StorageService::actionEcRmw(ctx, req);
+    if (req.action == Action::Wait && response && response->result && response->result->state == 4) {
+      std::lock_guard lock(fault_.mutex);
+      if (auto &record = fault_.rmwActions) {
+        ++record->completed;
+        if (record->mode == Mode::LoseCompletion) {
+          ++record->injected;
+          co_return makeError(StorageClientCode::kTimeout);
+        }
+        if (record->mode == Mode::WrongCompletion) {
+          ++record->injected;
+          response->result->planDigest[0] ^= 1;
+        }
+      }
+    }
+    co_return response;
   }
   CoTryTask<storage::EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const storage::EcBeginStageV2Req &req) {
     if (fault_.rmwClock) {
@@ -1895,6 +1933,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 #include "EcFileAppendNativeTests.inc"
 #include "EcFileTruncateNativeTests.inc"
 #include "EcMountedTruncateNativeTests.inc"
+#include "EcRmwWaitNativeTests.inc"
 #include "EcMountedOpenNativeTests.inc"
 // clang-format on
 

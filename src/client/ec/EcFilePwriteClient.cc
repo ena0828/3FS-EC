@@ -11,6 +11,7 @@
 namespace hf3fs::client::ec {
 namespace {
 using folly::coro::blockingWait;
+constexpr auto kPollInterval = std::chrono::milliseconds(20);
 // Issuance, initial parent, seal, diagnostic reset and up to three
 // transitions (plan, publication, cleanup) per child.
 constexpr uint64_t recoveryStates = 4 + 3 * kEcPwriteClientMaxChildren;
@@ -66,6 +67,14 @@ Result<net::Address> address(hf3fs::client::ICommonMgmtdClient &mgmtd,
   return makeError(StorageClientCode::kRoutingError);
 }
 }  // namespace
+
+bool detail::useEcRmwWait(const EcStripeControl &control, uint8_t state, std::chrono::steady_clock::time_point now) {
+  // Leave a poll interval for transport. Cancellable calls retain the local
+  // wakeup path because an issued RPC must keep its buffer until it returns.
+  constexpr auto margin = storage::kEcRmwObservationWindow + kPollInterval;
+  return control.waitRmwCompletion && (state == 2 || state == 3) && !control.cancellation.canBeCancelled() &&
+         now < std::chrono::steady_clock::time_point::max() - margin && now + margin < control.deadline;
+}
 
 Result<Void> detail::waitForEcPwritePoll(const EcStripeControl &control,
                                          std::chrono::steady_clock::time_point nextPoll) {
@@ -352,8 +361,20 @@ Result<Void> EcFilePwriteClient::upload(EcFilePwriteJournal &j,
   }
   while (status->state != 4) {
     if (status->state < 1 || status->state > 4) return makeError(StatusCode::kDataCorruption);
-    const auto nextPoll = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
-    auto remaining = detail::waitForEcPwritePoll(control, nextPoll);
+    const auto now = std::chrono::steady_clock::now();
+    if (detail::useEcRmwWait(control, status->state, now)) {
+      req.action = storage::EcRmwActionRequest::Wait;
+      auto observed = blockingWait(transport_->action(destination, req, rpcControl()));
+      if (observed) {
+        status = std::move(observed);
+        continue;
+      }
+      // One other observer can occupy the slot. Only that explicit refusal
+      // permits the ordinary read-only poll, never a second Submit.
+      if (observed.error().code() != StorageClientCode::kResourceBusy)
+        return makeError(observed.error().convert(StorageCode::kEcSealOutcomeUnknown));
+    }
+    auto remaining = detail::waitForEcPwritePoll(control, now + kPollInterval);
     if (!remaining) return makeError(remaining.error().convert(StorageCode::kEcSealOutcomeUnknown));
     req.action = storage::EcRmwActionRequest::Query;
     status = blockingWait(transport_->action(destination, req, rpcControl()));

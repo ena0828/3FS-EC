@@ -237,7 +237,8 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
                                       flat::Token(fuseToken),
                                       std::chrono::seconds(fuseConfig.ec_file().maximum_operation_seconds()),
                                       ecStorageTransport,
-                                      ecReadQuorumFirst);
+                                      ecReadQuorumFirst,
+                                      fuseConfig.ec_rmw_completion_wait());
     RETURN_ON_ERROR(mounted);
     ecFiles = std::move(*mounted);
     // Store the owner before recovery: all failure/exception exits reach the

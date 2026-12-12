@@ -17,6 +17,26 @@ namespace {
 using namespace std::chrono_literals;
 using PollClock = std::chrono::steady_clock;
 
+TEST(TestEcFilePwritePoll, WaitRequiresAnOptedInRunningJobAndTimeForTheReply) {
+  const auto now = PollClock::now();
+  EcStripeControl control{now + 5s, {}};
+  EXPECT_FALSE(detail::useEcRmwWait(control, 2, now));
+  control.waitRmwCompletion = true;
+  for (unsigned state = 0; state < 256; ++state)
+    EXPECT_EQ(detail::useEcRmwWait(control, uint8_t(state), now), state == 2 || state == 3);
+  CancellationSource source;
+  control.cancellation = source.getToken();
+  EXPECT_FALSE(detail::useEcRmwWait(control, 3, now));
+  source.requestCancellation();
+  EXPECT_FALSE(detail::useEcRmwWait(control, 3, now));
+  control.cancellation = {};
+  control.deadline = now + storage::kEcRmwObservationWindow + 20ms;
+  EXPECT_FALSE(detail::useEcRmwWait(control, 3, now));
+  control.deadline += 1ns;
+  EXPECT_TRUE(detail::useEcRmwWait(control, 3, now));
+  EXPECT_FALSE(detail::useEcRmwWait(control, 3, PollClock::time_point::max()));
+}
+
 TEST(TestEcFilePwritePoll, ReachesPollTimeUnlessDeadlineExpiresFirst) {
   CancellationSource source;
   for (const auto &token : {CancellationToken{}, source.getToken()}) {

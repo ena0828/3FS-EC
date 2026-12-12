@@ -15,6 +15,8 @@ struct EcStripeControl {
   bool readQuorumFirst = false;
   // Verify the whole logical SHA even when a tree read requests only a subrange.
   bool verifyWholeStripe = false;
+  // Pwrite only. Enable after all potential workers support read-only Wait.
+  bool waitRmwCompletion = false;
 };
 
 // All IDs are supplied and persisted by the caller. Request UUIDs are separate

@@ -293,6 +293,93 @@ TEST(TestEcRmw, ShortSubmitAndStopJoinTheActualOwnedTask) {
   EXPECT_TRUE(lifetime.expired());  // Receiving never submitted: old scope/lease no longer retained.
 }
 
+TEST(TestEcRmw, CompletionNotificationNeverSubstitutesForAValidatedObservation) {
+  using namespace std::chrono_literals;
+  const std::string patch = "observe";
+  const auto plan = EcRmwPlan::create(zeroPlan(patch));
+  ASSERT_OK(plan);
+  const auto id = (*plan)->input().planId;
+  auto key = AuthorizationTestAccess::key();
+  auto grant = AuthorizationTestAccess::grant(*key, **plan);
+  auto observe = AuthorizationTestAccess::grant(*key, **plan, uint16_t(EcRmwRight::Observe));
+  auto execute = AuthorizationTestAccess::grant(*key, **plan, uint16_t(EcRmwRight::Execute));
+  ASSERT_OK(grant);
+  ASSERT_OK(observe);
+  ASSERT_OK(execute);
+  for (bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    std::atomic<uint64_t> clock{1000};
+    auto runtime = EcRmwRuntime::create(key, Uuid::from(91, 92), (*plan)->worker().nodeId, [&] { return clock.load(); });
+    ASSERT_OK(runtime);
+    auto io = std::make_shared<MemoryIo>(*plan);
+    io->delay = true;
+    io->throwWrite = fail;
+    auto entered = io->entered.get_future();
+    auto cleanup = folly::makeGuard([&] {
+      io->resume.post();
+      auto joined = (*runtime)->stopAndJoin();
+      EXPECT_TRUE(bool(joined));
+    });
+    auto wait = [&] { return blockingWait((*runtime)->waitForCompletion(id, *observe)); };
+    auto registration = [&]() -> std::optional<folly::CancellationToken> {
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      do {
+        if (auto token = RuntimeTestAccess::observer(**runtime)) return token;
+        std::this_thread::sleep_for(100us);
+      } while (std::chrono::steady_clock::now() < deadline);
+      return {};
+    };
+    ASSERT_ERROR(wait(), StatusCode::kKVStoreNotFound);
+    ASSERT_OK(RuntimeTestAccess::install(**runtime, *plan, *grant, io));
+    auto receiving = wait();
+    ASSERT_OK(receiving);
+    EXPECT_EQ(receiving->state, EcRmwLocalState::Receiving);
+    ASSERT_FALSE(RuntimeTestAccess::observer(**runtime));
+    ASSERT_OK((*runtime)->put(id, *grant, 0, patch));
+    ASSERT_OK((*runtime)->submit(id, *grant));
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    ASSERT_ERROR(blockingWait((*runtime)->waitForCompletion(id, *execute)), StatusCode::kAuthenticationFail);
+    ASSERT_FALSE(RuntimeTestAccess::observer(**runtime));
+
+    // A timeout is a fresh Running observation. It cannot complete the job.
+    auto timed = std::async(std::launch::async, wait);
+    auto timer = registration();
+    ASSERT_TRUE(timer);
+    ASSERT_ERROR(wait(), StorageClientCode::kResourceBusy);
+    auto concurrent = (*runtime)->query(id, *observe);
+    ASSERT_OK(concurrent);
+    EXPECT_EQ(concurrent->state, EcRmwLocalState::Running);
+    auto observed = timed.get();
+    ASSERT_OK(observed);
+    EXPECT_EQ(observed->state, EcRmwLocalState::Running);
+    EXPECT_FALSE(timer->isCancellationRequested());
+    ASSERT_FALSE(RuntimeTestAccess::observer(**runtime));
+
+    auto expires = std::async(std::launch::async, wait);
+    ASSERT_TRUE(registration());
+    clock.store(1100);
+    ASSERT_ERROR(expires.get(), StatusCode::kAuthenticationFail);
+    clock.store(1000);
+    auto pending = std::async(std::launch::async, wait);
+    auto token = registration();
+    ASSERT_TRUE(token);
+    io->resume.post();
+    auto done = pending.get();
+    ASSERT_OK(done);
+    EXPECT_TRUE(token->isCancellationRequested());
+    EXPECT_EQ(done->state, EcRmwLocalState::Complete);
+    EXPECT_EQ(done->error, fail ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kOK);
+    EXPECT_EQ(done->sealed.has_value(), !fail);
+    ASSERT_OK((*runtime)->stopAndJoin());
+    auto replay = wait();
+    ASSERT_OK(replay);
+    EXPECT_EQ(replay->error, done->error);
+    EXPECT_EQ(replay->state, EcRmwLocalState::Complete);
+    EXPECT_EQ(io->binds, 1);
+    EXPECT_EQ(io->writes, fail ? 2 : 12);
+  }
+}
+
 TEST(TestEcRmw, TransportAffinityRejectsMutationsButKeepsQueryAndJoin) {
   using Policy = EcRmwRuntime::TransportPolicy;
   const std::string patch = "transport-owned";

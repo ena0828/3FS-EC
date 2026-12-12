@@ -1,6 +1,10 @@
 #include "EcRmwRuntime.h"
 
 #include <folly/experimental/coro/BlockingWait.h>
+#include <folly/experimental/coro/Sleep.h>
+#include <folly/experimental/coro/WithCancellation.h>
+
+#include "fbs/storage/EcRmwRpc.h"
 
 namespace hf3fs::storage {
 Result<std::unique_ptr<EcRmwRuntime>> EcRmwRuntime::create(std::shared_ptr<const EcRmwKey> key,
@@ -138,9 +142,38 @@ Result<EcRmwObservation> EcRmwRuntime::submit(const Uuid &id, const EcRmwGrant &
 }
 Result<EcRmwObservation> EcRmwRuntime::query(const Uuid &id, const EcRmwGrant &grant) const {
   std::lock_guard lock(mutex_);
+  return queryLocked(id, grant);
+}
+Result<EcRmwObservation> EcRmwRuntime::queryLocked(const Uuid &id, const EcRmwGrant &grant) const {
   if (!entry_ || entry_->plan->input().planId != id) return makeError(StatusCode::kKVStoreNotFound);
   RETURN_ON_ERROR(verify(*entry_, grant, EcRmwRight::Observe));
   return entry_->observation;  // No wait, no source bytes, no credentials.
+}
+CoTryTask<EcRmwObservation> EcRmwRuntime::waitForCompletion(Uuid id, EcRmwGrant grant) {
+  const auto deadline = std::chrono::steady_clock::now() + kEcRmwObservationWindow;
+  std::shared_ptr<folly::CancellationSource> wake;
+  {
+    std::lock_guard lock(mutex_);
+    auto current = queryLocked(id, grant);
+    CO_RETURN_ON_ERROR(current);
+    if (current->state != EcRmwLocalState::Queued && current->state != EcRmwLocalState::Running)
+      co_return std::move(*current);
+    if (closing_ || !activeObserver_.expired()) co_return makeError(StorageClientCode::kResourceBusy);
+    // Serialize the check with completion. A signal between unlock and the
+    // timer registration remains visible in the cancellation token.
+    wake = std::make_shared<folly::CancellationSource>();
+    entry_->observer = activeObserver_ = wake;
+  }
+  const auto remaining = deadline - std::chrono::steady_clock::now();
+  if (remaining > std::chrono::steady_clock::duration::zero()) {
+    co_await folly::coro::co_withCancellation(
+        wake->getToken(),
+        folly::coro::sleepReturnEarlyOnCancel(std::chrono::duration_cast<std::chrono::microseconds>(remaining)));
+  }
+  std::lock_guard lock(mutex_);
+  if (!entry_ || entry_->observer.lock() != wake) co_return makeError(StatusCode::kTokenStale);
+  // Neither the timer nor the worker carries a result or extends the grant.
+  co_return queryLocked(id, grant);
 }
 void EcRmwRuntime::work() noexcept {
   static_assert(std::is_nothrow_move_assignable_v<decltype(EcRmwObservation::sealed)>);
@@ -214,12 +247,15 @@ void EcRmwRuntime::work() noexcept {
     job->execute.reset();
     job->patch.reset();
     std::string{}.swap(job->ownedPatch);
+    std::shared_ptr<folly::CancellationSource> observer;
     {
       std::lock_guard lock(mutex_);
       job->observation.error = error;
       job->observation.sealed = std::move(output);
       job->observation.state = EcRmwLocalState::Complete;
+      observer = job->observer.lock();
     }
+    if (observer) observer->requestCancellation();
   }
 }
 Result<Void> EcRmwRuntime::stopAndJoin() {

@@ -314,6 +314,8 @@ CoTryTask<EcRmwStatusRsp> StorageOperator::actionEcRmw(const EcRmwActionReq &req
   // Submit, unlike Query, can dispatch data I/O and must match the installed policy.
   if (req.action == EcRmwActionRequest::Query)
     out.result = rmwStatus(ecRmw_->query(req.planId, req.grant));
+  else if (req.action == EcRmwActionRequest::Wait)
+    out.result = rmwStatus(co_await ecRmw_->waitForCompletion(req.planId, req.grant));
   else if (req.action == EcRmwActionRequest::Submit) {
     if (config_.read_only())
       out.result = makeError(StatusCode::kReadOnlyMode);

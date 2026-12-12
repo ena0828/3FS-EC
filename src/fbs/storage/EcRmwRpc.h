@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include "fbs/storage/EcAuthorizedV2.h"
 #include "storage/ec_rmw/EcRmwWire.h"
 
@@ -43,7 +45,9 @@ struct EcRmwPutReq {
   SERDE_STRUCT_FIELD(blockIndex, uint32_t{});
   SERDE_STRUCT_FIELD(payload, EcSlicePayloadV2{});
 };
-enum class EcRmwActionRequest : uint8_t { Submit = 1, Query = 2 };
+// Wait is a bounded, read-only observation. It never starts or retries a job.
+inline constexpr auto kEcRmwObservationWindow = std::chrono::milliseconds(80);
+enum class EcRmwActionRequest : uint8_t { Submit = 1, Query = 2, Wait = 3 };
 struct EcRmwActionReq {
   SERDE_STRUCT_FIELD(planId, Uuid::zero());
   SERDE_STRUCT_FIELD(grant, EcRmwGrant{});

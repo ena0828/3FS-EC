@@ -87,6 +87,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(storage_transport, "tcp");
   CONFIG_ITEM(read_quorum_first, false);
   CONFIG_ITEM(verify_whole_stripe, false);
+  CONFIG_ITEM(rmw_completion_wait, false);
   CONFIG_OBJ(ib_devices, net::IBDevice::Config);
   CONFIG_ITEM(deadline_seconds, uint32_t{300});
   CONFIG_ITEM(worker_threads, uint32_t{4});
@@ -134,7 +135,8 @@ Result<std::string> tokenFile(const std::string &path) {
 
 EcStripeControl control(const Config &c) {
   return {std::chrono::steady_clock::now() + std::chrono::seconds(c.deadline_seconds()),
-          {}, *parseEcStorageTransport(c.storage_transport()), c.read_quorum_first(), c.verify_whole_stripe()};
+          {}, *parseEcStorageTransport(c.storage_transport()), c.read_quorum_first(), c.verify_whole_stripe(),
+          c.rmw_completion_wait()};
 }
 void printProgress(const EcFileRunJournal &j) {
   if (j.latest()) {
@@ -151,6 +153,7 @@ int execute(int argc, char **argv) {
                  "Client Storage EC: --config.storage_transport=tcp|rdma (default tcp; no fallback).\n"
                  "Select it per invocation, including resume; Meta-owned data configuration is independent.\n"
                  "Foreground EC reads: --config.read_quorum_first=false starts eleven (default), true starts ten.\n"
+                 "Mode4 writes: --config.rmw_completion_wait=true requires worker Wait support (default false).\n"
                  "Commands: describe, new-range-read, new-append-at, resume, release, inspect\n"
                  "One command only. New commands require explicit inode_decimal/incarnation; read requires "
                  "offset_decimal/length_decimal.\n"
