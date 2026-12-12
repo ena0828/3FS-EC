@@ -74,14 +74,15 @@ Result<Void> EcScopeControlExecutor::validateRequest(EcScopeControlAction action
                                                      const TargetLookup &getTarget) const {
   const auto now = clock_();
   const auto issued = request.claims.issuedAtSeconds;
-  if (action == EcScopeControlAction::Revoke && issued > now && issued - now == 1 && !stopped_.test()) {
+  if ((action == EcScopeControlAction::Revoke || action == EcScopeControlAction::Query) &&
+      issued > now && issued - now == 1 && !stopped_.test()) {
     // Future time is used solely to authenticate the rejection. This branch
     // always returns an error and cannot enqueue a registry operation.
     RETURN_ON_ERROR(verifyEcScopeControl(*key_, request, authority_, node_, action, issued));
     auto target = getTarget(request.claims.targetId);
     if (target && target->usesEcStagingEngine() &&
         target->checkEcScopeTarget(revokeBinding(request.claims).binding.target)) {
-      CHECK_RESULT(proof, ec_scope_control_detail::Codec::earlyRevokeProof(*key_, request));
+      CHECK_RESULT(proof, ec_scope_control_detail::Codec::earlyControlProof(*key_, request));
       return makeError(StatusCode::kAuthenticationFail, std::move(proof));
     }
     return makeError(StatusCode::kAuthenticationFail, "EC control request is not currently valid");

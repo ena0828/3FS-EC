@@ -39,12 +39,12 @@ CoTryTask<EcV2DrainObservation> exchangeBefore(storage::client::StorageClient &c
   auto request = EcV2DrainCatalog::makeRequest(record, index, action, key, clock());
   CO_RETURN_ON_ERROR(request);
   auto ack = co_await client.controlEcScopeBefore(*request, control);
-  if (!ack && ec_scope_control_detail::Codec::matchesEarlyRevoke(key, *request, ack.error())) {
+  if (!ack && ec_scope_control_detail::Codec::matchesEarlyControl(key, *request, ack.error())) {
     // The first native request has returned, releasing its I/O permit. No
     // proof or ordinary error from the second request can start another call.
     {
-      constexpr size_t maxWaitingRevokes = 32;
-      static Semaphore activationSlots{maxWaitingRevokes, maxWaitingRevokes};
+      constexpr size_t maxWaitingControls = 32;
+      static Semaphore activationSlots{maxWaitingControls, maxWaitingControls};
       SemaphoreGuard waiting(activationSlots);
       if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
       CO_RETURN_ON_ERROR(co_await storage::client::waitOneGrantTick(control));

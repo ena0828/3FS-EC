@@ -13,6 +13,8 @@ constexpr std::string_view ackDomain = "3FSECAK1";
 constexpr std::string_view denyDomain = "3FSECDN1";
 constexpr std::string_view earlyRevokeDomain = "3FSECEA1";
 constexpr std::string_view earlyRevokePrefix = "EC_REVOKE_EARLY_V1 ";
+constexpr std::string_view earlyQueryDomain = "3FSECEQ1";
+constexpr std::string_view earlyQueryPrefix = "EC_QUERY_EARLY_V1 ";
 using Crypto = ec_authorization_detail::Access;
 
 template <size_t N>
@@ -241,16 +243,17 @@ Result<EcScopeControlAckClaims> Codec::decodeAck(std::string_view bytes) {
   RETURN_ON_ERROR(validate(value));
   return value;
 }
-Result<std::string> Codec::earlyRevokeProof(const EcScopeControlKey &key, const EcScopeControlRequest &request) {
+Result<std::string> Codec::earlyControlProof(const EcScopeControlKey &key, const EcScopeControlRequest &request) {
   // Signed over the complete immutable request, including the issuer's fresh
   // nonce, under a domain distinct from requests, ACKs and durable denies.
   Writer<8 + kEcScopeControlRequestBytes + EcSha256{}.size()> body;
-  body.domain(earlyRevokeDomain);
+  const bool query = request.claims.action == EcScopeControlAction::Query;
+  body.domain(query ? earlyQueryDomain : earlyRevokeDomain);
   body.raw(encode(request.claims));
   body.raw(request.signature_);
   CHECK_RESULT(mac, Crypto::authenticate(*key.key_, body.finish()));
   constexpr char hex[] = "0123456789abcdef";
-  std::string out(earlyRevokePrefix);
+  std::string out(query ? earlyQueryPrefix : earlyRevokePrefix);
   out.reserve(out.size() + 2 * mac.size());
   for (const auto b : mac) {
     out.push_back(hex[b >> 4]);
@@ -261,10 +264,18 @@ Result<std::string> Codec::earlyRevokeProof(const EcScopeControlKey &key, const 
 bool Codec::matchesEarlyRevoke(const EcScopeControlKey &key,
                                const EcScopeControlRequest &request,
                                const Status &status) {
-  if (status.code() != StatusCode::kAuthenticationFail || request.claims.action != EcScopeControlAction::Revoke ||
-      status.message().size() != earlyRevokePrefix.size() + 2 * EcSha256{}.size() ||
-      !status.message().starts_with(earlyRevokePrefix)) return false;
-  auto expected = earlyRevokeProof(key, request);
+  return request.claims.action == EcScopeControlAction::Revoke && matchesEarlyControl(key, request, status);
+}
+bool Codec::matchesEarlyControl(const EcScopeControlKey &key,
+                               const EcScopeControlRequest &request,
+                               const Status &status) {
+  const auto action = request.claims.action;
+  if (status.code() != StatusCode::kAuthenticationFail ||
+      (action != EcScopeControlAction::Revoke && action != EcScopeControlAction::Query)) return false;
+  const auto prefix = action == EcScopeControlAction::Query ? earlyQueryPrefix : earlyRevokePrefix;
+  if (status.message().size() != prefix.size() + 2 * EcSha256{}.size() ||
+      !status.message().starts_with(prefix)) return false;
+  auto expected = earlyControlProof(key, request);
   return expected && CRYPTO_memcmp(expected->data(), status.message().data(), expected->size()) == 0;
 }
 Result<EcScopeControlRequest> Codec::signRequest(const EcScopeControlKey &key,
