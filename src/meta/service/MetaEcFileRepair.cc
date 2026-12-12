@@ -11,6 +11,7 @@
 #include "meta/store/EcFileRepairCatalog.h"
 #include "meta/store/EcSharedRepairCatalog.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
+#include "meta/store/detail/EcSourceEvidenceTxn.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -223,9 +224,10 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     return EcTreeSourcePinCatalog::startClosing(tx, pin, coordinator.authority(), req.sourceRevocation);
   });
   CO_RETURN_ON_ERROR(source);
+  ec_tree_detail::SourceEvidenceTransaction receipts(db, Tx::Profile::Repair);
   for (size_t n = 0; n < source->identity.endpoints.count; ++n) {
     if (ecTerminalAt(*source, n)) continue;
-    auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
+    auto retired = co_await receipts.record([&](Tx &tx) {
       return EcTreeSourcePinCatalog::recordRetirement(tx, pin, n, coordinator.controlKey());
     });
     CO_RETURN_ON_ERROR(retired);
@@ -235,12 +237,11 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     CO_RETURN_ON_ERROR(observation);
     if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
       co_return makeError(StorageClientCode::kResourceBusy);
-    CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
-      auto stored = co_await EcTreeSourcePinCatalog::recordAck(
-          tx, pin, n, coordinator.controlKey(), observation->request, observation->ack);
-      CO_RETURN_ON_ERROR(stored);
-      co_return Void{};
-    }));
+    auto stored = co_await receipts.record([&](Tx &tx) {
+      return EcTreeSourcePinCatalog::recordAck(tx, pin, n, coordinator.controlKey(),
+                                                observation->request, observation->ack);
+    });
+    CO_RETURN_ON_ERROR(stored);
   }
   CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
     auto released = co_await EcTreeSourcePinCatalog::finishRelease(tx, pin, coordinator.controlKey());

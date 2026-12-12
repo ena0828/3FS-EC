@@ -28,6 +28,7 @@
 #include "meta/store/EcGcCompletionCatalog.h"
 #include "meta/store/EcTreeGcCatalog.h"
 #include "meta/store/EcTreeSourcePinCatalog.h"
+#include "meta/store/detail/EcSourceEvidenceTxn.h"
 #include "meta/store/EcV2BindingCatalog.h"
 #include "meta/store/Inode.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
@@ -711,6 +712,79 @@ TEST_F(TestEcFileTree, RealFdbAllocationPrefetchConflictsOnlyOnSelectedKeys) {
   }
   ASSERT_OK(blockingWait(points.set(prefix + "ack", "point-fallback")));
   ASSERT_OK(blockingWait(points.commit()));
+}
+
+TEST_F(TestEcFileTree, SourceEvidenceRetriesBudgetOnlyBeforeCommit) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  ASSERT_OK(f.initialize(true));
+  using Reads = Tx::SourceAccountReads;
+  for (const auto profile : {Tx::Profile::Repair, Tx::Profile::Range}) {
+    const std::string prefix = "receipt/" + Uuid::random().toHexString() + "/";
+    SourceEvidenceTransaction receipts(*f.engine, profile);
+    std::vector<Reads> attempts;
+    auto work = [&](Tx &tx) -> CoTryTask<EcV2DrainRecord> {
+      EXPECT_EQ(tx.profile(), profile);
+      attempts.push_back(tx.sourceAccountReads());
+      if (tx.sourceAccountReads() == Reads::BoundedSpan) {
+        CO_RETURN_ON_ERROR(co_await tx.set(prefix + "discard", "tentative"));
+        // Trigger the application budget before the oversized value reaches FDB.
+        const std::string excess(tx.limits().bytes + 1, 'x');
+        CO_RETURN_ON_ERROR(co_await tx.set(prefix + "excess", excess));
+        ADD_FAILURE() << "the transaction should have been rejected";
+      }
+      auto discarded = co_await tx.get(prefix + "discard");
+      CO_RETURN_ON_ERROR(discarded);
+      EXPECT_FALSE(*discarded);
+      CO_RETURN_ON_ERROR(co_await tx.set(prefix + "ack", "committed"));
+      co_return EcV2DrainRecord{};
+    };
+    ASSERT_OK(blockingWait(receipts.record(work)));
+    ASSERT_OK(blockingWait(receipts.record(work)));
+    EXPECT_EQ(attempts, (std::vector{Reads::BoundedSpan, Reads::Points, Reads::Points}));
+    auto read = f.engine->createReadWriteTransaction();
+    auto ack = blockingWait(read->get(prefix + "ack"));
+    ASSERT_OK(ack);
+    EXPECT_EQ(*ack, "committed");
+    auto discarded = blockingWait(read->get(prefix + "discard"));
+    ASSERT_OK(discarded);
+    EXPECT_FALSE(*discarded);
+  }
+}
+
+TEST_F(TestEcFileTree, SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  ASSERT_OK(f.initialize(true));
+  const std::string prefix = "closing/" + Uuid::random().toHexString() + "/";
+  using Reads = Tx::SourceAccountReads;
+  SourceEvidenceTransaction receipts(*f.engine, Tx::Profile::Range);
+  size_t attempts = 0;
+  auto invalid = [&](Tx &tx) -> CoTryTask<EcV2DrainRecord> {
+    ++attempts;
+    EXPECT_EQ(tx.sourceAccountReads(), Reads::BoundedSpan);
+    // A poisoned transaction may be a semantic error, not a budget overflow.
+    CO_RETURN_ON_ERROR(co_await tx.snapshotGet(prefix));
+    co_return EcV2DrainRecord{};
+  };
+  ASSERT_ERROR(blockingWait(receipts.record(invalid)), StatusCode::kInvalidArg);
+  ASSERT_EQ(attempts, 1u);
+  auto conflict = [&](Tx &tx) -> CoTryTask<EcV2DrainRecord> {
+    ++attempts;
+    EXPECT_EQ(tx.sourceAccountReads(), Reads::BoundedSpan);
+    CO_RETURN_ON_ERROR(co_await tx.get(prefix + "active"));
+    auto changed = f.engine->createReadWriteTransaction();
+    CO_RETURN_ON_ERROR(co_await changed->set(prefix + "active", "other"));
+    CO_RETURN_ON_ERROR(co_await changed->commit());
+    CO_RETURN_ON_ERROR(co_await tx.set(prefix + "ack", "stale"));
+    co_return EcV2DrainRecord{};
+  };
+  ASSERT_ERROR(blockingWait(receipts.record(conflict)), TransactionCode::kConflict);
+  EXPECT_EQ(attempts, 2u);
+  auto read = f.engine->createReadWriteTransaction();
+  auto ack = blockingWait(read->get(prefix + "ack"));
+  ASSERT_OK(ack);
+  EXPECT_FALSE(*ack);
 }
 
 TEST_F(TestEcFileTree, RealFdbCompetingRootsConflictAndNodeTombstonesNeverReborn) {

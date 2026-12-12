@@ -5,6 +5,7 @@
 
 #include "meta/service/MetaOperator.h"
 #include "meta/store/EcFileTreeReadCatalog.h"
+#include "meta/store/detail/EcSourceEvidenceTxn.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -106,10 +107,11 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         false);
     CO_RETURN_ON_ERROR(current);
     std::array<bool, 24> revokeSent{};
+    ec_tree_detail::SourceEvidenceTransaction receipts(*kvEngine_, Catalog::transactionProfile());
     while (true) {
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
         if (ecTerminalAt(*current, endpoint)) continue;
-        auto retired = co_await treeReadTransaction<EcV2DrainRecord>(kvEngine_,
+        auto retired = co_await receipts.record(
             [intent = req.intent, stripe, endpoint, key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) {
               return Catalog::recordRetirement(txn, intent, stripe, endpoint, *key);
             });
@@ -131,8 +133,7 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         const auto key = ecV2Coordinator_->sharedControlKey();
         auto saved = co_await folly::coro::co_withCancellation(
             {},
-            treeReadTransaction<EcV2DrainRecord>(
-                kvEngine_,
+            receipts.record(
                 [intent = req.intent, stripe, key, evidence = std::move(**observed)](Catalog::Tx &txn) {
                   return Catalog::recordVerifiedAck(txn, intent, stripe, *key, evidence);
                 }));
