@@ -122,6 +122,8 @@ struct PublishReplyDrop {
   std::optional<BeginEcFilePwriteReq> interruptedWrite;
   bool writeParentCommitted = false;
   bool failNextSeal = false;
+  bool rejectNextAcquire = false;
+  std::optional<AcquireEcTreeReadReq> interruptedAcquire;
   Uuid withholdResolution = Uuid::zero();
   bool canceledBeforeError = false;
   size_t mountedBeginDrops = 0;
@@ -320,6 +322,16 @@ class DropPublishMetaService : public MetaSerdeService {
     co_return response;
   }
 
+  CoTryTask<EcTreeReadRsp> acquireEcTreeRead(serde::CallContext &ctx, const AcquireEcTreeReadReq &req) {
+    if (fault_.mountedTruncate && !req.stripeIndex) {
+      std::lock_guard lock(fault_.mutex);
+      if (std::exchange(fault_.rejectNextAcquire, false)) {
+        fault_.interruptedAcquire = req;
+        co_return makeError(StatusCode::kIOError, "Acquire not dispatched");
+      }
+    }
+    co_return co_await MetaSerdeService::acquireEcTreeRead(ctx, req);
+  }
   CoTryTask<EcFilePwriteRsp> beginEcFilePwrite(serde::CallContext &ctx, const BeginEcFilePwriteReq &req) {
     using Fault = PublishReplyDrop::WriteFault;
     auto mode = Fault::None;

@@ -835,11 +835,30 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("sync", j->record(), synced)));
     } else if (name.starts_with("read-")) {
       CHECK_RESULT(j, EcTreeReadJournal::resume(path));
-      if (j->record().session.session != s.original.request.session) return makeError(StatusCode::kTokenMismatch);
+      if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
+          encode(j->record().session) != encode(s.accepted->latest()->session->intent))
+        return makeError(StatusCode::kTokenMismatch);
+      // The job may have stopped before sending Acquire or before seeing
+      // its reply. A missing range on a live session cannot retire the read.
+      // Closing conflicts with Acquire's retainReadRange on the session key.
+      const bool noSnapshot = !j->latest() || !j->latest()->snapshot;
+      if (noSnapshot && mode == Recovery::Flush) return makeError(StorageClientCode::kResourceBusy);
+      std::optional<meta::EcFileSessionRecord> fence;
+      if (noSnapshot) {
+        CHECK_RESULT(closed, fenceSession());
+        fence = std::move(closed);
+      }
       auto journal = std::shared_ptr<EcTreeReadJournal>(std::move(j));
       CHECK_RESULT(client, reader(u));
       auto released = blockingWait(client->releaseTree(journal, control()));
       RETURN_ON_ERROR(closeReader(client));
+      if (!released && released.error().code() == MetaCode::kNotFound && fence &&
+          fence->state == meta::EcFileSessionState::Closed && !fence->activeReadRanges && !journal->poisoned() &&
+          journal->latest() && !journal->latest()->snapshot) {
+        RETURN_ON_ERROR(state_->archiveOperation(
+            s.directory, name, evidence("read-fenced-without-snapshot", journal->record(), *fence)));
+        continue;
+      }
       if (!released) return makeError(std::move(released.error()));
       if (released->state != meta::EcTreeReadState::Released) return makeError(StorageClientCode::kResourceBusy);
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("read", journal->record(), *released)));

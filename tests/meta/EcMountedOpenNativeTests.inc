@@ -336,6 +336,44 @@ TEST_F(TestEcMountedOpenRecovery, RetiringFailedWritesNeverUploadsTheSavedPayloa
   }
 }
 
+TEST_F(TestEcMountedOpenRecovery, MissingReadCannotRetireUntilTheSessionExcludesLateAcquire) {
+  expectedWork_ = ExpectedWork::Session;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  auto dirs = state_->sessions();
+  ASSERT_OK(dirs);
+  ASSERT_EQ(dirs->size(), 1u);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.rejectNextAcquire = true;
+  }
+  auto failed = blockingWait(mount_->read(handle_, user_, 0, 1, true));
+  ASSERT_ERROR(failed, StatusCode::kIOError);
+  AcquireEcTreeReadReq delayed;
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_TRUE(replyDrop_.interruptedAcquire);
+    delayed = *replyDrop_.interruptedAcquire;
+  }
+  EXPECT_EQ(delayed.intent.session, handle_.session);
+  ASSERT_ERROR(blockingWait(mount_->flush(handle_, user_)), StorageClientCode::kResourceBusy);
+  auto debt = state_->operations(dirs->front());
+  ASSERT_OK(debt);
+  ASSERT_EQ(debt->size(), 1u);
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeRead(delayed)), StatusCode::kTokenStale);
+  auto active = state_->sessions();
+  ASSERT_OK(active);
+  EXPECT_TRUE(active->empty());
+  EXPECT_TRUE(std::filesystem::exists(dirs->front() / ("terminal-" + debt->front().name)));
+  EXPECT_TRUE(std::filesystem::exists(dirs->front() / "closed"));
+  ASSERT_OK(mount_->stop());
+  EXPECT_TRUE(mount_->remoteCleanupComplete());
+  mount_.reset();
+  state_.reset();
+  ASSERT_NO_FATAL_FAILURE(attachState(false));
+  ASSERT_OK(blockingWait(mount_->recoverState()));
+}
+
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
   expectedWork_ = ExpectedWork::SessionRead;
   using hf3fs::fuse::EcFileMount;
