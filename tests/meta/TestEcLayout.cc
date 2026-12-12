@@ -5,6 +5,7 @@
 #include "fbs/meta/Schema.h"
 #include "fbs/meta/Service.h"
 #include "fbs/meta/Utils.h"
+#include "meta/store/ops/BatchOperation.h"
 #include "tests/GtestHelpers.h"
 #include "tests/meta/MetaTestBase.h"
 
@@ -139,6 +140,113 @@ TEST(TestEcLayout, DescriptorValidationAndLegacyCreationRemainDisabled) {
 }
 
 class TestEcLayoutGuards : public MetaTestBase<mem::MemKV> {};
+
+TEST_F(TestEcLayoutGuards, InodeChmodRetriesAgainstCurrentOwnerAndRejectsLegacyBatchPeers) {
+  folly::coro::blockingWait([&]() -> CoTask<void> {
+    MockCluster::Config config;
+    config.set_num_meta(1);
+    auto cluster = this->createMockCluster(config);
+    auto &meta = cluster.meta().getOperator();
+    auto created = co_await meta.create({SUPER_USER, "ec-chmod", {}, O_RDONLY, p644});
+    CO_ASSERT_OK(created);
+    const UserInfo first(Uid(1), Gid(1), "");
+    const UserInfo second(Uid(2), Gid(2), "");
+    const UserInfo other(Uid(3), Gid(3), "");
+    Inode inode(created->stat);
+    inode.acl.uid = first.uid;
+    inode.asFile().layout = ecLayout();
+    inode.asFile().length = 1024;
+    inode.asFile().dynStripe = 1;
+    const auto session = MetaTestHelper::randomSession();
+    READ_WRITE_TRANSACTION_OK({
+      CO_ASSERT_OK(co_await inode.store(*txn));
+      CO_ASSERT_OK(co_await FileSession::create(inode.id, session).store(*txn));
+    });
+
+    auto mode = [&](const UserInfo &user, Permission perm) {
+      return SetAttrReq::setPermission(user, inode.id, AtFlags(), {}, {}, perm);
+    };
+    using Attr = BatchedOp::Waiter<SetAttrReq, SetAttrRsp>;
+    Attr before(mode(first, p700)), after(mode(second, Permission{0600})), same(mode(other, Permission{0600}));
+    Attr mixed(mode(SUPER_USER, p777));
+    mixed.req.dynStripe = 4;
+    Attr times(mode(SUPER_USER, p777));
+    times.req.mtime = SETATTR_TIME_NOW;
+    Attr changeOwner(mode(SUPER_USER, p777));
+    changeOwner.req.uid = first.uid;
+    BatchedOp::Waiter<SyncReq, SyncRsp> sync(
+        SyncReq(SUPER_USER, inode.id, true, {}, {}, false, VersionedLength{8192, 0}));
+    BatchedOp::Waiter<CloseReq, CloseRsp> close(CloseReq(SUPER_USER, inode.id, session, true, {}, {}));
+    BatchedOp::Waiter<CreateReq, CreateRsp> create(
+        CreateReq(SUPER_USER, PathAt(inode.id, "child"), {}, O_RDONLY, p644));
+    struct Batch : BatchedOp {
+      using BatchedOp::BatchedOp;
+      using BatchedOp::aclCache;
+    };
+    Batch batch(cluster.meta().getStore(), inode.id);
+    batch.add(sync);
+    batch.add(close);
+    batch.add(create);
+    batch.add(before);
+    batch.add(after);
+    batch.add(same);
+    batch.add(mixed);
+    batch.add(times);
+    batch.add(changeOwner);
+
+    auto stale = this->kvEngine()->createReadWriteTransaction();
+    auto tentative = co_await batch.run(*stale);
+    CO_ASSERT_OK(tentative);
+    CO_ASSERT_EQ(tentative->acl.perm, p700);
+    CO_ASSERT_TRUE(after.hasError());
+    // A competing inode writer wins. The retry must reload both ACL and length.
+    inode.acl.uid = second.uid;
+    inode.asFile().length = 2048;
+    READ_WRITE_TRANSACTION_OK({ CO_ASSERT_OK(co_await inode.store(*txn)); });
+    auto conflict = co_await stale->commit();
+    CO_ASSERT_ERROR(conflict, TransactionCode::kConflict);
+    batch.retry(conflict.error());
+    batch.aclCache().set(inode.id, inode.acl);
+    auto fresh = this->kvEngine()->createReadWriteTransaction();
+    auto applied = co_await batch.run(*fresh);
+    CO_ASSERT_OK(applied);
+    CO_ASSERT_OK(co_await fresh->commit());
+    CO_ASSERT_TRUE(batch.aclCache().get(inode.id, 60_s).has_value());
+    batch.finish(applied);
+    CO_ASSERT_FALSE(batch.aclCache().get(inode.id, 60_s).has_value());
+    CO_ASSERT_ERROR(before.getResult(), MetaCode::kNoPermission);
+    CO_ASSERT_OK(after.getResult());
+    CO_ASSERT_ERROR(same.getResult(), MetaCode::kNoPermission);
+    CO_ASSERT_ERROR(sync.getResult(), StatusCode::kNotImplemented);
+    CO_ASSERT_ERROR(close.getResult(), StatusCode::kNotImplemented);
+    CO_ASSERT_ERROR(create.getResult(), StatusCode::kNotImplemented);
+    CO_ASSERT_ERROR(mixed.getResult(), StatusCode::kNotImplemented);
+    CO_ASSERT_ERROR(times.getResult(), StatusCode::kNotImplemented);
+    CO_ASSERT_ERROR(changeOwner.getResult(), StatusCode::kNotImplemented);
+    inode.acl.perm = Permission{0600};
+    inode.ctime = applied->ctime;
+    CO_ASSERT_EQ(*applied, inode);
+    READ_ONLY_TRANSACTION({
+      auto stored = co_await Inode::snapshotLoad(*txn, inode.id);
+      CO_ASSERT_OK(stored);
+      CO_ASSERT_TRUE(stored->has_value());
+      CO_ASSERT_EQ(**stored, inode);
+      auto sessions = co_await FileSession::list(*txn, inode.id, false);
+      CO_ASSERT_OK(sessions);
+      CO_ASSERT_EQ(sessions->size(), 1);
+      CO_ASSERT_EQ(sessions->front().sessionId, session.session);
+    });
+
+    CO_ASSERT_OK(co_await meta.setAttr(mode(SUPER_USER, p644)));
+    CO_ASSERT_ERROR(co_await meta.setAttr(mode(SUPER_USER, Permission{010000})), StatusCode::kInvalidArg);
+    inode.acl.iflags |= FS_IMMUTABLE_FL;
+    READ_WRITE_TRANSACTION_OK({ CO_ASSERT_OK(co_await inode.store(*txn)); });
+    CO_ASSERT_ERROR(co_await meta.setAttr(mode(SUPER_USER, p777)), MetaCode::kNoPermission);
+    inode.nlink = 0;
+    READ_WRITE_TRANSACTION_OK({ CO_ASSERT_OK(co_await inode.store(*txn)); });
+    CO_ASSERT_ERROR(co_await meta.setAttr(mode(SUPER_USER, p777)), MetaCode::kNotFound);
+  }());
+}
 
 TEST_F(TestEcLayoutGuards, BatchedCreateRejectsEcBeforeMatchingUuidFastPath) {
   folly::coro::blockingWait([&]() -> CoTask<void> {

@@ -66,39 +66,42 @@ CoTryTask<Inode> BatchedOp::run(IReadWriteTransaction &txn) {
   auto inode = (co_await Inode::snapshotLoad(txn, inodeId_)).then(checkMetaFound<Inode>);
   CO_RETURN_ON_ERROR(inode);
 
-  // Legacy sync/close must not publish length hints or remove sessions for an
-  // EC file before its manifest-aware operations have been implemented.
-  if (inode->isFile()) CO_RETURN_ON_ERROR(inode->asFile().layout.checkReplicated());
+  bool dirty = false;
+  auto replicated = inode->isFile() ? inode->asFile().layout.checkReplicated() : Result<Void>(Void{});
+  if (replicated.hasError()) {
+    // EC publication can change length independently of the batch lock. Never
+    // carry a replicated length hint or a session removal into this transaction.
+    const auto *ec = inode->asFile().layout.ecLayout();
+    if (!ec || setattrs_.empty()) CO_RETURN_ERROR(replicated);
+    CO_RETURN_ON_ERROR(ec->valid());
+    dirty = chmodEc(*inode, replicated.error());
+  } else {
+    // With an unchanged distributor version, a replicated file's length is
+    // protected by the batch lock across retries.
+    if (inode->isFile()) {
+      if (versionstamp != versionstamp_) {
+        currLength_ = inode->asFile().getVersionedLength();
+        nextLength_ = std::nullopt;
+        versionstamp_ = versionstamp;
+      }
 
-  // sanity check for file length, if we hold the lock, and versionstamp not changed file length shouldn't changed
-  if (inode->isFile()) {
-    if (versionstamp != versionstamp_) {
-      currLength_ = inode->asFile().getVersionedLength();
-      nextLength_ = std::nullopt;
-      versionstamp_ = versionstamp;
+      if (currLength_ != inode->asFile().getVersionedLength() && nextLength_ != inode->asFile().getVersionedLength()) {
+        XLOGF(DFATAL,
+              "file {} length updated during operation, {} != {}",
+              *currLength_,
+              inode->asFile().getVersionedLength());
+        co_return makeError(MetaCode::kBusy, "length updated during operation, retry");
+      }
     }
 
-    if (currLength_ != inode->asFile().getVersionedLength() && nextLength_ != inode->asFile().getVersionedLength()) {
-      // we should never see this if all meta server is up to date
-      XLOGF(DFATAL,
-            "file {} length updated during operation, {} != {}",
-            *currLength_,
-            inode->asFile().getVersionedLength());
-      co_return makeError(MetaCode::kBusy, "length updated during operation, retry");
-    }
+    auto r1 = co_await syncAndClose(txn, *inode);
+    CO_RETURN_ON_ERROR(r1);
+    auto r2 = co_await setAttr(txn, *inode);
+    CO_RETURN_ON_ERROR(r2);
+    auto r3 = co_await create(txn, *inode);
+    CO_RETURN_ON_ERROR(r3);
+    dirty = *r1 || *r2 || *r3;
   }
-
-  // handle all sync and close operation
-  auto r1 = co_await syncAndClose(txn, *inode);
-  CO_RETURN_ON_ERROR(r1);
-
-  auto r2 = co_await setAttr(txn, *inode);
-  CO_RETURN_ON_ERROR(r2);
-
-  auto r3 = co_await create(txn, *inode);
-  CO_RETURN_ON_ERROR(r3);
-
-  auto dirty = *r1 || *r2 || *r3;
   if (dirty) {
     // NOTE: add inode into read conflict set
     CO_RETURN_ON_ERROR(co_await inode->addIntoReadConflict(txn));
@@ -106,6 +109,39 @@ CoTryTask<Inode> BatchedOp::run(IReadWriteTransaction &txn) {
   }
 
   co_return *inode;
+}
+
+bool BatchedOp::chmodEc(Inode &inode, const Status &unsupported) {
+  auto reject = [&](auto &waiters) {
+    for (auto &waiter : waiters) waiter.get().result = makeError(unsupported);
+  };
+  reject(syncs_);
+  reject(closes_);
+  reject(creates_);
+
+  bool dirty = false;
+  for (auto &ref : setattrs_) {
+    auto &waiter = ref.get();
+    const auto &req = waiter.req;
+    // Reject the entire request if it combines chmod with another mutation.
+    if (req.path != PathAt(inodeId_)) {
+      waiter.result = makeError(MetaCode::kFoundBug, "invalid EC inode batch");
+    } else if (!req.perm || req.uid || req.gid || req.iflags || req.layout || req.dynStripe || req.atime || req.mtime) {
+      waiter.result = makeError(unsupported);
+    } else if (!inode.nlink) {
+      waiter.result = makeError(MetaCode::kNotFound);
+    } else if ((*req.perm & ~ALLPERMS) != 0) {
+      waiter.result = makeError(StatusCode::kInvalidArg, "invalid EC file permission bits");
+    } else if ((inode.acl.iflags & FS_IMMUTABLE_FL) || (!req.user.isRoot() && req.user.uid != inode.acl.uid)) {
+      // Check the caller even when the requested mode already matches.
+      waiter.result = makeError(MetaCode::kNoPermission);
+    } else if (auto checked = SetAttr::check(inode, req, config()); checked.hasError()) {
+      waiter.result = makeError(checked.error());
+    } else {
+      dirty |= SetAttr::apply(inode, req, config().time_granularity(), config().dynamic_stripe_growth());
+    }
+  }
+  return dirty;
 }
 
 CoTryTask<bool> BatchedOp::syncAndClose(IReadWriteTransaction &txn, Inode &inode) {
@@ -745,6 +781,11 @@ void BatchedOp::Waiter<SetAttrReq, SetAttrRsp>::finish(BatchedOp &, const Result
 }
 
 void BatchedOp::finish(const Result<Inode> &result) {
+  // Invalidate only after commit, before waking any successful chmod caller.
+  if (result && result->isFile() && result->asFile().layout.isErasureCoded() &&
+      std::ranges::any_of(setattrs_, [](const auto &ref) { return !ref.get().hasError(); })) {
+    aclCache().invalid(result->id);
+  }
   batchCnt.addSample(syncs_.size() + closes_.size() + setattrs_.size());
   for (auto &waiter : syncs_) {
     waiter.get().finish(*this, result);

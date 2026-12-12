@@ -1660,6 +1660,57 @@ TEST_F(TestEcV2NativeLifecycle, PublicCreateTracksNewObjectsAndLegacyCreateRepla
   EXPECT_FALSE(*enrollment);
 }
 
+TEST_F(TestEcV2NativeLifecycle, InodeChmodRevokesNewAccessAndPreservesPublishedFragments) {
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "chmod-v2");
+  create.shardBytes = kShardBytes;
+  auto created = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(created);
+  const auto object = created->object.object;
+  Mutation mutation;
+  ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 19));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+  auto published = blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
+  ASSERT_OK(published);
+
+  // Use the same by-inode RPC and flags as FUSE, with a non-root owner.
+  auto setMode = [&](Permission mode) {
+    return blockingWait(metaClient_->setPermission(user_, object.inode, std::nullopt, false, {}, {}, mode));
+  };
+  auto readOnly = setMode(Permission{0400});
+  ASSERT_OK(readOnly);
+  EXPECT_EQ(readOnly->acl.perm, Permission{0400});
+  EXPECT_EQ(readOnly->asFile().length, mutation.logical.size());
+  EXPECT_EQ(readOnly->asFile().layout, created->inode.asFile().layout);
+  ASSERT_ERROR(blockingWait(metaClient_->publishEcMutationV2(mutation.publish)), MetaCode::kNoPermission);
+  auto pin = readRequest(object);
+  ASSERT_OK(blockingWait(metaClient_->acquireEcReadV2(pin)));
+  ASSERT_OK(setMode(Permission{0000}));
+  ASSERT_ERROR(blockingWait(metaClient_->acquireEcReadV2(readRequest(object))), MetaCode::kNoPermission);
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = pin.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+
+  auto restored = setMode(Permission{0600});
+  ASSERT_OK(restored);
+  EXPECT_EQ(restored->acl.perm, Permission{0600});
+  ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(mutation.publish)));
+  auto next = readRequest(object);
+  auto read = blockingWait(metaClient_->acquireEcReadV2(next));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->contentSha256, mutation.begin.contentSha256);
+  for (size_t i = 0; i < mutation.shards.size(); ++i) {
+    auto block = readOne(*read, i);
+    ASSERT_OK(block);
+    ASSERT_EQ(block->payload.data, mutation.shards[i]);
+  }
+  auto finish = request<ReleaseEcReadV2Req>();
+  finish.object = object;
+  finish.pin = next.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(finish)));
+}
+
 TEST_F(TestEcV2NativeLifecycle, PublicationReplayModeGuardsAndReleaseAfterAclRevocation) {
   auto create = request<CreateEcFileV2Req>();
   create.path = PathAt(parent_, "native-v2");

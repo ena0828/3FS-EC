@@ -879,6 +879,15 @@ void hf3fs_setattr(fuse_req_t req, fuse_ino_t fino, struct stat *attr, int to_se
     return;
   }
 
+  // The legacy code below sends mode and timestamps in separate RPCs. Avoid
+  // committing an EC chmod before discovering that utimes is unsupported.
+  if (pi && isEcFile(pi->inode) && (to_set & FUSE_SET_ATTR_MODE) &&
+      (to_set & (FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW | FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_MTIME_NOW |
+                 FUSE_SET_ATTR_TIMES_SET))) {
+    fuse_reply_err(req, EOPNOTSUPP);
+    return;
+  }
+
   if (pi && isEcFile(pi->inode) && (to_set & FUSE_SET_ATTR_SIZE)) {
     // W3 commits size + current mtime/ctime together. Permit the kernel's
     // implicit MTIME_NOW, but never partially apply explicit metadata changes.

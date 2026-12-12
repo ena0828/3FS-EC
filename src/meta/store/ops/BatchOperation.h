@@ -126,6 +126,8 @@ class BatchedOp : public Operation<Inode> {
 
   CoTryTask<bool> setAttr(IReadWriteTransaction &txn, Inode &inode);
 
+  bool chmodEc(Inode &inode, const Status &unsupported);
+
   CoTryTask<bool> syncAndClose(IReadWriteTransaction &txn, Inode &inode);
 
   CoTryTask<bool> sync(Inode &inode,
