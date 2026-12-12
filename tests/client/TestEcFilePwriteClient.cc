@@ -375,6 +375,22 @@ TEST_F(TestEcFilePwriteClient, LegacyCleanupBitCannotReplaceMissingFencedChild) 
   EXPECT_TRUE(state_->cleaned.contains(state_->parent->fencedChild));
   EXPECT_EQ(state_->begins, 1u);
 }
+TEST_F(TestEcFilePwriteClient, ClosedParentCannotDiscardFencedChildDuringRecovery) {
+  ASSERT_NO_FATAL_FAILURE(restoreFencedChild(true));
+  const auto fenced = state_->parent->fencedChild;
+  state_->parent->fencedChild = Uuid::zero();
+  auto changed = client_->sealAndCleanup(*journal_, control());
+  ASSERT_TRUE(changed.failure);
+  EXPECT_EQ(changed.failure->code(), StatusCode::kDataCorruption);
+  EXPECT_FALSE(changed.allCleanupComplete);
+  EXPECT_EQ(state_->advances, 0u);
+  EXPECT_EQ(journal_->latest()->parent->fencedChild, fenced);
+  state_->parent->fencedChild = fenced;
+  auto retried = client_->sealAndCleanup(*journal_, control());
+  ASSERT_FALSE(retried.failure);
+  EXPECT_TRUE(retried.allCleanupComplete);
+  EXPECT_TRUE(state_->cleaned.contains(fenced));
+}
 TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipts) {
   auto first = write();
   ASSERT_TRUE(first.failure);

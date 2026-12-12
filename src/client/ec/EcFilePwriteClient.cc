@@ -199,6 +199,25 @@ Result<Void> EcFilePwriteClient::remember(EcFilePwriteJournal &j,
       return makeError(StatusCode::kDataCorruption);
     return Void{};
   }
+  // SealPrefix permanently binds the last visible byte and the optional
+  // unpublished child. A later observation cannot remove that cleanup debt.
+  const auto &parent = *p.parent;
+  const bool closed = parent.state == meta::EcFileMutationState::ClosedLogical;
+  if ((closed && !parent.activeChild.is_nil()) || (!closed && !parent.fencedChild.is_nil()) ||
+      (state.parent && state.parent->state == meta::EcFileMutationState::ClosedLogical &&
+       (!closed || parent.confirmedPrefix != state.parent->confirmedPrefix ||
+        parent.fencedChild != state.parent->fencedChild)))
+    return makeError(StatusCode::kDataCorruption);
+  if (index) {
+    const auto &intent = j.record().children[*index].intent;
+    const bool fenced = parent.fencedChild == intent.child;
+    // Old journals could mark a drained candidate as cleaned. Require
+    // both the fenced child in Query and its explicit CleanupChild reply.
+    if (fenced != (p.child && p.child->state == meta::EcFileChildState::Fenced) ||
+        (fenced && parent.confirmedPrefix != intent.expectedPrefix) ||
+        (cleaned && (!p.child || p.child->state == meta::EcFileChildState::Planned)))
+      return makeError(StatusCode::kDataCorruption);
+  }
   state.parent = p.parent;
   if (p.child) {
     if (!index) return makeError(StatusCode::kTokenMismatch);
