@@ -444,6 +444,17 @@ CoTryTask<EcScopeControlRsp> StorageMessenger::queryEcScopeDrain(const net::Addr
                                                                                                  timestamp);
 }
 
+CoTryTask<EcReadbackV2Rsp> StorageMessenger::readbackEcReplacementV2(const net::Address &address,
+                                                                    const EcReadbackV2Req &request,
+                                                                    const net::UserRequestOptions *options,
+                                                                    serde::Timestamp *timestamp,
+                                                                    serde::RpcCallSizes *sizes) {
+  co_return co_await callSerdeRpcMethod<EcReadbackV2Req,
+                                        EcReadbackV2Rsp,
+                                        StorageSerde<>::readbackEcReplacementV2<EcFrameSizeContext>>(
+      client_, address, request, options, timestamp, sizes);
+}
+
 CoTryTask<EcReadBlockV2Rsp> StorageMessenger::readEcBlockV2(const net::Address &address,
                                                             const EcReadBlockV2Req &request,
                                                             const net::UserRequestOptions *options,

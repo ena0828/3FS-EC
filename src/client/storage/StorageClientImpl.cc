@@ -53,6 +53,7 @@ EcRpcMethod observedEcMethod(StorageClient::MethodType method) noexcept {
   using Method = StorageClient::MethodType;
   switch (method) {
     case Method::readEcBlockV2:
+    case Method::readbackEcReplacementV2:
       return EcRpcMethod::Read;
     case Method::beginEcStageV2:
       return EcRpcMethod::Begin;
@@ -2960,6 +2961,9 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   if constexpr (std::is_same_v<WireReq, EcReadBlockV2Req>) {
     if (wire.blockIndex >= req.integrity.blockCount) co_return makeError(StatusCode::kInvalidArg);
   }
+  if constexpr (std::is_same_v<WireReq, EcReadbackV2Req>) {
+    CO_RETURN_ON_ERROR(validateEcReadbackRequestV2(wire));
+  }
   const auto checkControl = [control]() -> Result<Void> {
     if (!control) return Void{};
     if (std::chrono::steady_clock::now() >= control->deadline) return makeError(StorageClientCode::kTimeout);
@@ -3039,6 +3043,8 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   auto valid = [&]() -> Result<Void> {
     if constexpr (std::is_same_v<Response, EcReadBlockV2Rsp>) {
       return validateEcReadBlockV2(*response->result, request);
+    } else if constexpr (std::is_same_v<Response, EcReadbackV2Rsp>) {
+      return validateEcReadbackV2(*response->result, request);
     } else if constexpr (std::is_same_v<Response, EcStageV2Rsp>) {
       return validateEcStageStateV2(*response->result, request.request, request.grant.claims);
     } else {
@@ -3099,6 +3105,16 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
                                         ? StorageClientCode::kTimeout
                                         : StorageClientCode::kRequestCanceled));
   }
+}
+
+CoTryTask<EcReadbackResultV2> StorageClientImpl::readbackEcReplacementV2Controlled(EcReadbackV2Req request,
+                                                                                  EcRequestControl control) {
+  auto response = co_await controlledStageRequestV2<EcReadbackV2Req,
+                                                    EcReadbackV2Rsp,
+                                                    &StorageMessenger::readbackEcReplacementV2>(
+      std::move(request), MethodType::readbackEcReplacementV2, false, control);
+  CO_RETURN_ON_ERROR(response);
+  co_return std::move(*response->result);
 }
 
 CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2Controlled(EcReadBlockV2Req request,

@@ -38,6 +38,20 @@ struct EcReadBlockV2Rsp {
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   SERDE_STRUCT_FIELD(result, (Result<EcReadBlockResultV2>{makeError(StorageClientCode::kNotInitialized)}));
 };
+// A read-only measurement of one replacement before the publication seal.
+// Keep the existing block, stage and seal wire layouts unchanged.
+struct EcReadbackV2Req {
+  SERDE_STRUCT_FIELD(request, EcFragmentAccessV2{});
+  SERDE_STRUCT_FIELD(grant, EcCapabilityV2{});
+};
+struct EcReadbackResultV2 {
+  SERDE_STRUCT_FIELD(receipt, EcFragmentReceiptV2{});
+  SERDE_STRUCT_FIELD(blocks, (std::array<EcIntegrityBlock, kEcIntegrityMaxBlocks>{}));
+};
+struct EcReadbackV2Rsp {
+  SERDE_STRUCT_FIELD(tag, MessageTag{});
+  SERDE_STRUCT_FIELD(result, (Result<EcReadbackResultV2>{makeError(StorageClientCode::kNotInitialized)}));
+};
 struct EcStageV2Rsp {
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   SERDE_STRUCT_FIELD(result, (Result<EcStageStateV2>{makeError(StorageClientCode::kNotInitialized)}));
@@ -51,6 +65,8 @@ struct EcSealStageV2Rsp {
 static_assert(serde::Serializable<EcFragmentReceiptV2>);
 static_assert(serde::Serializable<EcStageStateV2>);
 static_assert(serde::Serializable<EcReadBlockV2Rsp>);
+static_assert(serde::Serializable<EcReadbackV2Req>);
+static_assert(serde::Serializable<EcReadbackV2Rsp>);
 static_assert(serde::Serializable<EcStageV2Rsp>);
 static_assert(serde::Serializable<EcSealStageV2Rsp>);
 }  // namespace hf3fs::storage

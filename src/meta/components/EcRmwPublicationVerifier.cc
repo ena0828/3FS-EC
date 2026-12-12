@@ -20,8 +20,8 @@ namespace {
 using namespace storage;
 using Control = storage::client::EcRequestControl;
 
-// W1 submits one task per shard. Shared repair submits one task per
-// replacement block. Join each batch before dispatching more work.
+// W1 submits one task per shard. Shared repair verifies either a whole
+// replacement on Storage or one block on Meta. Always join the current batch.
 template <typename Operation>
 CoTryTask<Void> forEachPublicationItem(size_t count, Operation operation) {
   constexpr size_t window = 4;

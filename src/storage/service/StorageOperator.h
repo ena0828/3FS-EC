@@ -161,6 +161,7 @@ class StorageOperator {
   CoTryTask<EcGcDiscoveryRsp> getEcGcCapability(const EcGcDiscoveryRequest &request);
 
   CoTryTask<EcReadBlockV2Rsp> readEcBlockV2(const EcReadBlockV2Req &request);
+  CoTryTask<EcReadbackV2Rsp> readbackEcReplacementV2(const EcReadbackV2Req &request);
   CoTryTask<EcStageV2Rsp> beginEcStageV2(const EcBeginStageV2Req &request);
   CoTryTask<EcStageV2Rsp> appendEcStageV2(const EcAppendStageV2Req &request);
   CoTryTask<EcStageV2Rsp> queryEcStageV2(const EcQueryStageV2Req &request);

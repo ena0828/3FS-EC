@@ -615,6 +615,22 @@ struct PublicationReadGate {
   }
 };
 
+struct ReplacementReadbackTrace {
+  enum class Fault { None, LastDigest, Allocation, Tail, LostReply, SealReply };
+  Uuid child{};
+  Fault fault = Fault::None;
+  uint16_t faultShard = 0;
+  uint16_t readMask = 0;
+  size_t attempts = 0;
+  size_t calls = 0;
+  size_t payloadReads = 0;
+  size_t payloadBytes = 0;
+  std::vector<uint16_t> seals;
+  uint16_t readyAtSeal = 0;
+  size_t replyBytes = 0;
+  std::optional<storage::EcReadbackV2Req> request;
+};
+
 // Protected by ControlFailure::mutex. The gates hold real Storage responses
 // for blocks 0 and 1 of shard 0 and, in a four-request batch, shard 11.
 struct SharedReadTrace {
@@ -633,6 +649,7 @@ struct SharedReadTrace {
 };
 
 struct ControlFailure {
+  std::shared_ptr<ReplacementReadbackTrace> readback;
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::mutex mutex;
   std::array<std::shared_ptr<PublicationReadGate>, 2> publicationGates{};
@@ -674,6 +691,34 @@ class ControlFailureStorageService : public storage::StorageService {
   ControlFailureStorageService(storage::StorageOperator &op, ControlFailure &fault)
       : StorageService(op),
         fault_(fault) {}
+  CoTryTask<storage::EcReadbackV2Rsp> readbackEcReplacementV2(serde::CallContext &ctx,
+                                                           const storage::EcReadbackV2Req &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (auto &t = fault_.readback; t && t->child == req.request.operationId) ++t->attempts;
+    }
+    auto response = co_await StorageService::readbackEcReplacementV2(ctx, req);
+    if (response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      auto &t = fault_.readback;
+      if (t && t->child == req.request.operationId) {
+        using Fault = ReplacementReadbackTrace::Fault;
+        const auto shard = req.request.identity.shard;
+        t->request = req;
+        ++t->calls;
+        t->readMask |= uint16_t{1} << shard;
+        t->replyBytes += serde::serialize(*response).size();
+        if (t->faultShard == shard) {
+          auto &r = *response->result;
+          if (t->fault == Fault::LastDigest) r.blocks.at(req.request.integrity.blockCount - 1).sha256[0] ^= 1;
+          if (t->fault == Fault::Allocation) r.receipt.identity.allocation = Uuid::zero();
+          if (t->fault == Fault::Tail) r.blocks.at(req.request.integrity.blockCount).validLength = 1;
+          if (t->fault == Fault::LostReply) response->result = makeError(StorageClientCode::kTimeout);
+        }
+      }
+    }
+    co_return response;
+  }
   CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
     std::shared_ptr<SharedReadTrace> trace;
     {
@@ -693,6 +738,11 @@ class ControlFailureStorageService : public storage::StorageService {
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
       const auto shard = req.request.identity.shard;
+      if (fault_.readback && fault_.readback->child == req.request.operationId &&
+          req.grant.claims.scopeKind == storage::EcGrantScope::WriteOperation) {
+        ++fault_.readback->payloadReads;
+        fault_.readback->payloadBytes += response->result->payload.data.size();
+      }
       if (shard == 0 && req.blockIndex == 0) {
         for (const auto &candidate : fault_.publicationGates)
           if (candidate && candidate->child == req.request.operationId) gate = candidate;
@@ -726,6 +776,11 @@ class ControlFailureStorageService : public storage::StorageService {
     // grant, whereas Meta's verification grant authorizes only Seal.
     {
       std::lock_guard lock(fault_.mutex);
+      if (auto &t = fault_.readback; t && t->child == req.request.operationId &&
+                                    req.grant.claims.rights == uint16_t(storage::EcGrantRightV2::Seal)) {
+        if (t->seals.empty()) t->readyAtSeal = t->readMask;
+        t->seals.push_back(req.request.identity.shard);
+      }
       if (auto trace = fault_.sharedReads; trace && trace->child == req.request.operationId) {
         if (req.grant.claims.rights == uint16_t(storage::EcGrantRightV2::Seal)) {
           if (trace->verifierSeals.empty()) trace->returningAtFirstSeal = trace->returning;
@@ -739,6 +794,11 @@ class ControlFailureStorageService : public storage::StorageService {
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
       const auto shard = req.request.identity.shard;
+      auto &t = fault_.readback;
+      if (t && t->child == req.request.operationId && req.grant.claims.rights == uint16_t(storage::EcGrantRightV2::Seal)) {
+        if (t->fault == ReplacementReadbackTrace::Fault::SealReply && t->faultShard == shard)
+          response->result->operationId = Uuid::zero();
+      }
       if (req.request.operationId == fault_.publicationChild && shard < 12) {
         fault_.completedSeals |= uint16_t(1u << shard);
         if (fault_.damageSealReplies && shard == 4) response->result = makeError(StatusCode::kDataCorruption);
@@ -897,6 +957,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   virtual uint32_t ecAdmissionLimit() const { return 2; }
   virtual uint32_t clientReadLimit() const { return 2; }
   virtual uint32_t publicationSlots() const { return 1; }
+  virtual bool localReadback() const { return false; }
   virtual bool enableHelperIssuance() const { return false; }
   virtual bool enableExactGc() const { return false; }
   virtual bool enableMetaGcAdmin() const { return false; }
@@ -1310,6 +1371,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     if (enableFileRmw()) {
       metaConfig_.set_enable_ec_rmw(true);
       metaConfig_.set_ec_publication_slots(publicationSlots());
+      metaConfig_.set_ec_shared_repair_local_readback(localReadback());
       metaConfig_.set_ec_rmw_key_file(rmwKeyPath_);
       metaConfig_.set_enable_ec_file_ranges(true);
       metaConfig_.set_ec_rmw_authority(authority_.toHexString());

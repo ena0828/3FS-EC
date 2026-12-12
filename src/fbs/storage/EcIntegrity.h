@@ -124,6 +124,12 @@ struct EcIntegrityDescriptor {
 // inputs, so a repaired allocation retains the same expected block hashes.
 Result<EcIntegrityDescriptor> computeEcIntegrity(const EcFragmentIdentity &identity, std::string_view bytes);
 Result<Void> validateEcIntegrity(const EcFragmentIdentity &identity, const EcIntegrityDescriptor &descriptor);
+// Return the measurements from the supplied bytes, including the block's
+// position in the codeword. Only a full, matching block has a result.
+Result<EcIntegrityBlock> measureEcIntegrityBlock(const EcFragmentIdentity &identity,
+                                                  const EcIntegrityDescriptor &descriptor,
+                                                  uint32_t blockIndex,
+                                                  std::string_view bytes);
 Result<Void> verifyEcIntegrityBlock(const EcFragmentIdentity &identity,
                                     const EcIntegrityDescriptor &descriptor,
                                     uint32_t blockIndex,

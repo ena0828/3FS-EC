@@ -395,6 +395,7 @@ class StorageClient : public folly::MoveOnly {
     prepareEcHelperClock,
     executeClockedEcHelper,
     executeClockedEcHelperDirect,
+    readbackEcReplacementV2,
   };
 
   class RetryConfig : public hf3fs::ConfigBase<RetryConfig> {
@@ -680,6 +681,9 @@ class StorageClient : public folly::MoveOnly {
   }
   virtual CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 read is unavailable in this client implementation");
+  }
+  virtual CoTryTask<EcReadbackResultV2> readbackEcReplacementV2Controlled(EcReadbackV2Req, EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented, "storage-side EC readback is unavailable");
   }
 
   virtual CoTryTask<EcFragmentReceipt> authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &) {

@@ -175,6 +175,11 @@ class StorageMessenger {
                                                                const net::UserRequestOptions *options = nullptr,
                                                                serde::Timestamp *timestamp = nullptr,
                                                                serde::RpcCallSizes *sizes = nullptr);
+  CoTryTask<EcReadbackV2Rsp> readbackEcReplacementV2(const net::Address &address,
+                                                     const EcReadbackV2Req &request,
+                                                     const net::UserRequestOptions *options = nullptr,
+                                                     serde::Timestamp *timestamp = nullptr,
+                                                     serde::RpcCallSizes *sizes = nullptr);
   CoTryTask<EcReadBlockV2Rsp> readEcBlockV2(const net::Address &address,
                                             const EcReadBlockV2Req &request,
                                             const net::UserRequestOptions *options = nullptr,

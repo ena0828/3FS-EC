@@ -13,6 +13,7 @@ class EcRmwPublicationVerifier final {
     std::function<uint64_t()> now;
     std::function<Result<storage::VersionedChainId>(const EcV2PhysicalEndpoint &)> route;
     uint32_t publicationSlots = 1;
+    bool sharedRepairLocalReadback = false;
   };
   static Result<std::shared_ptr<EcRmwPublicationVerifier>> create(Config,
                                                                   std::shared_ptr<kv::IKVEngine>,

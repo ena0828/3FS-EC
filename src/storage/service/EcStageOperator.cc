@@ -3,6 +3,7 @@
 #include <folly/experimental/coro/WithCancellation.h>
 
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -168,6 +169,36 @@ CoTryTask<EcReadBlockV2Rsp> StorageOperator::readEcBlockV2(const EcReadBlockV2Re
   result.blockIndex = request.blockIndex;
   result.payload.data = std::move(executed->first.data);
   response.result = std::move(result);
+  co_return response;
+}
+
+CoTryTask<EcReadbackV2Rsp> StorageOperator::readbackEcReplacementV2(const EcReadbackV2Req &request) {
+  EcReadbackV2Rsp response;
+  response.tag = request.request.tag;
+  auto readback = [&]() -> CoTryTask<EcReadbackResultV2> {
+    CO_RETURN_ON_ERROR(validateEcReadbackRequestV2(request));
+    EcReadBlockV2Req read{request.request, 0, request.grant};
+    EcReadbackResultV2 result;
+    // Exactly the normal block execution path. Each iteration re-enters
+    // admission, rechecks the live target/scope and joins the disk worker.
+    // At most one 64 KiB block is retained, even at the maximum fragment size.
+    for (uint32_t i = 0; i < read.request.integrity.blockCount; ++i) {
+      read.blockIndex = i;
+      auto executed = co_await executeEcStageV2(read, EcStageOperation::ReadBlock);
+      // The client may delay and resubmit only a refusal before the first
+      // admission. A later clock regression cannot restart this measurement.
+      if (i && !executed && executed.error().code() == StorageCode::kEcGrantAwaitingActivation)
+        co_return makeError(StatusCode::kAuthenticationFail);
+      CO_RETURN_ON_ERROR(executed);
+      result.receipt = receipt(read.request, executed->second);
+      CO_RETURN_ON_ERROR(validateEcReceiptV2(result.receipt, read.request, read.grant.claims));
+      auto block = measureEcIntegrityBlock(read.request.identity, read.request.integrity, i, executed->first.data);
+      CO_RETURN_ON_ERROR(block);
+      result.blocks[i] = *block;
+    }
+    co_return result;
+  };
+  response.result = co_await readback();
   co_return response;
 }
 

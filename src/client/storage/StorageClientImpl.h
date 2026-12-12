@@ -100,6 +100,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcHelperDirectHopResult> executeClockedEcHelperDirect(EcHelperDirectHopReq, EcRequestControl,
                                                                   bool &dispatched) override;
   CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) override;
+  CoTryTask<EcReadbackResultV2> readbackEcReplacementV2Controlled(EcReadbackV2Req, EcRequestControl) override;
   CoTryTask<EcFragmentReceipt> authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &req) override;
 
   CoTryTask<EcTargetDiscoveryObservation> getEcTargetIdentityControlled(EcTargetDiscoveryRequest,

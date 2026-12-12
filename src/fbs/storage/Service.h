@@ -63,6 +63,7 @@ SERDE_SERVICE(StorageSerde, 3) {
   SERDE_SERVICE_METHOD(prepareEcHelperClock, 53, EcHelperClockPrepareReq, EcHelperClockPrepareRsp);
   SERDE_SERVICE_METHOD(executeClockedEcHelper, 54, EcClockedHelperReq, EcHelperHopRsp);
   SERDE_SERVICE_METHOD(executeClockedEcHelperDirect, 55, EcClockedHelperDirectReq, EcHelperDirectHopRsp);
+  SERDE_SERVICE_METHOD(readbackEcReplacementV2, 56, EcReadbackV2Req, EcReadbackV2Rsp);
 };
 
 }  // namespace hf3fs::storage

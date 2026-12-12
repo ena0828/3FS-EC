@@ -357,7 +357,7 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
   ASSERT_OK(client);
   const uint32_t blocks = fault ? fault->blocks : 2;
   const uint16_t window = fault ? fault->window : 2;
-  ASSERT_GE(blocks, 2u);
+  ASSERT_GE(blocks, localReadback() ? 1u : 2u);
   ASSERT_LE(blocks, storage::kEcIntegrityMaxBlocks);
   const uint32_t shardBytes = (blocks - 1) * storage::kEcIntegrityBlockBytes + 4096;
   for (const auto &[mask, mode] : cases) {
@@ -420,15 +420,51 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
     denied.intent = run->intent;
     denied.action = EcFileRepairAdvance::Prepare;
     ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileRepair(denied)), StatusCode::kInvalidArg);
+    const size_t count = std::popcount(mask);
+    auto installTrace = [&](LocalFault injection) {
+      auto trace = std::make_shared<ReplacementReadbackTrace>();
+      trace->child = run->intent.child;
+      trace->fault = injection;
+      trace->faultShard = count == 1 ? 0 : 11;
+      std::lock_guard lock(controlFault_.mutex);
+      controlFault_.readback = trace;
+      return trace;
+    };
+    const auto injection = fault ? fault->local : LocalFault::None;
+    auto localTrace = !fault || localReadback() ? installTrace(injection) : nullptr;
     EcTreeRepairOutcome interrupted;
     std::shared_ptr<SharedReadTrace> retry;
     std::vector<uint8_t> targets;
-    if (fault) {
+    const bool inject = fault && (!localReadback() || injection != LocalFault::None);
+    if (inject) {
+      targets.push_back(0);
+      if (mask == 0x801) targets.push_back(11);
+    }
+    if (injection != LocalFault::None) {
+      ASSERT_TRUE(localReadback());
+      interrupted = (*client)->repair(**journal, ctl(), true);
+      ASSERT_TRUE(interrupted.failure);
+      const auto expectedError = [&]() -> status_code_t {
+        switch (injection) {
+          case LocalFault::Allocation: return StorageClientCode::kProtocolMismatch;
+          case LocalFault::LostReply: return StorageClientCode::kTimeout;
+          case LocalFault::SealReply: return StorageCode::kEcSealOutcomeUnknown;
+          default: return StatusCode::kDataCorruption;
+        }
+      }();
+      EXPECT_EQ(interrupted.failure->code(), expectedError) << interrupted.failure->describe();
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(localTrace->calls, count);
+        EXPECT_EQ(localTrace->readMask, mask);
+        EXPECT_EQ(localTrace->payloadReads, 0u);
+        EXPECT_EQ(localTrace->seals.size(), injection == LocalFault::SealReply ? count : 0u);
+      }
+      localTrace = installTrace(LocalFault::None);
+    } else if (inject) {
       ASSERT_TRUE(mask == 1 || mask == 0x801);
       ASSERT_TRUE(mode == EcFileRepairMode::ClientPipeline || direct);
       ASSERT_EQ(run->intent.mode, mode);
-      targets.push_back(0);
-      if (mask == 0x801) targets.push_back(11);
       const bool batch = fault->expectBatch;
       const size_t failedReads = batch ? 4 : 2;
       const size_t held = batch ? 0 : 2;
@@ -494,6 +530,22 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       interrupted = attempt.get();
       ASSERT_TRUE(interrupted.failure);
       EXPECT_EQ(interrupted.failure->code(), StorageClientCode::kProtocolMismatch);
+      retry = std::make_shared<SharedReadTrace>();
+      retry->child = run->intent.child;
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(trace->returning, failedReads);
+        EXPECT_EQ(trace->reads, failedReads);
+        EXPECT_EQ(trace->blocks, failedBlocks);
+        EXPECT_EQ(trace->workerSeals, targets.size());
+        RecordProperty("failed_read_rpcs", static_cast<int>(trace->reads));
+        RecordProperty("failed_peak_reads", static_cast<int>(trace->peak));
+        RecordProperty("failed_verifier_seals", static_cast<int>(trace->verifierSeals.size()));
+        EXPECT_TRUE(trace->verifierSeals.empty());
+        controlFault_.sharedReads = retry;
+      }
+    }
+    if (inject) {
       ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
       {
         auto raw = kv_->createReadWriteTransaction();
@@ -514,20 +566,6 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       ASSERT_OK(unchanged);
       EXPECT_EQ(unchanged->root.sequence, opened->root.sequence);
       EXPECT_EQ(unchanged->root.root, opened->root.root);
-      retry = std::make_shared<SharedReadTrace>();
-      retry->child = run->intent.child;
-      {
-        std::lock_guard lock(controlFault_.mutex);
-        EXPECT_EQ(trace->returning, failedReads);
-        EXPECT_EQ(trace->reads, failedReads);
-        EXPECT_EQ(trace->blocks, failedBlocks);
-        EXPECT_EQ(trace->workerSeals, targets.size());
-        RecordProperty("failed_read_rpcs", static_cast<int>(trace->reads));
-        RecordProperty("failed_peak_reads", static_cast<int>(trace->peak));
-        RecordProperty("failed_verifier_seals", static_cast<int>(trace->verifierSeals.size()));
-        EXPECT_TRUE(trace->verifierSeals.empty());
-        controlFault_.sharedReads = retry;
-      }
       journal->reset();
       journal = EcTreeRepairJournal::resume(path);
       ASSERT_OK(journal);
@@ -540,8 +578,34 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
     ASSERT_TRUE(completed.progress.record);
     ASSERT_EQ(completed.progress.record->state, EcFileRepairState::Published);
     EXPECT_TRUE(completed.progress.outputDrained);
-    if (retry) {
+    if (inject)
       for (const auto &m : completed.metrics.storageRpc.methods) EXPECT_EQ(m.entered, 0u);
+    std::optional<storage::EcReadbackV2Req> observed;
+    if (localTrace) {
+      std::lock_guard lock(controlFault_.mutex);
+      EXPECT_EQ(localTrace->payloadReads, localReadback() ? 0u : blocks * count);
+      EXPECT_EQ(localTrace->payloadBytes, localReadback() ? 0u : shardBytes * count);
+      EXPECT_EQ(localTrace->calls, localReadback() ? count : 0u);
+      EXPECT_EQ(localTrace->readyAtSeal, localReadback() ? mask : 0u);
+      EXPECT_EQ(localTrace->seals, count == 1 ? std::vector<uint16_t>{0} : (std::vector<uint16_t>{0, 11}));
+      if (localReadback()) {
+        ASSERT_TRUE(localTrace->request);
+        observed = localTrace->request;
+        ASSERT_GT(localTrace->replyBytes, 0u);
+        EXPECT_LT(localTrace->replyBytes, 1024 * count);
+        RecordProperty("readback_reply_bytes", static_cast<int>(localTrace->replyBytes));
+      }
+      controlFault_.readback.reset();
+    }
+    if (observed) {
+      auto expired = control();
+      expired.deadline = SteadyClock::now();
+      ASSERT_ERROR(blockingWait(storageClient_->readbackEcReplacementV2Controlled(*observed, expired)),
+                   StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait(storageClient_->readbackEcReplacementV2Controlled(*observed, control())),
+                   StatusCode::kTokenStale);
+    }
+    if (retry) {
       const auto allReads = blocks * targets.size();
       SharedReadTrace::Masks allBlocks{};
       std::fill_n(allBlocks.begin(), blocks, mask);
@@ -569,7 +633,7 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       RecordProperty("retry_verifier_seals", static_cast<int>(retry->verifierSeals.size()));
       controlFault_.sharedReads.reset();
     }
-    const auto &transfer = fault ? interrupted.metrics : completed.metrics;
+    const auto &transfer = inject ? interrupted.metrics : completed.metrics;
     EXPECT_EQ(transfer.configuredWindow, window);
     for (const auto &m : transfer.healthyCopyRpc.methods) EXPECT_EQ(m.entered, 0);
     const auto &rpc = transfer.selectedRepairRpc;
@@ -695,6 +759,33 @@ TEST_F(TestEcFileNativeRepair, SharedHelperDirectPublishesOneReplacement) {
 
 TEST_F(TestEcFileNativeRepair, SharedHelperDirectPublishesTwoReplacements) {
   exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChainDirect}});
+}
+
+class TestEcReplacementReadback : public TestEcFileNativeRepair {
+ protected:
+  bool localReadback() const override { return true; }
+};
+
+TEST_F(TestEcReplacementReadback, CentralReadsSingleShortBlock) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::CentralSerial}}, ReadbackFault{1, 1, false, LocalFault::None});
+}
+TEST_F(TestEcReplacementReadback, BothReplacementsWithOneSlot) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::ClientPipeline}}, ReadbackFault{3, 1, false, LocalFault::None});
+}
+TEST_F(TestEcReplacementReadback, PipelineRejectsWrongAllocationAndReopens) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::ClientPipeline}}, ReadbackFault{2, 2, false, LocalFault::Allocation});
+}
+TEST_F(TestEcReplacementReadback, HelperRejectsNoncanonicalTailAndReopens) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::HelperChain}}, ReadbackFault{2, 2, false, LocalFault::Tail});
+}
+TEST_F(TestEcReplacementReadback, DirectRejectsLastDigestBeforeEitherSeal) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChainDirect}}, ReadbackFault{16, 2, false, LocalFault::LastDigest});
+}
+TEST_F(TestEcReplacementReadback, DirectLosesFinalReadbackAndReopens) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::HelperChainDirect}}, ReadbackFault{8, 2, false, LocalFault::LostReply});
+}
+TEST_F(TestEcReplacementReadback, PipelineRechecksBothReplacementsAfterAmbiguousSeal) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::ClientPipeline}}, ReadbackFault{2, 2, false, LocalFault::SealReply});
 }
 
 #include "EcFileSharedHelperScopeTests.inc"
@@ -855,6 +946,14 @@ TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndR
 }
 
 TEST_F(TestEcFileNativeRepair, SharedPublicationNeedsRealReplacementAndCurrentSource) {
+  rejectMissingReplacement();
+}
+
+TEST_F(TestEcReplacementReadback, MissingTargetCannotSupplyAnExpectedDigest) {
+  rejectMissingReplacement();
+}
+
+void TestEcFileNativeRepair::rejectMissingReplacement() {
   using namespace hf3fs::client::ec;
   auto open = request<OpenEcFileSessionReq>();
   open.createNew = true;
@@ -892,8 +991,23 @@ TEST_F(TestEcFileNativeRepair, SharedPublicationNeedsRealReplacementAndCurrentSo
   publish.intent = run->intent;
   publish.uuid = run->publishRequest;
   publish.action = EcFileRepairAdvance::Publish;
+  auto trace = std::make_shared<ReplacementReadbackTrace>();
+  trace->child = run->intent.child;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.readback = trace;
+  }
   auto absent = blockingWait(metaClient_->advanceEcFileRepair(publish));
   ASSERT_FALSE(absent);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(trace->attempts, localReadback() ? 1u : 0u);
+    EXPECT_EQ(trace->calls, 0u);
+    EXPECT_EQ(trace->replyBytes, 0u);
+    EXPECT_TRUE(trace->seals.empty());
+    controlFault_.readback.reset();
+    RecordProperty("missing_readback_attempts", static_cast<int>(trace->attempts));
+  }
   auto query = request<QueryEcFileRepairReq>();
   query.intent = run->intent;
   query.uuid = run->queryRequest;

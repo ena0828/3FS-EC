@@ -136,18 +136,27 @@ Result<Void> validateEcIntegrity(const EcFragmentIdentity &identity, const EcInt
   return Void{};
 }
 
-Result<Void> verifyEcIntegrityBlock(const EcFragmentIdentity &identity,
-                                    const EcIntegrityDescriptor &descriptor,
-                                    uint32_t blockIndex,
-                                    std::string_view bytes) {
+Result<EcIntegrityBlock> measureEcIntegrityBlock(const EcFragmentIdentity &identity,
+                                                 const EcIntegrityDescriptor &descriptor,
+                                                 uint32_t blockIndex,
+                                                 std::string_view bytes) {
   RETURN_ON_ERROR(validateEcIntegrity(identity, descriptor));
   if (blockIndex >= descriptor.blockCount || bytes.size() != descriptor.blocks[blockIndex].validLength) {
     return makeError(StatusCode::kInvalidArg, "EC integrity read must return one complete aligned block");
   }
   const auto &expected = descriptor.blocks[blockIndex];
-  if (crc32c(bytes) != expected.crc32c) return makeError(StatusCode::kDataCorruption, "EC block CRC32C mismatch");
+  const auto crc = crc32c(bytes);
+  if (crc != expected.crc32c) return makeError(StatusCode::kDataCorruption, "EC block CRC32C mismatch");
   CHECK_RESULT(hash, blockHash(identity, descriptor, blockIndex, bytes));
   if (hash != expected.sha256) return makeError(StatusCode::kDataCorruption, "EC block SHA-256 mismatch");
+  return EcIntegrityBlock{static_cast<uint32_t>(bytes.size()), crc, hash};
+}
+
+Result<Void> verifyEcIntegrityBlock(const EcFragmentIdentity &identity,
+                                    const EcIntegrityDescriptor &descriptor,
+                                    uint32_t blockIndex,
+                                    std::string_view bytes) {
+  RETURN_ON_ERROR(measureEcIntegrityBlock(identity, descriptor, blockIndex, bytes));
   return Void{};
 }
 

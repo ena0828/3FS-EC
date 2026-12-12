@@ -160,6 +160,11 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
     return storageOperator_.readEcBlockV2(request);
   }
 
+  CoTryTask<EcReadbackV2Rsp> readbackEcReplacementV2(serde::CallContext &ctx, const EcReadbackV2Req &request) {
+    reportReadQueueLatency(ctx);
+    return storageOperator_.readbackEcReplacementV2(request);
+  }
+
   CoTryTask<EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const EcBeginStageV2Req &request) {
     reportUpdateQueueLatency(ctx);
     return storageOperator_.beginEcStageV2(request);

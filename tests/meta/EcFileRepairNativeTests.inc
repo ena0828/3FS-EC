@@ -3,13 +3,16 @@
 class TestEcFileNativeRepair : public TestEcFileNativeWrite {
  protected:
   bool enableHelperIssuance() const override { return true; }
+  using LocalFault = ReplacementReadbackTrace::Fault;
   struct ReadbackFault {
     uint32_t blocks;
     uint16_t window;
     bool expectBatch;
+    LocalFault local = LocalFault::None;
   };
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
                                  std::optional<ReadbackFault> fault = std::nullopt);
+  void rejectMissingReplacement();
 };
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
   using namespace hf3fs::client::ec;

@@ -76,12 +76,29 @@ class EcSharedRepairPublicationVerifier {
       CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*read, req));
       co_return Void{};
     };
-    // A single allocation serializes reads in the storage engine. Preserve
-    // target-major order for a single replacement, a short stripe, or a
-    // one-block plan. For longer pairs each batch spans two block indices
-    // on both targets. No payload survives its validation task.
+    // For payload readback only, batch two adjacent block indices on both
+    // targets of a long repair. Shorter payload reads keep target-major order.
     constexpr uint32_t minPairedBlocks = 8;
-    if (targets.size() == 2 && blocks >= minPairedBlocks && o.plan->input().maxBlocksInFlight >= 2) {
+    const bool pair = targets.size() == 2 && o.plan->input().maxBlocksInFlight >= 2;
+    if (s.config.sharedRepairLocalReadback) {
+      // Only unchanged codewords have authoritative per-block expectations
+      // before readback. A new write still requires full RS verification.
+      auto measure = [&](size_t n) -> CoTryTask<Void> {
+        CO_RETURN_ON_ERROR(ready(control));
+        const auto &a = o.layout.allocations[targets[n]];
+        auto route = s.config.route(a.endpoint());
+        CO_RETURN_ON_ERROR(route);
+        storage::EcReadbackV2Req req{access(a, *route), issued.reads[n]};
+        auto measured = co_await s.storage->readbackEcReplacementV2Controlled(req, control);
+        CO_RETURN_ON_ERROR(measured);
+        co_return storage::validateEcReadbackV2(*measured, req);
+      };
+      if (pair) {
+        CO_RETURN_ON_ERROR(co_await forEachPublicationItem(targets.size(), measure));
+      } else {
+        for (size_t n = 0; n < targets.size(); ++n) CO_RETURN_ON_ERROR(co_await measure(n));
+      }
+    } else if (pair && blocks >= minPairedBlocks) {
       auto paired = [&](size_t i) { return readBlock(i % 2, static_cast<uint32_t>(i / 2)); };
       CO_RETURN_ON_ERROR(co_await forEachPublicationItem(targets.size() * blocks, paired));
     } else {
