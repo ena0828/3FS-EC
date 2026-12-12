@@ -301,9 +301,10 @@ TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipt
   // Start with a valid old journal: three slots remain for the first
   // confirmed parent and the two independent cleanup receipts.
   auto progress = *journal_->latest();
-  while (journal_->latest()->sequence < kEcPwriteMaxStates - 4) {
+  for (auto n = progress.sequence + 1; n <= kEcPwriteMaxStates - 4; ++n) {
     progress.errorCode = progress.errorCode ? 0 : StatusCode::kIOError;
     ASSERT_OK(journal_->append(progress));
+    ASSERT_EQ(journal_->latest()->sequence, n);
   }
   state_->failCleanup = true;
   for (int attempt = 0; attempt < 8; ++attempt) {
