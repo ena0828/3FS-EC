@@ -405,6 +405,26 @@ TEST(TestEcRepairPipeline, BlockFirstAllErasureSetsAndWindowsMatchIndependentCod
   EXPECT_EQ(cases, 312u);
 }
 
+TEST(TestEcRepairPipeline, BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding) {
+  constexpr uint32_t width = kEcIntegrityBlockBytes + 31;
+  std::string payload(9 * width + 17, '\0');
+  for (size_t i = 0; i < payload.size(); i += 13) payload[i] = char(i / 13);
+  payload.back() = char(0xff);
+  ASSERT_THROW(repair_test::makeData(width, {9, 10}, 3, payload.size() - 1, payload), std::invalid_argument);
+  const auto data = repair_test::makeData(width, {9, 10}, 3, payload.size(), payload);
+  ASSERT_EQ(data.logical, payload);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto transport = std::make_shared<TestTransport>(data);
+  folly::CPUThreadPoolExecutor executor(3);
+  auto result = folly::coro::blockingWait(
+      EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+                            EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+  ASSERT_OK(result);
+  EXPECT_EQ(transport->written[0], payload.substr(9 * width) + std::string(width - 17, '\0'));
+  EXPECT_EQ(transport->written[1], data.shards[10]);
+}
+
 TEST(TestEcRepairPipeline, LocalCompletionOrderCannotWeakenHelperPrefixChecks) {
   auto data = repair_test::makeData(257);
   auto plan = EcRepairPlan::create(data.input);

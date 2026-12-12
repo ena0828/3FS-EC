@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <openssl/evp.h>
+#include <stdexcept>
+#include <string_view>
 
 #include "fbs/storage/EcStageResultV2.h"
 #include "storage/ec_repair/EcRepairPlan.h"
@@ -34,14 +36,23 @@ struct Data {
 inline Data makeData(uint32_t length,
                      std::vector<uint16_t> missing = {0, 11},
                      uint8_t window = 2,
-                     uint64_t logicalLength = UINT64_MAX) {
+                     uint64_t logicalLength = UINT64_MAX,
+                     std::string_view payload = {}) {
   Data data;
   logicalLength = std::min<uint64_t>(logicalLength, uint64_t(length) * 10);
+  if (!payload.empty() && payload.size() != logicalLength)
+    throw std::invalid_argument("repair oracle input length differs from the logical length");
   for (auto &shard : data.shards) shard.resize(length);
   for (size_t shard = 0; shard != 10; ++shard) {
-    for (size_t byte = 0; byte != length; ++byte) {
-      data.shards[shard][byte] =
-          shard * length + byte < logicalLength ? char((shard * 73 + byte * 19 + byte / 251) % 256) : '\0';
+    const auto offset = shard * length;
+    if (offset < logicalLength) {
+      const size_t count = std::min<uint64_t>(length, logicalLength - offset);
+      if (payload.empty()) {
+        for (size_t byte = 0; byte != count; ++byte)
+          data.shards[shard][byte] = char((shard * 73 + byte * 19 + byte / 251) % 256);
+      } else {
+        payload.copy(data.shards[shard].data(), count, offset);
+      }
     }
     data.logical += data.shards[shard];
   }

@@ -1510,9 +1510,10 @@ class TestEcNativeRepairService : public TestEcStageService {
   Result<Case> prepare(std::vector<uint16_t> missing,
                        uint32_t length = kEcIntegrityBlockBytes + 7,
                        uint8_t window = 2,
-                       uint64_t logicalLength = UINT64_MAX) {
+                       uint64_t logicalLength = UINT64_MAX,
+                       std::string_view payload = {}) {
     Case result;
-    result.data = repair_test::makeData(length, missing, window, logicalLength);
+    result.data = repair_test::makeData(length, missing, window, logicalLength, payload);
     auto &input = result.data.input;
     std::copy(endpoints_.begin(), endpoints_.end(), input.operationEndpoints.begin());
     input.operationEndpointCount = 12;

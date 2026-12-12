@@ -116,6 +116,7 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.BatchedReadCancellationJoinsSubmittedReadsWithoutRefill",
     "TestEcRepairPipeline.BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWindowBounded",
     "TestEcRepairPipeline.BlockFirstAllErasureSetsAndWindowsMatchIndependentCodewords",
+    "TestEcRepairPipeline.BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding",
     "TestEcRepairPipeline.LocalCompletionOrderCannotWeakenHelperPrefixChecks",
     "TestEcRepairPipeline.BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends",
 }
@@ -430,6 +431,7 @@ def main():
         source / "tests/storage/service/TestEcStageService.cc",
         source / "tests/storage/service/TestEcService.cc",
         source / "tests/storage/service/EcAdmissionDeadline.h",
+        source / "tests/EcRepairTestData.h",
         source / "tests/storage/service/EcStageClockNativeTests.inc",
         source / "tests/storage/service/EcHelperDirectNativeTests.inc",
         source / "tests/storage/service/EcHelperTransportNativeTests.inc",
