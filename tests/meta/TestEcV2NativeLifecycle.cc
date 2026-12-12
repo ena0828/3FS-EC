@@ -1711,6 +1711,9 @@ TEST_F(TestEcV2NativeLifecycle, PublicCreateTracksNewObjectsAndLegacyCreateRepla
 }
 
 TEST_F(TestEcV2NativeLifecycle, InodeChmodRevokesNewAccessAndPreservesPublishedFragments) {
+  // Unlike the direct EC methods, by-inode SetAttr uses the live distributor
+  // map. Register this Meta in the private FDB before exercising that route.
+  meta_->start(loader_);
   auto create = request<CreateEcFileV2Req>();
   create.path = PathAt(parent_, "chmod-v2");
   create.shardBytes = kShardBytes;
