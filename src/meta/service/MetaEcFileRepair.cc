@@ -391,17 +391,19 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
     auto compiled = storage::EcRepairPlan::create(helper.plan);
     CO_RETURN_ON_ERROR(compiled);
     helper.digest = (*compiled)->digest();
-    auto grants = ecV2Coordinator_->issueRepairHelpers(helper);
-    CO_RETURN_ON_ERROR(grants);
-    if (!*grants)
-      co_return makeError(StatusCode::kNotImplemented, "native helper key is unavailable; no centralized fallback");
-    output->access->base.helpers = std::move(*grants);
+    // Clock preparation checks only the helper grant. Issue it last so a
+    // second boundary cannot make the delegation start after preparation.
     if (i.mode == EcFileRepairMode::HelperChainDirect) {
       if (!issued->repairAppends || !issued->repairQueries) co_return makeError(StatusCode::kDataCorruption);
       auto direct = ecV2Coordinator_->issueRepairDirect(helper, *issued->repairAppends, *issued->repairQueries);
       CO_RETURN_ON_ERROR(direct);
       output->access->delegation = std::move(*direct);
     }
+    auto grants = ecV2Coordinator_->issueRepairHelpers(helper);
+    CO_RETURN_ON_ERROR(grants);
+    if (!*grants)
+      co_return makeError(StatusCode::kNotImplemented, "native helper key is unavailable; no centralized fallback");
+    output->access->base.helpers = std::move(*grants);
   }
   co_return std::move(*output);
 }
@@ -481,10 +483,7 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
       helper.selection = intent.selection;
       helper.plan = plan;
       helper.digest = issued->observed.plan->digest();
-      auto grants = ecV2Coordinator_->issueRepairHelpers(helper);
-      CO_RETURN_ON_ERROR(grants);
-      if (!*grants) co_return makeError(StatusCode::kNotImplemented, "native helper key is unavailable");
-      access.helpers = std::move(**grants);
+      // Keep the same issuance order as full replacement and flat V2 repair.
       if (intent.mode == EcFileRepairMode::HelperChainDirect) {
         if (!issued->direct) co_return makeError(StatusCode::kDataCorruption);
         auto delegation = ecV2Coordinator_->issueRepairDirect(
@@ -492,6 +491,10 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
         CO_RETURN_ON_ERROR(delegation);
         access.delegation = std::move(*delegation);
       }
+      auto grants = ecV2Coordinator_->issueRepairHelpers(helper);
+      CO_RETURN_ON_ERROR(grants);
+      if (!*grants) co_return makeError(StatusCode::kNotImplemented, "native helper key is unavailable");
+      access.helpers = std::move(**grants);
     }
   }
   co_return result;
