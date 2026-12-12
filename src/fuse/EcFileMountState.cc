@@ -286,6 +286,20 @@ Result<std::filesystem::path> EcFileMountState::reserveOperation(const std::file
   inputBytes_ += input;
   return session / name;
 }
+Result<Void> EcFileMountState::publishAcceptance(const std::filesystem::path &session, const std::string &staging) {
+  if (poisoned_ || !component(staging) || !staging.starts_with("accepted.pending"))
+    return makeError(StatusCode::kInvalidArg);
+  RETURN_ON_ERROR(sessionName(session.filename().string()));
+  CHECK_RESULT(raw, directory(session));
+  Fd parent(raw);
+  // The journal already synced its immutable record and holds the directory
+  // and lock open. Never replace a published (possibly damaged) identity.
+  if (::renameat2(parent.value, staging.c_str(), parent.value, "accepted", RENAME_NOREPLACE)) return io();
+  poisoned_ = true;
+  if (::fsync(parent.value)) return io();
+  poisoned_ = false;
+  return Void{};
+}
 Result<Void> EcFileMountState::retainEvidence(const std::filesystem::path &where,
                                               std::string_view name,
                                               std::string_view evidence) {

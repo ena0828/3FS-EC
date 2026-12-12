@@ -273,8 +273,11 @@ Result<std::optional<meta::OpenEcFileSessionRsp>> EcFileMount::resolveOpen(Sessi
     if (!next) return makeError(StatusCode::kInvalidFormat);
     CHECK_RESULT(ops, state_->operations(s.directory));
     CHECK_RESULT(closed, state_->read(s.directory, "closed"));
-    positive = *next != "0" || !ops.empty() || closed.has_value() ||
-               std::filesystem::exists(std::filesystem::symlink_status(s.directory / "accepted"));
+    const auto published = std::filesystem::exists(std::filesystem::symlink_status(s.directory / "accepted"));
+    // A later operation or close could already have used the journal's IDs.
+    // Never mint a new close request to replace a missing published history.
+    if (!published && (*next != "0" || !ops.empty() || closed)) return makeError(StatusCode::kDataCorruption);
+    positive = published || std::filesystem::exists(std::filesystem::symlink_status(s.directory / "accepted.pending"));
   }
   request.requireAccepted = positive;
   CHECK_RESULT(resolved, blockingWait(deps_.meta->resolveEcFileOpen(std::move(request))));
@@ -315,7 +318,7 @@ Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSession
     auto existing = EcFilePwriteJournal::resume(s.directory / "accepted");
     if (existing)
       s.accepted = std::shared_ptr<EcFilePwriteJournal>(std::move(*existing));
-    else if (std::filesystem::exists(s.directory / "accepted"))
+    else if (std::filesystem::exists(std::filesystem::symlink_status(s.directory / "accepted")))
       return makeError(std::move(existing.error()));
     else {
       EcPwriteRunRecord record;
@@ -328,8 +331,15 @@ Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSession
       record.openRequest = i.openRequest;
       record.closeRequest = Uuid::random();
       record.rights = i.rights;
-      auto j = EcFilePwriteJournal::create(s.directory / "accepted", record);
+      // Creating a journal takes several durable steps. The first staging
+      // directory doubles as evidence of acceptance. If interrupted, keep it
+      // intact and stage a fresh record. No staged ID may be used for an RPC.
+      std::string staging = "accepted.pending";
+      if (std::filesystem::exists(std::filesystem::symlink_status(s.directory / staging)))
+        staging += "-" + Uuid::random().toHexString();
+      auto j = EcFilePwriteJournal::create(s.directory / staging, record);
       if (!j) return makeError(std::move(j.error()));
+      RETURN_ON_ERROR(state_->publishAcceptance(s.directory, staging));
       s.accepted = std::shared_ptr<EcFilePwriteJournal>(std::move(*j));
     }
   }

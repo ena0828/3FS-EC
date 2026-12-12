@@ -111,6 +111,67 @@ TEST_F(TestEcMountedOpenRecovery, RestartResolvesBothSidesOfTheOpenCommitBoundar
   ASSERT_OK(blockingWait(mount_->recoverState()));
 }
 
+TEST_F(TestEcMountedOpenRecovery, RestartPublishesOnlyCompleteAcceptanceJournals) {
+  using namespace hf3fs::client::ec;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  ASSERT_OK(mount_->stop());
+  mount_.reset();
+  std::array<std::filesystem::path, 2> dirs;
+  const auto savedClose = Uuid::random();
+  for (size_t n = 0; n < dirs.size(); ++n) {
+    hf3fs::fuse::EcMountOpenRecord original;
+    original.flags = O_RDONLY;
+    auto req = request<OpenEcFileSessionReq>();
+    req.session = Uuid::random();
+    req.resolveBirth = true;
+    req.object = handle_.object;
+    original.request = req;
+    original.request.user.token.clear();
+    auto path = state_->reserveSession(std::string_view(serde::serialize(original)));
+    ASSERT_OK(path);
+    dirs[n] = *path;
+    auto opened = blockingWait(metaClient_->openEcFileSession(req));
+    ASSERT_OK(opened);
+    if (!n) {
+      // Interrupted immediately after mkdir, before the journal record.
+      ASSERT_EQ(::mkdir((*path / "accepted.pending").c_str(), 0700), 0);
+      continue;
+    }
+    // Interrupted after publication, before appending the first progress.
+    EcPwriteRunRecord record;
+    record.cluster = state_->cluster();
+    record.owner = opened->session.intent.owner;
+    record.object = handle_.object;
+    record.birth = opened->session.intent.birth;
+    record.shardBytes = opened->object.shardBytes;
+    record.session = req.session;
+    record.openRequest = req.uuid;
+    record.closeRequest = savedClose;
+    record.rights = req.rights;
+    auto journal = EcFilePwriteJournal::create(*path / "accepted", record);
+    ASSERT_OK(journal);
+    ASSERT_FALSE((*journal)->latest());
+  }
+  state_.reset();
+  ASSERT_NO_FATAL_FAILURE(attachState(false));
+  ASSERT_OK(blockingWait(mount_->recoverState()));
+  auto remaining = state_->sessions();
+  ASSERT_OK(remaining);
+  ASSERT_TRUE(remaining->empty());
+  EXPECT_TRUE(std::filesystem::is_empty(dirs.front() / "accepted.pending"));
+  for (const auto &dir : dirs) {
+    auto journal = EcFilePwriteJournal::resume(dir / "accepted");
+    ASSERT_OK(journal);
+    ASSERT_TRUE((*journal)->latest());
+    ASSERT_TRUE((*journal)->latest()->session);
+    EXPECT_EQ((*journal)->latest()->session->state, EcFileSessionState::Closed);
+    if (dir == dirs.back()) EXPECT_EQ((*journal)->record().closeRequest, savedClose);
+    EXPECT_TRUE(std::filesystem::exists(dir / "closed"));
+    EXPECT_TRUE(std::filesystem::exists(dir / "terminal-session"));
+  }
+}
+
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
   using hf3fs::fuse::EcFileMount;
   ASSERT_NO_FATAL_FAILURE(startMount(std::chrono::seconds(3)));

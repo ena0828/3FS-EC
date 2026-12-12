@@ -57,6 +57,7 @@ class EcFileMountState {
   Result<Void> archiveOperation(const std::filesystem::path &, std::string_view name, std::string_view evidence);
   Result<Void> archiveSession(const std::filesystem::path &, std::string_view evidence);
   Result<Void> retainEvidence(const std::filesystem::path &, std::string_view name, std::string_view evidence);
+  Result<Void> publishAcceptance(const std::filesystem::path &session, const std::string &staging);
   Result<Void> publish(const std::filesystem::path &, std::string_view name, std::string_view bytes, bool replace);
   Result<Void> eraseIndex(const std::filesystem::path &, std::string_view name);
   Result<int> directory(const std::filesystem::path &) const;
