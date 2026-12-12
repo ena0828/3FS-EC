@@ -658,7 +658,7 @@ struct ControlFailure {
   std::shared_ptr<ReplacementReadbackTrace> readback;
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::mutex mutex;
-  std::array<std::shared_ptr<PublicationReadGate>, 2> publicationGates{};
+  std::array<std::shared_ptr<PublicationReadGate>, 4> publicationGates{};
   std::shared_ptr<SharedReadTrace> sharedReads;
   Uuid publicationChild = Uuid::zero();
   bool damageReadReply = false;

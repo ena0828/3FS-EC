@@ -1,11 +1,11 @@
 class TestEcPublicationAdmission : public TestEcFileNativeWrite {
  protected:
   void checkAdmission() {
-    std::array<AdvanceEcFilePwriteReq, 3> publish;
-    std::array<std::string, 3> payload;
+    std::array<AdvanceEcFilePwriteReq, 5> publish;
+    std::array<std::string, 5> payload;
     const auto slots = publicationSlots();
     ASSERT_GE(slots, 1u);
-    ASSERT_LE(slots, 2u);
+    ASSERT_LE(slots, 4u);
     for (size_t i = 0; i <= slots; ++i) {
       auto open = request<OpenEcFileSessionReq>();
       open.createNew = true;
@@ -20,8 +20,8 @@ class TestEcPublicationAdmission : public TestEcFileNativeWrite {
       ASSERT_NO_FATAL_FAILURE(writePatch(*created, 0, payload[i], false, publish[i], true));
       publish[i].action = EcFileAdvanceAction::Publish;
     }
-    std::array<std::shared_ptr<PublicationReadGate>, 2> gates;
-    std::array<std::future<Result<EcFilePwriteRsp>>, 2> running;
+    std::array<std::shared_ptr<PublicationReadGate>, 4> gates;
+    std::array<std::future<Result<EcFilePwriteRsp>>, 4> running;
     // Unblock the real Storage replies before unwinding any async future.
     auto release = folly::makeGuard([&] {
       for (const auto &gate : gates)
@@ -100,5 +100,12 @@ class TestEcTwoPublicationSlots : public TestEcPublicationAdmission {
   uint32_t publicationSlots() const override { return 2; }
 };
 
+class TestEcFourPublicationSlots : public TestEcPublicationAdmission {
+ protected:
+  uint32_t publicationSlots() const override { return 4; }
+  uint32_t ecAdmissionLimit() const override { return 16; }
+};
+
+TEST_F(TestEcFourPublicationSlots, FourFilesOverlapAndFifthKeepsIdentity) { checkAdmission(); }
 TEST_F(TestEcPublicationAdmission, OneFileAtATimeByDefault) { checkAdmission(); }
 TEST_F(TestEcTwoPublicationSlots, DifferentFilesOverlapWithBoundedAdmission) { checkAdmission(); }
