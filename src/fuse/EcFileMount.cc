@@ -369,9 +369,7 @@ Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSession
 Result<std::filesystem::path> EcFileMount::next(Session &s, std::string_view kind, uint64_t input) {
   if (s.debt || s.pendingRead || s.archived)
     return makeError(StorageClientCode::kResourceBusy, "unresolved mount operation");
-  CHECK_RESULT(path, state_->reserveOperation(s.directory, kind, input));
-  s.debt = true;
-  return path;
+  return state_->allocateOperation(s.directory, kind, input);
 }
 Result<Void> EcFileMount::reapCompleted() {
   if (retainedReader_) return makeError(StorageClientCode::kResourceBusy);
@@ -505,6 +503,7 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
             prepareEcTreeRead(*s->accepted->latest()->session, self->state_->cluster(), h.shardBytes, off, size));
         CHECK_RESULT(created, EcTreeReadJournal::create(path, std::move(record)));
         auto journal = std::shared_ptr<EcTreeReadJournal>(std::move(created));
+        RETURN_ON_ERROR(self->state_->activateOperation(path, 0));
         s->debt = true;
         CHECK_RESULT(client, self->reader(u));
         auto read = blockingWait(client->readTree(journal, self->control()));
@@ -566,6 +565,7 @@ CoTryTask<uint64_t> EcFileMount::write(EcMountHandle h,
         CHECK_RESULT(payload, writer->readInput(inputPath));
         CHECK_RESULT(record, prepareEcPwrite(*s->accepted, off, inputPath.string(), payload.bytes()));
         CHECK_RESULT(j, EcFilePwriteJournal::create(path, std::move(record)));
+        RETURN_ON_ERROR(self->state_->activateOperation(path, size));
         s->debt = true;
         auto result = writer->pwrite(*j, std::move(payload), self->control());
         if (!result.logicalClosed) {
@@ -617,14 +617,15 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
     stage = "journal";
     CHECK_RESULT(j, EcTruncateJournal::create(path, std::move(record)));
     auto journal = std::shared_ptr<EcTruncateJournal>(std::move(j));
+    RETURN_ON_ERROR(state_->activateOperation(path, 0));
     s.debt = true;
     stage = "reader";
     CHECK_RESULT(client, reader(u));
     const auto deadline = control();
     Result<meta::EcFileTruncateProgress> progress = makeError(StatusCode::kIOError);
-    // One client call appends at most seven states. Leave room for one later
-    // Query (three) and one CloseDebt attempt (five), not a promise of remote T2.
-    constexpr uint64_t kCallStates = 7, kRecoveryStates = 8;
+    // Besides this call, reserve a possible post-publication CloseDebt
+    // and a final Query (three) plus CloseDebt (five) on retirement.
+    constexpr uint64_t kCallStates = 7, kCleanupStates = 5, kRecoveryStates = 8;
     constexpr uint32_t kMaximumConflicts = 8;
     uint32_t conflicts = 0;
     do {
@@ -635,7 +636,7 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
         break;
       }
       stage = "journal_budget";
-      if (journal->remainingStates() < kCallStates + kRecoveryStates) {
+      if (journal->remainingStates() < kCallStates + kCleanupStates + kRecoveryStates) {
         // Retain a definite conflict if that was the last actual result.
         if (progress || progress.error().code() != TransactionCode::kConflict)
           progress = makeError(StorageClientCode::kResourceBusy, "truncate journal recovery capacity reserved");
@@ -765,6 +766,7 @@ CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::User
         CHECK_RESULT(path, self->next(*s, "sync"));
         CHECK_RESULT(record, prepareEcSync(*s->accepted->latest()->session, self->state_->cluster()));
         CHECK_RESULT(j, EcAppendJournal::create(path, std::move(record)));
+        RETURN_ON_ERROR(self->state_->activateOperation(path, 0));
         s->debt = true;
         CHECK_RESULT(writer, self->writer(u));
         CHECK_RESULT(client,

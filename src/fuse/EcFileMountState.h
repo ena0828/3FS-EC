@@ -35,9 +35,6 @@ class EcFileMountState {
     std::string name;
     uint64_t inputBytes = 0;
   };
-  Result<std::filesystem::path> reserveOperation(const std::filesystem::path &,
-                                                 std::string_view kind,
-                                                 uint64_t inputBytes = 0);
   Result<std::vector<Operation>> operations(const std::filesystem::path &) const;
   Result<std::vector<std::filesystem::path>> sessions() const;
   Result<Void> write(const std::filesystem::path &, std::string_view name, std::string_view bytes);
@@ -52,6 +49,10 @@ class EcFileMountState {
         directoryFd_(directory),
         lockFd_(lock),
         namespace_(ns) {}
+  // The sole mount worker creates and syncs the journal between these
+  // calls. An allocated name alone can never authorize a remote operation.
+  Result<std::filesystem::path> allocateOperation(const std::filesystem::path &, std::string_view kind, uint64_t input);
+  Result<Void> activateOperation(const std::filesystem::path &, uint64_t input);
   // Only the mount's checked terminal paths may remove admission markers.
   // These local records confer no remote authority; no original data is deleted.
   Result<Void> archiveOperation(const std::filesystem::path &, std::string_view name, std::string_view evidence);

@@ -23,6 +23,15 @@ struct EcFileMountTestAccess {
     return s.archiveSession(d, proof);
   }
   static uint64_t inputBytes(const EcFileMountState &s) { return s.inputBytes_; }
+  static Result<std::filesystem::path> reserve(EcFileMountState &s, const std::filesystem::path &dir,
+                                              std::string_view kind, uint64_t input = 0) {
+    CHECK_RESULT(path, s.allocateOperation(dir, kind, input));
+    RETURN_ON_ERROR(s.activateOperation(path, input));
+    return path;
+  }
+  static Result<std::filesystem::path> stageTruncate(EcFileMountState &s, const std::filesystem::path &dir) {
+    return s.allocateOperation(dir, "truncate", 0);
+  }
   static void failIndexSync(EcFileMountState &s) { s.failNextIndexSyncForTest_ = true; }
   static void pendingOutput(std::shared_ptr<EcFileMount> core,
                             const std::filesystem::path &dir,
@@ -261,10 +270,10 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
     history = *dir;
     EXPECT_FALSE((*state)->reserveSession("test-original"));
     for (uint64_t n = 0; n < (session == 0 ? 70u : 1u); ++n) {
-      auto op = (*state)->reserveOperation(*dir, "write", uint64_t{32} << 20);
+      auto op = EcFileMountTestAccess::reserve(**state, *dir, "write", uint64_t{32} << 20);
       ASSERT_OK(op);
       EXPECT_EQ(op->filename().string(), "write-" + std::to_string(n));
-      EXPECT_FALSE((*state)->reserveOperation(*dir, "write", 1));
+      EXPECT_FALSE(EcFileMountTestAccess::reserve(**state, *dir, "write", 1));
       EXPECT_FALSE(EcFileMountTestAccess::archiveSession(**state, *dir, "not-closed"));
       const auto proof = "local-test-terminal-" + std::to_string(n);
       ASSERT_OK(EcFileMountTestAccess::archiveOperation(**state, *dir, op->filename().string(), proof));
@@ -287,13 +296,13 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
   EXPECT_TRUE(std::filesystem::exists(history / "terminal-write-0"));
   auto dir = (*state)->reserveSession("test-original");
   ASSERT_OK(dir);
-  auto pending = (*state)->reserveOperation(*dir, "write", uint64_t{32} << 20);
+  auto pending = EcFileMountTestAccess::reserve(**state, *dir, "write", uint64_t{32} << 20);
   ASSERT_OK(pending);
   state->reset();
   state = EcFileMountState::open({root, "cluster", false, 1, ns, uint64_t{32} << 20});
   ASSERT_OK(state);
   EXPECT_EQ(EcFileMountTestAccess::inputBytes(**state), uint64_t{32} << 20);
-  EXPECT_FALSE((*state)->reserveOperation(*dir, "write", 1));
+  EXPECT_FALSE(EcFileMountTestAccess::reserve(**state, *dir, "write", 1));
   auto unfinished = (*state)->operations(*dir);
   ASSERT_OK(unfinished);
   ASSERT_EQ(unfinished->size(), 1u);
@@ -303,7 +312,7 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
       EcFileMountTestAccess::archiveOperation(**state, *dir, pending->filename().string(), "durable-before-index"));
   EXPECT_TRUE((*state)->poisoned());
   EXPECT_EQ(EcFileMountTestAccess::inputBytes(**state), uint64_t{32} << 20);
-  EXPECT_FALSE((*state)->reserveOperation(*dir, "read"));
+  EXPECT_FALSE(EcFileMountTestAccess::reserve(**state, *dir, "read"));
   EXPECT_TRUE(std::filesystem::exists(*dir / ("terminal-" + pending->filename().string())));
   state->reset();
   state = EcFileMountState::open({root, "cluster", false, 1, ns, uint64_t{32} << 20});
@@ -311,9 +320,24 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
   // Reopening syncs the actual index directory. This is ordinary reopen, not a
   // power-loss test; no in-process quota was released on the uncertain return.
   EXPECT_EQ(EcFileMountTestAccess::inputBytes(**state), 0u);
-  auto later = (*state)->reserveOperation(*dir, "read");
+  auto later = EcFileMountTestAccess::reserve(**state, *dir, "read");
   ASSERT_OK(later);
   EXPECT_EQ(later->filename().string(), "read-1");
+  ASSERT_OK(EcFileMountTestAccess::archiveOperation(**state, *dir, "read-1", "local-test-terminal"));
+  auto staged = EcFileMountTestAccess::stageTruncate(**state, *dir);
+  ASSERT_OK(staged);
+  ASSERT_EQ(staged->filename().string(), "truncate-2");
+  ASSERT_EQ(::mkdir(staged->c_str(), 0700), 0);
+  state->reset();
+  state = EcFileMountState::open({root, "cluster", false, 1, ns, uint64_t{32} << 20});
+  ASSERT_OK(state);
+  auto visible = (*state)->operations(*dir);
+  ASSERT_OK(visible);
+  EXPECT_TRUE(visible->empty());
+  EXPECT_TRUE(std::filesystem::is_empty(*staged));
+  auto fresh = EcFileMountTestAccess::reserve(**state, *dir, "truncate");
+  ASSERT_OK(fresh);
+  EXPECT_EQ(fresh->filename().string(), "truncate-3");
 }
 TEST(TestEcFileMount, OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsRejected) {
   folly::test::TemporaryDirectory temporary;
@@ -324,7 +348,7 @@ TEST(TestEcFileMount, OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsReje
   const auto ns = (*state)->clientNamespace();
   auto dir = (*state)->reserveSession("test-original");
   ASSERT_OK(dir);
-  auto op = (*state)->reserveOperation(*dir, "read");
+  auto op = EcFileMountTestAccess::reserve(**state, *dir, "read");
   ASSERT_OK(op);
   auto core = EcFileMountTestAccess::local(*state);
   auto output = std::make_shared<int>(7);

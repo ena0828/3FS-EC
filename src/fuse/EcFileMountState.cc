@@ -253,9 +253,9 @@ Result<std::filesystem::path> EcFileMountState::reserveSession(std::string_view 
   ++runs_;
   return path;
 }
-Result<std::filesystem::path> EcFileMountState::reserveOperation(const std::filesystem::path &session,
-                                                                 std::string_view kind,
-                                                                 uint64_t input) {
+Result<std::filesystem::path> EcFileMountState::allocateOperation(const std::filesystem::path &session,
+                                                                  std::string_view kind,
+                                                                  uint64_t input) {
   if (poisoned_) return makeError(StorageClientCode::kResourceBusy);
   RETURN_ON_ERROR(operationName(std::string(kind) + "-0"));
   if ((kind == "write" ? (!input || input > (uint64_t{32} << 20)) : input != 0))
@@ -281,10 +281,17 @@ Result<std::filesystem::path> EcFileMountState::reserveOperation(const std::file
   // Persist monotonic high-water BEFORE publishing the active identity. Gaps
   // are harmless; no prior operation name may ever be allocated again.
   RETURN_ON_ERROR(publish(session, "next-operation", std::to_string(id + 1), true));
-  const auto name = std::string(kind) + "-" + std::to_string(id);
-  RETURN_ON_ERROR(write(session / "active-operations", name, std::to_string(input)));
+  return session / (std::string(kind) + "-" + std::to_string(id));
+}
+Result<Void> EcFileMountState::activateOperation(const std::filesystem::path &path, uint64_t input) {
+  const auto name = path.filename().string();
+  RETURN_ON_ERROR(operationName(name));
+  if (name.starts_with("write-") != bool(input) || input > (uint64_t{32} << 20) ||
+      input > config_.maximumInputBytes - inputBytes_)
+    return makeError(StatusCode::kInvalidArg);
+  RETURN_ON_ERROR(write(path.parent_path() / "active-operations", name, std::to_string(input)));
   inputBytes_ += input;
-  return session / name;
+  return Void{};
 }
 Result<Void> EcFileMountState::publishAcceptance(const std::filesystem::path &session, const std::string &staging) {
   if (poisoned_ || !component(staging) || !staging.starts_with("accepted.pending"))
