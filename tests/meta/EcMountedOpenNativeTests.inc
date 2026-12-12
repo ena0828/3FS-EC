@@ -5,6 +5,11 @@ class TestEcMountedOpenRecovery : public TestEcMountedTruncateRecovery {};
 TEST_F(TestEcMountedOpenRecovery, RejectedCreatesReleaseQuotaBeforePermissionsReturn) {
   ASSERT_NO_FATAL_FAILURE(startMount());
   ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  auto invalid = blockingWait(mount_->create(PathAt(parent_, "invalid"), user_, O_WRONLY, 0600, 0));
+  ASSERT_ERROR(invalid, StatusCode::kInvalidArg);
+  auto unused = state_->sessions();
+  ASSERT_OK(unused);
+  ASSERT_TRUE(unused->empty());
   const EcObjectRef directory{parent_, Uuid::zero()};
   ASSERT_NO_FATAL_FAILURE(alterInode(directory, [](Inode &d) { d.acl.perm = Permission{0555}; }));
   const auto path = PathAt(parent_, "never-created");

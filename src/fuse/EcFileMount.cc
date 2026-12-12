@@ -384,6 +384,8 @@ void EcFileMount::pruneArchived() {
 
 Result<EcMountOpenResult> EcFileMount::openOwned(EcMountOpenRecord original, flat::UserInfo user) {
   if ((original.request.rights & meta::kEcSessionWrite) && readonly(user)) return makeError(StatusCode::kReadOnlyMode);
+  // Never publish an intent which the same validator would reject on restart.
+  RETURN_ON_ERROR(owner(original, state_->clientNamespace()));
   CHECK_RESULT(dir, state_->reserveSession(encode(original)));
   Session s;
   s.original = std::move(original);
