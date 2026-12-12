@@ -615,10 +615,28 @@ struct PublicationReadGate {
   }
 };
 
+// Protected by ControlFailure::mutex. The gates hold real Storage responses
+// for blocks 0 and 1 of shard 0 and, in a four-request batch, shard 11.
+struct SharedReadTrace {
+  Uuid child{};
+  std::array<std::shared_ptr<PublicationReadGate>, 4> gates{};
+  std::condition_variable changed;
+  using Masks = std::array<uint16_t, storage::kEcIntegrityMaxBlocks>;
+  Masks blocks{};
+  std::vector<std::pair<uint16_t, uint32_t>> requests;
+  size_t peak = 0;
+  size_t reads = 0;
+  size_t returning = 0;
+  size_t workerSeals = 0;
+  std::vector<uint8_t> verifierSeals;
+  size_t returningAtFirstSeal = 0;
+};
+
 struct ControlFailure {
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::mutex mutex;
   std::array<std::shared_ptr<PublicationReadGate>, 2> publicationGates{};
+  std::shared_ptr<SharedReadTrace> sharedReads;
   Uuid publicationChild = Uuid::zero();
   bool damageReadReply = false;
   bool damageSealReplies = false;
@@ -657,6 +675,19 @@ class ControlFailureStorageService : public storage::StorageService {
       : StorageService(op),
         fault_(fault) {}
   CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
+    std::shared_ptr<SharedReadTrace> trace;
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (fault_.sharedReads && fault_.sharedReads->child == req.request.operationId) {
+        trace = fault_.sharedReads;
+        ++trace->reads;
+        const auto shard = req.request.identity.shard;
+        trace->requests.emplace_back(shard, req.blockIndex);
+        trace->peak = std::max(trace->peak, trace->reads - trace->returning);
+        if (shard < 12 && req.blockIndex < trace->blocks.size())
+          trace->blocks[req.blockIndex] |= uint16_t(1u << shard);
+      }
+    }
     auto response = co_await StorageService::readEcBlockV2(ctx, req);
     std::shared_ptr<PublicationReadGate> gate;
     if (response && response->result) {
@@ -665,6 +696,10 @@ class ControlFailureStorageService : public storage::StorageService {
       if (shard == 0 && req.blockIndex == 0) {
         for (const auto &candidate : fault_.publicationGates)
           if (candidate && candidate->child == req.request.operationId) gate = candidate;
+      }
+      if (trace && req.blockIndex < 2 && (shard == 0 || shard == 11)) {
+        gate = std::exchange(trace->gates[2 * req.blockIndex + (shard == 11)], nullptr);
+        if (gate && shard == 0 && req.blockIndex == 1) ++response->result->blockIndex;
       }
       if (req.request.operationId == fault_.publicationChild && shard < 12) {
         fault_.completedReads |= uint16_t(1u << shard);
@@ -679,9 +714,27 @@ class ControlFailureStorageService : public storage::StorageService {
       gate->changed.notify_one();
       co_await gate->release;
     }
+    if (trace && response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      ++trace->returning;
+      trace->changed.notify_one();
+    }
     co_return response;
   }
   CoTryTask<storage::EcSealStageV2Rsp> sealEcStageV2(serde::CallContext &ctx, const storage::EcSealStageV2Req &req) {
+    // Count attempts, including rejected seals. Workers carry a combined
+    // grant, whereas Meta's verification grant authorizes only Seal.
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (auto trace = fault_.sharedReads; trace && trace->child == req.request.operationId) {
+        if (req.grant.claims.rights == uint16_t(storage::EcGrantRightV2::Seal)) {
+          if (trace->verifierSeals.empty()) trace->returningAtFirstSeal = trace->returning;
+          trace->verifierSeals.push_back(req.request.identity.shard);
+        } else {
+          ++trace->workerSeals;
+        }
+      }
+    }
     auto response = co_await StorageService::sealEcStageV2(ctx, req);
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
@@ -842,6 +895,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
  protected:
   static constexpr uint32_t kShardBytes = 4096;
   virtual uint32_t ecAdmissionLimit() const { return 2; }
+  virtual uint32_t clientReadLimit() const { return 2; }
   virtual uint32_t publicationSlots() const { return 1; }
   virtual bool enableHelperIssuance() const { return false; }
   virtual bool enableExactGc() const { return false; }
@@ -1205,8 +1259,8 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     mgmtd_ = std::shared_ptr<hf3fs::client::ICommonMgmtdClient>(fakeMgmtd_, fakeMgmtd_->asCommon());
     storageClientConfig_.set_implementation_type(storage::client::StorageClient::ImplementationType::RPC);
     storageClientConfig_.retry().set_max_wait_time(20_s);
-    storageClientConfig_.traffic_control().read().set_max_concurrent_requests(2);
-    storageClientConfig_.traffic_control().read().set_max_concurrent_requests_per_server(2);
+    storageClientConfig_.traffic_control().read().set_max_concurrent_requests(clientReadLimit());
+    storageClientConfig_.traffic_control().read().set_max_concurrent_requests_per_server(clientReadLimit());
     storageClientConfig_.traffic_control().write().set_max_concurrent_requests(2);
     storageClientConfig_.traffic_control().write().set_max_concurrent_requests_per_server(2);
     smallClient(storageClientConfig_.net_client());

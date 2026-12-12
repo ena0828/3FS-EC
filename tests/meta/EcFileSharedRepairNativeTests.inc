@@ -347,14 +347,19 @@ TEST_F(TestEcSharedRevokeClock, SharedPublicationAndAbortPersistExactReplacement
   }
 }
 
-void TestEcFileNativeRepair::exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases) {
+void TestEcFileNativeRepair::exerciseSharedFileRepairs(
+    std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases, std::optional<ReadbackFault> fault) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethod;
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
   auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
   auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(client);
-  constexpr uint32_t shardBytes = storage::kEcIntegrityBlockBytes + 4096;
+  const uint32_t blocks = fault ? fault->blocks : 2;
+  const uint16_t window = fault ? fault->window : 2;
+  ASSERT_GE(blocks, 2u);
+  ASSERT_LE(blocks, storage::kEcIntegrityMaxBlocks);
+  const uint32_t shardBytes = (blocks - 1) * storage::kEcIntegrityBlockBytes + 4096;
   for (const auto &[mask, mode] : cases) {
     SCOPED_TRACE(mask);
     const bool returned = mode == EcFileRepairMode::HelperChain;
@@ -402,7 +407,7 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(std::initializer_list<std
     size_t selected = 0;
     for (uint8_t n = 0; n < 12 && selected < order.size(); ++n)
       if (!(mask & (1u << n))) order[selected++] = n;
-    auto run = prepareEcTreeRepair(opened->session, opened->root, "shared-native", 0, mask, mode, order, 2);
+    auto run = prepareEcTreeRepair(opened->session, opened->root, "shared-native", 0, mask, mode, order, window);
     ASSERT_OK(run);
     // Preserve the explicit wire number so this table also compiles against the pre-v3 implementation.
     run->intent.version = helper ? uint16_t{3} : kEcSharedFileRepairVersion;
@@ -415,21 +420,166 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(std::initializer_list<std
     denied.intent = run->intent;
     denied.action = EcFileRepairAdvance::Prepare;
     ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileRepair(denied)), StatusCode::kInvalidArg);
+    EcTreeRepairOutcome interrupted;
+    std::shared_ptr<SharedReadTrace> retry;
+    std::vector<uint8_t> targets;
+    if (fault) {
+      ASSERT_TRUE(mask == 1 || mask == 0x801);
+      ASSERT_TRUE(mode == EcFileRepairMode::ClientPipeline || direct);
+      ASSERT_EQ(run->intent.mode, mode);
+      targets.push_back(0);
+      if (mask == 0x801) targets.push_back(11);
+      const bool batch = fault->expectBatch;
+      const size_t failedReads = batch ? 4 : 2;
+      const size_t held = batch ? 0 : 2;
+      SharedReadTrace::Masks failedBlocks{};
+      failedBlocks[0] = failedBlocks[1] = batch ? mask : 1;
+      auto trace = std::make_shared<SharedReadTrace>();
+      trace->child = run->intent.child;
+      for (size_t index = 0; index < trace->gates.size(); ++index)
+        if (batch || index % 2 == 0) trace->gates[index] = std::make_shared<PublicationReadGate>();
+      auto pending = trace->gates;
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.sharedReads = trace;
+      }
+      auto attempt = std::async(std::launch::async, [&] { return (*client)->repair(**journal, ctl(), true); });
+      // Release before destroying the future even if an assertion fails.
+      auto release = folly::makeGuard([&] {
+        for (auto &gate : pending)
+          if (gate) gate->release.post();
+      });
+      ASSERT_TRUE(pending[0]->waitForRead());
+      if (batch) {
+        // Hold shard 0, block 0 while the bad reply and both peers return.
+        for (size_t index : {1u, 2u, 3u}) ASSERT_TRUE(pending[index]->waitForRead());
+        for (size_t index : {2u, 1u, 3u}) {
+          pending[index]->release.post();
+          pending[index].reset();
+        }
+      } else {
+        // Release the first read before waiting for the corrupt second one.
+        // Even the other target must remain untouched on this failed attempt.
+        {
+          std::lock_guard lock(controlFault_.mutex);
+          EXPECT_EQ(trace->reads, 1u);
+          EXPECT_EQ(trace->returning, 0u);
+          EXPECT_TRUE(trace->verifierSeals.empty());
+        }
+        pending[0]->release.post();
+        pending[0].reset();
+        ASSERT_TRUE(pending[2]->waitForRead());
+      }
+      {
+        std::unique_lock lock(controlFault_.mutex);
+        ASSERT_TRUE(trace->changed.wait_for(lock, std::chrono::seconds(5), [&] {
+          return trace->returning >= failedReads - 1;
+        }));
+        EXPECT_EQ(trace->returning, failedReads - 1);
+        EXPECT_EQ(trace->reads, failedReads);
+        EXPECT_EQ(trace->blocks, failedBlocks);
+        EXPECT_EQ(trace->peak, batch ? 4u : 1u);
+        EXPECT_EQ(trace->workerSeals, targets.size());
+        EXPECT_TRUE(trace->verifierSeals.empty());
+      }
+      // The verifier must still hold the inode's admission slot.
+      auto duplicate = request<AdvanceEcFileRepairReq>();
+      duplicate.intent = run->intent;
+      duplicate.uuid = run->publishRequest;
+      duplicate.action = EcFileRepairAdvance::Publish;
+      ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileRepair(duplicate)), StorageClientCode::kResourceBusy);
+      ASSERT_EQ(attempt.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+      pending[held]->release.post();
+      release.dismiss();
+      interrupted = attempt.get();
+      ASSERT_TRUE(interrupted.failure);
+      EXPECT_EQ(interrupted.failure->code(), StorageClientCode::kProtocolMismatch);
+      ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
+      {
+        auto raw = kv_->createReadWriteTransaction();
+        EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+        const auto &i = run->intent;
+        auto saved = blockingWait(EcSharedRepairCatalog::get(tx, i.owner, i.object, i.child));
+        ASSERT_OK(saved);
+        EXPECT_EQ(saved->state, EcSharedRepairState::Issued);
+        EXPECT_FALSE(saved->drain);
+        EXPECT_EQ(saved->layout.activeNewAllocations, targets.size());
+        ASSERT_TRUE(saved->plan);
+        EXPECT_EQ(saved->plan->input().maxBlocksInFlight, window);
+        EXPECT_EQ(saved->plan->blockCount(), blocks);
+        EXPECT_EQ(saved->plan->targets().size(), targets.size());
+        EXPECT_EQ(saved->repair.state, EcFileRepairState::Planned);
+      }
+      auto unchanged = blockingWait(metaClient_->openEcFileSession(open));
+      ASSERT_OK(unchanged);
+      EXPECT_EQ(unchanged->root.sequence, opened->root.sequence);
+      EXPECT_EQ(unchanged->root.root, opened->root.root);
+      retry = std::make_shared<SharedReadTrace>();
+      retry->child = run->intent.child;
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(trace->returning, failedReads);
+        EXPECT_EQ(trace->reads, failedReads);
+        EXPECT_EQ(trace->blocks, failedBlocks);
+        EXPECT_EQ(trace->workerSeals, targets.size());
+        RecordProperty("failed_read_rpcs", static_cast<int>(trace->reads));
+        RecordProperty("failed_peak_reads", static_cast<int>(trace->peak));
+        RecordProperty("failed_verifier_seals", static_cast<int>(trace->verifierSeals.size()));
+        EXPECT_TRUE(trace->verifierSeals.empty());
+        controlFault_.sharedReads = retry;
+      }
+      journal->reset();
+      journal = EcTreeRepairJournal::resume(path);
+      ASSERT_OK(journal);
+      ASSERT_TRUE(serde::serialize((*journal)->record()) == serde::serialize(*run));
+      ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
+    }
     auto completed = (*client)->repair(**journal, ctl(), true);
     ASSERT_FALSE(completed.failure) << (completed.failure ? completed.failure->describe() : "");
     ASSERT_TRUE(completed.revalidated);
     ASSERT_TRUE(completed.progress.record);
     ASSERT_EQ(completed.progress.record->state, EcFileRepairState::Published);
     EXPECT_TRUE(completed.progress.outputDrained);
-    for (const auto &m : completed.metrics.healthyCopyRpc.methods) EXPECT_EQ(m.entered, 0);
-    const auto &rpc = completed.metrics.selectedRepairRpc;
-    EXPECT_EQ(rpc.at(EcRpcMethod::Read).entered, helper ? 0u : 20u);
-    EXPECT_EQ(rpc.at(EcRpcMethod::Append).entered, direct ? 0u : 2u * std::popcount(mask));
+    if (retry) {
+      for (const auto &m : completed.metrics.storageRpc.methods) EXPECT_EQ(m.entered, 0u);
+      const auto allReads = blocks * targets.size();
+      SharedReadTrace::Masks allBlocks{};
+      std::fill_n(allBlocks.begin(), blocks, mask);
+      std::lock_guard lock(controlFault_.mutex);
+      EXPECT_EQ(retry->reads, allReads);
+      EXPECT_EQ(retry->returning, allReads);
+      EXPECT_EQ(retry->blocks, allBlocks);
+      EXPECT_EQ(retry->returningAtFirstSeal, allReads);
+      EXPECT_EQ(retry->workerSeals, 0u);
+      EXPECT_EQ(retry->verifierSeals, targets);
+      EXPECT_LE(retry->peak, fault->expectBatch ? 4u : 1u);
+      if (!fault->expectBatch) {
+        // Serial replay finishes one allocation before starting the next.
+        decltype(retry->requests) ordered;
+        for (auto target : targets)
+          for (uint32_t block = 0; block < blocks; ++block) ordered.emplace_back(target, block);
+        EXPECT_EQ(retry->requests, ordered);
+      }
+      RecordProperty("repair_version", run->intent.version);
+      RecordProperty("repair_window", window);
+      RecordProperty("blocks_per_shard", static_cast<int>(blocks));
+      RecordProperty("replacement_count", static_cast<int>(targets.size()));
+      RecordProperty("retry_read_rpcs", static_cast<int>(retry->reads));
+      RecordProperty("retry_returns_before_seal", static_cast<int>(retry->returningAtFirstSeal));
+      RecordProperty("retry_verifier_seals", static_cast<int>(retry->verifierSeals.size()));
+      controlFault_.sharedReads.reset();
+    }
+    const auto &transfer = fault ? interrupted.metrics : completed.metrics;
+    EXPECT_EQ(transfer.configuredWindow, window);
+    for (const auto &m : transfer.healthyCopyRpc.methods) EXPECT_EQ(m.entered, 0);
+    const auto &rpc = transfer.selectedRepairRpc;
+    EXPECT_EQ(rpc.at(EcRpcMethod::Read).entered, helper ? 0u : blocks * 10u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Append).entered, direct ? 0u : blocks * std::popcount(mask));
     EXPECT_EQ(rpc.at(EcRpcMethod::Seal).entered, std::popcount(mask));
-    EXPECT_EQ(rpc.at(EcRpcMethod::Helper).entered, returned ? 2u : 0u);
-    EXPECT_EQ(rpc.at(EcRpcMethod::HelperDirect).entered, direct ? 2u : 0u);
-    if (helper) {
-      EXPECT_GE(rpc.at(EcRpcMethod::HelperClockPrepare).entered, 2u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Helper).entered, returned ? blocks : 0u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::HelperDirect).entered, direct ? blocks : 0u);
+    if (helper) EXPECT_GE(rpc.at(EcRpcMethod::HelperClockPrepare).entered, blocks);
+    if (fault || helper) {
       RecordProperty("erasure_mask", mask);
       RecordProperty("client_block_reads", static_cast<int>(rpc.at(EcRpcMethod::Read).entered));
       RecordProperty("client_appends", static_cast<int>(rpc.at(EcRpcMethod::Append).entered));
@@ -490,6 +640,41 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(std::initializer_list<std
       RecordProperty("inherited_allocations", 12 - std::popcount(mask));
     }
   }
+}
+
+class TestEcSharedReadWindow : public TestEcFileNativeRepair {
+ protected:
+  // A four-request verifier bound must not be supplied by lower layers.
+  uint32_t clientReadLimit() const override { return 8; }
+  uint32_t ecAdmissionLimit() const override { return 8; }
+};
+
+TEST_F(TestEcSharedReadWindow, JoinsFailedBlockWindowBeforeSealAndRetriesSameRepair) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::ClientPipeline}}, ReadbackFault{8, 2, true});
+}
+
+TEST_F(TestEcSharedReadWindow, DirectJoinsFailedBlockWindowBeforeSealAndRetriesSameRepair) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::HelperChainDirect}}, ReadbackFault{8, 2, true});
+}
+
+TEST_F(TestEcSharedReadWindow, DirectMaximumBlocksJoinsFailedWindowAndReopens) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::HelperChainDirect}}, ReadbackFault{16, 2, true});
+}
+
+TEST_F(TestEcSharedReadWindow, ShortPairStopsAtBadBlockAndReopens) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::ClientPipeline}}, ReadbackFault{3, 2, false});
+}
+
+TEST_F(TestEcSharedReadWindow, BelowThresholdPairStopsAtBadBlockAndReopens) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::ClientPipeline}}, ReadbackFault{7, 2, false});
+}
+
+TEST_F(TestEcSharedReadWindow, OneBlockWindowStopsAtBadBlockAndReopens) {
+  exerciseSharedFileRepairs({{0x801, EcFileRepairMode::ClientPipeline}}, ReadbackFault{8, 1, false});
+}
+
+TEST_F(TestEcSharedReadWindow, SingleReplacementStopsAtBadBlockAndReopens) {
+  exerciseSharedFileRepairs({{1, EcFileRepairMode::ClientPipeline}}, ReadbackFault{8, 2, false});
 }
 
 TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {

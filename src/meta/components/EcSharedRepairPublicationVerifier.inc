@@ -54,22 +54,43 @@ class EcSharedRepairPublicationVerifier {
           co_return makeError(StatusCode::kDataCorruption);
       }
     }
-    for (size_t n = 0; n < targets.size(); ++n) {
-      const auto &a = o.layout.allocations[targets[n]];
+    const auto blocks = o.plan->blockCount();
+    if (!blocks || blocks > storage::kEcIntegrityMaxBlocks) co_return makeError(StatusCode::kDataCorruption);
+    for (auto target : targets) {
+      const auto &a = o.layout.allocations[target];
       CO_RETURN_ON_ERROR(storage::validateEcReadbackDescriptorV2(a.fragment.identity, a.fragment.integrity));
-      for (uint32_t block = 0; block < a.fragment.integrity.blockCount; ++block) {
-        CO_RETURN_ON_ERROR(ready(control));
-        auto route = s.config.route(a.endpoint());
-        CO_RETURN_ON_ERROR(route);
-        storage::EcReadBlockV2Req req;
-        req.request = access(a, *route);
-        req.grant = issued.reads[n];
-        req.blockIndex = block;
-        auto read = co_await s.storage->readEcBlockV2Controlled(req, control);
-        CO_RETURN_ON_ERROR(read);
-        CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*read, req));
-      }
+      if (a.fragment.integrity.blockCount != blocks) co_return makeError(StatusCode::kDataCorruption);
     }
+
+    auto readBlock = [&](size_t n, uint32_t block) -> CoTryTask<Void> {
+      CO_RETURN_ON_ERROR(ready(control));
+      const auto &a = o.layout.allocations[targets[n]];
+      auto route = s.config.route(a.endpoint());
+      CO_RETURN_ON_ERROR(route);
+      storage::EcReadBlockV2Req req;
+      req.request = access(a, *route);
+      req.grant = issued.reads[n];
+      req.blockIndex = block;
+      auto read = co_await s.storage->readEcBlockV2Controlled(req, control);
+      CO_RETURN_ON_ERROR(read);
+      CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*read, req));
+      co_return Void{};
+    };
+    // A single allocation serializes reads in the storage engine. Preserve
+    // target-major order for a single replacement, a short stripe, or a
+    // one-block plan. For longer pairs each batch spans two block indices
+    // on both targets. No payload survives its validation task.
+    constexpr uint32_t minPairedBlocks = 8;
+    if (targets.size() == 2 && blocks >= minPairedBlocks && o.plan->input().maxBlocksInFlight >= 2) {
+      auto paired = [&](size_t i) { return readBlock(i % 2, static_cast<uint32_t>(i / 2)); };
+      CO_RETURN_ON_ERROR(co_await forEachPublicationItem(targets.size() * blocks, paired));
+    } else {
+      for (size_t n = 0; n < targets.size(); ++n)
+        for (uint32_t block = 0; block < blocks; ++block)
+          CO_RETURN_ON_ERROR(co_await readBlock(n, block));
+    }
+
+    // Only a fully verified replacement set may reach the first seal.
     for (size_t n = 0; n < targets.size(); ++n) {
       CO_RETURN_ON_ERROR(ready(control));
       const auto &a = o.layout.allocations[targets[n]];

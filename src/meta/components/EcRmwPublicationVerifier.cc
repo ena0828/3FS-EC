@@ -20,15 +20,14 @@ namespace {
 using namespace storage;
 using Control = storage::client::EcRequestControl;
 
-// A batch joins before admitting more shards or returning to the catalog.
-// Read and seal use separate batches, on opposite sides of the whole-codeword check.
+// W1 submits one task per shard. Shared repair submits one task per
+// replacement block. Join each batch before dispatching more work.
 template <typename Operation>
-CoTryTask<Void> forEachShard(Operation operation) {
+CoTryTask<Void> forEachPublicationItem(size_t count, Operation operation) {
   constexpr size_t window = 4;
-  constexpr size_t shards = std::tuple_size_v<EcCodec::Shards>;
-  for (size_t first = 0; first < shards; first += window) {
+  for (size_t first = 0; first < count; first += window) {
     std::vector<CoTryTask<Void>> batch;
-    const size_t end = std::min(first + window, shards);
+    const size_t end = std::min(first + window, count);
     batch.reserve(end - first);
     for (size_t i = first; i < end; ++i) batch.push_back(operation(i));
     auto results = co_await folly::coro::co_withCancellation(
@@ -181,7 +180,8 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         views[i] = {uint16_t(i), bytes[i]};
         co_return Void{};
       };
-      RMW_TRY(co_await forEachShard(readShard));
+      constexpr size_t shards = std::tuple_size_v<EcCodec::Shards>;
+      RMW_TRY(co_await forEachPublicationItem(shards, readShard));
       RMW_TRY(EcCodec::verify(views, p.targetLogicalLength, p.shardBytes));
       std::array<std::string_view, 10> logical;
       for (size_t i = 0; i < logical.size(); ++i) logical[i] = bytes[i];
@@ -203,7 +203,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         RMW_TRY(validateEcReceiptV2(*sealed, req.request, req.grant.claims));
         co_return Void{};
       };
-      RMW_TRY(co_await forEachShard(sealShard));
+      RMW_TRY(co_await forEachPublicationItem(shards, sealShard));
       RMW_TRY(ready(control));
       auto closingRaw = s->db->createReadWriteTransaction();
       if (!closingRaw) co_return makeError(StatusCode::kKVStoreNotFound);
