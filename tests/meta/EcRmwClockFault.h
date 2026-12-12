@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -22,9 +23,11 @@ struct EcRmwClockFault {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch()).count();
   }
-  uint64_t now() {
+  uint64_t now(bool dataPlane = false) {
     std::lock_guard lock(mutex);
-    if (Steady::now() < until) {
+    const auto sampled = Steady::now();
+    if (dataPlane && sampled >= until && sampled < dataUntil) ++lateDataSamples;
+    if (sampled < until || (dataPlane && sampled < dataUntil)) {
       ++earlySamples;
       return reading;
     }
@@ -55,6 +58,7 @@ struct EcRmwClockFault {
     bindIssued = issued;
     boundAt = Steady::now();
     if (bindMode != Mode::Normal) setLocked(bindMode, issued);
+    if (bindMode == Mode::CatchUp && dataDelay) dataUntil = boundAt + *dataDelay;
   }
   void observeControl(const storage::EcScopeControlRequest &request) {
     std::lock_guard lock(mutex);
@@ -87,6 +91,12 @@ struct EcRmwClockFault {
   std::mutex mutex;
   Mode installMode = Mode::Normal, bindMode = Mode::Normal;
   std::chrono::milliseconds catchUpDelay{700};
+  // In the concurrent revoke test, the control service observes the
+  // signed second before the worker does. Neither receives a future time.
+  std::optional<std::chrono::milliseconds> dataDelay;
+  Steady::time_point dataUntil{};
+  size_t lateDataSamples = 0;
+  std::optional<Steady::time_point> firstBegin;
   size_t earlySamples = 0;
   uint64_t installArrivalMillis = 0, firstInstallWallSecond = 0;
   Steady::time_point until{};

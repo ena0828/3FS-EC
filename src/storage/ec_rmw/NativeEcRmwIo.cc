@@ -4,6 +4,7 @@
 
 #include "client/storage/EcGrantActivation.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "storage/ec_rmw/EcRmwActivation.h"
 #include "storage/store/StorageTarget.h"
 
 namespace hf3fs::storage {
@@ -185,7 +186,7 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
       }) && validateGrants([sampled] { return sampled + 1; })) {
     // Meta already bound the commitment. Retain this one job's signed reply
     // and lease; no second Meta transaction or output mutation is issued.
-    CO_RETURN_ON_ERROR(co_await client::waitOneGrantTick(control_));
+    CO_RETURN_ON_ERROR(co_await waitForRmwActivation(control_, clock_, sampled));
     CO_RETURN_ON_ERROR(check());
   }
   CO_RETURN_ON_ERROR(validateGrants(clock_));

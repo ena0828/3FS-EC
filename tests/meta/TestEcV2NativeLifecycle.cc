@@ -701,6 +701,7 @@ class ControlFailureStorageService : public storage::StorageService {
   CoTryTask<storage::EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const storage::EcBeginStageV2Req &req) {
     if (fault_.rmwClock) {
       std::lock_guard lock(fault_.rmwClock->mutex);
+      if (!fault_.rmwClock->firstBegin) fault_.rmwClock->firstBegin = std::chrono::steady_clock::now();
       ++fault_.rmwClock->begins;
     }
     co_return co_await storage::StorageService::beginEcStageV2(ctx, req);
@@ -1182,6 +1183,11 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     ASSERT_OK(components_->storageTargets.load(loader_));
     ASSERT_OK(components_->storageOperator.init(1));
     storageInitialized_ = true;
+    // Scope control retained its own clock at init. Before starting RPC
+    // service, allow the RMW data path to observe a separately delayed tick.
+    if (const auto probe = controlFault_.rmwClock)
+      storage::StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator,
+                                                            [probe] { return probe->now(true); });
     if (!routing_) routing_ = std::make_shared<flat::RoutingInfo>();
     routing_->routingInfoVersion = flat::RoutingInfoVersion{1};
     ASSERT_NO_FATAL_FAILURE(
