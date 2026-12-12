@@ -208,6 +208,66 @@ TEST(TestEcFileLifecycle, OpenUnlinkConflictAndNodeDecrementOnlyOnce) {
   auto corrupt = f.run([&](Tx &t) { return Life::historicalRoot(t, f.birth.object); });
   ASSERT_FALSE(corrupt);
 }
+TEST(TestEcFileLifecycle, RecoverOriginalOpenChecksIdentityAndNeverSynthesizesMissingHistory) {
+  Fixture f;
+  ASSERT_OK(f.initialize());
+  OpenEcFileSessionReq req;
+  req.user = f.user;
+  req.user.groups.push_back(flat::Gid{402});
+  req.client.uuid = f.birth.creator.client;
+  req.uuid = Uuid::random();
+  req.object = f.birth.object;
+  req.session = Uuid::random();
+  req.resolveBirth = true;
+  auto resolve = [&](const OpenEcFileSessionReq &r) {
+    return f.run([&](Tx &t) { return Sessions::resolveOpen(t, f.user, r); });
+  };
+  auto wrong = req;
+  wrong.user.uid = flat::Uid{936};
+  ASSERT_ERROR(resolve(wrong), MetaCode::kNoPermission);
+  wrong = req;
+  wrong.user.gid = flat::Gid{936};
+  ASSERT_ERROR(resolve(wrong), MetaCode::kNoPermission);
+  auto opened = f.run([&](Tx &t) { return Sessions::openExisting(t, req.user, req); });
+  ASSERT_OK(opened);
+  // A changed supplementary group cannot authorize a new operation during
+  // recovery. The original uid, gid, rights and object must still match.
+  req.user.groups.clear();
+  req.client.hostname = "other-host";
+  auto recovered = resolve(req);
+  ASSERT_OK(recovered);
+  ASSERT_TRUE(*recovered);
+  EXPECT_TRUE(same(**recovered, *opened));
+  auto changed = req;
+  changed.rights = kEcSessionWrite;
+  ASSERT_ERROR(resolve(changed), StatusCode::kTokenMismatch);
+  changed = req;
+  changed.object.incarnation = Uuid::random();
+  ASSERT_ERROR(resolve(changed), StatusCode::kTokenMismatch);
+  changed = req;
+  changed.session = Uuid::random();
+  ASSERT_ERROR(resolve(changed), StatusCode::kTokenMismatch);
+  ASSERT_OK(f.run([&](Tx &t) { return Sessions::close(t, req.object, req.session, f.opening.owner); }));
+  auto closed = resolve(req);
+  ASSERT_OK(closed);
+  ASSERT_TRUE(*closed);
+  EXPECT_EQ((**closed).state, EcFileSessionState::Closed);
+
+  std::string key(kv::toStr(kv::KeyPrefix::EcFileOriginalOpen));
+  key.append(req.client.uuid.asStringView());
+  key.append(req.uuid.asStringView());
+  ASSERT_OK(f.run([&](Tx &t) { return t.clear(key); }));
+  ASSERT_ERROR(resolve(req), StatusCode::kDataCorruption);
+  // Neither deleting just the session nor losing the original UUID should
+  // permit cancellation while the permanent per-object request survives.
+  const auto session = idKey(kv::KeyPrefix::EcFileSession, req.object, req.session);
+  ASSERT_OK(f.run([&](Tx &t) { return t.clear(session); }));
+  ASSERT_ERROR(resolve(req), StatusCode::kDataCorruption);
+  auto check = f.run([&](Tx &t) { return t.get(key); });
+  ASSERT_OK(check);
+  EXPECT_FALSE(*check);
+}
+
 TEST(TestEcFileLifecycle, ResolvedBirthBindsOriginalRequestAndReplaysClosedHistory) {
   Fixture f;
   ASSERT_OK(f.initialize());
