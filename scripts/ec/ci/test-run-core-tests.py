@@ -378,13 +378,29 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             path.write_text('<testsuites><testsuite><testcase classname="Fixture" name="Case" status="run">'
                             '<failure>' + detail + '</failure></testcase></testsuite></testsuites>',
                             encoding="utf-8")
-            case, = RUNNER.case_diagnostics(path)
+            case, = RUNNER.case_diagnostics(path, ("Fixture.Case",))
             self.assertEqual(case["name"], "Fixture.Case")
             self.assertTrue(case["executed"])
             self.assertTrue(case["failed"])
             self.assertFalse(case["skipped"])
             self.assertEqual(len(case["detail"].encode("utf-8")), 2048)
             self.assertTrue(case["detail_truncated"])
+
+    def test_diagnostic_limit_matches_each_stage_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tests.xml"
+            for cases in (RUNNER.META_CASES, RUNNER.FUSE_CASES, RUNNER.EXTERNAL_HOST_FENCE_CASES):
+                with self.subTest(size=len(cases)):
+                    rows = []
+                    for full_name in cases:
+                        suite, name = full_name.split(".", 1)
+                        rows.append(f'<testcase classname="{suite}" name="{name}" status="run"/>')
+                    path.write_text("<testsuite>" + "".join(rows) + "</testsuite>", encoding="utf-8")
+                    result = RUNNER.case_diagnostics(path, cases)
+                    self.assertEqual([entry["name"] for entry in result], list(cases))
+                    path.write_text("<testsuite>" + "".join(rows) + rows[0] + "</testsuite>", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "diagnostic case bound"):
+                        RUNNER.case_diagnostics(path, cases)
 
     def test_signal_requests_existing_cleanup_once_and_defers_during_join(self):
         # Direct handler calls and fake stop: no OS signal or child process.

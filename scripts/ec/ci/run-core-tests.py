@@ -239,13 +239,13 @@ def flags(test_filter):
             "--gtest_shuffle=0", "--gtest_color=no"]
 
 
-def case_diagnostics(path):
+def case_diagnostics(path, expected_cases):
     """Bounded XML-only diagnostics, never FDB traces or configuration contents."""
     require(path.stat().st_size <= 16 * 1024**2, "XML exceeds diagnostic size bound")
     root = ET.parse(path).getroot()
     result = []
     for case in root.iter("testcase"):
-        if len(result) == 32:
+        if len(result) >= len(expected_cases):
             raise ValueError("XML exceeds diagnostic case bound")
         details = "\n".join((item.text or item.get("message", ""))
                             for tag in ("failure", "error", "skipped") for item in case.findall(tag))
@@ -513,7 +513,8 @@ def main(argv=None):
                     if name in report and xml_path.is_file():
                         try:
                             report[name]["xml_sha256"] = common.sha256(xml_path)
-                            report[name]["case_diagnostics"] = case_diagnostics(xml_path)
+                            report[name]["case_diagnostics"] = case_diagnostics(
+                                xml_path, report["expected_tests"][name])
                         except Exception as error:
                             report[name]["diagnostic_error"] = type(error).__name__
                             if code == 0:
