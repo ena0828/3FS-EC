@@ -142,10 +142,13 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<Response> stageRequestV2(const WireReq &,
                                      MethodType,
                                      bool durable,
-                                     const EcRequestControl *control = nullptr,
-                                     EcStageAttempt *attempt = nullptr);
+                                     const EcRequestControl &control,
+                                     EcStageAttempt &attempt);
   template <typename WireReq, typename Response, auto Method>
-  CoTryTask<Response> controlledStageRequestV2(WireReq, MethodType, bool durable, EcRequestControl);
+  CoTryTask<Response> boundedStageRequestV2(const WireReq &,
+                                            MethodType,
+                                            bool durable,
+                                            std::optional<EcRequestControl> supplied = std::nullopt);
   template <typename WireReq>
   CoTryTask<EcReadResult> readEcFragmentImpl(const WireReq &request,
                                             const EcRequestControl *control = nullptr,

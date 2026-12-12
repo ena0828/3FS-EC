@@ -2663,6 +2663,27 @@ struct EcFragmentAttempt {
   std::chrono::steady_clock::time_point deadline;
   std::optional<std::chrono::milliseconds> delay{};
 
+  // Limit each queue wait separately. Never cancel a dispatched legacy
+  // mutation on the assumption that it did not reach the storage engine.
+  static CoTryTask<Void> acquire(SemaphoreGuard &permit, const EcFragmentAttempt *attempt) {
+    if (!attempt) {
+      co_await permit.coWait();
+      co_return Void{};
+    }
+    const auto left = attempt->deadline - std::chrono::steady_clock::now();
+    if (left <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
+    if (permit.tryWait()) co_return Void{};
+    try {
+      co_await folly::coro::timeout(permit.coWait(), std::chrono::ceil<std::chrono::microseconds>(left));
+      co_return Void{};
+    } catch (const folly::FutureTimeout &) {
+      co_return makeError(StorageClientCode::kTimeout);
+    } catch (const OperationCancelled &) {
+      co_return makeError(std::chrono::steady_clock::now() >= attempt->deadline ? StorageClientCode::kTimeout
+                                                                               : StorageClientCode::kRequestCanceled);
+    }
+  }
+
   Result<Void> beforeDispatch(ClientRequestContext &ctx) const {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return makeError(StorageClientCode::kTimeout);
@@ -2726,9 +2747,9 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
   const auto nodeId = nodeInfo->app.nodeId;
   auto perServerSemaphore = writeConcurrencyLimit_.getPerServerSemaphore(nodeId);
   SemaphoreGuard perServerReq(*perServerSemaphore);
-  co_await perServerReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(perServerReq, attempt));
   SemaphoreGuard concurrentReq(writeConcurrencyLimit_.getConcurrencySemaphore());
-  co_await concurrentReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(concurrentReq, attempt));
   if (requestCtx.isTimeout()) co_return makeError(StorageClientCode::kTimeout, "EC request expired while waiting");
 
   nodeInfo = getEcNodeInfo(getCurrentRoutingInfo(), req.vChainId, req.targetId);
@@ -2814,10 +2835,10 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
   const auto nodeId = nodeInfo->app.nodeId;
   auto perServerSemaphore = readConcurrencyLimit_.getPerServerSemaphore(nodeId);
   SemaphoreGuard perServerReq(*perServerSemaphore);
-  co_await perServerReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(perServerReq, attempt));
   CO_RETURN_ON_ERROR(checkControl());
   SemaphoreGuard concurrentReq(readConcurrencyLimit_.getConcurrencySemaphore());
-  co_await concurrentReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(concurrentReq, attempt));
   CO_RETURN_ON_ERROR(checkControl());
   if (requestCtx.isTimeout()) co_return makeError(StorageClientCode::kTimeout, "EC request expired while waiting");
 
@@ -2901,9 +2922,9 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const Wi
   // admission limits, even when the target's contents are read-only.
   auto perServerSemaphore = writeConcurrencyLimit_.getPerServerSemaphore(nodeId);
   SemaphoreGuard perServerReq(*perServerSemaphore);
-  co_await perServerReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(perServerReq, attempt));
   SemaphoreGuard concurrentReq(writeConcurrencyLimit_.getConcurrencySemaphore());
-  co_await concurrentReq.coWait();
+  CO_RETURN_ON_ERROR(co_await EcFragmentAttempt::acquire(concurrentReq, attempt));
   if (requestCtx.isTimeout()) co_return makeError(StorageClientCode::kTimeout, "EC request expired while waiting");
 
   nodeInfo = getEcNodeInfo(getCurrentRoutingInfo(), req.vChainId, req.targetId);
@@ -3015,11 +3036,9 @@ template <typename WireReq, typename Response, auto Method>
 CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
                                                       MethodType methodType,
                                                       bool durable,
-                                                      const EcRequestControl *control,
-                                                      EcStageAttempt *attempt) {
-  EcStageAttempt local;
-  if (!attempt) attempt = &local;
-  *attempt = {};
+                                                      const EcRequestControl &control,
+                                                      EcStageAttempt &attempt) {
+  attempt = {};
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   const auto &req = wire.request;
   CO_RETURN_ON_ERROR(req.identity.validate());
@@ -3038,10 +3057,9 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   if constexpr (std::is_same_v<WireReq, EcReadbackV2Req>) {
     CO_RETURN_ON_ERROR(validateEcReadbackRequestV2(wire));
   }
-  const auto checkControl = [control]() -> Result<Void> {
-    if (!control) return Void{};
-    if (std::chrono::steady_clock::now() >= control->deadline) return makeError(StorageClientCode::kTimeout);
-    if (control->cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+  const auto checkControl = [&control]() -> Result<Void> {
+    if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
     return Void{};
   };
   CO_RETURN_ON_ERROR(checkControl());
@@ -3053,7 +3071,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
       config_,
       1,
       0,
-      control ? Duration(control->deadline - std::chrono::steady_clock::now()) : config_.retry().max_wait_time());
+      Duration(control.deadline - std::chrono::steady_clock::now()));
   auto node = getEcNodeInfo(getCurrentRoutingInfo(), req.vChainId, req.targetId);
   CO_RETURN_ON_ERROR(node);
   const auto nodeId = node->app.nodeId;
@@ -3062,7 +3080,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   }
   auto &limiter = durable ? writeConcurrencyLimit_ : readConcurrencyLimit_;
   auto serverSemaphore = limiter.getPerServerSemaphore(nodeId);
-  auto *observation = control ? control->observation : nullptr;
+  auto *observation = control.observation;
   const auto observedMethod = observation ? observedEcMethod(methodType) : EcRpcMethod::Count;
   EcRpcObservation::LimiterScope perServerMetric(observation, observedMethod, EcRpcLimiter::PerServer);
   SemaphoreGuard perServer(*serverSemaphore);
@@ -3081,24 +3099,24 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   WireReq request = wire;
   request.request.tag = MessageTag(clientId_, RequestId(nextRequestId_.fetch_add(1)));
   context.logWaitingTime();
-  if (control) {
-    const auto remaining = control->deadline - std::chrono::steady_clock::now();
+  {
+    const auto remaining = control.deadline - std::chrono::steady_clock::now();
     if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     CO_RETURN_ON_ERROR(checkControl());
     context.requestTimeout = Duration(remaining);
   }
-  auto *dispatched = &attempt->dispatched;
+  auto *dispatched = &attempt.dispatched;
   auto response = co_await callMessengerMethod<WireReq, Response, Method>(
       durable ? getStorageMessengerForUpdates() : messenger_, context, *node, request, 0, dispatched, true,
-      control && control->transport == EcTransportPolicy::TcpOnly,
-      control ? control->observation : nullptr,
-      control && control->transport == EcTransportPolicy::RdmaOnly);
+      control.transport == EcTransportPolicy::TcpOnly,
+      observation,
+      control.transport == EcTransportPolicy::RdmaOnly);
   if (!response) {
     if (durable && *dispatched) co_return makeError(ecSealOutcomeUnknown(response.error()));
     // Native Waiter timeout and the outer coroutine timer have the same
     // controlled-read contract. A dispatched durable mutation above remains
     // OutcomeUnknown: timeout cannot prove that the server did not commit.
-    if (control && response.error().code() == RPCCode::kTimeout)
+    if (response.error().code() == RPCCode::kTimeout)
       co_return makeError(response.error().convert(StorageClientCode::kTimeout));
     co_return makeError(response.error());
   }
@@ -3110,7 +3128,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     // Only a matching application reply proves that this attempt never entered
     // admission. A lost reply or transport timeout retains its original status.
     *dispatched = false;
-    attempt->activationDelay = ecGrantDelay(response->result.error());
+    attempt.activationDelay = ecGrantDelay(response->result.error());
     co_return makeError(StatusCode::kAuthenticationFail, "V2 grant is not yet active");
   }
   CO_RETURN_ON_ERROR(response->result);
@@ -3133,15 +3151,21 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
 }
 
 template <typename WireReq, typename Response, auto Method>
-CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
-                                                                MethodType method,
-                                                                bool durable,
-                                                                EcRequestControl control) {
+CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &request,
+                                                              MethodType method,
+                                                              bool durable,
+                                                              std::optional<EcRequestControl> supplied) {
+  // Both APIs join the request. Only the legacy API uses automatic transport
+  // selection. Its configured budget covers queueing and both attempts.
+  const auto control = supplied ? *supplied
+                                : EcRequestControl{scopeControlDeadline(std::chrono::steady_clock::time_point::max()),
+                                                   {},
+                                                   EcTransportPolicy::Automatic};
   const auto now = std::chrono::steady_clock::now();
   if (control.deadline <= now) co_return makeError(StorageClientCode::kTimeout);
   if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (control.deadline - now > std::chrono::hours(1)) co_return makeError(StatusCode::kInvalidArg);
-  if (!isExplicitEcTransportPolicy(control.transport)) {
+  if (supplied && !isExplicitEcTransportPolicy(control.transport)) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 data calls require an explicit TCP-only or RDMA-only policy");
   }
   EcStageAttempt attempt;
@@ -3150,7 +3174,7 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
     return durable && attempt.dispatched ? ecSealOutcomeUnknown(status) : status;
   };
   const auto execute = [&]() -> CoTryTask<Response> {
-    auto first = co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &attempt);
+    auto first = co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, control, attempt);
     if (!attempt.activationDelay) co_return first;
     if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     const auto tick = *attempt.activationDelay;
@@ -3162,7 +3186,7 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
       if (!waiting.tryWait()) co_return first;
       co_await folly::coro::sleep(tick);
     }
-    co_return co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &attempt);
+    co_return co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, control, attempt);
   };
   try {
     // Folly timeout requests cancellation and then awaits its child. Once the
@@ -3183,10 +3207,10 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
 
 CoTryTask<EcReadbackResultV2> StorageClientImpl::readbackEcReplacementV2Controlled(EcReadbackV2Req request,
                                                                                   EcRequestControl control) {
-  auto response = co_await controlledStageRequestV2<EcReadbackV2Req,
+  auto response = co_await boundedStageRequestV2<EcReadbackV2Req,
                                                     EcReadbackV2Rsp,
                                                     &StorageMessenger::readbackEcReplacementV2>(
-      std::move(request), MethodType::readbackEcReplacementV2, false, control);
+      request, MethodType::readbackEcReplacementV2, false, control);
   CO_RETURN_ON_ERROR(response);
   co_return std::move(*response->result);
 }
@@ -3194,8 +3218,8 @@ CoTryTask<EcReadbackResultV2> StorageClientImpl::readbackEcReplacementV2Controll
 CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2Controlled(EcReadBlockV2Req request,
                                                                           EcRequestControl control) {
   auto response =
-      co_await controlledStageRequestV2<EcReadBlockV2Req, EcReadBlockV2Rsp, &StorageMessenger::readEcBlockV2>(
-          std::move(request),
+      co_await boundedStageRequestV2<EcReadBlockV2Req, EcReadBlockV2Rsp, &StorageMessenger::readEcBlockV2>(
+          request,
           MethodType::readEcBlockV2,
           false,
           control);
@@ -3205,8 +3229,8 @@ CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2Controlled(EcRead
 
 CoTryTask<EcStageStateV2> StorageClientImpl::beginEcStageV2Controlled(EcBeginStageV2Req request,
                                                                       EcRequestControl control) {
-  auto response = co_await controlledStageRequestV2<EcBeginStageV2Req, EcStageV2Rsp, &StorageMessenger::beginEcStageV2>(
-      std::move(request),
+  auto response = co_await boundedStageRequestV2<EcBeginStageV2Req, EcStageV2Rsp, &StorageMessenger::beginEcStageV2>(
+      request,
       MethodType::beginEcStageV2,
       true,
       control);
@@ -3217,8 +3241,8 @@ CoTryTask<EcStageStateV2> StorageClientImpl::beginEcStageV2Controlled(EcBeginSta
 CoTryTask<EcStageStateV2> StorageClientImpl::appendEcStageV2Controlled(EcAppendStageV2Req request,
                                                                        EcRequestControl control) {
   auto response =
-      co_await controlledStageRequestV2<EcAppendStageV2Req, EcStageV2Rsp, &StorageMessenger::appendEcStageV2>(
-          std::move(request),
+      co_await boundedStageRequestV2<EcAppendStageV2Req, EcStageV2Rsp, &StorageMessenger::appendEcStageV2>(
+          request,
           MethodType::appendEcStageV2,
           true,
           control);
@@ -3228,8 +3252,8 @@ CoTryTask<EcStageStateV2> StorageClientImpl::appendEcStageV2Controlled(EcAppendS
 
 CoTryTask<EcStageStateV2> StorageClientImpl::queryEcStageV2Controlled(EcQueryStageV2Req request,
                                                                       EcRequestControl control) {
-  auto response = co_await controlledStageRequestV2<EcQueryStageV2Req, EcStageV2Rsp, &StorageMessenger::queryEcStageV2>(
-      std::move(request),
+  auto response = co_await boundedStageRequestV2<EcQueryStageV2Req, EcStageV2Rsp, &StorageMessenger::queryEcStageV2>(
+      request,
       MethodType::queryEcStageV2,
       false,
       control);
@@ -3240,8 +3264,8 @@ CoTryTask<EcStageStateV2> StorageClientImpl::queryEcStageV2Controlled(EcQuerySta
 CoTryTask<EcStageStateV2> StorageClientImpl::reconcileEcStageV2Controlled(EcReconcileStageV2Req request,
                                                                           EcRequestControl control) {
   auto response =
-      co_await controlledStageRequestV2<EcReconcileStageV2Req, EcStageV2Rsp, &StorageMessenger::reconcileEcStageV2>(
-          std::move(request),
+      co_await boundedStageRequestV2<EcReconcileStageV2Req, EcStageV2Rsp, &StorageMessenger::reconcileEcStageV2>(
+          request,
           MethodType::reconcileEcStageV2,
           true,
           control);
@@ -3252,8 +3276,8 @@ CoTryTask<EcStageStateV2> StorageClientImpl::reconcileEcStageV2Controlled(EcReco
 CoTryTask<EcFragmentReceiptV2> StorageClientImpl::sealEcStageV2Controlled(EcSealStageV2Req request,
                                                                           EcRequestControl control) {
   auto response =
-      co_await controlledStageRequestV2<EcSealStageV2Req, EcSealStageV2Rsp, &StorageMessenger::sealEcStageV2>(
-          std::move(request),
+      co_await boundedStageRequestV2<EcSealStageV2Req, EcSealStageV2Rsp, &StorageMessenger::sealEcStageV2>(
+          request,
           MethodType::sealEcStageV2,
           true,
           control);
@@ -3262,7 +3286,7 @@ CoTryTask<EcFragmentReceiptV2> StorageClientImpl::sealEcStageV2Controlled(EcSeal
 }
 
 CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2(const EcReadBlockV2Req &request) {
-  auto response = co_await stageRequestV2<EcReadBlockV2Req, EcReadBlockV2Rsp, &StorageMessenger::readEcBlockV2>(
+  auto response = co_await boundedStageRequestV2<EcReadBlockV2Req, EcReadBlockV2Rsp, &StorageMessenger::readEcBlockV2>(
       request,
       MethodType::readEcBlockV2,
       false);
@@ -3271,7 +3295,7 @@ CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2(const EcReadBloc
 }
 
 CoTryTask<EcStageStateV2> StorageClientImpl::beginEcStageV2(const EcBeginStageV2Req &request) {
-  auto response = co_await stageRequestV2<EcBeginStageV2Req, EcStageV2Rsp, &StorageMessenger::beginEcStageV2>(
+  auto response = co_await boundedStageRequestV2<EcBeginStageV2Req, EcStageV2Rsp, &StorageMessenger::beginEcStageV2>(
       request,
       MethodType::beginEcStageV2,
       true);
@@ -3280,7 +3304,7 @@ CoTryTask<EcStageStateV2> StorageClientImpl::beginEcStageV2(const EcBeginStageV2
 }
 
 CoTryTask<EcStageStateV2> StorageClientImpl::appendEcStageV2(const EcAppendStageV2Req &request) {
-  auto response = co_await stageRequestV2<EcAppendStageV2Req, EcStageV2Rsp, &StorageMessenger::appendEcStageV2>(
+  auto response = co_await boundedStageRequestV2<EcAppendStageV2Req, EcStageV2Rsp, &StorageMessenger::appendEcStageV2>(
       request,
       MethodType::appendEcStageV2,
       true);
@@ -3289,7 +3313,7 @@ CoTryTask<EcStageStateV2> StorageClientImpl::appendEcStageV2(const EcAppendStage
 }
 
 CoTryTask<EcStageStateV2> StorageClientImpl::queryEcStageV2(const EcQueryStageV2Req &request) {
-  auto response = co_await stageRequestV2<EcQueryStageV2Req, EcStageV2Rsp, &StorageMessenger::queryEcStageV2>(
+  auto response = co_await boundedStageRequestV2<EcQueryStageV2Req, EcStageV2Rsp, &StorageMessenger::queryEcStageV2>(
       request,
       MethodType::queryEcStageV2,
       false);
@@ -3298,7 +3322,7 @@ CoTryTask<EcStageStateV2> StorageClientImpl::queryEcStageV2(const EcQueryStageV2
 }
 
 CoTryTask<EcStageStateV2> StorageClientImpl::reconcileEcStageV2(const EcReconcileStageV2Req &request) {
-  auto response = co_await stageRequestV2<EcReconcileStageV2Req, EcStageV2Rsp, &StorageMessenger::reconcileEcStageV2>(
+  auto response = co_await boundedStageRequestV2<EcReconcileStageV2Req, EcStageV2Rsp, &StorageMessenger::reconcileEcStageV2>(
       request,
       MethodType::reconcileEcStageV2,
       true);
@@ -3307,7 +3331,7 @@ CoTryTask<EcStageStateV2> StorageClientImpl::reconcileEcStageV2(const EcReconcil
 }
 
 CoTryTask<EcFragmentReceiptV2> StorageClientImpl::sealEcStageV2(const EcSealStageV2Req &request) {
-  auto response = co_await stageRequestV2<EcSealStageV2Req, EcSealStageV2Rsp, &StorageMessenger::sealEcStageV2>(
+  auto response = co_await boundedStageRequestV2<EcSealStageV2Req, EcSealStageV2Rsp, &StorageMessenger::sealEcStageV2>(
       request,
       MethodType::sealEcStageV2,
       true);

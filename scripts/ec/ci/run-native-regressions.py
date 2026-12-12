@@ -157,6 +157,13 @@ CLIENT_MANDATORY |= {
 }
 
 SERVICE_MANDATORY = {
+    "TestEcAuthorizedService.LegacyFragmentDeadlinesIncludeBothAdmissionQueues",
+    "TestEcAuthorizedService.AdjacentGrantRetriesCreationReadAndReconciliationBeforeAdmissionOnly",
+    "TestEcAuthorizedService.ClockRegressionAfterAdmissionNeverStartsAnotherLegacyCreate",
+    "TestEcAuthorizedService.AdjacentRefusalRequiresValidPayloadAndNeverOverridesExpiry",
+    "TestEcStageService.AutomaticTransportDeadlinesIncludeBothAdmissionQueues",
+    "TestEcStageService.AutomaticTransportAdmitsOnlyAfterGrantActivation",
+    "TestEcStageService.ShortGrantDelayRechecksTheReceiverClockOnTheSecondBegin",
     "TestEcStageService.LostSealReplyIsUnknownAndRetryDoesNotDoubleAccount",
     "TestEcNativeRepairService.UnknownSealSurvivesCancellationUntilSameStageIsReconciled",
     "TestEcNativeRepairService.ThreeStrategiesRecoverLostAppendReplyOnOriginalStages",
@@ -415,6 +422,10 @@ def main():
         source / "src/fbs/meta/EcHostFence.cc",
         source / "tests/client/TestEcRpcFrameSizes.cc", source / "tests/client/TestEcRepairPipeline.cc",
         source / "tests/storage/service/TestEcStageService.cc",
+        source / "tests/storage/service/TestEcService.cc",
+        source / "tests/storage/service/EcAdmissionDeadline.h",
+        source / "tests/storage/service/EcStageClockNativeTests.inc",
+        source / "tests/storage/service/EcHelperDirectNativeTests.inc",
         source / "tests/storage/service/EcHelperTransportNativeTests.inc",
         source / "tests/storage/service/EcRmwNativeTests.inc",
         source / "tests/storage/EcRmwTestAccess.h",

@@ -1,3 +1,48 @@
+TEST_F(TestEcStageService, AutomaticTransportDeadlinesIncludeBothAdmissionQueues) {
+  std::string bytes;
+  const auto request = access(4097, 348, bytes);
+  const auto token = grant(request);
+  const auto reader = grant(request, uint16_t(EcGrantRightV2::ReadBlock), true);
+  EcAppendStageV2Req append;
+  append.request = request;
+  append.grant = token;
+  append.payload.data = bytes;
+  test::checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
+    timeout(queued->beginEcStageV2({request, token}));
+    timeout(queued->appendEcStageV2(append));
+    timeout(queued->queryEcStageV2({request, token}));
+    timeout(queued->reconcileEcStageV2({request, token}));
+    timeout(queued->sealEcStageV2({request, token}));
+    timeout(queued->readEcBlockV2({request, 0, reader}));
+  });
+  std::lock_guard lock(replyDrop_.mutex);
+  EXPECT_EQ(replyDrop_.beginCalls, 0u);
+}
+
+TEST_F(TestEcStageService, AutomaticTransportAdmitsOnlyAfterGrantActivation) {
+  std::string bytes;
+  const auto request = access(4097, 349, bytes);
+  const auto token = grant(request);
+  std::atomic<uint64_t> now{999};
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&] { return now.load(); });
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+      if (!reply.result && reply.result.error().code() == StorageCode::kEcGrantAwaitingActivation) now.store(1000);
+    };
+  }
+  SCOPE_EXIT {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = {};
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  auto begun = blockingWait(client_->beginEcStageV2({request, token}));
+  ASSERT_OK(begun);
+  EXPECT_EQ(begun->prefixBytes, 0u);
+  std::lock_guard lock(replyDrop_.mutex);
+  EXPECT_EQ(replyDrop_.beginCalls, 2u);
+}
+
 TEST_F(TestEcStageService, ControlledBeginRetriesOnlyAfterVerifiedPreAdmissionRefusal) {
   using namespace std::chrono_literals;
   using Clock = std::chrono::steady_clock;

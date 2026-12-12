@@ -16,6 +16,7 @@
 #include "storage/service/Components.h"
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
+#include "tests/storage/service/EcAdmissionDeadline.h"
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/storage/service/EcAuthorizationTestAccess.h"
 
@@ -503,6 +504,17 @@ TEST_F(TestEcAuthorizedService, ControlledTcpReadKeepsAuthorizationAndFiniteQueu
   control.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   ASSERT_ERROR(blockingWait(queued->authorizedReadEcFragmentControlled({readFor(create), grant}, control)),
                StorageClientCode::kTimeout);
+}
+
+TEST_F(TestEcAuthorizedService, LegacyFragmentDeadlinesIncludeBothAdmissionQueues) {
+  const auto create = createRequest(4097, 461);
+  const auto token = grantFor(create);
+  test::checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
+    timeout(queued->authorizedCreateEcFragment({create, token}));
+    timeout(queued->authorizedReadEcFragment({readFor(create), token}));
+    timeout(queued->authorizedReconcileEcFragment({reconcileFor(create), token}));
+  });
+  ASSERT_OK(blockingWait(client_->authorizedCreateEcFragment({create, token})));
 }
 
 TEST_F(TestEcAuthorizedService, RejectsMacBindingRightsExpiryAndPayloadMismatch) {

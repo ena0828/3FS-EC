@@ -40,6 +40,7 @@
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/meta/EcPendingWriteFault.h"
 #include "tests/storage/EcRmwTestAccess.h"
+#include "tests/storage/service/EcAdmissionDeadline.h"
 #include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
