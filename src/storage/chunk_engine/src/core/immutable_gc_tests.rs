@@ -695,3 +695,153 @@ fn absence_lost_confirmation_reconciles_same_ledger_and_target_retirement_is_exa
     c.retirement.as_mut().unwrap().id=[82;16];
     assert!(engine.confirm_absent_after_close(key,&c,true).is_err());
 }
+
+fn interrupt_absence_write(
+    engine: &ImmutableStagingEngine,
+    key: &[u8],
+    claim: &EcStageAbsentClaim,
+    after_commit: bool,
+) -> Arc<Mutex<StageSlot>> {
+    engine.scopes().revoke(claim.scope).unwrap();
+    *engine.0.fault.lock().unwrap() = Some(StageFault {
+        point: StageWritePoint::PanicAtAbsence,
+        after_commit,
+    });
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.confirm_absent_after_close(key, claim, false);
+    }));
+    assert!(interrupted.is_err());
+    assert_eq!(
+        engine.0.engine.meta_store.stage_absent_record(key).unwrap().is_some(),
+        after_commit
+    );
+    let slot = engine.slot(key).unwrap();
+    assert!(slot.is_poisoned());
+    slot
+}
+
+#[test]
+fn committed_absence_poison_requires_exact_claim_and_both_reverse_indexes() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    let key = b"ec-absent-interrupt-after";
+    let mut c = absent_claim(&engine, 21);
+    let slot = interrupt_absence_write(&engine, key, &c, true);
+    let expected = EcStageAbsentRecord::new(key, &c.gc, c.closure_digest).unwrap();
+    let digest: [u8; 32] = Sha256::digest(expected.encode()).into();
+    let original = c.closure_digest;
+    c.closure_digest = [23; 32];
+    assert!(engine.confirm_absent_after_close(key, &c, true).is_err());
+    assert!(slot.is_poisoned());
+    c.closure_digest = original;
+    for (index, value) in [
+        (stage_position_key(Position(0)).to_vec(), stage_key(key).to_vec()),
+        (MetaKey::pos_to_chunk_key(Position(0)).as_ref().to_vec(), key.to_vec()),
+    ] {
+        let mut write = RocksDB::new_write_batch();
+        write.put(&index, &value);
+        engine.0.engine.meta_store.write(write, true).unwrap();
+        assert!(matches!(
+            engine.confirm_absent_after_close(key, &c, true),
+            Err(ImmutableStageError::Conflict)
+        ));
+        assert!(slot.is_poisoned());
+        let mut undo = RocksDB::new_write_batch();
+        undo.delete(&index);
+        engine.0.engine.meta_store.write(undo, true).unwrap();
+    }
+    // A simultaneous reader cannot observe a partial reset. Query must not
+    // synthesize an absence record or invoke another ledger write.
+    *engine.0.fault.lock().unwrap() = Some(StageFault {
+        point: StageWritePoint::Absent,
+        after_commit: false,
+    });
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                let r = engine.confirm_absent_after_close(key, &c, true).unwrap();
+                assert_eq!(r.ledger_sha256, digest);
+                assert_eq!(r.claim_id, c.gc.claim_id);
+                assert_eq!(r.record_revision, 1);
+            });
+        }
+    });
+    assert!(engine.0.fault.lock().unwrap().take().is_some());
+    assert!(!slot.is_poisoned());
+    assert!(slot.lock().unwrap().pending_absence.is_none());
+    assert!(!slot.lock().unwrap().unknown);
+    assert!(matches!(engine.begin(key, &c.gc.spec), Err(ImmutableStageError::Conflict)));
+    assert_eq!(engine.0.engine.meta_store.stage_absent_record(key).unwrap(), Some(expected));
+    drop(slot);
+    drop(engine);
+    let restored = open(&config);
+    let r = restored.confirm_absent_after_close(key, &c, true).unwrap();
+    assert_eq!(r.ledger_sha256, digest);
+    assert!(restored.0.engine.meta_store.stage_record(key).unwrap().is_none());
+}
+
+#[test]
+fn uncommitted_absence_poison_never_creates_a_receipt_before_reopen() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    let key = b"ec-absent-interrupt-before";
+    let c = absent_claim(&engine, 22);
+    let slot = interrupt_absence_write(&engine, key, &c, false);
+    for query in [true, false] {
+        assert!(matches!(
+            engine.confirm_absent_after_close(key, &c, query),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        assert!(slot.is_poisoned());
+        assert!(engine.0.engine.meta_store.stage_absent_record(key).unwrap().is_none());
+    }
+    drop(slot);
+    drop(engine);
+    let restored = open(&config);
+    assert!(matches!(
+        restored.confirm_absent_after_close(key, &c, true),
+        Err(ImmutableStageError::Missing)
+    ));
+    assert!(restored.0.engine.meta_store.stage_absent_record(key).unwrap().is_none());
+    let ack = restored.confirm_absent_after_close(key, &c, false).unwrap();
+    assert_eq!(ack.claim_id, c.gc.claim_id);
+    assert_eq!(ack.record_revision, 1);
+}
+
+#[test]
+fn live_stage_poison_cannot_be_cleared_by_an_absence_request() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    let key = b"ec-poisoned-live-stage";
+    let c = absent_claim(&engine, 23);
+    engine.scopes().prepare_scope(c.scope.binding).unwrap();
+    let ticket = engine.scopes().try_admit(c.scope.binding).unwrap();
+    engine.begin(key, &c.gc.spec).unwrap();
+    drop(ticket);
+    engine.scopes().revoke(c.scope).unwrap();
+    let slot = engine.slot(key).unwrap();
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = slot.lock().unwrap();
+        panic!("unrelated stage interruption");
+    }));
+    assert!(interrupted.is_err());
+    for query in [false, true] {
+        assert!(matches!(
+            engine.confirm_absent_after_close(key, &c, query),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        assert!(slot.is_poisoned());
+        assert!(engine.0.engine.meta_store.stage_absent_record(key).unwrap().is_none());
+    }
+    let record = engine.0.engine.meta_store.stage_record(key).unwrap().unwrap();
+    drop(slot);
+    drop(engine);
+    let restored = open(&config);
+    assert_eq!(restored.0.engine.meta_store.stage_record(key).unwrap().unwrap(), record);
+    assert!(restored.confirm_absent_after_close(key, &c, false).is_err());
+}

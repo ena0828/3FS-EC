@@ -141,11 +141,14 @@ pub struct ImmutableStageStatus {
     pub needs_reconcile: bool,
 }
 
+#[derive(Default)]
 struct StageSlot {
     record: Option<StageRecord>,
     chunk: Option<ChunkArc>,
     unknown: bool,
     gc_pending: Option<StageGcPending>,
+    // Set only for an empty, closed key immediately before writing its terminal receipt.
+    pending_absence: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -179,6 +182,8 @@ enum StageWritePoint {
     Abort,
     ExactGc,
     Absent,
+    #[cfg(test)]
+    PanicAtAbsence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,7 +380,7 @@ impl ImmutableStagingEngine {
                             record: Some(record),
                             chunk,
                             unknown: true,
-                            gc_pending: None,
+                            ..Default::default()
                         })),
                     );
                 }
@@ -597,6 +602,9 @@ impl ImmutableStagingEngine {
                 return None;
             }
             let guard = slot.try_lock().ok()?;
+            if guard.pending_absence.is_some() {
+                return None;
+            }
             if guard.record.is_none() && !guard.unknown && guard.chunk.is_none() && guard.gc_pending.is_none() {
                 return Some(key.clone());
             }
@@ -646,9 +654,8 @@ impl ImmutableStagingEngine {
         Self::cache_space(&mut registry, self.0.limits.max_cached_records)?;
         let slot = Arc::new(Mutex::new(StageSlot {
             record: Some(record),
-            chunk: None,
             unknown: true,
-            gc_pending: None,
+            ..Default::default()
         }));
         registry.slots.insert(key.into(), slot.clone());
         Ok(Some(slot))
@@ -742,14 +749,20 @@ impl ImmutableStagingEngine {
         #[cfg(test)]
         let fault = {
             let mut fault = self.0.fault.lock().unwrap();
-            if fault.as_ref().is_some_and(|fault| fault.point == point) {
+            if fault.as_ref().is_some_and(|fault| {
+                fault.point == point
+                    || (point == StageWritePoint::Absent && fault.point == StageWritePoint::PanicAtAbsence)
+            }) {
                 fault.take()
             } else {
                 None
             }
         };
         #[cfg(test)]
-        if fault.is_some_and(|fault| !fault.after_commit) {
+        if let Some(fault) = fault.filter(|f| !f.after_commit) {
+            if fault.point == StageWritePoint::PanicAtAbsence {
+                panic!("interrupted before absence ledger write");
+            }
             return Err(ImmutableStageError::OutcomeUnknown(format!(
                 "test rejected {point:?} write"
             )));
@@ -760,7 +773,10 @@ impl ImmutableStagingEngine {
             .write(batch, true)
             .map_err(|error| ImmutableStageError::OutcomeUnknown(error.to_string()))?;
         #[cfg(test)]
-        if fault.is_some_and(|fault| fault.after_commit) {
+        if let Some(fault) = fault.filter(|f| f.after_commit) {
+            if fault.point == StageWritePoint::PanicAtAbsence {
+                panic!("interrupted after committing the absence ledger");
+            }
             return Err(ImmutableStageError::OutcomeUnknown(format!(
                 "test lost {point:?} confirmation after real commit"
             )));
@@ -794,10 +810,8 @@ impl ImmutableStagingEngine {
                 }
                 Self::cache_space(&mut registry, self.0.limits.max_cached_records)?;
                 let slot = Arc::new(Mutex::new(StageSlot {
-                    record: None,
-                    chunk: None,
                     unknown: true,
-                    gc_pending: None,
+                    ..Default::default()
                 }));
                 registry.slots.insert(key.into(), slot.clone());
                 registry.active += 1;

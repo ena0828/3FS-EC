@@ -19,33 +19,48 @@ impl ImmutableStagingEngine {
     // Exceeding either budget is Busy, never an absence receipt. Other keys
     // may change; this exact key is closed and serialized by its stage slot.
     fn absent_indexes(engine: &Engine, key: &[u8]) -> ImmutableStageResult<()> {
-        let mut count=0usize;
-        let mut bytes=0usize;
-        for prefix in [STAGE_POSITION_PREFIX, MetaKey::POS_TO_CHUNK_KEY_PREFIX] {
-            let mut it=engine.meta_store.iterator();
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        let reservation = stage_key(key);
+        for (prefix, expected) in [
+            (STAGE_POSITION_PREFIX, reservation.as_slice()),
+            (MetaKey::POS_TO_CHUNK_KEY_PREFIX, key),
+        ] {
+            let mut it = engine.meta_store.iterator();
             it.seek([prefix])?;
-            while let Some(k)=it.key().filter(|k| k.first()==Some(&prefix)) {
-                let v=it.value().ok_or(ImmutableStageError::Corrupt("missing index value"))?;
-                count+=1;
-                bytes=bytes.saturating_add(k.len()).saturating_add(v.len());
-                if count>65536 || bytes>16*1024*1024 { return Err(ImmutableStageError::Busy); }
-                let expected=if prefix==STAGE_POSITION_PREFIX {stage_key(key)} else {key.to_vec()};
-                if v==expected.as_slice() {return Err(ImmutableStageError::Conflict);}
+            while let Some(k) = it.key().filter(|k| k.first() == Some(&prefix)) {
+                let v = it.value().ok_or(ImmutableStageError::Corrupt("missing index value"))?;
+                count += 1;
+                bytes = bytes.saturating_add(k.len()).saturating_add(v.len());
+                if count > 65_536 || bytes > 16 * 1024 * 1024 {
+                    return Err(ImmutableStageError::Busy);
+                }
+                if v == expected {
+                    return Err(ImmutableStageError::Conflict);
+                }
                 it.next();
             }
             it.status()?;
         }
         Ok(())
     }
-    pub(super) fn validate_absence_on_open(engine:&Engine, scopes:&crate::ec_scope::EcScopeRegistry)
-        -> ImmutableStageResult<()> {
-        engine.meta_store.iterator().iterate([STAGE_ABSENT_PREFIX],|key,bytes| {
-            let key=&key[1..];
-            let r=EcStageAbsentRecord::decode(key,bytes)?;
-            if r.target.engine!=scopes.engine_identity() ||
-                scopes.load_target(r.target.chain,r.target.target).map_err(|e|Error::MetaError(format!("absence target: {e}")))?!=r.target ||
-                engine.meta_store.stage_record(key)?.is_some() || engine.meta_store.get_chunk_meta(key)?.is_some() ||
-                engine.meta_store.stage_gc_record(key)?.is_some() {
+
+    pub(super) fn validate_absence_on_open(
+        engine: &Engine,
+        scopes: &crate::ec_scope::EcScopeRegistry,
+    ) -> ImmutableStageResult<()> {
+        engine.meta_store.iterator().iterate([STAGE_ABSENT_PREFIX], |key, bytes| {
+            let key = &key[1..];
+            let r = EcStageAbsentRecord::decode(key, bytes)?;
+            if r.target.engine != scopes.engine_identity()
+                || scopes
+                    .load_target(r.target.chain, r.target.target)
+                    .map_err(|e| Error::MetaError(format!("absence target: {e}")))?
+                    != r.target
+                || engine.meta_store.stage_record(key)?.is_some()
+                || engine.meta_store.get_chunk_meta(key)?.is_some()
+                || engine.meta_store.stage_gc_record(key)?.is_some()
+            {
                 return Err(Error::MetaError("absence ledger contradicts recovered state".into()));
             }
             Ok(())
@@ -55,94 +70,133 @@ impl ImmutableStagingEngine {
         engine.meta_store.sync_wal()?;
         Ok(())
     }
-    pub(crate) fn confirm_absent_after_close(&self,key:&[u8],c:&EcStageAbsentClaim,query:bool)
-        -> ImmutableStageResult<EcStageAbsentReceipt> {
+
+    // A poisoned registry, a live allocation or an interrupted GC transition
+    // cannot be repaired from an absence record. Reject all of those before
+    // considering a very narrow recovery of an interrupted receipt write.
+    fn absence_slot(&self, key: &[u8]) -> ImmutableStageResult<Arc<Mutex<StageSlot>>> {
+        let mut registry = self.lock_registry()?;
+        if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
+            return Ok(slot.clone());
+        }
+        Self::cache_space(&mut registry, self.0.limits.max_cached_records)?;
+        let slot = Arc::new(Mutex::new(StageSlot::default()));
+        registry.slots.insert(key.into(), slot.clone());
+        Ok(slot)
+    }
+
+    pub(crate) fn confirm_absent_after_close(
+        &self,
+        key: &[u8],
+        c: &EcStageAbsentClaim,
+        query: bool,
+    ) -> ImmutableStageResult<EcStageAbsentReceipt> {
         self.check_key(key)?;
         self.require_gc(&c.gc)?;
-        if c.scope.binding.target!=c.gc.target || c.scope.binding.scope!=c.gc.spec.stage_id ||
-            c.scope.binding.kind!=crate::ec_scope::EcScopeKind::WriteOperation {
-            let equal=u16::from(c.scope.binding.target==c.gc.target)
-                | (u16::from(c.scope.binding.scope==c.gc.spec.stage_id)<<1)
-                | (u16::from(c.scope.binding.kind==crate::ec_scope::EcScopeKind::WriteOperation)<<2);
-            Self::log_gc_rejection(&c.gc,"absent.scope_binding",64,0,0,equal);
+        if c.scope.binding.target != c.gc.target
+            || c.scope.binding.scope != c.gc.spec.stage_id
+            || c.scope.binding.kind != crate::ec_scope::EcScopeKind::WriteOperation
+        {
+            let equal = u16::from(c.scope.binding.target == c.gc.target)
+                | (u16::from(c.scope.binding.scope == c.gc.spec.stage_id) << 1)
+                | (u16::from(c.scope.binding.kind == crate::ec_scope::EcScopeKind::WriteOperation) << 2);
+            Self::log_gc_rejection(&c.gc, "absent.scope_binding", 64, 0, 0, equal);
             return Err(ImmutableStageError::Conflict);
         }
-        let _permit=self.permit()?;
-        self.scopes().confirm_closed_for_absence(c.scope,c.retirement)
-            .map_err(|e| {
-                Self::log_gc_rejection(&c.gc,"absent.fresh_closure",4085,0,0,0);
-                ImmutableStageError::OutcomeUnknown(format!("absence closure: {e}"))
-            })?;
-        let expected=EcStageAbsentRecord::new(key,&c.gc,c.closure_digest)?;
-        // Install/find the very same per-key serialization used by Begin and
-        // old GC. No registry lock is held while reading or syncing RocksDB.
-        let slot={
-            let mut r = self.lock_registry()?;
-            if let Some(slot)=r.slots.get(&Bytes::from(key)) {slot.clone()} else {
-                Self::cache_space(&mut r,self.0.limits.max_cached_records)?;
-                let slot=Arc::new(Mutex::new(StageSlot {record:None,chunk:None,unknown:false,gc_pending:None}));
-                r.slots.insert(key.into(),slot.clone()); slot
-            }
+        let _permit = self.permit()?;
+        self.scopes().confirm_closed_for_absence(c.scope, c.retirement).map_err(|e| {
+            Self::log_gc_rejection(&c.gc, "absent.fresh_closure", 4085, 0, 0, 0);
+            ImmutableStageError::OutcomeUnknown(format!("absence closure: {e}"))
+        })?;
+        let expected = EcStageAbsentRecord::new(key, &c.gc, c.closure_digest)?;
+        let encoded = expected.encode();
+        let digest: [u8; 32] = Sha256::digest(encoded).into();
+        let handle = self.absence_slot(key)?;
+        let (mut slot, poisoned) = match handle.lock() {
+            Ok(guard) => (guard, false),
+            Err(error) => (error.into_inner(), true),
         };
-        let mut slot = Self::lock_slot(&slot)?;
-        let engine=&self.0.engine;
-        let prior=engine.meta_store.stage_absent_record(key)?;
-        if let Some(r)=&prior {if r!=&expected {
-            Self::log_gc_rejection(&c.gc,"absent.prior_mismatch",64,0,0,0);
+        let engine = &self.0.engine;
+        // This marker is installed only after checking both reverse indexes
+        // under this same slot. It cannot establish durability by itself.
+        if poisoned && (!slot.unknown
+            || slot.pending_absence != Some(digest)
+            || slot.record.is_some()
+            || slot.chunk.is_some()
+            || slot.gc_pending.is_some())
+        {
+            return Err(ImmutableStageError::OutcomeUnknown(
+                "unrelated poisoned stage slot; reopen the engine".into(),
+            ));
+        }
+        let prior = engine.meta_store.stage_absent_record(key)?;
+        if prior.as_ref().is_some_and(|r| r != &expected)
+            || slot.pending_absence.is_some_and(|d| d != digest)
+        {
+            Self::log_gc_rejection(&c.gc, "absent.prior_mismatch", 64, 0, 0, 0);
             return Err(ImmutableStageError::Conflict);
-        }}
+        }
         // Presence bits: cached record/chunk/pending, disk stage/GC/chunk.
         // Keep the original short-circuit DB read order. Unknown bits are not
         // read merely for diagnostics and must not be interpreted as absent.
-        let held=u16::from(slot.record.is_some()) | (u16::from(slot.chunk.is_some())<<1)
-            | (u16::from(slot.gc_pending.is_some())<<2);
-        if held!=0 {
-            Self::log_gc_rejection(&c.gc,"absent.local_presence",64,7,held,0);
+        let held = u16::from(slot.record.is_some())
+            | (u16::from(slot.chunk.is_some()) << 1)
+            | (u16::from(slot.gc_pending.is_some()) << 2);
+        if held != 0 {
+            Self::log_gc_rejection(&c.gc, "absent.local_presence", 64, 7, held, 0);
             return Err(ImmutableStageError::Conflict);
         }
         if engine.meta_store.stage_record(key)?.is_some() {
-            Self::log_gc_rejection(&c.gc,"absent.disk_stage",64,15,8,0);
+            Self::log_gc_rejection(&c.gc, "absent.disk_stage", 64, 15, 8, 0);
             return Err(ImmutableStageError::Conflict);
         }
         if engine.meta_store.stage_gc_record(key)?.is_some() {
-            Self::log_gc_rejection(&c.gc,"absent.disk_gc",64,31,16,0);
+            Self::log_gc_rejection(&c.gc, "absent.disk_gc", 64, 31, 16, 0);
             return Err(ImmutableStageError::Conflict);
         }
         if engine.meta_store.get_chunk_meta(key)?.is_some() {
-            Self::log_gc_rejection(&c.gc,"absent.disk_chunk",64,63,32,0);
+            Self::log_gc_rejection(&c.gc, "absent.disk_chunk", 64, 63, 32, 0);
             return Err(ImmutableStageError::Conflict);
         }
-        if prior.is_none() && slot.unknown {
-            Self::log_gc_rejection(&c.gc,"absent.unconfirmed",4085,63,0,0);
+        if prior.is_none() && (slot.unknown || slot.pending_absence.is_some() || poisoned) {
+            Self::log_gc_rejection(&c.gc, "absent.unconfirmed", 4085, 63, 0, 0);
             return Err(ImmutableStageError::OutcomeUnknown("absence write unconfirmed".into()));
         }
         if prior.is_none() && query {
-            Self::log_gc_rejection(&c.gc,"absent.no_ledger",4001,63,0,0);
+            Self::log_gc_rejection(&c.gc, "absent.no_ledger", 4001, 63, 0, 0);
             return Err(ImmutableStageError::Missing);
         }
-        let mut entry=engine.meta_cache.entry_by_ref(key);
+        let mut entry = engine.meta_cache.entry_by_ref(key);
         if entry.get().is_some() {
-            Self::log_gc_rejection(&c.gc,"absent.metadata_cache",64,63,0,0);
+            Self::log_gc_rejection(&c.gc, "absent.metadata_cache", 64, 63, 0, 0);
             return Err(ImmutableStageError::Conflict);
         }
-        Self::absent_indexes(engine,key).map_err(|error| {
-            if matches!(&error,ImmutableStageError::Conflict) {
-                Self::log_gc_rejection(&c.gc,"absent.reverse_index",64,63,0,0);
+        Self::absent_indexes(engine, key).map_err(|error| {
+            if matches!(&error, ImmutableStageError::Conflict) {
+                Self::log_gc_rejection(&c.gc, "absent.reverse_index", 64, 63, 0, 0);
             }
             error
         })?;
-        // An unknown write remains non-evictable. Query may confirm an exact
-        // cache-visible record only after another real WAL barrier succeeds.
         if prior.is_none() {
-            slot.unknown=true;
-            let mut batch=RocksDB::new_write_batch();
-            batch.put(stage_absent_key(key),expected.encode());
-            self.write_batch(batch,StageWritePoint::Absent)?;
+            slot.unknown = true;
+            slot.pending_absence = Some(digest);
+            let mut batch = RocksDB::new_write_batch();
+            batch.put(stage_absent_key(key), encoded);
+            self.write_batch(batch, StageWritePoint::Absent)?;
         }
+        // Query never inserts a record. A matching committed receipt is
+        // acknowledged only after fresh closure, presence and WAL checks.
         engine.meta_store.sync_wal()?;
-        slot.unknown=false;
+        slot.unknown = false;
+        slot.pending_absence = None;
+        if poisoned {
+            handle.clear_poison();
+        }
         drop(entry);
-        Ok(EcStageAbsentReceipt {claim_id:expected.claim_id,
-            ledger_sha256:Sha256::digest(expected.encode()).into(),record_revision:1})
+        Ok(EcStageAbsentReceipt {
+            claim_id: expected.claim_id,
+            ledger_sha256: digest,
+            record_revision: 1,
+        })
     }
 }
