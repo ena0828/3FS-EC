@@ -303,7 +303,7 @@ CoTryTask<ResolveEcFileOpenRsp> MetaOperator::resolveEcFileOpen(ResolveEcFileOpe
   co_return co_await transaction<ResolveEcFileOpenRsp>(
       *kvEngine_,
       [&](Tx &txn) -> CoTryTask<ResolveEcFileOpenRsp> {
-        auto resolved = co_await EcFileSessionCatalog::resolveOpen(txn, req.user, req);
+        auto resolved = co_await EcFileSessionCatalog::resolveOpen(txn, req.user, req, req.requireAccepted);
         CO_RETURN_ON_ERROR(resolved);
         ResolveEcFileOpenRsp rsp;
         rsp.request = canonicalEcFileOpen(req);

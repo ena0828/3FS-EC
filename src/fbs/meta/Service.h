@@ -1207,7 +1207,10 @@ struct OpenEcFileSessionRsp : RspBase {
 };
 // Recovery has a separate method ID. An older server must reject the method,
 // never treat a recovery request as an ordinary open or create.
-struct ResolveEcFileOpenReq : OpenEcFileSessionReq {};
+struct ResolveEcFileOpenReq : OpenEcFileSessionReq {
+  // A recorded acceptance or any subsequent operation rules out cancellation.
+  SERDE_STRUCT_FIELD(requireAccepted, false);
+};
 inline OpenEcFileSessionReq canonicalEcFileOpen(OpenEcFileSessionReq req) {
   req.user.token.clear();
   req.user.groups.clear();  // Resolved by UserStore at authentication time.

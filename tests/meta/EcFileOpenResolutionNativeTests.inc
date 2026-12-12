@@ -23,9 +23,14 @@ TEST_F(TestEcFileNativeWrite, DeniedOpenAndCreateCannotBeResurrectedAfterResolut
   create.rights = kEcSessionWrite;
   ASSERT_NO_FATAL_FAILURE(alterInode(directory, [](Inode &d) { d.acl.perm = Permission{0555}; }));
   ASSERT_ERROR(blockingWait(metaClient_->openEcFileSession(create)), MetaCode::kNoPermission);
+  ResolveEcFileOpenReq positiveOnly;
+  static_cast<OpenEcFileSessionReq &>(positiveOnly) = create;
+  positiveOnly.requireAccepted = true;
+  ASSERT_ERROR(blockingWait(metaClient_->resolveEcFileOpen(positiveOnly)), StatusCode::kDataCorruption);
   auto denied = resolve(create);
   ASSERT_OK(denied);
   EXPECT_TRUE(denied->canceled);
+  ASSERT_ERROR(blockingWait(metaClient_->resolveEcFileOpen(positiveOnly)), StatusCode::kDataCorruption);
   EXPECT_FALSE(denied->accepted);
   EXPECT_TRUE(denied->request.user.token.empty());
   EXPECT_TRUE(denied->request.user.groups.empty());

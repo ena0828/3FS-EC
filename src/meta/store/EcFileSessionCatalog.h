@@ -18,7 +18,8 @@ class EcFileSessionCatalog {
   // cancellation. The caller must commit before reporting that result.
   static CoTryTask<std::optional<EcFileSessionRecord>> resolveOpen(EcFileTreeTxnBudget &,
                                                                   const flat::UserInfo &authenticated,
-                                                                  const OpenEcFileSessionReq &);
+                                                                  const OpenEcFileSessionReq &,
+                                                                  bool requireAccepted = false);
   static bool isCanceledOpen(std::string_view);
   // Full semantic request (without bearer token/transport forwarding) is bound
   // permanently before an implicit birth can be used by a retry.

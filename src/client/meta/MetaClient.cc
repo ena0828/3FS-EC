@@ -1211,11 +1211,12 @@ CoTryTask<ResolveEcFileOpenRsp> MetaClient::resolveEcFileOpen(ResolveEcFileOpenR
   CO_RETURN_ON_ERROR(req.valid());
   if (req.client.uuid != clientId_.uuid) co_return makeError(StatusCode::kTokenMismatch);
   const auto expected = canonicalEcFileOpen(req);
+  const bool requireAccepted = req.requireAccepted;
   auto once = config_.retry_default();
   once.set_retry_init_wait(0_ms);
   auto result = co_await retry(&IMetaServiceStub::resolveEcFileOpen, req, std::move(once));
   CO_RETURN_ON_ERROR(result);
-  if (result->canceled == result->accepted.has_value() ||
+  if ((requireAccepted && result->canceled) || result->canceled == result->accepted.has_value() ||
       std::string_view(serde::serialize(result->request)) != std::string_view(serde::serialize(expected)))
     co_return makeError(StatusCode::kTokenMismatch, "unbound file-open recovery result");
   if (result->accepted) {

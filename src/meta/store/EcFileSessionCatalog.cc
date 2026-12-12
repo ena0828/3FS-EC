@@ -95,7 +95,7 @@ CoTryTask<EcFileSessionIndex> index(Tx &txn, const EcTreeBirth &birth, bool init
 bool EcFileSessionCatalog::isCanceledOpen(std::string_view bytes) { return bytes.starts_with(kCanceledOpenTag); }
 
 CoTryTask<std::optional<EcFileSessionRecord>> EcFileSessionCatalog::resolveOpen(
-    Tx &txn, const flat::UserInfo &authenticated, const OpenEcFileSessionReq &req) {
+    Tx &txn, const flat::UserInfo &authenticated, const OpenEcFileSessionReq &req, bool requireAccepted) {
   CO_RETURN_ON_ERROR(req.valid());
   if (authenticated.uid != req.user.uid || authenticated.gid != req.user.gid)
     co_return makeError(MetaCode::kNoPermission);
@@ -106,6 +106,7 @@ CoTryTask<std::optional<EcFileSessionRecord>> EcFileSessionCatalog::resolveOpen(
   CO_RETURN_ON_ERROR(bytes);
   const auto expected = canonicalEcFileOpen(req);
   if (!*bytes || isCanceledOpen(**bytes)) {
+    if (requireAccepted) co_return makeError(StatusCode::kDataCorruption, "missing accepted open history");
     std::string canceled(kCanceledOpenTag);
     canceled.append(std::string_view(serde::serialize(expected)));
     if (canceled.size() > (64u << 10)) co_return makeError(StatusCode::kInvalidArg);
