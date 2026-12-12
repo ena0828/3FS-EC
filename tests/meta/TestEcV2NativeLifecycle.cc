@@ -626,6 +626,8 @@ struct ControlFailure {
   uint16_t completedSeals = 0;
   Uuid scope = Uuid::zero();
   bool fail = false;
+  bool failQuery = false;
+  std::optional<storage::EcScopeTicket> releaseOnPendingQuery;
   status_code_t failureCode = StatusCode::kNotImplemented;
   size_t actualRevokes = 0;
   Uuid observedRepair = Uuid::zero();
@@ -705,7 +707,7 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcScopeControlRsp> revokeEcScope(serde::CallContext &ctx,
                                                       const storage::EcScopeControlRequest &req) {
-    if (fault_.rmwClock) fault_.rmwClock->observeRevoke(req);
+    if (fault_.rmwClock) fault_.rmwClock->observeControl(req);
     auto response = co_await storage::StorageService::revokeEcScope(ctx, req);
     if (response && response->result) {
       if (fault_.rmwClock) fault_.rmwClock->observeRevokeAck(req.claims, response->result->claims);
@@ -713,6 +715,21 @@ class ControlFailureStorageService : public storage::StorageService {
       ++fault_.actualRevokes;
       if (fault_.fail && fault_.scope == req.claims.scopeId)
         co_return makeError(fault_.failureCode, "test fault after actual durable revoke");
+    }
+    co_return response;
+  }
+  CoTryTask<storage::EcScopeControlRsp> queryEcScopeDrain(serde::CallContext &ctx,
+                                                         const storage::EcScopeControlRequest &req) {
+    if (fault_.rmwClock) fault_.rmwClock->observeControl(req);
+    auto response = co_await storage::StorageService::queryEcScopeDrain(ctx, req);
+    if (fault_.rmwClock && response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      if (fault_.scope == req.claims.scopeId) {
+        if (fault_.failQuery) co_return makeError(fault_.failureCode, "test fault after actual drain query");
+        const auto &ack = response->result->claims;
+        if (ack.state == storage::EcScopeControlState::Pending && ack.durable && ack.inflight == 1)
+          fault_.releaseOnPendingQuery.reset();
+      }
     }
     co_return response;
   }

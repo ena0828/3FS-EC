@@ -43,10 +43,10 @@ struct EcRmwClockFault {
     boundAt = Steady::now();
     if (bindMode != Mode::Normal) setLocked(bindMode, issued);
   }
-  void observeRevoke(const storage::EcScopeControlRequest &request) {
+  void observeControl(const storage::EcScopeControlRequest &request) {
     std::lock_guard lock(mutex);
     const auto &claims = request.claims;
-    if (claims.scopeId == revokeScope && claims.targetId == revokeTarget) {
+    if (claims.action == watchedAction && claims.scopeId == revokeScope && claims.targetId == revokeTarget) {
       revokeCalls.emplace_back(Steady::now(), serde::serialize(request));
       // Switch only at the second delivery, so scheduling alone cannot mask
       // a missing early refusal. The test independently measures the wait.
@@ -55,7 +55,8 @@ struct EcRmwClockFault {
       else
         setLocked(revokeMode, claims.issuedAtSeconds);
     }
-    if (!workerRevoke && captured && claims.scopeId == captured->plan.input.operationId &&
+    if (claims.action == storage::EcScopeControlAction::Revoke && !workerRevoke && captured &&
+        claims.scopeId == captured->plan.input.operationId &&
         claims.targetId == captured->grant.claims.worker.targetId)
       workerRevoke = Steady::now();
   }
@@ -81,6 +82,7 @@ struct EcRmwClockFault {
   size_t installs = 0, dataInstalls = 0, binds = 0, begins = 0;
   Uuid revokeScope = Uuid::zero();
   storage::TargetId revokeTarget{};
+  storage::EcScopeControlAction watchedAction = storage::EcScopeControlAction::Revoke;
   Mode revokeMode = Mode::Normal;
   std::vector<std::pair<Steady::time_point, std::string>> revokeCalls;
   std::optional<storage::EcRmwInstallReq> captured;

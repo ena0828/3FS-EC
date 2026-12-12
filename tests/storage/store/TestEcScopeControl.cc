@@ -426,10 +426,65 @@ TEST_F(TestEcScopeControlExecutor, EarlyRefusalBindsSignedRequestAndCannotCloseA
   };
   rejectsWithoutProof("two seconds ahead", [](auto &c) { ++c.issuedAtSeconds; });
   rejectsWithoutProof("replaced physical instance", [](auto &c) { c.targetIncarnation = Uuid::random(); });
-  rejectsWithoutProof("query", [](auto &c) { c.action = EcScopeControlAction::Query; });
+  rejectsWithoutProof("query cannot yield a revoke proof", [](auto &c) { c.action = EcScopeControlAction::Query; });
   rejectsWithoutProof("expired", [](auto &c) { c.issuedAtSeconds = issued - 1; c.expiresAtSeconds = issued; });
   ASSERT_OK(scope->prepare(binding));
   ASSERT_OK(scope->tryAdmit(binding));  // An early refusal did not install a deny.
+}
+
+TEST_F(TestEcScopeControlExecutor, EarlyQueryRefusalRequiresExactRequestAndLoadedInstance) {
+  using ec_scope_control_detail::Codec;
+  auto claims = original;
+  claims.action = EcScopeControlAction::Query;
+  claims.issuedAtSeconds = issued + 2;
+  auto query = signEcScopeControl(*key, claims, claims.issuedAtSeconds);
+  ASSERT_OK(query);
+  auto lookup = [&](TargetId id) { return id == original.targetId ? target : nullptr; };
+  auto check = [&](const EcScopeControlRequest &req) {
+    return control->validateRequest(req.claims.action, req, lookup);
+  };
+  auto early = check(*query);
+  ASSERT_ERROR(early, StatusCode::kAuthenticationFail);
+  Status transported = Status::OK;
+  ASSERT_OK(serde::deserialize(transported, serde::serialize(early.error())));
+  EXPECT_TRUE(Codec::matchesEarlyControl(*key, *query, transported));
+  EXPECT_FALSE(Codec::matchesEarlyRevoke(*key, *query, transported));
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, *query, Status(StatusCode::kAuthenticationFail)));
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, *query, Status(StorageCode::kEcSealOutcomeUnknown, transported.message())));
+  auto other = claims;
+  other.action = EcScopeControlAction::Revoke;
+  auto revoke = signEcScopeControl(*key, other, other.issuedAtSeconds);
+  ASSERT_OK(revoke);
+  auto rejected = check(*revoke);
+  ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+  EXPECT_TRUE(Codec::matchesEarlyRevoke(*key, *revoke, rejected.error()));
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, *revoke, transported));
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, *query, rejected.error()));
+
+  auto altered = *query;
+  altered.claims.nonce = Uuid::random();
+  auto invalid = check(altered);
+  ASSERT_ERROR(invalid, StatusCode::kAuthenticationFail);
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, altered, invalid.error()));
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, altered, transported));
+  auto noProof = [&](auto change) {
+    auto changed = claims;
+    change(changed);
+    auto request = signEcScopeControl(*key, changed, changed.issuedAtSeconds);
+    ASSERT_OK(request);
+    auto refusal = check(*request);
+    ASSERT_ERROR(refusal, StatusCode::kAuthenticationFail);
+    EXPECT_FALSE(Codec::matchesEarlyControl(*key, *request, refusal.error()));
+  };
+  noProof([](auto &c) { ++c.issuedAtSeconds; });
+  noProof([](auto &c) { c.targetIncarnation = Uuid::random(); });
+  noProof([](auto &c) { c.issuedAtSeconds = issued - 1; c.expiresAtSeconds = issued; });
+  // The worker cannot use the pre-admission refusal path, even at the same tick.
+  auto worker = execute(*query, EcScopeControlAction::Query);
+  ASSERT_ERROR(worker, StatusCode::kAuthenticationFail);
+  EXPECT_FALSE(Codec::matchesEarlyControl(*key, *query, worker.error()));
+  ASSERT_OK(scope->prepare(binding));
+  ASSERT_OK(scope->tryAdmit(binding));
 }
 
 TEST_F(TestEcScopeControlExecutor, ExpiryAfterDurableRevokeReturnsOrdinaryErrorUntilExactQuery) {

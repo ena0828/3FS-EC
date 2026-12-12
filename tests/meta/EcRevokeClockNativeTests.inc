@@ -21,10 +21,15 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     out = std::move(*started);
   }
   void arm(const EcV2DrainRecord &record, Mode mode) {
+    armControl(record.identity.scopeId, record.identity.endpoints.endpoints[0].placement.target,
+               storage::EcScopeControlAction::Revoke, mode);
+  }
+  void armControl(Uuid scope, storage::TargetId target, storage::EcScopeControlAction action, Mode mode) {
     auto &probe = *controlFault_.rmwClock;
     std::lock_guard lock(probe.mutex);
-    probe.revokeScope = record.identity.scopeId;
-    probe.revokeTarget = record.identity.endpoints.endpoints[0].placement.target;
+    probe.revokeScope = scope;
+    probe.revokeTarget = target;
+    probe.watchedAction = action;
     probe.revokeMode = mode;
     probe.revokeCalls.clear();
     probe.until = {};
@@ -129,4 +134,122 @@ TEST_F(TestEcRevokeGrantClock, PostCommitAuthenticationErrorDoesNotRedeliverRevo
   EXPECT_TRUE(query->ack.claims.durable);
   EXPECT_EQ(query->ack.claims.state, storage::EcScopeControlState::Drained);
   EXPECT_EQ(calls().size(), 1u);
+}
+
+TEST_F(TestEcRevokeGrantClock, QueryActivationKeepsReadPinnedUntilExactDrain) {
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "query-clock");
+  create.shardBytes = kShardBytes;
+  auto file = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(file);
+  const auto object = file->object.object;
+  Mutation mutation;
+  ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 87));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+  ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(mutation.publish)));
+  const auto pinReq = readRequest(object);
+  auto pin = blockingWait(metaClient_->acquireEcReadV2(pinReq));
+  ASSERT_OK(pin);
+  ASSERT_OK(readOne(*pin, 0));
+  const auto id = pin->manifest.fragments[0].placement.target;
+  auto target = components_->targetMap.getByTargetId(id);
+  ASSERT_OK(target);
+  auto state = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(state);
+  storage::EcScopeBinding binding{};
+  binding.target = state->second;
+  binding.kind = static_cast<uint8_t>(storage::EcGrantScope::ReadPin);
+  binding.owner_uid = user_.uid.toUnderType();
+  std::copy(std::begin(object.incarnation.data), std::end(object.incarnation.data), binding.object.begin());
+  std::copy(std::begin(pinReq.pin.data), std::end(pinReq.pin.data), binding.scope.begin());
+  std::copy(std::begin(metaClientId_.uuid.data), std::end(metaClientId_.uuid.data), binding.client_namespace.begin());
+  auto held = state->first->tryAdmit(binding);
+  ASSERT_OK(held);
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = pinReq.pin;
+  metaConfig_.set_ec_v2_drain_timeout(60_s);
+  constexpr auto query = storage::EcScopeControlAction::Query;
+  armControl(pinReq.pin, id, query, Mode::Frozen);
+  ASSERT_ERROR(blockingWait(meta_->releaseEcReadV2(release)), StatusCode::kAuthenticationFail);
+  const auto refused = calls();
+  ASSERT_EQ(refused.size(), 2u);
+  EXPECT_EQ(refused[0].second, refused[1].second);
+  ASSERT_NO_FATAL_FAILURE(checkPin(object, pinReq.pin, false));
+  ASSERT_ERROR(state->first->tryAdmit(binding), StatusCode::kTokenStale);
+  auto persisted = [&] {
+    auto tx = kv_->createReadWriteTransaction();
+    const EcOwner owner{user_.uid, metaClientId_.uuid};
+    return blockingWait(EcV2DrainCatalog::get(*tx, object, storage::EcGrantScope::ReadPin, pinReq.pin, owner));
+  };
+  auto pending = persisted();
+  ASSERT_OK(pending);
+  ASSERT_TRUE(*pending);
+  ASSERT_EQ((**pending).state, EcV2DrainState::Closing);
+  const auto &endpoints = (**pending).identity.endpoints;
+  size_t index = 0;
+  while (index < endpoints.count && endpoints.endpoints[index].placement.target != id) ++index;
+  ASSERT_LT(index, endpoints.count);
+  ASSERT_FALSE((**pending).observations[index]);
+
+  // Keep the real ticket through Revoke and the next successful Pending
+  // Query. Only a later poll can collect the final Drained ACK.
+  armControl(pinReq.pin, id, query, Mode::CatchUp);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.scope = pinReq.pin;
+    controlFault_.releaseOnPendingQuery.emplace(std::move(*held));
+  }
+  SCOPE_EXIT {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.releaseOnPendingQuery.reset();
+  };
+  auto result = blockingWait(metaClient_->releaseEcReadV2(release));
+  ASSERT_OK(result);
+  ASSERT_EQ(result->drain.state, EcV2DrainState::ReadReleased);
+  const auto delivered = calls();
+  ASSERT_EQ(delivered.size(), 3u);
+  EXPECT_EQ(delivered[0].second, delivered[1].second);
+  EXPECT_GE(delivered[1].first - delivered[0].first, std::chrono::seconds(1));
+  EXPECT_NE(delivered[1].second, delivered[2].second);
+  ASSERT_NO_FATAL_FAILURE(checkPin(object, pinReq.pin, true));
+  auto terminal = persisted();
+  ASSERT_OK(terminal);
+  ASSERT_TRUE(*terminal);
+  ASSERT_EQ((**terminal).identity.revocationId, (**pending).identity.revocationId);
+  ASSERT_EQ((**terminal).state, EcV2DrainState::ReadReleased);
+  ASSERT_TRUE((**terminal).observations[index]);
+  const auto &saved = *(**terminal).observations[index];
+  EXPECT_EQ(serde::serialize(saved.request), delivered.back().second);
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), **terminal, index, saved.request, saved.ack));
+}
+
+TEST_F(TestEcRevokeGrantClock, QueryRejectsDistantClockShortBudgetAndPostObservationErrors) {
+  EcV2DrainRecord record;
+  ASSERT_NO_FATAL_FAILURE(closing(record));
+  ASSERT_OK(exchange(record, control()));
+  constexpr auto query = storage::EcScopeControlAction::Query;
+  auto watch = [&](Mode mode) {
+    armControl(record.identity.scopeId, record.identity.endpoints.endpoints[0].placement.target, query, mode);
+  };
+  watch(Mode::Distant);
+  ASSERT_ERROR(exchange(record, control(), query), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(calls().size(), 1u);
+  watch(Mode::CatchUp);
+  auto budget = control();
+  budget.deadline = SteadyClock::now() + 500_ms;
+  ASSERT_ERROR(exchange(record, budget, query), StorageClientCode::kTimeout);
+  EXPECT_EQ(calls().size(), 1u);
+  for (const auto error : std::array<status_code_t, 2>{StatusCode::kAuthenticationFail, StorageCode::kEcSealOutcomeUnknown}) {
+    watch(Mode::Normal);
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      controlFault_.scope = record.identity.scopeId;
+      controlFault_.failQuery = true;
+      controlFault_.failureCode = error;
+    }
+    ASSERT_ERROR(exchange(record, control(), query), error);
+    EXPECT_EQ(calls().size(), 1u);
+  }
 }
