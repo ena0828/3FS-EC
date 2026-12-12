@@ -184,7 +184,8 @@ Result<meta::EcFileSessionRecord> EcFilePwriteClient::closeSession(EcFilePwriteJ
 }
 Result<Void> EcFilePwriteClient::remember(EcFilePwriteJournal &j,
                                           const meta::EcFilePwriteProgress &p,
-                                          std::optional<size_t> index) {
+                                          std::optional<size_t> index,
+                                          bool cleaned) {
   auto state = j.latest().value_or(EcPwriteRunProgress{});
   if (!p.parent) {
     if (p.child || p.worker || p.outputDrained || p.sourceReleased || state.parent)
@@ -207,9 +208,11 @@ Result<Void> EcFilePwriteClient::remember(EcFilePwriteJournal &j,
       return makeError(StatusCode::kTokenMismatch);
     if (c.state == meta::EcFileChildState::Published && p.parent->confirmedPrefix < end(r, *index))
       return makeError(StatusCode::kDataCorruption);
-    if (c.state != meta::EcFileChildState::Planned && p.outputDrained && p.sourceReleased)
-      state.cleanedMask |= uint64_t{1} << *index;
-    else if (state.cleanedMask & (uint64_t{1} << *index))
+    if (c.state != meta::EcFileChildState::Planned && p.outputDrained && p.sourceReleased) {
+      // Drained also describes a verified candidate that still holds all
+      // allocations. Only CleanupChild proves retirement after fencing.
+      if (c.state == meta::EcFileChildState::Published || cleaned) state.cleanedMask |= uint64_t{1} << *index;
+    } else if (state.cleanedMask & (uint64_t{1} << *index))
       return makeError(StatusCode::kDataCorruption);
   } else if (p.worker || p.outputDrained || p.sourceReleased)
     return makeError(StatusCode::kDataCorruption);
@@ -268,7 +271,7 @@ Result<meta::EcFilePwriteRsp> EcFilePwriteClient::advance(EcFilePwriteJournal &j
   mutationInvoked_ = true;
   auto result = blockingWait(meta_->advanceEcFilePwrite(std::move(req)));
   if (!result) return makeError(std::move(result.error()));
-  RETURN_ON_ERROR(remember(j, result->progress, n));
+  RETURN_ON_ERROR(remember(j, result->progress, n, action == meta::EcFileAdvanceAction::CleanupChild));
   return result;
 }
 Result<Void> EcFilePwriteClient::upload(EcFilePwriteJournal &j,
@@ -411,7 +414,8 @@ Result<Void> EcFilePwriteClient::executeOwned(EcFilePwriteJournal &j,
     }
     if ((input || seal) && observed.progress.child &&
         (observed.progress.child->state != meta::EcFileChildState::Planned || seal) &&
-        !(observed.progress.outputDrained && observed.progress.sourceReleased)) {
+        (observed.progress.child->state == meta::EcFileChildState::Fenced ||
+         !(observed.progress.outputDrained && observed.progress.sourceReleased))) {
       CHECK_RESULT(cleaned, advance(j, meta::EcFileAdvanceAction::CleanupChild, n, control));
       if (!cleaned.progress.outputDrained || !cleaned.progress.sourceReleased)
         return makeError(StorageClientCode::kResourceBusy, "same child cleanup is pending");
@@ -455,6 +459,10 @@ EcPwriteOutcome EcFilePwriteClient::execute(EcFilePwriteJournal &j,
   out.logicalComplete = out.logicalComplete && observed_;
   out.logicalClosed = out.logicalClosed && observed_;
   out.allCleanupComplete = out.allCleanupComplete && observed_;
+  // An older journal can already have a cleanup bit from a bare Drained
+  // observation. Keep it intact but require fresh terminal confirmation.
+  if (out.allCleanupComplete && !j.latest()->parent->fencedChild.is_nil() && ((!input && !seal) || out.failure))
+    out.allCleanupComplete = false;
   return out;
 }
 Result<bool> EcFilePwriteClient::hasWriteParent(EcFilePwriteJournal &j, EcStripeControl c) {

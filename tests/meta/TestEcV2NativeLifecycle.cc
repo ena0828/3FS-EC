@@ -340,6 +340,8 @@ class DropPublishMetaService : public MetaSerdeService {
   }
 
   CoTryTask<EcFilePwriteRsp> advanceEcFilePwrite(serde::CallContext &ctx, const AdvanceEcFilePwriteReq &req) {
+    if (fault_.mountedTruncate && req.action == EcFileAdvanceAction::Publish)
+      fault_.mountedTruncate->selectPublication(req.object, req.child);
     if (fault_.mountedTruncate && req.action == EcFileAdvanceAction::SealPrefix) {
       std::lock_guard lock(fault_.mutex);
       if (std::exchange(fault_.failNextSeal, false))

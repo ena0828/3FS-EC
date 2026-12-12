@@ -51,7 +51,8 @@ class EcFilePwriteClient final {
         budget_(std::move(b)) {}
   Result<Void> check(const EcFilePwriteJournal &, EcStripeControl) const;
   void request(meta::ReqBase &, Uuid) const;
-  Result<Void> remember(EcFilePwriteJournal &, const meta::EcFilePwriteProgress &, std::optional<size_t> child);
+  Result<Void> remember(EcFilePwriteJournal &, const meta::EcFilePwriteProgress &, std::optional<size_t> child,
+                        bool cleaned = false);
   Result<meta::EcFilePwriteRsp> observe(EcFilePwriteJournal &, std::optional<size_t>, EcStripeControl);
   Result<meta::EcFilePwriteRsp> advance(EcFilePwriteJournal &,
                                         meta::EcFileAdvanceAction,

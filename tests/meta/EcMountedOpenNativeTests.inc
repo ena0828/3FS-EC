@@ -241,6 +241,48 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
   EXPECT_EQ(*remaining, 0u);
 }
 
+TEST_F(TestEcMountedOpenRecovery, FailedZeroSourcePublicationReleasesAllDrainedAllocations) {
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  replyDrop_.mountedTruncate->armWritePublication(handle_.object);
+  const std::array<uint8_t, 5> payload{1, 2, 3, 4, 5};
+  auto failed = blockingWait(mount_->write(handle_, user_, 0, payload));
+  ASSERT_FALSE(failed);
+  auto trace = replyDrop_.mountedTruncate->snapshot();
+  ASSERT_FALSE(trace.writeChild.is_nil());
+  ASSERT_FALSE(trace.changed);
+  ASSERT_EQ(trace.setupErrors, 0u);
+  ASSERT_EQ(trace.injections, 1u);
+  ASSERT_EQ(trace.competingCommits, 1u);
+  ASSERT_EQ(trace.originalCommits, 1u);
+  ASSERT_EQ(trace.conflicts, 1u);
+  auto raw = kv_->createReadWriteTransaction();
+  EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+  auto execution = blockingWait(EcFileExecutionCatalog::get(tx, handle_.owner, handle_.object, trace.writeChild));
+  ASSERT_OK(execution);
+  const auto &record = execution->record;
+  ASSERT_EQ(record.child.source.kind, EcTreeSlotKind::Zero);
+  ASSERT_EQ(record.state, EcFileExecutionState::Aborted);
+  ASSERT_TRUE(record.drain);
+  ASSERT_TRUE(record.drain->verifiedManifest);
+  ASSERT_TRUE(record.allocations);
+  ASSERT_EQ(record.allocations->size(), 12u);
+  for (const auto &candidate : record.candidates) {
+    ASSERT_OK(blockingWait(EcFileExecutionCatalog::requireUnheld(*raw, handle_.object, candidate.identity)));
+  }
+  auto parent = blockingWait(EcFileMutationCatalog::query(tx, handle_.object, record.child.intent.parent,
+                                                         handle_.owner));
+  ASSERT_OK(parent);
+  ASSERT_TRUE(*parent);
+  EXPECT_EQ((**parent).state, EcFileMutationState::ClosedLogical);
+  EXPECT_EQ((**parent).fencedChild, trace.writeChild);
+  EXPECT_EQ((**parent).confirmedPrefix, 0u);
+  auto read = blockingWait(mount_->read(handle_, user_, 0, payload.size(), true));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->length, 0u);
+  EXPECT_EQ(read->data.size(), 0u);
+  EXPECT_TRUE(read->allReleased);
+}
+
 TEST_F(TestEcMountedOpenRecovery, RetiringFailedWritesNeverUploadsTheSavedPayload) {
   using Fault = PublishReplyDrop::WriteFault;
   ASSERT_NO_FATAL_FAILURE(startMount());

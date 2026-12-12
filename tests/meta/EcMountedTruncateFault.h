@@ -15,6 +15,7 @@
 #include "common/kv/IKVEngine.h"
 #include "common/utils/SerDeser.h"
 #include "fbs/meta/EcFileTruncate.h"
+#include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 
 namespace hf3fs::meta::server::detail {
@@ -38,6 +39,7 @@ class EcMountedTruncateFault {
     std::array<Event, kCapacity> events{};
     size_t count = 0;
     std::optional<EcFileTruncateIntent> intent;
+    Uuid writeChild = Uuid::zero();
     std::array<Uuid, 4> requests{};
     bool changed = false;
     bool overflow = false;
@@ -72,11 +74,27 @@ class EcMountedTruncateFault {
     sentinel_ = "test/ec-mounted-truncate-conflict/";
     sentinel_.append(Uuid::random().asStringView());
     armed_ = true;
+    writePublication_ = false;
+  }
+
+  // Reuse the same private FDB conflict sentinel at the pwrite install
+  // boundary. Only the final ECFE Published write is eligible.
+  void armWritePublication(const EcObjectRef &object) {
+    arm(object, EcFileTruncateState::Published, 1);
+    std::lock_guard lock(mutex_);
+    writePublication_ = true;
+  }
+  void selectPublication(const EcObjectRef &object, Uuid child) {
+    std::lock_guard lock(mutex_);
+    if (!writePublication_ || bytes(object) != objectBytes_) return;
+    if (!snapshot_.writeChild.is_nil() && snapshot_.writeChild != child) snapshot_.changed = true;
+    snapshot_.writeChild = child;
+    key_ = ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, object, child);
   }
 
   size_t enter(Method method, const EcFileTruncateIntent &intent, const Uuid &request) {
     std::lock_guard lock(mutex_);
-    if (!armed_ || bytes(intent.object) != objectBytes_) return kIgnored;
+    if (!armed_ || writePublication_ || bytes(intent.object) != objectBytes_) return kIgnored;
     const auto slot = static_cast<size_t>(method);
     if (slot >= snapshot_.requests.size()) {
       snapshot_.changed = true;
@@ -125,8 +143,16 @@ class EcMountedTruncateFault {
   // exact selected key replaces it, including clearing an ineligible state.
   std::optional<uint64_t> selectSet(std::string_view key, std::string_view value) const {
     std::lock_guard lock(mutex_);
-    if (!armed_ || key_ != key || !snapshot_.intent) return std::nullopt;
+    if (!armed_ || key_.empty() || key_ != key) return std::nullopt;
     if (!remaining_ || snapshot_.changed) return 0;
+    if (writePublication_) {
+      EcFileExecutionRecord exec;
+      if (!serde::deserialize(exec, value) || exec.state != EcFileExecutionState::Published ||
+          exec.ownerKind != EcFileExecutionOwner::Pwrite || exec.child.intent.child != snapshot_.writeChild ||
+          bytes(exec.child.intent.object) != objectBytes_) return 0;
+      return generation_;
+    }
+    if (!snapshot_.intent) return std::nullopt;
     EcFileTruncateRecord record;
     if (!serde::deserialize(record, value) || record.version != kEcFileTruncateVersion ||
         record.state != state_ || bytes(record.intent) != intentBytes_)
@@ -192,6 +218,7 @@ class EcMountedTruncateFault {
   mutable std::mutex mutex_;
   Snapshot snapshot_;
   bool armed_ = false;
+  bool writePublication_ = false;
   EcFileTruncateState state_ = EcFileTruncateState::Planned;
   size_t remaining_ = 0, activeFrames_ = 0, activeInjections_ = 0;
   uint64_t generation_ = 0;
