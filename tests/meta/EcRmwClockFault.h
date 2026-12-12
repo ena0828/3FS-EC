@@ -18,13 +18,19 @@ struct EcRmwClockFault {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch()).count();
   }
+  static uint64_t wallMillis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+  }
   uint64_t now() {
     std::lock_guard lock(mutex);
     if (Steady::now() < until) {
       ++earlySamples;
       return reading;
     }
-    return wall();
+    const auto actual = wall();
+    if (captured && !firstInstallWallSecond) firstInstallWallSecond = actual;
+    return actual;
   }
   void setLocked(Mode mode, uint64_t issued) {
     reading = issued - (mode == Mode::Distant ? 2 : 1);
@@ -33,6 +39,9 @@ struct EcRmwClockFault {
   }
   void installStarted(const storage::EcRmwInstallReq &req) {
     std::lock_guard lock(mutex);
+    // The service records receipt before entering the production handler.
+    installArrivalMillis = wallMillis();
+    firstInstallWallSecond = 0;
     ++installs;
     earlySamples = 0;
     captured = req;
@@ -79,6 +88,7 @@ struct EcRmwClockFault {
   Mode installMode = Mode::Normal, bindMode = Mode::Normal;
   std::chrono::milliseconds catchUpDelay{700};
   size_t earlySamples = 0;
+  uint64_t installArrivalMillis = 0, firstInstallWallSecond = 0;
   Steady::time_point until{};
   Steady::time_point boundAt{};
   std::optional<Steady::time_point> workerRevoke;

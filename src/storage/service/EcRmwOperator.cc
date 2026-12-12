@@ -18,6 +18,28 @@ uint64_t rmwMillis() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
+
+// Only the canonical expiry of a full-length grant starting next second
+// can exceed the local limit during the preliminary deadline check. Charge
+// any activation wait to the same 300 seconds from receipt. Admission still
+// checks the signed plan and source grants against the actual clock.
+uint64_t installBudgetMillis(const EcRmwInstallReq &req, uint64_t wall) {
+  constexpr uint64_t maxSeconds = 300;
+  constexpr uint64_t maxMillis = maxSeconds * 1000;
+  const auto deadline = req.deadlineUnixMillis;
+  if (deadline <= wall) return 0;
+  const auto remaining = deadline - wall;
+  if (remaining <= maxMillis) return remaining;
+
+  const auto &claims = req.grant.claims;
+  if (deadline % 1000 || deadline / 1000 != claims.expiresAtSeconds ||
+      claims.expiresAtSeconds <= claims.issuedAtSeconds ||
+      claims.expiresAtSeconds - claims.issuedAtSeconds != maxSeconds ||
+      !client::nextGrantTick(claims.issuedAtSeconds, wall / 1000))
+    return 0;
+  return maxMillis;
+}
+
 Uuid rmwUuid(const std::array<uint8_t, 16> &b) {
   Uuid u = Uuid::zero();
   std::copy(b.begin(), b.end(), std::begin(u.data));
@@ -167,9 +189,8 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
                           ? client::EcRequestControl::TransportPolicy::RdmaOnly
                           : client::EcRequestControl::TransportPolicy::TcpOnly;
   const auto received = std::chrono::steady_clock::now();
-  const auto wall = rmwMillis();
-  if (req.deadlineUnixMillis <= wall || req.deadlineUnixMillis - wall > 300000)
-    co_return makeError(StorageClientCode::kTimeout);
+  const auto budgetMillis = installBudgetMillis(req, rmwMillis());
+  if (!budgetMillis) co_return makeError(StorageClientCode::kTimeout);
   if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
   auto planResult = EcRmwPlan::create(req.plan.input);
   CO_RETURN_ON_ERROR(planResult);
@@ -178,7 +199,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
     co_return makeError(StatusCode::kAuthenticationFail);
   client::EcRequestControl control;
   control.transport = policy;
-  control.deadline = received + std::chrono::milliseconds(req.deadlineUnixMillis - wall);
+  control.deadline = received + std::chrono::milliseconds(budgetMillis);
   std::shared_ptr<EcWorkerSession> activationSession;
   const auto sampled = ecAuthorizationNow_();
   const auto startsNext = [sampled](const auto &grant) {

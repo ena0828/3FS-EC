@@ -117,6 +117,145 @@ class TestEcFileOutputResolution : public TestEcFileNativeWrite {
   }
 };
 
+class TestEcRmwMaximumTtl : public TestEcFileOutputResolution {
+ protected:
+  bool enableRmwClockFault() const override { return true; }
+};
+
+TEST_F(TestEcRmwMaximumTtl, ExactExpirySurvivesAdjacentSecondAndFencesReplay) {
+  using Probe = detail::EcRmwClockFault;
+  auto &probe = *controlFault_.rmwClock;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "rmw-max-ttl");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = kEcSessionWrite;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(acceptPatch(*opened, 0, bytes(257, 61), accepted));
+  ASSERT_NO_FATAL_FAILURE(reserveWithoutIssuance(accepted));
+
+  // Offset only the real issuer. Both clocks at Storage remain unmodified.
+  auto data = storage::EcCapabilityKey::loadFile(keyPath_.string());
+  ASSERT_OK(data);
+  ASSERT_TRUE((*data)->fileIdentity());
+  const std::array roles{*(*data)->fileIdentity()};
+  auto rmw = storage::EcRmwKey::loadFile(rmwKeyPath_.string(), roles);
+  ASSERT_OK(rmw);
+  auto issuer = EcRmwPlanIssuer::create({authority_, 300, [] { return Probe::wall() + 1; }},
+                                       kv_,
+                                       std::shared_ptr<const storage::EcRmwKey>(std::move(*rmw)),
+                                       std::shared_ptr<const storage::EcCapabilityKey>(std::move(*data)));
+  ASSERT_OK(issuer);
+  net::Client::Config config;
+  smallClient(config);
+  auto rpc = std::make_shared<storage::client::EcRmwTransport>(config);
+  ASSERT_OK(rpc->start());
+  auto stopped = folly::makeGuard([&] { rpc->stopAndJoin(); });
+
+  // Leave most of the preceding second for FDB and the two native RPCs.
+  // Check actual service receipt below rather than inferring it from launch.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100 - Probe::wallMillis() % 1000));
+  const EcOwner owner{user_.uid, metaClientId_.uuid};
+  auto issued = blockingWait((*issuer)->issue(accepted.object, owner, accepted.child));
+  ASSERT_OK(issued);
+  storage::EcRmwInstallReq req;
+  req.plan.input = issued->observed.plan->input();
+  req.grant = issued->install;
+  req.reads = issued->reads;
+  const auto &claims = req.grant.claims;
+  ASSERT_EQ(claims.expiresAtSeconds - claims.issuedAtSeconds, 300);
+  req.deadlineUnixMillis = claims.expiresAtSeconds * 1000;
+  const auto address = workerAddressFor(issued->observed.record.candidates[req.plan.input.workerIndex].endpoint);
+  RecordProperty("ttl_issued_s", std::to_string(claims.issuedAtSeconds));
+  RecordProperty("ttl_signed_expiry_ms", std::to_string(req.deadlineUnixMillis));
+  auto receipt = [&](const storage::EcRmwInstallReq &sent, const std::string &prefix) {
+    std::lock_guard lock(probe.mutex);
+    RecordProperty(prefix + "_arrival_ms", std::to_string(probe.installArrivalMillis));
+    RecordProperty(prefix + "_first_auth_s", std::to_string(probe.firstInstallWallSecond));
+    ASSERT_EQ(probe.installMode, Probe::Mode::Normal);
+    ASSERT_TRUE(probe.captured);
+    ASSERT_TRUE(serde::serialize(*probe.captured) == serde::serialize(sent));
+    ASSERT_EQ(probe.installArrivalMillis / 1000 + 1, claims.issuedAtSeconds);
+    ASSERT_GT(sent.deadlineUnixMillis, probe.installArrivalMillis + 300000);
+    ASSERT_LE(sent.deadlineUnixMillis, probe.installArrivalMillis + 301000);
+  };
+
+  auto mismatch = req;
+  ++mismatch.deadlineUnixMillis;
+  auto rejected = blockingWait(rpc->install(address, mismatch, control()));
+  ASSERT_NO_FATAL_FAILURE(receipt(mismatch, "ttl_mismatch"));
+  ASSERT_ERROR(rejected, StorageClientCode::kTimeout);
+  storage::EcRmwActionReq query;
+  query.planId = req.plan.input.planId;
+  query.grant = req.grant;
+  query.action = storage::EcRmwActionRequest::Query;
+  ASSERT_ERROR(blockingWait(rpc->action(address, query, control())), StatusCode::kKVStoreNotFound);
+
+  auto installed = blockingWait(rpc->install(address, req, control()));
+  const auto reply = Probe::wallMillis();
+  RecordProperty("ttl_exact_reply_ms", std::to_string(reply));
+  ASSERT_NO_FATAL_FAILURE(receipt(req, "ttl_exact"));
+  ASSERT_OK(installed);
+  {
+    std::lock_guard lock(probe.mutex);
+    ASSERT_EQ(probe.firstInstallWallSecond + 1, claims.issuedAtSeconds);
+  }
+  ASSERT_GE(reply, claims.issuedAtSeconds * 1000);
+  ASSERT_EQ(installed->state, static_cast<uint8_t>(storage::EcRmwLocalState::Receiving));
+  ASSERT_EQ(installed->receivedBlocks, 0);
+
+  // A Receiving job can still own the worker ticket. Keep the same durable
+  // revocation through every Pending response until all endpoints are drained.
+  auto cleanup = accepted;
+  cleanup.action = EcFileAdvanceAction::CleanupChild;
+  cleanup.outputRevocation = Uuid::random();
+  cleanup.sourceRevocation = Uuid::random();
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  size_t busy = 0;
+  auto done = blockingWait(metaClient_->advanceEcFilePwrite(cleanup));
+  while (!done && done.error().code() == StorageClientCode::kResourceBusy) {
+    ++busy;
+    {
+      std::lock_guard lock(probe.mutex);
+      ASSERT_EQ(probe.pendingRevoke, cleanup.outputRevocation);
+      ASSERT_GT(probe.pendingInflight, 0);
+    }
+    ASSERT_LT(std::chrono::steady_clock::now(), until);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    done = blockingWait(metaClient_->advanceEcFilePwrite(cleanup));
+  }
+  RecordProperty("ttl_cleanup_busy", std::to_string(busy));
+  ASSERT_OK(done);
+  ASSERT_TRUE(done->progress.outputDrained);
+  ASSERT_TRUE(done->progress.parent && done->progress.child);
+  ASSERT_EQ(done->progress.parent->confirmedPrefix, 0);
+  ASSERT_EQ(done->progress.child->state, EcFileChildState::Fenced);
+  auto output = observeFileOutput(accepted.object, accepted.operation, accepted.child, EcFileOutputOwner::Pwrite);
+  ASSERT_OK(output);
+  const auto &out = output->observation;
+  ASSERT_EQ(out.state, EcFileOutputState::Aborted);
+  ASSERT_TRUE(out.outputT2Confirmed && out.drain);
+  ASSERT_FALSE(out.allocations);
+  ASSERT_EQ(out.drain->identity.scopeId, accepted.child);
+  ASSERT_EQ(out.drain->identity.revocationId, cleanup.outputRevocation);
+  ASSERT_EQ(out.endpoints.count, 12);
+  ASSERT_EQ(out.drain->ackMask, (uint32_t{1} << out.endpoints.count) - 1);
+  RecordProperty("ttl_confirmed_ack_mask", std::to_string(out.drain->ackMask));
+  ASSERT_LT(Probe::wallMillis(), req.deadlineUnixMillis);
+  ASSERT_ERROR(blockingWait(rpc->install(address, req, control())), StatusCode::kTokenStale);
+  {
+    std::lock_guard lock(probe.mutex);
+    ASSERT_EQ(probe.drainedRevoke, cleanup.outputRevocation);
+    ASSERT_EQ(probe.installs, 3);
+    ASSERT_EQ(probe.binds, 0);
+    ASSERT_EQ(probe.begins, 0);
+  }
+}
+
 TEST_F(TestEcFileOutputResolution, PublicationChecksLogicalBoundariesParityAndCanonicalPadding) {
   // The fixture's worker signs its actual candidate. Every target is separately
   // bound, written and sealed, including the intentionally inconsistent cases.
