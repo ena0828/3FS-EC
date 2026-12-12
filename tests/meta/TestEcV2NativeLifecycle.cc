@@ -671,6 +671,7 @@ struct ControlFailure {
   std::function<CoTryTask<Void>(const storage::EcReconcileStageV2Req &)> beforeReconcile;
   std::optional<storage::EcStageStateV2> afterInterleave;
   std::array<uint16_t, 10> actualHelperBlocks{};
+  std::array<uint16_t, 10> clockedHelperBlocks{};
   Uuid dropGcCollectReply = Uuid::zero();
   size_t actualGcCollects = 0;
   size_t actualGcQueries = 0;
@@ -928,11 +929,13 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcHelperHopRsp> executeEcHelper(serde::CallContext &ctx, const storage::EcHelperHopReq &req) {
     auto response = co_await storage::StorageService::executeEcHelper(ctx, req);
-    if (response && response->result) {
-      std::lock_guard lock(fault_.mutex);
-      if (req.plan.operationId == fault_.observedRepair && req.packet.nextHelper < 10 && req.packet.blockIndex < 16)
-        fault_.actualHelperBlocks[req.packet.nextHelper] |= uint16_t(1u << req.packet.blockIndex);
-    }
+    if (response && response->result) noteHelper(req, false);
+    co_return response;
+  }
+  CoTryTask<storage::EcHelperHopRsp> executeClockedEcHelper(serde::CallContext &ctx,
+                                                           const storage::EcClockedHelperReq &req) {
+    auto response = co_await storage::StorageService::executeClockedEcHelper(ctx, req);
+    if (response && response->result) noteHelper(req.request, true);
     co_return response;
   }
 
@@ -942,6 +945,14 @@ class ControlFailureStorageService : public storage::StorageService {
   static auto CollectField(::hf3fs::refl::Rank<>) -> refl::Helper::FieldInfoList<storage::StorageSerde<U>>;
 
  private:
+  void noteHelper(const storage::EcHelperHopReq &req, bool clocked) {
+    std::lock_guard lock(fault_.mutex);
+    if (req.plan.operationId == fault_.observedRepair && req.packet.nextHelper < 10 && req.packet.blockIndex < 16) {
+      const auto bit = uint16_t(1u << req.packet.blockIndex);
+      fault_.actualHelperBlocks[req.packet.nextHelper] |= bit;
+      if (clocked) fault_.clockedHelperBlocks[req.packet.nextHelper] |= bit;
+    }
+  }
   ControlFailure &fault_;
 };
 
@@ -3079,6 +3090,7 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
     controlFault_.observedRepair = replacement.begin.operation;
     controlFault_.actualPartialReconciles.fill(0);
     controlFault_.actualHelperBlocks.fill(0);
+    controlFault_.clockedHelperBlocks.fill(0);
   }
   // This path must reconcile the actual restored partial stages, use the
   // original Meta37 plan, complete the authenticated helper chain, and then
@@ -3091,6 +3103,7 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
     EXPECT_GE(controlFault_.actualPartialReconciles[0], 1u);
     EXPECT_GE(controlFault_.actualPartialReconciles[11], 1u);
     for (const auto blocks : controlFault_.actualHelperBlocks) EXPECT_EQ(blocks, 3u);
+    EXPECT_EQ(controlFault_.actualHelperBlocks, controlFault_.clockedHelperBlocks);
   }
   EXPECT_EQ(repaired.operation, replacement.begin.operation);
   EXPECT_EQ(repaired.observation->record.candidate.generation, base->manifest.generation);

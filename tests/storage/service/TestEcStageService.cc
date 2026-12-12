@@ -1329,8 +1329,15 @@ TEST_F(TestEcStageService, LegacyBearerAndChangedRouteCannotBypassV2) {
 // incarnations. This fixture does not claim a twelve-node or RDMA experiment.
 class TestEcNativeRepairService : public TestEcStageService {
  protected:
+  virtual bool legacyHelperProtocol() const { return true; }
+
   void configureEcAuthorization() override {
     TestEcStageService::configureEcAuthorization();
+    // Keep exercising both old wire methods explicitly.
+    if (legacyHelperProtocol()) {
+      config_.storage().set_require_ec_helper_clock_handshake(false);
+      clientConfig_.set_ec_helper_clock_handshake(false);
+    }
     const auto path = traces_.path() / "helper.key";
     std::array<uint8_t, 32> bytes;
     for (size_t i = 0; i != bytes.size(); ++i) bytes[i] = i + 91;

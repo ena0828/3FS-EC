@@ -457,7 +457,9 @@ class StorageClient : public folly::MoveOnly {
     CONFIG_ITEM(implementation_type, ImplementationType::RPC);
     CONFIG_ITEM(chunk_checksum_type, ChecksumType::CRC32C);
     CONFIG_ITEM(create_net_client_for_updates, false);
-    CONFIG_ITEM(ec_helper_clock_handshake, false);
+    // Carry one origin budget through every helper. A legacy peer needs an
+    // explicit compatibility setting on both sides, never a timeout fallback.
+    CONFIG_ITEM(ec_helper_clock_handshake, true);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_read_buffers, true);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_write_buffers, false);
     CONFIG_HOT_UPDATED_ITEM(max_inline_read_bytes, Size{0});

@@ -233,6 +233,32 @@ TEST_F(TestEcNativeRepairService, HelperTransportRdmaPolicyNeverFallsBackToTcp) 
                                       "no RDMA connection attempted or hardware result claimed");
 }
 
+class TestEcDefaultRepairClock : public TestEcNativeRepairService {
+ protected:
+  bool legacyHelperProtocol() const override { return false; }
+};
+
+TEST_F(TestEcDefaultRepairClock, DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines) {
+  ASSERT_TRUE(client_->useEcHelperClockHandshake());
+  ASSERT_TRUE(config_.storage().require_ec_helper_clock_handshake());
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes + 7, 1);
+  ASSERT_OK(value);
+  net::UserRequestOptions options;
+  options.timeout = 5_s;
+  auto old = request(*value);
+  auto result = blockingWait(messenger_->executeEcHelper(address_, old, &options));
+  ASSERT_OK(result);
+  ASSERT_ERROR(result->result, StatusCode::kInvalidArg);
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  auto other = blockingWait(messenger_->executeEcHelperDirect(address_, *direct, &options));
+  ASSERT_OK(other);
+  ASSERT_ERROR(other->result, StatusCode::kInvalidArg);
+  EXPECT_EQ(clockProbes_.load(), 0u);
+  EXPECT_EQ(clockReturns_.load(), 0u);
+  EXPECT_EQ(clockDirects_.load(), 0u);
+}
+
 TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoShards) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);
