@@ -31,7 +31,7 @@ class EcHelperRuntime {
   std::optional<folly::CancellationToken> watchPredecessor(const std::string &planAndHop, uint32_t block);
   void notifySuccessor(const std::string &planAndHop, uint32_t block);
 
-  std::unique_ptr<EcHelperKey> key;
+  const std::unique_ptr<const EcHelperKey> key;
   EcHelperClockSamples clockSamples;
   Semaphore budget{64, 64};
   std::shared_ptr<EcWorkerSessions> sessions = std::make_shared<EcWorkerSessions>();

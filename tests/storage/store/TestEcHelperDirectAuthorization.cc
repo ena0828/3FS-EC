@@ -2,6 +2,7 @@
 #include <openssl/hmac.h>
 #include <sys/stat.h>
 
+#include "storage/ec_helper/EcHelperSource.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "storage/service/EcHelperDirectForward.h"
 #include "tests/EcRepairTestData.h"
@@ -137,6 +138,98 @@ TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreserve
     EcCapabilityV2 invalid;
     EXPECT_FALSE(serde::deserialize(invalid, serde::serialize(EcCapabilityV2{})));
   }
+}
+
+TEST(TestEcHelperDirectAuthorization, SourceCheckRetainsOnlyTheAuthenticatedReadAndItsLiveWindow) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(31, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto wire = request(data, **key);
+  ASSERT_OK(wire);
+  std::array<uint8_t, 32> secret;
+  secret.fill(61);
+  auto dataKey = std::make_shared<EcCapabilityKey>(secret);
+  const auto &source = data.input.sources[3];
+  const auto &endpoint = source.endpoint;
+  const EcLocalTargetV2 local{endpoint.engineUuid, endpoint.targetIncarnation, {endpoint.chainId, ChainVer(1)},
+                              endpoint.targetId, endpoint.nodeId};
+  const auto verify = [&](uint64_t at) {
+    return EcHelperSource::verify(**plan, 3, 0, ChainVer(1), wire->helpers[3], wire->reads[3], **key,
+                                   dataKey, local, at);
+  };
+  auto claims = wire->helpers[3].claims;
+  claims.issuedAtSeconds = 1002;
+  claims.expiresAtSeconds = 1010;
+  auto narrow = signEcHelperGrant(**key, claims, 1002);
+  ASSERT_OK(narrow);
+  wire->helpers[3] = *narrow;
+  EXPECT_FALSE(verify(1001));
+  auto verified = verify(1002);
+  ASSERT_OK(verified);
+  EXPECT_EQ(verified->expires(), 1010u);
+  ASSERT_OK(verifyEcRequestV2(*dataKey, verified->read(), local, 1002));
+  wire->reads[3] = wire->reads[4];
+  EXPECT_FALSE(verify(1002));
+  ASSERT_OK(verifyEcRequestV2(*dataKey, verified->read(), local, 1002));
+  for (uint64_t now : {1001u, 1002u, 1009u, 1010u, 1029u}) {
+    EXPECT_EQ(bool(verified->recheck(key->get(), dataKey.get(), local, now)), now >= 1002 && now < 1010);
+  }
+  EXPECT_FALSE(verified->recheck(nullptr, dataKey.get(), local, 1002));
+  EXPECT_FALSE(verified->recheck(key->get(), nullptr, local, 1002));
+  auto changed = local;
+  changed.vChainId.chainVer = ChainVer(2);
+  EXPECT_FALSE(verified->recheck(key->get(), dataKey.get(), changed, 1002));
+  changed = local;
+  changed.targetIncarnation = Uuid::random();
+  EXPECT_FALSE(verified->recheck(key->get(), dataKey.get(), changed, 1002));
+  changed = local;
+  changed.nodeId = NodeId{};
+  EXPECT_FALSE(verified->recheck(key->get(), dataKey.get(), changed, 1002));
+}
+
+TEST(TestEcHelperDirectAuthorization, TemporalRecheckIncludesAllGrantsPredecessorAndLegacyDeadline) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(31, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto first = request(data, **key);
+  ASSERT_OK(first);
+  auto last = lastHop(data, **key, *first);
+  ASSERT_OK(last);
+  for (const auto *wire : {&*first, &*last}) {
+    for (uint64_t now : {999u, 1000u, 1001u, 1029u, 1030u}) {
+      EXPECT_EQ(bool(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *wire, now)),
+                bool(verifyEcHelperDirectPredecessor(**key, **plan, *wire, now)));
+    }
+  }
+  // Exercise the temporal predicate independently of signature validation.
+  // Each individual window, including the inactive target's, can be decisive.
+  last->activeTargetMask = 1;
+  const auto shorten = [&](auto &c) {
+    const auto saved = c;
+    c.expiresAtSeconds = 1006;
+    ASSERT_OK(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1005));
+    EXPECT_FALSE(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1006));
+    c = saved;
+    c.issuedAtSeconds = 1006;
+    EXPECT_FALSE(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1005));
+    ASSERT_OK(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1006));
+    c = saved;
+  };
+  shorten(last->predecessor);
+  shorten(last->delegation.directGrant.claims);
+  for (auto &grant : last->helpers) shorten(grant.claims);
+  for (auto &grant : last->reads) shorten(grant.claims);
+  for (auto &grant : last->delegation.queryGrants) shorten(grant.claims);
+  for (auto &grant : last->delegation.appendGrants) shorten(grant.claims);
+  last->deadlineUnixMillis = 1005999;
+  ASSERT_OK(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1005));
+  ASSERT_ERROR(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1006), StorageClientCode::kTimeout);
 }
 
 TEST(TestEcHelperDirectAuthorization, ForwardedRequestPreservesIncomingAndNextHopWireBytes) {

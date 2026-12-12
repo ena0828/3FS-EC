@@ -3,6 +3,7 @@
 #include <folly/ScopeGuard.h>
 
 #include "storage/ec_helper/EcHelperProofActivation.h"
+#include "storage/ec_helper/EcHelperSource.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -115,34 +116,29 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
     const auto deadline = budget.localDeadline;
     const auto &source = plan->input().sources[position];
-    EcReadBlockV2Req read;
-    read.request.identity = source.identity;
-    read.request.operationId = source.operationId;
-    read.request.vChainId = {source.endpoint.chainId, request.routeVersions[position]};
-    read.request.targetId = source.endpoint.targetId;
-    read.request.integrity = source.integrity;
-    read.blockIndex = block;
-    read.grant = request.reads[position];
-    const auto helper = request.helpers[position];
-    const auto &readClaims = read.grant.claims;
-    if (readClaims.scopeKind != EcGrantScope::WriteOperation || readClaims.scopeId != plan->input().operationId ||
-        readClaims.scopeObject != source.identity.object || readClaims.ownerUid != plan->input().ownerUid ||
-        readClaims.clientNamespace != plan->input().clientNamespace) {
-      co_return makeError(StatusCode::kAuthenticationFail,
-                          "helper ReadBlock credential has another operation owner/scope");
-    }
-    auto selected = ecTarget(read.request.vChainId, source.endpoint.targetId, false);
+    const auto route = request.routeVersions[position];
+    auto selected = ecTarget({source.endpoint.chainId, route}, source.endpoint.targetId, false);
     CO_RETURN_ON_ERROR(selected);
     auto target = *selected;
     if (!target->storageTarget->usesEcStagingEngine()) co_return makeError(StorageCode::kTargetStateInvalid);
     auto scope = target->storageTarget->ecScopeState();
     CO_RETURN_ON_ERROR(scope);
     const auto identity = scope->second;
-    const EcScopeEndpoint actual{components_.appInfo.nodeId,
-                                 target->vChainId.chainId,
-                                 target->targetId,
-                                 uuid(identity.engine),
-                                 uuid(identity.incarnation)};
+    const auto localTarget = [&] {
+      return EcLocalTargetV2{uuid(identity.engine), uuid(identity.incarnation), target->vChainId,
+                             target->targetId, components_.appInfo.nodeId};
+    };
+    const auto checkTarget = [&]() -> Result<Void> {
+      if (budget.expired()) return makeError(StorageClientCode::kTimeout);
+      RETURN_ON_ERROR(validateEcTarget(target, false));
+      return target->storageTarget->checkEcScopeTarget(identity);
+    };
+    CO_RETURN_ON_ERROR(checkTarget());
+    const auto verified = EcHelperSource::verify(*plan, position, block, route, request.helpers[position],
+                                                 request.reads[position], *ecHelpers_->key,
+                                                 components_.sharedEcCapabilityKey(), localTarget(), ecAuthorizationNow_());
+    CO_RETURN_ON_ERROR(verified);
+    const auto &read = verified->read();
     // Forwarding replaces the packet and its predecessor. Keep only the time
     // interval of the authenticated incoming stamp for later local checks.
     struct Lifetime {
@@ -155,24 +151,10 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     };
     std::optional<Lifetime> incomingWindow;
     const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
-      const auto current = [&] { return sampled ? *sampled : ecAuthorizationNow_(); };
-      if (budget.expired()) {
-        return makeError(StorageClientCode::kTimeout);
-      }
-      if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(current()));
-      RETURN_ON_ERROR(validateEcTarget(target, false));
-      RETURN_ON_ERROR(target->storageTarget->checkEcScopeTarget(identity));
-      RETURN_ON_ERROR(
-          verifyEcHelperGrant(*ecHelpers_->key, helper, *plan, actual, position, block, current()));
-      const auto *key = components_.getEcCapabilityKey();
-      if (!key) return makeError(StatusCode::kAuthenticationFail);
-      EcLocalTargetV2 local{actual.engineUuid,
-                            actual.targetIncarnation,
-                            target->vChainId,
-                            actual.targetId,
-                            actual.nodeId};
-      RETURN_ON_ERROR(verifyEcRequestV2(*key, read, local, current()));
-      return Void{};
+      RETURN_ON_ERROR(checkTarget());
+      const auto now = sampled ? *sampled : ecAuthorizationNow_();
+      if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(now));
+      return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
     };
     CO_RETURN_ON_ERROR(validate());
     const auto predecessor = [&](uint64_t now, uint64_t) {
@@ -198,7 +180,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     // RocksDB cold fence loading runs on the separate helper executor. Do not
     // register a target here or keep any DB transaction across a remote await.
     const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), budget.receivedAt, deadline};
-    auto grantExpires = std::min(helper.claims.expiresAtSeconds, read.grant.claims.expiresAtSeconds);
+    auto grantExpires = verified->expires();
     if (position != 0) grantExpires = std::min(grantExpires, request.predecessor.expiresAtSeconds);
     auto wait = loadBudget.remaining(EcScopeLoadBudget::Clock::now(), grantExpires, ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
@@ -220,10 +202,10 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                                                repairBlock(std::move(request.packet)),
                                                readResponse->result->payload.data);
     CO_RETURN_ON_ERROR(computed);
-    readResponse->result->payload.data.clear();
+    std::string{}.swap(readResponse->result->payload.data);
     const auto now = ecAuthorizationNow_();
     if (incomingWindow) CO_RETURN_ON_ERROR(incomingWindow->check(now));
-    auto expires = std::min(helper.claims.expiresAtSeconds, read.grant.claims.expiresAtSeconds);
+    auto expires = verified->expires();
     if (position != 0) expires = std::min(expires, request.predecessor.expiresAtSeconds);
     auto packet = helperPacket(std::move(*computed));
     auto stamp = ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, expires, budget.bootDeadlineMicros.has_value());

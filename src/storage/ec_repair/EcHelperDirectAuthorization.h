@@ -46,6 +46,9 @@ namespace ec_helper_direct_detail {
 // request. Packet binding and the predecessor/final MAC are checked separately.
 Result<Void> verifyDirectGrantAndRequestTimes(const EcHelperKey &, const EcRepairPlan &,
                                               const EcHelperDirectHopReq &, uint64_t nowSeconds);
+// Temporal recheck only, on the same immutable input after successful
+// verifyEcHelperDirectPredecessor. Never use for admission or a new packet.
+Result<Void> recheckDirectInputTimes(const EcRepairPlan &, const EcHelperDirectHopReq &, uint64_t nowSeconds);
 Result<EcHelperDirectStamp> stamp(const EcHelperKey &,
                                   const EcRepairPlan &,
                                   const EcHelperDirectHopReq &,

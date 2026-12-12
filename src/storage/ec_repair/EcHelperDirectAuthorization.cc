@@ -334,6 +334,17 @@ Result<Void> ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(const EcH
   return requestTimes(plan, request, now);
 }
 
+Result<Void> ec_helper_direct_detail::recheckDirectInputTimes(const EcRepairPlan &plan,
+                                                             const EcHelperDirectHopReq &request,
+                                                             uint64_t now) {
+  const auto &grant = request.delegation.directGrant.claims;
+  RETURN_ON_ERROR(time(grant.issuedAtSeconds, grant.expiresAtSeconds, now));
+  RETURN_ON_ERROR(requestTimes(plan, request, now));
+  if (request.packet.nextHelper)
+    RETURN_ON_ERROR(time(request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds, now));
+  return Void{};
+}
+
 Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
                                              const EcRepairPlan &plan,
                                              const EcHelperDirectHopReq &r,

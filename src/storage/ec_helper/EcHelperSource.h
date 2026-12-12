@@ -1,0 +1,83 @@
+#pragma once
+
+#include <algorithm>
+#include <memory>
+
+#include "fbs/storage/EcAuthorizedV2.h"
+#include "storage/ec_repair/EcHelperAuthorization.h"
+
+namespace hf3fs::storage {
+
+// Owned by one admitted hop. Only the immutable source request and its two
+// credential bindings are reusable. Neither a source read nor permission to
+// execute against a live target can be obtained from this object alone.
+class EcHelperSource {
+ public:
+  static Result<EcHelperSource> verify(const EcRepairPlan &plan,
+                                       uint8_t position,
+                                       uint32_t block,
+                                       ChainVer route,
+                                       const EcHelperCapability &helper,
+                                       const EcCapabilityV2 &grant,
+                                       const EcHelperKey &helperKey,
+                                       std::shared_ptr<const EcCapabilityKey> dataKey,
+                                       const EcLocalTargetV2 &local,
+                                       uint64_t now) {
+    const auto &input = plan.input();
+    if (position >= input.sources.size() || !dataKey) return makeError(StatusCode::kAuthenticationFail);
+    const auto &source = input.sources[position];
+    const auto &claims = grant.claims;
+    if (claims.scopeKind != EcGrantScope::WriteOperation || claims.scopeId != input.operationId ||
+        claims.scopeObject != source.identity.object || claims.ownerUid != input.ownerUid ||
+        claims.clientNamespace != input.clientNamespace)
+      return makeError(StatusCode::kAuthenticationFail, "helper read belongs to another operation or owner");
+
+    const EcScopeEndpoint actual{local.nodeId, local.vChainId.chainId, local.targetId,
+                                 local.engineUuid, local.targetIncarnation};
+    RETURN_ON_ERROR(verifyEcHelperGrant(helperKey, helper, plan, actual, position, block, now));
+    EcReadBlockV2Req read;
+    read.request.identity = source.identity;
+    read.request.operationId = source.operationId;
+    read.request.vChainId = {source.endpoint.chainId, route};
+    read.request.targetId = source.endpoint.targetId;
+    read.request.integrity = source.integrity;
+    read.blockIndex = block;
+    read.grant = grant;
+    RETURN_ON_ERROR(verifyEcRequestV2(*dataKey, read, local, now));
+    return EcHelperSource(std::move(read), &helperKey, std::move(dataKey), local,
+                          std::max(helper.claims.issuedAtSeconds, claims.issuedAtSeconds),
+                          std::min(helper.claims.expiresAtSeconds, claims.expiresAtSeconds));
+  }
+
+  const EcReadBlockV2Req &read() const { return read_; }
+  uint64_t expires() const { return expires_; }
+
+  // Call only after resolving the current route and checking the live engine
+  // identity. The execution ticket and the enclosing deadline remain separate.
+  Result<Void> recheck(const EcHelperKey *helperKey, const EcCapabilityKey *dataKey,
+                       const EcLocalTargetV2 &current, uint64_t now) const {
+    if (helperKey != helperKey_ || dataKey != dataKey_.get() || now < issued_ || now >= expires_)
+      return makeError(StatusCode::kAuthenticationFail, "helper source credentials no longer active");
+    if (current.vChainId != local_.vChainId || current.targetId != local_.targetId ||
+        current.nodeId != local_.nodeId || current.engineUuid != local_.engineUuid ||
+        current.targetIncarnation != local_.targetIncarnation)
+      return makeError(StorageClientCode::kRoutingVersionMismatch, "helper source route or instance changed");
+    return Void{};
+  }
+
+ private:
+  EcHelperSource(EcReadBlockV2Req read, const EcHelperKey *helperKey,
+                 std::shared_ptr<const EcCapabilityKey> dataKey, EcLocalTargetV2 local,
+                 uint64_t issued, uint64_t expires)
+      : read_(std::move(read)), helperKey_(helperKey), dataKey_(std::move(dataKey)), local_(local),
+        issued_(issued), expires_(expires) {}
+
+  EcReadBlockV2Req read_;
+  const EcHelperKey *helperKey_;
+  std::shared_ptr<const EcCapabilityKey> dataKey_;
+  EcLocalTargetV2 local_;
+  uint64_t issued_;
+  uint64_t expires_;
+};
+
+}  // namespace hf3fs::storage
