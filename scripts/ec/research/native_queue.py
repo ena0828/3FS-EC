@@ -53,7 +53,7 @@ def _new_planner(cfg):
 
 
 @contextmanager
-def open_queue(database, config):
+def open_queue(database, config, *, create=True):
     """Hold the local dispatcher lock through dispatch, native query and checkpoint."""
     path = Path(database)
     body = encode(config)
@@ -91,12 +91,14 @@ def open_queue(database, config):
     if len({tuple(j["expect"][k] for k in key) for j in jobs.values()}) != len(jobs):
         raise ValueError("duplicate native repair target")
     _new_planner(normalized)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | (os.O_CREAT if create else 0), 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         db = sqlite3.connect(path)
         try:
             db.execute("PRAGMA synchronous=FULL")
+            if not create and not db.execute("SELECT 1 FROM settings WHERE id=1").fetchone():
+                raise ValueError("missing durable queue registration")
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), value TEXT NOT NULL)")
                 db.execute("""CREATE TABLE IF NOT EXISTS actions (
@@ -441,6 +443,49 @@ class NativeQueue:
             self.db.execute("INSERT INTO actions(file,ordinal) VALUES (?,?)", (file, resolved))
         return self._prepare(file, prepare, recovering=False) if stripes else ("dispatch", file)
 
+    def drive_once(self, *, prepare, recover_prepared, query, resume, clock, arrivals):
+        """Run at most one transfer on the durable stripe selected by this queue.
+
+        Both preparation callbacks supply an active full allocation export.
+        query and resume operate on the original SDK journal, exclusively owned
+        by this dispatcher. An ambiguous resume is followed by a fresh query.
+        Close intents, stale reservations and cleanup are handled separately.
+        """
+        if not is_stripe_policy(self.config):
+            raise ValueError("automatic dispatch requires a registered stripe policy")
+        action, file = self.next_action(prepare, recover_prepared)
+        if action not in ("dispatch", "query"):
+            return action, file
+        job = self.config["jobs"][str(file)]
+        binding, source = self._saved_input(file)
+        if source is None:
+            raise ValueError("automatic dispatch requires the full preparation export")
+
+        def observe():
+            record = query(job["run_dir"])
+            if record is not None and record.get("failure") is None and record.get("revalidated") is True:
+                closing = record.get("output_closing")
+                if type(closing) is not bool:
+                    raise ValueError("missing native output closure state")
+                if record.get("state") == "Missing":
+                    flags = ("observed", "published", "output_drained", "source_released", "all_cleanup_complete")
+                    if closing or any(record.get(k) is not False for k in flags):
+                        raise ValueError("inconsistent unused native journal")
+                else:
+                    _observed_repair(job, binding, record)
+            state = self.reconcile(lambda _: record, clock, arrivals)
+            return state, record
+
+        state, evidence = observe()
+        if state == "Missing" or (state == "Planned" and not evidence["output_closing"]
+                                   and not evidence["output_drained"]):
+            if self._closing(file) or self._saved_binding(file) != binding:
+                raise ValueError("repair decision changed during dispatch")
+            # Never use the command's exit status or its reply as publication evidence.
+            resume(job["run_dir"])
+            state, _ = observe()
+        return state, file
+
     def _saved_input(self, file):
         row = self.db.execute("SELECT operation,binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
         if row is None:
@@ -449,7 +494,12 @@ class NativeQueue:
         binding = _binding_fields(record)
         if row[0] != binding["operation"]:
             raise ValueError("indexed operation differs from its durable binding")
-        return binding, record.get("source_snapshot")
+        original = record.get("source_snapshot")
+        if original is not None:
+            job = self.config["jobs"][str(file)]
+            _verify_source(job, binding, original)
+            _allocations(job, job["source"], original)
+        return binding, original
 
     def _saved_binding(self, file):
         return self._saved_input(file)[0]

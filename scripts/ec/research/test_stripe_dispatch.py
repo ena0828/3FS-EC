@@ -1,4 +1,5 @@
 from copy import deepcopy
+import fcntl
 import json
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from native_queue import encode, open_queue
+import dispatch_stripe as dispatch
 import recover_accepted_repair as controller
 
 
@@ -279,6 +281,137 @@ class StripeDispatchTest(unittest.TestCase):
     def accepted_query(self, i, state="Planned", drained=False, released=False):
         return dict(self.receipt(i, state), output_drained=drained, source_released=released,
                     all_cleanup_complete=drained and released)
+
+    def _dispatcher(self, *, helper=False):
+        self.enable_adaptive()
+        for i, job in self.cfg["jobs"].items():
+            path = self.path.parent / ("source-" + i)
+            old, _ = self.accepted_snapshots(int(i))
+            old.update(metadata_observation_only=True, gc_authorized=False)
+            path.write_text(encode(old))
+            job.update(source_export=str(path), session_run_dir=str(self.path.parent / "session"))
+            if helper:
+                job["expect"].update(strategy="helper", delivery="direct", repair_layout="shared")
+        args = SimpleNamespace(database=self.path, initialize=True, registration=self.path.parent / "batch",
+                               arrivals=self.path.parent / "requests", file_cli="unused", client_config="unused")
+        args.registration.write_text(encode(self.cfg))
+        args.arrivals.write_text("[]")
+        self.assertEqual(dispatch.step(args), ("registered", None))
+        args.initialize = False
+        return args
+
+    def _query(self, state="Missing", **changes):
+        record = self.accepted_query(7, state, state == "Published")
+        record["output_closing"] = False
+        record.update(changes)
+        return record
+
+    def test_dispatch_rechecks_the_original_journal_even_after_a_success_reply(self):
+        args = self._dispatcher(helper=True)
+        job = self.cfg["jobs"]["7"]
+        args.arrivals.write_text(encode([[0, [3]], [11, [0]], [12, [1]]]))
+        prepared = self.record(7, job)
+        replies = [prepared, self._query(), dict(prepared, published=True), None]
+        with patch.object(dispatch, "native", side_effect=replies) as cli:
+            self.assertEqual(dispatch.step(args), ("unknown", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list], [
+                "mode4-prepare-repair", "mode4-query-repair", "mode4-resume-repair", "mode4-query-repair"])
+            self.assertEqual({c.args[1] for c in cli.call_args_list}, {job["run_dir"]})
+            self.assertEqual(cli.call_args_list[0].kwargs, dict(
+                session_run_dir=job["session_run_dir"], repair_layout="shared", repair_delivery="direct",
+                repair_stripe_decimal="7", repair_mode="helper", repair_mask_decimal="2049",
+                repair_window_decimal=2, repair_source_order="1,2,3,4,5,6,7,8,9,10"))
+        with patch.object(controller.time, "monotonic_ns", return_value=12), \
+                patch.object(dispatch, "native", return_value=self._query("Published")) as cli:
+            self.assertEqual(dispatch.step(args), ("Published", 7))
+            cli.assert_called_once_with(args, job["run_dir"], "mode4-query-repair")
+        with open_queue(self.path, self.cfg, create=False) as q:
+            replay = q.restore()
+            self.assertEqual((replay.completed, replay.observations, replay.last_observation), ([7], 2, 11))
+            stream = dispatch.RequestStream(q, args.arrivals)
+            end = stream.receipt_time()
+            self.assertEqual(stream.arrivals(12, end), [[12, [1]]])
+            args.arrivals.write_text("[]")
+            end = stream.receipt_time()
+            with self.assertRaisesRegex(ValueError, "before the confirmed boundary"):
+                stream.arrivals(12, end)
+
+    def test_dispatch_recovers_unbound_only_with_unused_original_and_resumes_planned(self):
+        args = self._dispatcher()
+        job = self.cfg["jobs"]["7"]
+        with patch.object(dispatch, "native", return_value=None) as cli:
+            self.assertEqual(dispatch.step(args), ("unbound", 7))
+            self.assertNotIn("repair_delivery", cli.call_args.kwargs)
+        Path(job["run_dir"]).mkdir()
+        with patch.object(dispatch, "native", return_value=self._query("Planned")) as cli:
+            with self.assertRaisesRegex(ValueError, "unused native"):
+                dispatch.step(args)
+            cli.assert_called_once_with(args, job["run_dir"], "mode4-query-repair")
+        with patch.object(dispatch, "native", side_effect=[self._query(), None]):
+            self.assertEqual(dispatch.step(args), ("unknown", 7))
+        with patch.object(dispatch, "native", side_effect=[self._query("Planned"), None,
+                                                           self._query("Published")]) as cli:
+            self.assertEqual(dispatch.step(args), ("Published", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list],
+                             ["mode4-query-repair", "mode4-resume-repair", "mode4-query-repair"])
+
+    def test_driver_waits_for_drains_and_never_resumes_a_closing_or_substituted_journal(self):
+        args = self._dispatcher()
+        with open_queue(self.path, self.cfg) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+        for rec, status in ((None, "unknown"), (self._query("Planned", revalidated=False), "unknown"),
+                            (self._query("Planned", output_closing=True), "Planned"),
+                            (self._query("Published", output_drained=False), "awaiting-output")):
+            with patch.object(dispatch, "native", return_value=rec) as cli:
+                self.assertEqual(dispatch.step(args), (status, 7))
+                self.assertEqual(cli.call_count, 1)
+        for bad in (self._query("Missing", output_drained=True), self._query("Missing", output_closing=None),
+                    self._query("Missing", captured_sequence_decimal="33"),
+                    self._query("Planned", source_released=True), self._query("Published", all_cleanup_complete=True)):
+            with patch.object(dispatch, "native", return_value=bad) as cli:
+                with self.assertRaises(ValueError):
+                    dispatch.step(args)
+                self.assertEqual(cli.call_count, 1)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.begin_accepted_close(lambda _: self.accepted_query(7),
+                             lambda *_: (None, self.accepted_snapshots(7)[1])), "close-debt")
+        with patch.object(dispatch, "native") as cli:
+            self.assertEqual(dispatch.step(args), ("query-close", 7))
+            cli.assert_not_called()
+
+    def test_conflicting_or_incomplete_request_log_preserves_publication_for_requery(self):
+        args = self._dispatcher()
+        with open_queue(self.path, self.cfg) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+        with patch.object(dispatch, "native", return_value=self._query("Published")) as cli:
+            with args.arrivals.open("rb") as producer:
+                fcntl.flock(producer, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    dispatch.step(args)
+            for events in ("[", "{}", "[[10,[]],[9,[]]]", "[[true,[]]]", "[[1,[22]]]"):
+                args.arrivals.write_text(events)
+                with self.assertRaises(ValueError):
+                    dispatch.step(args)
+            with open_queue(self.path, self.cfg, create=False) as q:
+                self.assertEqual(q.next_action(), ("query", 7))
+                self.assertEqual(q.restore().observations, 0)
+            args.arrivals.write_text("[[10,[3]]]")
+            self.assertEqual(dispatch.step(args), ("Published", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list], ["mode4-query-repair"] * 7)
+
+    def test_driver_rejects_lost_registration_and_invalid_saved_allocations(self):
+        args = self._dispatcher()
+        with self.assertRaises(FileNotFoundError), open_queue(self.path.parent / "absent", self.cfg, create=False):
+            pass
+        with open_queue(self.path, self.cfg) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+            body, = q.db.execute("SELECT binding FROM stripe_inputs").fetchone()
+            record = json.loads(body)
+            record["source_snapshot"]["revisions"][0]["allocations"].pop()
+            with q.db:
+                q.db.execute("UPDATE stripe_inputs SET binding=?", (encode(record),))
+        with self.assertRaisesRegex(ValueError, "twelve distinct"):
+            dispatch.step(args)
 
     def test_invalid_full_export_cannot_be_bound_or_dispatched(self):
         cases = [

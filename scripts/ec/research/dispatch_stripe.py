@@ -1,0 +1,85 @@
+"""Register a native repair batch or advance one durable stripe on this host."""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+if __package__:
+    from .native_queue import is_stripe_policy, open_queue
+    from .recover_accepted_repair import RequestStream, native, read_json
+else:
+    from native_queue import is_stripe_policy, open_queue
+    from recover_accepted_repair import RequestStream, native, read_json
+
+
+def _exists(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def step(args):
+    cfg = read_json(args.registration)
+    if not is_stripe_policy(cfg):
+        raise ValueError("expected a stripe policy")
+    for job in cfg["jobs"].values():
+        for key in ("run_dir", "session_run_dir", "source_export"):
+            path = Path(job[key])
+            if not path.is_absolute() or path.resolve() != path:
+                raise ValueError("expected a canonical absolute path for " + key)
+        if args.initialize and _exists(Path(job["run_dir"])):
+            raise ValueError("a new registration requires unused SDK journals")
+
+    with open_queue(args.database, cfg, create=args.initialize) as queue:
+        if args.initialize:
+            if queue.db.execute("SELECT 1 FROM actions LIMIT 1").fetchone():
+                raise ValueError("batch has already started")
+            return "registered", None
+        stream = RequestStream(queue, args.arrivals)
+
+        def query(run):
+            return native(args, run, "mode4-query-repair")
+
+        def prepare(_, job, recovering=False):
+            run = job["run_dir"]
+            table = read_json(Path(job["source_export"]))
+            if table.get("metadata_observation_only") is not True or table.get("gc_authorized") is not False:
+                raise ValueError("expected a native read allocation export")
+            if _exists(Path(run)):
+                if not recovering:
+                    raise ValueError("refusing to replace an existing native journal")
+                receipt = query(run)
+            else:
+                expected = job["expect"]
+                fields = dict(session_run_dir=job["session_run_dir"], repair_stripe_decimal=expected["stripe_decimal"],
+                              repair_mask_decimal=expected["replacement_mask_decimal"], repair_mode=expected["strategy"],
+                              repair_window_decimal=expected["window"], repair_layout=expected.get("repair_layout", "full"),
+                              repair_source_order=",".join(map(str, expected["source_order"])))
+                if expected["strategy"] == "helper":
+                    fields["repair_delivery"] = expected["delivery"]
+                receipt = native(args, run, "mode4-prepare-repair", **fields)
+            return (receipt, table) if receipt is not None else None
+
+        return queue.drive_once(prepare=prepare, recover_prepared=lambda i, job: prepare(i, job, True),
+                                query=query, resume=lambda run: native(args, run, "mode4-resume-repair"),
+                                clock=stream.receipt_time, arrivals=stream.arrivals)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--initialize", action="store_true", help="register only, before preparing any SDK journals")
+    parser.add_argument("--registration", required=True, type=Path,
+                        help="stripe JSON with session_run_dir and active source_export paths per job")
+    parser.add_argument("--database", required=True, type=Path)
+    parser.add_argument("--arrivals", required=True, type=Path, help="durable array of [monotonic_ns, path] from start")
+    parser.add_argument("--file-cli", required=True, type=Path, help="native ec_file_cli executable")
+    parser.add_argument("--client-config", required=True, type=Path)
+    status, file = step(parser.parse_args())
+    print(json.dumps({"status": status, "file": file}))
+    return 0 if status in ("registered", "Published", "finished", "finished-with-superseded") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
