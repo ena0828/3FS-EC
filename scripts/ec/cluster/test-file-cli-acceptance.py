@@ -244,18 +244,43 @@ class FileCliAcceptanceTests(unittest.TestCase):
             package = Path(temp) / 'package-services.py'
             sources = package.with_name('cluster')
             sources.mkdir()
-            names = ['file-cli-acceptance.py', 'tree-gc-acceptance.py', 'prepare-fuse-file.py', 'prepare-fuse-read.py', 'generate.py',
-                     'native_v2_config.py', 'mode4-mount-acceptance.py', 'mode4-usrbio-acceptance.py',
-                     'fuse-read-acceptance.py', 'mode4-lifecycle-acceptance.py']
-            for name in names:
+            api = ['file-cli-acceptance.py', 'tree-gc-acceptance.py', 'kv-replay.py', 'kv-replay-native.py']
+            mount_scripts = ['prepare-fuse-file.py', 'prepare-fuse-read.py', 'generate.py', 'native_v2_config.py',
+                             'mode4-mount-acceptance.py', 'mode4-usrbio-acceptance.py', 'fuse-read-acceptance.py',
+                             'mode4-lifecycle-acceptance.py']
+            for name in api + mount_scripts:
                 (sources / name).write_text('# source')
-            for file_api, mount, expected in [(False, False, []), (True, False, names[:2]), (True, True, names)]:
+            traces = package.with_name('traces')
+            (traces / 'inputs').mkdir(parents=True)
+            (traces / 'licenses').mkdir()
+            modules = ['kv_trace.py', 'replay_input.py', 'replay_model.py']
+            for name in modules:
+                (traces / name).write_text('# source')
+            for name in ['b.source.json', 'unrelated.json', 'a.source.json']:
+                (traces / 'inputs' / name).write_text('{}')
+            (traces / 'licenses/Qwen-Bailian-LICENSE').write_text('license')
+            common = [('scripts/' + n, 'script') for n in api + modules]
+            common += [('scripts/trace-inputs/' + n, 'source-descriptor') for n in ('a.source.json', 'b.source.json')]
+            common += [('scripts/trace-inputs/Qwen-Bailian-LICENSE', 'license')]
+            mounted = common + [('scripts/' + n, 'script') for n in mount_scripts]
+
+            def include(source, relative, kind):
+                self.assertTrue(source.is_file(), source)
+                self.assertEqual(source.name, Path(relative).name)
+                copied.append((relative, kind))
+
+            for file_api, mount, expected in [(False, False, []), (True, False, common), (True, True, mounted)]:
                 copied = []
                 env = dict(Path=Path, __file__=str(package), bundle_manifest={'file_api': file_api},
-                           args=SimpleNamespace(ec_file_mount=mount),
-                           include=lambda source, relative, kind: copied.append(source.name))
+                           args=SimpleNamespace(ec_file_mount=mount), include=include)
                 exec(code, env)
                 self.assertEqual(copied, expected)
+            for name in api:
+                with self.subTest(missing=name):
+                    (sources / name).unlink()
+                    with self.assertRaisesRegex(RuntimeError, 'Missing file API acceptance source'):
+                        exec(code, env)
+                    (sources / name).write_text('# source')
             (sources / 'fuse-read-acceptance.py').unlink()
             with self.assertRaisesRegex(RuntimeError, 'Missing mode4 preparation source'):
                 exec(code, env)

@@ -20,8 +20,8 @@ PROFILE = "native-gc-local-14-storage-14-targets"
 BUNDLE_SCRIPTS = {
     "native_managed_domain.py": "b23e2319dacfa40469f5e9cdb0592df2c38ee958e575b983dfa47a765a75883b",
     "experiment-runner.py": "974894b54d1c4690477fdde963efc61090972baa32cc1130fb1ac749f6eb509c",
-    "ack-service-acceptance.py": "97488e7109c7b6c76d6180dc7203dd02c11910199bfaa13487f47929e4e39769",
-    "file-command.py": "05ec1363e875bf5d4782ee21049feedcbccb2b6ec9da60d7c4b3c8ce1fc0966e",
+    "ack-service-acceptance.py": "6a894c5da58733dc03a2486ea737c5cb709211335b5b7e31b882e02ca8b15480",
+    "file-command.py": "ea41f0e45bc9b9b802cc9fd164f67972726cdc4872a79785a31849187df54e5e",
     "native-v2.py": "facd989833b438ecd1daf1bc7a5a50eeef80091831d35a89ef40f960bad8cd4c",
     "native_v2_config.py": "0df292a644b782c7f85e0313ae6680a48f5ab3e67d1e13ea005544ebbdf6fe96",
     "native_fault_control.py": "72f362337906b20f8da4272150d333880cba6bfaf2834bbdc7e93eda08b4a4b0",
@@ -45,6 +45,12 @@ def module(path, name):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_bundle(scripts, file_driver):
+    require(digest(file_driver) == FILE_DRIVER_SHA, "File acceptance dependency differs")
+    for name, expected in BUNDLE_SCRIPTS.items():
+        require(digest(scripts / name) == expected, f"Bundle dependency differs: {name}")
 
 
 def control_json(w, text):
@@ -292,9 +298,7 @@ def main():
     for path in (args.root, args.file_driver):
         require(path.is_absolute() and path == path.resolve(), "Paths must be absolute and nonredirected")
     scripts = args.root / "scripts"
-    require(digest(args.file_driver) == FILE_DRIVER_SHA, "File acceptance dependency differs")
-    for name, expected in BUNDLE_SCRIPTS.items():
-        require(digest(scripts / name) == expected, f"Bundle dependency differs: {name}")
+    verify_bundle(scripts, args.file_driver)
     f = module(args.file_driver, "spare_file_acceptance")
     w = module(scripts / "experiment-runner.py", "spare_owned_runner")
     transport = module(scripts / "ack-service-acceptance.py", "spare_owned_commands")

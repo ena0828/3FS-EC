@@ -233,6 +233,20 @@ class SupervisorCommandTests(unittest.TestCase):
         for name, expected in FAULT.BUNDLE_SCRIPTS.items():
             self.assertEqual(FAULT.digest(HERE / name), expected, name)
         self.assertEqual(FAULT.digest(HERE / 'file-cli-acceptance.py'), FAULT.FILE_DRIVER_SHA)
+        bundle = self.root / 'dependency-check'
+        bundle.mkdir()
+        driver = bundle / 'file-cli-acceptance.py'
+        for name in (*FAULT.BUNDLE_SCRIPTS, driver.name):
+            (bundle / name).write_bytes((HERE / name).read_bytes())
+        FAULT.verify_bundle(bundle, driver)
+        for name in ('ack-service-acceptance.py', 'file-command.py'):
+            with self.subTest(dependency=name):
+                script = bundle / name
+                saved = script.read_bytes()
+                script.write_bytes(saved + b'\n')
+                with self.assertRaisesRegex(RuntimeError, 'Bundle dependency differs: ' + name):
+                    FAULT.verify_bundle(bundle, driver)
+                script.write_bytes(saved)
         runner = self.runner()
         action_path = runner.report / 'actions.json'
         action_path.write_bytes(RUNNER.json_data({'fault': self.action}))
