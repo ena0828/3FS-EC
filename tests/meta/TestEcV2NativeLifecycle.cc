@@ -58,6 +58,7 @@
 #include "meta/store/DirEntry.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/EcFileSessionCatalog.h"
+#include "meta/store/EcFileTreeReadCatalog.h"
 #include "meta/store/EcTreeGcCatalog.h"
 #include "meta/store/EcFileOutputResolutionCatalog.h"
 #include "meta/store/EcFileRepairCatalog.h"
@@ -124,6 +125,17 @@ struct PublishReplyDrop {
   bool failNextSeal = false;
   bool rejectNextAcquire = false;
   std::optional<AcquireEcTreeReadReq> interruptedAcquire;
+  // Lose a committed reply over TCP, then withhold the same operation's
+  // recovery responses through shutdown. Only a new mount may observe them.
+  struct MountedLoss {
+    Uuid session = Uuid::zero();
+    bool withholding = false;
+    bool changed = false;
+    size_t acquires = 0, queries = 0, cleanups = 0;
+    Uuid query = Uuid::zero();
+    std::optional<AdvanceEcFilePwriteReq> cleanup;
+    std::optional<EcTreeReadIntent> acquired;
+  } mountedLoss;
   Uuid withholdResolution = Uuid::zero();
   bool canceledBeforeError = false;
   size_t mountedBeginDrops = 0;
@@ -242,22 +254,23 @@ class DropPublishMetaService : public MetaSerdeService {
         ++fault_.mountedBeginDrops;
       }
     }
-    if (drop) {
-      const auto transport = ctx.transport();
-      int result = -1;
-      if (transport->isTCP()) {
-        const auto &handler = static_cast<const net::EventLoop::EventHandler &>(*transport);
-        result = ::shutdown(handler.fd(), SHUT_RDWR);
-      }
-      transport->invalidate(false);
-      {
-        std::lock_guard lock(fault_.mutex);
-        fault_.mountedShutdownResult = result;
-        fault_.mountedShutdownFinished = true;
-      }
-      fault_.mountedChanged.notify_all();
-    }
+    if (drop) loseMountedReply(ctx);
     co_return response;
+  }
+  void loseMountedReply(serde::CallContext &ctx) {
+    const auto transport = ctx.transport();
+    int result = -1;
+    if (transport->isTCP()) {
+      const auto &handler = static_cast<const net::EventLoop::EventHandler &>(*transport);
+      result = ::shutdown(handler.fd(), SHUT_RDWR);
+    }
+    transport->invalidate(false);
+    {
+      std::lock_guard lock(fault_.mutex);
+      fault_.mountedShutdownResult = result;
+      fault_.mountedShutdownFinished = true;
+    }
+    fault_.mountedChanged.notify_all();
   }
   CoTryTask<EcFileTruncateRsp> closeEcFileTruncateDebt(serde::CallContext &ctx,
                                                      const CloseEcFileTruncateDebtReq &req) {
@@ -330,7 +343,35 @@ class DropPublishMetaService : public MetaSerdeService {
         co_return makeError(StatusCode::kIOError, "Acquire not dispatched");
       }
     }
-    co_return co_await MetaSerdeService::acquireEcTreeRead(ctx, req);
+    auto response = co_await MetaSerdeService::acquireEcTreeRead(ctx, req);
+    bool drop = false;
+    if (fault_.mountedTruncate && response && !req.stripeIndex) {
+      std::lock_guard lock(fault_.mutex);
+      auto &loss = fault_.mountedLoss;
+      if (req.intent.session == loss.session) {
+        ++loss.acquires;
+        if (loss.withholding && !loss.acquired && response->record.state == EcTreeReadState::Active) {
+          loss.acquired = response->record.intent;
+          drop = true;
+        }
+      }
+    }
+    if (drop) loseMountedReply(ctx);
+    co_return response;
+  }
+  CoTryTask<EcTreeReadRsp> queryEcTreeRead(serde::CallContext &ctx, const QueryEcTreeReadReq &req) {
+    auto response = co_await MetaSerdeService::queryEcTreeRead(ctx, req);
+    if (fault_.mountedTruncate && response) {
+      std::lock_guard lock(fault_.mutex);
+      auto &loss = fault_.mountedLoss;
+      if (req.intent.session == loss.session && loss.acquired) {
+        if (!loss.queries++) loss.query = req.uuid;
+        if (loss.query != req.uuid || serde::serialize(*loss.acquired) != serde::serialize(req.intent))
+          loss.changed = true;
+        if (loss.withholding) co_return makeError(StatusCode::kIOError, "withheld read query during outage");
+      }
+    }
+    co_return response;
   }
   CoTryTask<EcFilePwriteRsp> beginEcFilePwrite(serde::CallContext &ctx, const BeginEcFilePwriteReq &req) {
     using Fault = PublishReplyDrop::WriteFault;
@@ -361,6 +402,31 @@ class DropPublishMetaService : public MetaSerdeService {
     }
     auto response = co_await MetaSerdeService::advanceEcFilePwrite(ctx, req);
     bool drop = false;
+    if (fault_.mountedTruncate && response && req.action == EcFileAdvanceAction::CleanupChild &&
+        response->progress.child && response->progress.child->state == EcFileChildState::Fenced &&
+        response->progress.outputDrained && response->progress.sourceReleased) {
+      std::lock_guard lock(fault_.mutex);
+      auto &loss = fault_.mountedLoss;
+      if (loss.session == req.session) {
+        ++loss.cleanups;
+        if (!loss.cleanup) {
+          loss.cleanup = req;
+          loss.cleanup->user.token.clear();
+          drop = loss.withholding;
+        } else {
+          const auto &first = *loss.cleanup;
+          if (req.uuid != first.uuid || req.operation != first.operation || req.child != first.child ||
+              req.object != first.object || req.outputRevocation != first.outputRevocation ||
+              req.sourceRevocation != first.sourceRevocation)
+            loss.changed = true;
+          if (loss.withholding) co_return makeError(StatusCode::kIOError, "withheld cleanup during outage");
+        }
+      }
+    }
+    if (drop) {
+      loseMountedReply(ctx);
+      co_return response;
+    }
     if (response && req.action == EcFileAdvanceAction::Publish && response->progress.child &&
         response->progress.child->state == EcFileChildState::Published) {
       std::lock_guard lock(fault_.mutex);

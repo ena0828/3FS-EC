@@ -60,7 +60,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 bad[field]["cleanup"]["leader_reaped"] = False
             with self.subTest(field=field), self.assertRaises(ValueError):
                 RUNNER.check_meta_receipt(bad, binary, output, cases, test_filter)
-        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 64)
+        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 66)
         combined, combined_filter, combined_fuse = RUNNER.selection("service-contracts")
         self.assertEqual(combined, expected + (
             "TestMetaServiceReflection.RegistersAllMethodsIncludingBeyondDefaultFieldRank",))
@@ -270,7 +270,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 RUNNER.check_meta_receipt(invalid, binary, output, cases, test_filter)
 
     def test_fixed_sets_and_required_cli(self):
-        self.assertEqual(len(set(RUNNER.META_CASES)), 39)
+        self.assertEqual(len(set(RUNNER.META_CASES)), 41)
         self.assertIn("TestEcFileOutputResolution.PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
                       RUNNER.META_CASES)
         source = (Path(__file__).resolve().parents[3] / "tests/meta/EcRmwBindConflictNativeTests.inc").read_text(encoding="utf-8")

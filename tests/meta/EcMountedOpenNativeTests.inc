@@ -1,6 +1,57 @@
 // Reuse the real mount worker, Meta TCP and FDB fixture. The second test
 // prepares two precise pre-restart journal states without simulating a reply.
-class TestEcMountedOpenRecovery : public TestEcMountedTruncateRecovery {};
+class TestEcMountedOpenRecovery : public TestEcMountedTruncateRecovery {
+ protected:
+  void loseCommittedReply() {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.mountedLoss.session = handle_.session;
+    replyDrop_.mountedLoss.withholding = true;
+  }
+
+  void stopWithUnobservedReply(std::string_view prefix, std::filesystem::path &path) {
+    {
+      std::unique_lock lock(replyDrop_.mutex);
+      ASSERT_TRUE(replyDrop_.mountedChanged.wait_for(lock, std::chrono::seconds(5),
+                                                    [&] { return replyDrop_.mountedShutdownFinished; }));
+      ASSERT_EQ(replyDrop_.mountedShutdownResult, 0);
+    }
+    // stop() really runs retireOpen. Keep its recovery reply unavailable too.
+    ASSERT_OK(mount_->stop());
+    ASSERT_FALSE(mount_->remoteCleanupComplete());
+    auto dirs = state_->sessions();
+    ASSERT_OK(dirs);
+    ASSERT_EQ(dirs->size(), 1u);
+    auto operations = state_->operations(dirs->front());
+    ASSERT_OK(operations);
+    ASSERT_EQ(operations->size(), 1u);
+    ASSERT_TRUE(operations->front().name.starts_with(prefix));
+    path = dirs->front() / operations->front().name;
+    ASSERT_FALSE(std::filesystem::exists(dirs->front() / ("terminal-" + operations->front().name)));
+    ASSERT_FALSE(std::filesystem::exists(dirs->front() / "terminal-session"));
+    ASSERT_FALSE(std::filesystem::exists(dirs->front() / "closed"));
+    mount_.reset();
+    state_.reset();
+  }
+
+  void recoverUnobservedReply(const std::filesystem::path &path) {
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.mountedLoss.withholding = false;
+    }
+    ASSERT_NO_FATAL_FAILURE(attachState(false));
+    ASSERT_OK(blockingWait(mount_->recoverState()));
+    ASSERT_OK(blockingWait(mount_->recoverState()));
+    auto active = state_->sessions();
+    ASSERT_OK(active);
+    ASSERT_TRUE(active->empty());
+    auto ops = state_->operations(path.parent_path());
+    ASSERT_OK(ops);
+    ASSERT_TRUE(ops->empty());
+    EXPECT_TRUE(std::filesystem::exists(path.parent_path() / ("terminal-" + path.filename().string())));
+    EXPECT_TRUE(std::filesystem::exists(path.parent_path() / "terminal-session"));
+    EXPECT_TRUE(std::filesystem::exists(path.parent_path() / "closed"));
+  }
+};
 
 TEST_F(TestEcMountedOpenRecovery, RejectedCreatesReleaseQuotaBeforePermissionsReturn) {
   expectedWork_ = ExpectedWork::Session;
@@ -283,6 +334,90 @@ TEST_F(TestEcMountedOpenRecovery, FailedZeroSourcePublicationReleasesAllDrainedA
   EXPECT_TRUE(read->allReleased);
 }
 
+TEST_F(TestEcMountedOpenRecovery, RestartConfirmsFencedCleanupAfterLostReply) {
+  using hf3fs::client::ec::EcFilePwriteJournal;
+  expectedWork_ = ExpectedWork::SessionReadWrite;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  replyDrop_.mountedTruncate->armWritePublication(handle_.object);
+  loseCommittedReply();
+  const std::array<uint8_t, 5> payload{2, 3, 5, 7, 11};
+  auto failed = blockingWait(mount_->write(handle_, user_, 0, payload));
+  ASSERT_FALSE(failed);
+  std::filesystem::path path;
+  ASSERT_NO_FATAL_FAILURE(stopWithUnobservedReply("write-", path));
+  const auto trace = replyDrop_.mountedTruncate->snapshot();
+  ASSERT_FALSE(trace.writeChild.is_nil());
+  ASSERT_FALSE(trace.changed);
+  ASSERT_EQ(trace.setupErrors, 0u);
+  ASSERT_EQ(trace.conflicts, 1u);
+  auto saved = EcFilePwriteJournal::inspectExisting(path);
+  ASSERT_OK(saved);
+  ASSERT_TRUE((*saved)->latest());
+  ASSERT_TRUE((*saved)->latest()->parent);
+  ASSERT_EQ((*saved)->latest()->parent->fencedChild, trace.writeChild);
+  ASSERT_EQ((*saved)->latest()->parent->confirmedPrefix, 0u);
+  ASSERT_EQ((*saved)->latest()->cleanedMask, 0u);
+  const auto operation = (*saved)->record().operation;
+  const auto child = (*saved)->record().children[0];
+  saved->reset();
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    const auto &loss = replyDrop_.mountedLoss;
+    ASSERT_EQ(loss.cleanups, 2u);  // Original cleanup and shutdown retry.
+    ASSERT_FALSE(loss.changed);
+    ASSERT_TRUE(loss.cleanup);
+    ASSERT_EQ(loss.cleanup->child, trace.writeChild);
+    ASSERT_EQ(loss.cleanup->operation, operation);
+    ASSERT_EQ(loss.cleanup->uuid, child.cleanup);
+    ASSERT_EQ(loss.cleanup->outputRevocation, child.outputRevocation);
+    ASSERT_EQ(loss.cleanup->sourceRevocation, child.sourceRevocation);
+  }
+  auto checkAbort = [&] {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+    auto execution = blockingWait(EcFileExecutionCatalog::get(tx, handle_.owner, handle_.object, trace.writeChild));
+    ASSERT_OK(execution);
+    ASSERT_EQ(execution->record.state, EcFileExecutionState::Aborted);
+    ASSERT_EQ(execution->record.child.source.kind, EcTreeSlotKind::Zero);
+    ASSERT_TRUE(execution->record.drain);
+    ASSERT_TRUE(execution->record.drain->verifiedManifest);
+    ASSERT_TRUE(execution->record.allocations);
+    ASSERT_EQ(execution->record.allocations->size(), 12u);
+    for (const auto &candidate : execution->record.candidates) {
+      ASSERT_OK(blockingWait(EcFileExecutionCatalog::requireUnheld(*raw, handle_.object, candidate.identity)));
+    }
+    auto parent = blockingWait(EcFileMutationCatalog::query(tx, handle_.object, operation, handle_.owner));
+    ASSERT_OK(parent);
+    ASSERT_TRUE(*parent);
+    ASSERT_EQ((**parent).state, EcFileMutationState::ClosedLogical);
+    ASSERT_EQ((**parent).fencedChild, trace.writeChild);
+    ASSERT_EQ((**parent).confirmedPrefix, 0u);
+  };
+  ASSERT_NO_FATAL_FAILURE(checkAbort());
+  ASSERT_NO_FATAL_FAILURE(recoverUnobservedReply(path));
+  ASSERT_NO_FATAL_FAILURE(checkAbort());
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_EQ(replyDrop_.mountedLoss.cleanups, 3u);
+    ASSERT_FALSE(replyDrop_.mountedLoss.changed);
+  }
+  auto final = EcFilePwriteJournal::inspectExisting(path);
+  ASSERT_OK(final);
+  ASSERT_TRUE((*final)->latest());
+  EXPECT_EQ((*final)->latest()->cleanedMask, 1u);
+  auto raw = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*raw, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto opened = blockingWait(mount_->open(**inode, user_, O_RDONLY));
+  ASSERT_OK(opened);
+  auto read = blockingWait(mount_->read(opened->handle, user_, 0, payload.size(), true));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->length, 0u);
+  EXPECT_EQ(read->data.size(), 0u);
+  EXPECT_TRUE(read->allReleased);
+}
+
 TEST_F(TestEcMountedOpenRecovery, RetiringFailedWritesNeverUploadsTheSavedPayload) {
   using Fault = PublishReplyDrop::WriteFault;
   ASSERT_NO_FATAL_FAILURE(startMount());
@@ -372,6 +507,74 @@ TEST_F(TestEcMountedOpenRecovery, MissingReadCannotRetireUntilTheSessionExcludes
   state_.reset();
   ASSERT_NO_FATAL_FAILURE(attachState(false));
   ASSERT_OK(blockingWait(mount_->recoverState()));
+}
+
+TEST_F(TestEcMountedOpenRecovery, RestartReleasesReadAfterLostAcquireReply) {
+  using hf3fs::client::ec::EcTreeReadJournal;
+  expectedWork_ = ExpectedWork::SessionReadWrite;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  const std::array<uint8_t, 5> payload{31, 0, 255, 13, 17};
+  auto written = blockingWait(mount_->write(handle_, user_, 0, payload));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, payload.size());
+  loseCommittedReply();
+  auto failed = blockingWait(mount_->read(handle_, user_, 0, payload.size(), true));
+  ASSERT_FALSE(failed);
+  ASSERT_ERROR(blockingWait(mount_->flush(handle_, user_)), StorageClientCode::kResourceBusy);
+  std::filesystem::path path;
+  ASSERT_NO_FATAL_FAILURE(stopWithUnobservedReply("read-", path));
+  auto saved = EcTreeReadJournal::inspectExisting(path);
+  ASSERT_OK(saved);
+  ASSERT_TRUE((*saved)->latest());
+  ASSERT_TRUE((*saved)->latest()->acquisitionIssued);
+  ASSERT_FALSE((*saved)->latest()->snapshot);
+  ASSERT_FALSE((*saved)->latest()->releaseIssued);
+  ASSERT_FALSE((*saved)->latest()->dataReady);
+  const auto run = (*saved)->record();
+  saved->reset();
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    const auto &loss = replyDrop_.mountedLoss;
+    ASSERT_TRUE(loss.acquired);
+    ASSERT_EQ(serde::serialize(*loss.acquired), serde::serialize(run.intent));
+    ASSERT_EQ(loss.acquires, 1u);
+    ASSERT_EQ(loss.queries, 2u);  // Immediate cleanup and shutdown, never flush.
+    ASSERT_EQ(loss.query, run.queryRequest);
+    ASSERT_FALSE(loss.changed);
+  }
+  auto checkRange = [&](bool released) {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeReadCatalog::transactionProfile());
+    auto range = blockingWait(EcFileTreeReadCatalog::query(tx, run.intent));
+    ASSERT_OK(range);
+    ASSERT_EQ(range->state, released ? EcTreeReadState::Released : EcTreeReadState::Active);
+    ASSERT_EQ(range->stripeCount, 1u);
+    ASSERT_EQ(range->stripes[0].slot.kind, EcTreeSlotKind::Data);
+    ASSERT_TRUE(range->stripes[0].snapshot);
+    ASSERT_EQ(range->stripes[0].snapshot->pin, run.intent.selection.pins[0].pin);
+    if (released) EXPECT_EQ(range->revocations[0], run.revocations[0]);
+    auto session = blockingWait(EcFileSessionCatalog::get(tx, handle_.object, handle_.session, handle_.owner));
+    ASSERT_OK(session);
+    EXPECT_EQ(session->state, released ? EcFileSessionState::Closed : EcFileSessionState::Closing);
+    EXPECT_EQ(session->activeReadRanges, released ? 0u : 1u);
+  };
+  ASSERT_NO_FATAL_FAILURE(checkRange(false));
+  ASSERT_NO_FATAL_FAILURE(recoverUnobservedReply(path));
+  ASSERT_NO_FATAL_FAILURE(checkRange(true));
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.mountedLoss.acquires, 1u);
+    EXPECT_EQ(replyDrop_.mountedLoss.queries, 3u);
+    EXPECT_FALSE(replyDrop_.mountedLoss.changed);
+  }
+  auto final = EcTreeReadJournal::inspectExisting(path);
+  ASSERT_OK(final);
+  ASSERT_TRUE((*final)->latest());
+  ASSERT_TRUE((*final)->latest()->snapshot);
+  EXPECT_TRUE((*final)->latest()->releaseIssued);
+  EXPECT_FALSE((*final)->latest()->dataReady);
+  EXPECT_EQ((*final)->latest()->snapshot->state, EcTreeReadState::Released);
+  EXPECT_EQ((*final)->latest()->snapshot->revocations[0], run.revocations[0]);
 }
 
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
