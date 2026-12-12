@@ -1,9 +1,10 @@
 #pragma once
-#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/experimental/coro/Baton.h>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -70,21 +71,34 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                                                         storage::client::EcRequestControl::TransportPolicy::TcpOnly,
                                                     bool readQuorumFirst = false);
   ~EcFileMount();
+  // Only synchronous FUSE callbacks may wait here. Ring coroutines must
+  // never block the executor that delivers the outstanding result.
+  enum class AdmissionMode { Try, Wait };
   CoTryTask<Void> recoverState();
-  CoTryTask<EcMountOpenResult> open(meta::Inode, flat::UserInfo, int flags);
+  CoTryTask<EcMountOpenResult> open(meta::Inode, flat::UserInfo, int flags, AdmissionMode = AdmissionMode::Try);
   CoTryTask<EcMountOpenResult> create(meta::PathAt,
                                       flat::UserInfo,
                                       int flags,
                                       uint32_t permission,
-                                      uint32_t shardBytes);
-  CoTryTask<EcMountReadResult> read(EcMountHandle, flat::UserInfo, uint64_t offset, uint64_t length, bool shortWindow);
+                                      uint32_t shardBytes,
+                                      AdmissionMode = AdmissionMode::Try);
+  CoTryTask<EcMountReadResult> read(EcMountHandle,
+                                    flat::UserInfo,
+                                    uint64_t offset,
+                                    uint64_t length,
+                                    bool shortWindow,
+                                    AdmissionMode = AdmissionMode::Try);
   // Copies bytes synchronously before returning the lazy task. Admission and
   // length are checked first; the worker never sees the caller's span.
-  CoTryTask<uint64_t> write(EcMountHandle, flat::UserInfo, uint64_t offset, std::span<const uint8_t>);
-  CoTryTask<uint64_t> truncate(EcMountHandle, flat::UserInfo, uint64_t length);
-  CoTryTask<Void> release(EcMountHandle, flat::UserInfo);
-  CoTryTask<Void> flush(EcMountHandle, flat::UserInfo);
-  CoTryTask<meta::EcFileSyncRecord> fsync(EcMountHandle, flat::UserInfo);
+  CoTryTask<uint64_t> write(EcMountHandle,
+                            flat::UserInfo,
+                            uint64_t offset,
+                            std::span<const uint8_t>,
+                            AdmissionMode = AdmissionMode::Try);
+  CoTryTask<uint64_t> truncate(EcMountHandle, flat::UserInfo, uint64_t length, AdmissionMode = AdmissionMode::Try);
+  CoTryTask<Void> release(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
+  CoTryTask<Void> flush(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
+  CoTryTask<meta::EcFileSyncRecord> fsync(EcMountHandle, flat::UserInfo, AdmissionMode = AdmissionMode::Try);
   // Caller first joins all ring/watch/request users. Local uncertainty returns
   // failure, requiring the existing application-level fail-stop before globals.
   Result<Void> stop() noexcept;
@@ -130,9 +144,11 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
         : core(std::move(c)) {}
     Admission(const Admission &) = delete;
     std::shared_ptr<EcFileMount> core;
-    ~Admission() { core->active_.store(false); }
+    ~Admission() { core->relinquish(); }
   };
-  Result<std::shared_ptr<Admission>> admit();
+  Result<std::shared_ptr<Admission>> admit(AdmissionMode = AdmissionMode::Try);
+  void relinquish() noexcept;
+  void beginShutdown() noexcept;
   template <class T>
   static CoTryTask<T> failed(Status s) {
     co_return makeError(std::move(s));
@@ -152,8 +168,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
         held->core->pruneArchived();
         return result;
       } catch (...) {
-        held->core->closing_ = true;
-        held->core->changed_.notify_all();
+        held->core->beginShutdown();
         throw;
       }
     };
@@ -202,8 +217,10 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
   std::shared_ptr<client::ec::EcFileClient> retainedReader_;
   std::map<Uuid, Session> sessions_;
-  std::atomic_bool active_{false}, closing_{false};
   std::mutex mutex_, stopMutex_;
+  // mutex_ protects admission, shutdown and job publication together.
+  bool active_ = false, closing_ = false;
+  std::list<std::condition_variable> waiters_;
   std::condition_variable changed_;
   std::shared_ptr<JobBase> queued_;
   std::thread thread_;

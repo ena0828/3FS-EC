@@ -5,6 +5,7 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <vector>
 
 #include "fuse/EcFileMount.h"
 #include "tests/GtestHelpers.h"
@@ -64,6 +65,26 @@ struct EcFileMountTestAccess {
       r.data = std::move(p);
       return r;
     });
+  }
+  static bool recordOrder(const std::shared_ptr<EcFileMount> &core, unsigned id, std::vector<unsigned> &order) {
+    auto lease = core->admit(EcFileMount::AdmissionMode::Wait);
+    if (!lease) return false;
+    order.push_back(id);
+    return true;
+  }
+  static bool waitForSlot(std::shared_ptr<EcFileMount> core) {
+    return bool(core->admit(EcFileMount::AdmissionMode::Wait));
+  }
+  static bool queued(const std::shared_ptr<EcFileMount> &core, size_t count) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+      {
+        std::lock_guard lock(core->mutex_);
+        if (core->waiters_.size() == count) return true;
+      }
+      std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
   }
   static bool accepts(std::shared_ptr<EcFileMount> core) { return bool(core->admit()); }
 };
@@ -152,6 +173,72 @@ TEST(TestEcFileMount, DroppedWaiterStillJoinsOwnedWorkerAndHeldOutputKeepsAdmiss
   ASSERT_OK(second->stop());
   EXPECT_EQ(output->data.bytes()[0], 17);
   secondCleanup.dismiss();
+}
+TEST(TestEcFileMount, SynchronousWaitersRespectPayloadLifetimeAndQueueOrder) {
+  using Access = EcFileMountTestAccess;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = folly::coro::blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  std::vector<unsigned> order;
+  std::vector<std::future<bool>> waiting;
+  for (unsigned i = 0; i < 8; ++i) {
+    waiting.emplace_back(std::async(std::launch::async, [&, i] { return Access::recordOrder(core, i, order); }));
+    ASSERT_TRUE(Access::queued(core, i + 1));
+  }
+  EXPECT_FALSE(Access::accepts(core));
+  EXPECT_EQ(output->data.bytes()[0], 17);
+  *output = EcMountReadResult{};
+  for (auto &w : waiting) EXPECT_TRUE(w.get());
+  EXPECT_EQ(order, (std::vector<unsigned>{0, 1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_TRUE(Access::accepts(core));
+}
+TEST(TestEcFileMount, ShutdownWakesAllWaitersWithoutReclaimingHeldOutput) {
+  using Access = EcFileMountTestAccess;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = folly::coro::blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  auto first = std::async(std::launch::async, Access::waitForSlot, core);
+  auto second = std::async(std::launch::async, Access::waitForSlot, core);
+  ASSERT_TRUE(Access::queued(core, 2));
+  ASSERT_OK(core->stop());
+  EXPECT_EQ(first.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+  EXPECT_FALSE(first.get());
+  EXPECT_FALSE(second.get());
+  EXPECT_EQ(output->data.bytes()[0], 17);
+  *output = EcMountReadResult{};
+  EXPECT_FALSE(Access::waitForSlot(core));
+}
+TEST(TestEcFileMount, TimeoutDoesNotStealTheSlotOrLeaveAWaiter) {
+  using Access = EcFileMountTestAccess;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = folly::coro::blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(Access::waitForSlot(core));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_TRUE(Access::queued(core, 0));
+  EXPECT_FALSE(Access::accepts(core));
+  *output = EcMountReadResult{};
+  EXPECT_TRUE(Access::waitForSlot(core));
 }
 TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepeat) {
   // Exercise real exclusive files/fsync/index updates, with synthetic terminal

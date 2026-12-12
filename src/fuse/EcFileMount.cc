@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstring>
 #include <fcntl.h>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/logging/xlog.h>
 
@@ -101,16 +102,38 @@ Result<std::shared_ptr<EcFileMount>> EcFileMount::start(std::shared_ptr<EcFileMo
   self->stopped_ = false;
   return self;
 }
-Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit() {
-  if (closing_ || state_->poisoned()) return makeError(StorageClientCode::kResourceBusy);
-  bool expected = false;
-  if (!active_.compare_exchange_strong(expected, true)) return makeError(StorageClientCode::kResourceBusy);
-  try {
-    return std::make_shared<Admission>(shared_from_this());
-  } catch (...) {
-    active_ = false;
-    throw;
+Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit(AdmissionMode mode) {
+  std::unique_lock lock(mutex_);
+  if (closing_) return makeError(StorageClientCode::kResourceBusy);
+  auto pos = waiters_.end();
+  auto remove = folly::makeGuard([&] {
+    if (pos != waiters_.end()) waiters_.erase(pos);
+    if (!active_ && !waiters_.empty()) waiters_.front().notify_one();
+  });
+  if (active_ || !waiters_.empty()) {
+    if (mode != AdmissionMode::Wait) return makeError(StorageClientCode::kResourceBusy);
+    const auto deadline = std::chrono::steady_clock::now() + time_;
+    pos = waiters_.emplace(waiters_.end());
+    pos->wait_until(lock, deadline, [&] { return closing_ || (!active_ && pos == waiters_.begin()); });
+    if (closing_ || std::chrono::steady_clock::now() >= deadline) return makeError(StorageClientCode::kResourceBusy);
   }
+  // A journal update can temporarily mark the state uncertain. Only the
+  // idle state, after the preceding output was released, is authoritative.
+  if (state_->poisoned()) return makeError(StorageClientCode::kResourceBusy);
+  auto lease = std::make_shared<Admission>(shared_from_this());
+  active_ = true;
+  return lease;
+}
+void EcFileMount::relinquish() noexcept {
+  std::lock_guard lock(mutex_);
+  active_ = false;
+  if (!waiters_.empty()) waiters_.front().notify_one();
+}
+void EcFileMount::beginShutdown() noexcept {
+  std::lock_guard lock(mutex_);
+  closing_ = true;
+  for (auto &waiter : waiters_) waiter.notify_one();
+  changed_.notify_all();
 }
 void EcFileMount::loop() noexcept {
   for (;;) {
@@ -181,8 +204,7 @@ Result<Void> EcFileMount::closeReader(std::shared_ptr<EcFileClient> &c) {
     c.reset();
     return Void{};
   } catch (...) {
-    closing_ = true;
-    changed_.notify_one();
+    beginShutdown();
     return makeError(StatusCode::kIOError, "local EC join unconfirmed");
   }
 }
@@ -312,12 +334,12 @@ Result<EcMountOpenResult> EcFileMount::openOwned(EcMountOpenRecord original, fla
   out.inode = std::move(rsp.inode);
   return out;
 }
-CoTryTask<EcMountOpenResult> EcFileMount::open(meta::Inode inode, flat::UserInfo u, int flags) {
+CoTryTask<EcMountOpenResult> EcFileMount::open(meta::Inode inode, flat::UserInfo u, int flags, AdmissionMode mode) {
   auto valid = validateEcMountOpenFlags(flags, false);
   if (!valid) return failed<EcMountOpenResult>(std::move(valid.error()));
   auto object = ecReadObject(inode);
   if (!object) return failed<EcMountOpenResult>(std::move(object.error()));
-  auto held = admit();
+  auto held = admit(mode);
   if (!held) return failed<EcMountOpenResult>(std::move(held.error()));
   EcMountOpenRecord r;
   r.flags = flags;
@@ -338,10 +360,11 @@ CoTryTask<EcMountOpenResult> EcFileMount::create(meta::PathAt path,
                                                  flat::UserInfo u,
                                                  int flags,
                                                  uint32_t perm,
-                                                 uint32_t shard) {
+                                                 uint32_t shard,
+                                                 AdmissionMode mode) {
   auto valid = validateEcMountOpenFlags(flags, true);
   if (!valid) return failed<EcMountOpenResult>(std::move(valid.error()));
-  auto held = admit();
+  auto held = admit(mode);
   if (!held) return failed<EcMountOpenResult>(std::move(held.error()));
   EcMountOpenRecord r;
   r.flags = flags;
@@ -364,8 +387,9 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
                                                flat::UserInfo u,
                                                uint64_t off,
                                                uint64_t len,
-                                               bool shortWindow) {
-  auto held = admit();
+                                               bool shortWindow,
+                                               AdmissionMode mode) {
+  auto held = admit(mode);
   if (!held) return failed<EcMountReadResult>(std::move(held.error()));
   auto self = shared_from_this();
   return post<EcMountReadResult>(
@@ -416,10 +440,11 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
 CoTryTask<uint64_t> EcFileMount::write(EcMountHandle h,
                                        flat::UserInfo u,
                                        uint64_t off,
-                                       std::span<const uint8_t> input) {
+                                       std::span<const uint8_t> input,
+                                       AdmissionMode mode) {
   if (input.size() > meta::kEcPwriteMaxBytes || off > UINT64_MAX - input.size())
     return failed<uint64_t>(Status(StatusCode::kInvalidArg));
-  auto held = admit();
+  auto held = admit(mode);
   if (!held) return failed<uint64_t>(std::move(held.error()));
   // One admission covers this staging copy. It is dropped before writer's
   // budget-owned input is loaded, so the two 32 MiB buffers never overlap.
@@ -564,8 +589,8 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
     throw;
   }
 }
-CoTryTask<uint64_t> EcFileMount::truncate(EcMountHandle h, flat::UserInfo u, uint64_t n) {
-  auto held = admit();
+CoTryTask<uint64_t> EcFileMount::truncate(EcMountHandle h, flat::UserInfo u, uint64_t n, AdmissionMode mode) {
+  auto held = admit(mode);
   if (!held) return failed<uint64_t>(std::move(held.error()));
   auto self = shared_from_this();
   return post<uint64_t>(*held, [self, h, u = std::move(u), n](auto) mutable -> Result<uint64_t> {
@@ -591,8 +616,8 @@ Result<Void> EcFileMount::closeSession(Session &s, flat::UserInfo u) {
   s.archived = true;
   return Void{};
 }
-CoTryTask<Void> EcFileMount::release(EcMountHandle h, flat::UserInfo u) {
-  auto held = admit();
+CoTryTask<Void> EcFileMount::release(EcMountHandle h, flat::UserInfo u, AdmissionMode mode) {
+  auto held = admit(mode);
   if (!held) return failed<Void>(std::move(held.error()));
   auto self = shared_from_this();
   return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
@@ -600,8 +625,8 @@ CoTryTask<Void> EcFileMount::release(EcMountHandle h, flat::UserInfo u) {
     return self->closeSession(*s, std::move(u));
   });
 }
-CoTryTask<Void> EcFileMount::flush(EcMountHandle h, flat::UserInfo u) {
-  auto held = admit();
+CoTryTask<Void> EcFileMount::flush(EcMountHandle h, flat::UserInfo u, AdmissionMode mode) {
+  auto held = admit(mode);
   if (!held) return failed<Void>(std::move(held.error()));
   auto self = shared_from_this();
   return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
@@ -610,8 +635,8 @@ CoTryTask<Void> EcFileMount::flush(EcMountHandle h, flat::UserInfo u) {
     return Void{};
   });
 }
-CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::UserInfo u) {
-  auto held = admit();
+CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::UserInfo u, AdmissionMode mode) {
+  auto held = admit(mode);
   if (!held) return failed<meta::EcFileSyncRecord>(std::move(held.error()));
   auto self = shared_from_this();
   return post<meta::EcFileSyncRecord>(
@@ -745,8 +770,7 @@ Result<Void> EcFileMount::stop() noexcept {
   try {
     std::lock_guard shutdown(stopMutex_);
     if (stopped_) return Void{};
-    closing_ = true;
-    changed_.notify_all();
+    beginShutdown();
     if (thread_.joinable()) thread_.join();
     if (retainedReader_) {
       auto held = retainedReader_;

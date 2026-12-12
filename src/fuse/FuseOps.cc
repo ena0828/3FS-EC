@@ -61,6 +61,8 @@ void record(std::string_view op, uid_t uid) {
 FuseClients &getFuseClientsInstance() { return d; }
 
 namespace {
+constexpr auto kWaitForEcSlot = EcFileMount::AdmissionMode::Wait;
+
 class RequestInfo : public hf3fs::RequestInfo, folly::NonCopyableNonMovable {
  public:
   RequestInfo(fuse_req_t req)
@@ -887,7 +889,7 @@ void hf3fs_setattr(fuse_req_t req, fuse_ino_t fino, struct stat *attr, int to_se
       auto handle = fi->fh ? reinterpret_cast<FileHandle *>(fi->fh)->ecFile : std::optional<EcMountHandle>{};
       if (!handle) {
         stage = "open";
-        auto opened = folly::coro::blockingWait(d.ecFiles->open(pi->inode, userInfo, O_WRONLY));
+        auto opened = folly::coro::blockingWait(d.ecFiles->open(pi->inode, userInfo, O_WRONLY, kWaitForEcSlot));
         if (!opened) {
           observeEcCallbackFailure("setattr", stage, opened.error().code());
           handle_ec_error(req, opened);
@@ -897,11 +899,12 @@ void hf3fs_setattr(fuse_req_t req, fuse_ino_t fino, struct stat *attr, int to_se
         temporary = handle;
       }
       stage = "truncate";
-      auto result = folly::coro::blockingWait(d.ecFiles->truncate(*handle, userInfo, uint64_t(attr->st_size)));
+      auto result =
+          folly::coro::blockingWait(d.ecFiles->truncate(*handle, userInfo, uint64_t(attr->st_size), kWaitForEcSlot));
       if (!result) observeEcCallbackFailure("setattr", stage, result.error().code());
       if (temporary) {
         stage = "temporary_release";
-        auto closed = folly::coro::blockingWait(d.ecFiles->release(*temporary, userInfo));
+        auto closed = folly::coro::blockingWait(d.ecFiles->release(*temporary, userInfo, kWaitForEcSlot));
         if (!closed) {
           observeEcCallbackFailure("setattr", stage, closed.error().code());
           reportEcLocalMaintenanceFailure();
@@ -1551,7 +1554,7 @@ void hf3fs_open(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
   if (isEcFile(ptr->inode) && d.ecFiles) {
     bool replied = false;
     try {
-      auto opened = folly::coro::blockingWait(d.ecFiles->open(ptr->inode, userInfo, fi->flags));
+      auto opened = folly::coro::blockingWait(d.ecFiles->open(ptr->inode, userInfo, fi->flags, kWaitForEcSlot));
       if (!opened) {
         handle_ec_error(req, opened);
         return;
@@ -1566,7 +1569,7 @@ void hf3fs_open(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
         (void)handle.release();
       else {
         fi->fh = 0;
-        auto closed = folly::coro::blockingWait(d.ecFiles->release(opened->handle, userInfo));
+        auto closed = folly::coro::blockingWait(d.ecFiles->release(opened->handle, userInfo, kWaitForEcSlot));
         if (!closed) reportEcLocalMaintenanceFailure();
       }
     } catch (...) {
@@ -1652,7 +1655,8 @@ void hf3fs_read(fuse_req_t req, fuse_ino_t fino, size_t size, off_t off, struct 
     try {
       auto user = UserInfo(Uid(fuse_req_ctx(req)->uid), Gid(fuse_req_ctx(req)->gid), d.fuseToken);
       auto read = folly::coro::blockingWait(
-          d.ecFiles->read(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, user, uint64_t(off), size, true));
+          d.ecFiles
+              ->read(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, user, uint64_t(off), size, true, kWaitForEcSlot));
       if (!read) {
         handle_error(req, read);
         return;
@@ -1808,7 +1812,8 @@ void hf3fs_write(fuse_req_t req, fuse_ino_t fino, const char *buf, size_t size, 
       auto result = folly::coro::blockingWait(d.ecFiles->write(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile,
                                                                userInfo,
                                                                uint64_t(off),
-                                                               {reinterpret_cast<const uint8_t *>(buf), size}));
+                                                               {reinterpret_cast<const uint8_t *>(buf), size},
+                                                               kWaitForEcSlot));
       if (!result) {
         handle_error(req, result);
         return;
@@ -1961,7 +1966,8 @@ void hf3fs_fsync(fuse_req_t req, fuse_ino_t fino, int datasync, struct fuse_file
     }
     try {
       auto user = UserInfo(Uid(fuse_req_ctx(req)->uid), Gid(fuse_req_ctx(req)->gid), d.fuseToken);
-      auto synced = folly::coro::blockingWait(d.ecFiles->fsync(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, user));
+      auto synced = folly::coro::blockingWait(
+          d.ecFiles->fsync(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, user, kWaitForEcSlot));
       if (!synced)
         handle_ec_error(req, synced);
       else
@@ -1989,7 +1995,8 @@ void hf3fs_flush(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
     if (d.ecFiles && fi->fh && reinterpret_cast<FileHandle *>(fi->fh)->ecFile) {
       try {
         auto u = UserInfo(Uid(fuse_req_ctx(req)->uid), Gid(fuse_req_ctx(req)->gid), d.fuseToken);
-        auto done = folly::coro::blockingWait(d.ecFiles->flush(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, u));
+        auto done = folly::coro::blockingWait(
+            d.ecFiles->flush(*reinterpret_cast<FileHandle *>(fi->fh)->ecFile, u, kWaitForEcSlot));
         if (!done) {
           observeEcCallbackFailure("flush", "recover", done.error().code());
           handle_ec_error(req, done);
@@ -2061,7 +2068,7 @@ void hf3fs_release(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
         // Linux sends FUSE_RELEASE without caller credentials. Close the session
         // under the identity bound to this kernel handle at open or create.
         auto user = UserInfo(handle.ecFile->owner.uid, handle.ecOpenerGid, d.fuseToken);
-        auto done = folly::coro::blockingWait(d.ecFiles->release(*handle.ecFile, user));
+        auto done = folly::coro::blockingWait(d.ecFiles->release(*handle.ecFile, user, kWaitForEcSlot));
         if (!done) {
           observeEcCallbackFailure("release", "close", done.error().code());
           handle_error(req, done);
@@ -2216,7 +2223,8 @@ void hf3fs_create(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t m
                                                                 userInfo,
                                                                 fi->flags,
                                                                 uint32_t(mode & ALLPERMS),
-                                                                d.config->ec_file().shard_bytes()));
+                                                                d.config->ec_file().shard_bytes(),
+                                                                kWaitForEcSlot));
       if (!opened) {
         handle_ec_error(req, opened);
         return;
@@ -2239,7 +2247,7 @@ void hf3fs_create(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t m
         (void)handle.release();
       else {
         fi->fh = 0;
-        auto closed = folly::coro::blockingWait(d.ecFiles->release(opened->handle, userInfo));
+        auto closed = folly::coro::blockingWait(d.ecFiles->release(opened->handle, userInfo, kWaitForEcSlot));
         if (!closed) reportEcLocalMaintenanceFailure();
       }
     } catch (...) {
