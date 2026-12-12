@@ -1,3 +1,29 @@
+// Check the grants returned by Meta at the receiver's first possible clock
+// preparation tick. Sampling exact seconds avoids a race with the host clock.
+void checkFileDirectActivation(const storage::EcHelperKey &key,
+                               const storage::EcRepairPlan &plan,
+                               const std::array<storage::EcHelperCapability, 10> &helpers,
+                               const std::array<storage::EcCapabilityV2, 10> &reads,
+                               const storage::EcHelperDirectDelegation &delegation) {
+  const auto tick = helpers.front().claims.issuedAtSeconds;
+  ASSERT_GT(tick, 0u);
+  for (uint8_t hop = 0; hop < helpers.size(); ++hop) {
+    SCOPED_TRACE(unsigned(hop));
+    const auto node = plan.input().sources[hop].endpoint.nodeId;
+    auto binding = storage::makeEcHelperClockBinding(plan.digest(), 0, hop, storage::kEcHelperClockDirect, 2'000'000);
+    ASSERT_OK(binding);
+    ASSERT_ERROR(storage::verifyEcClockSampleGrant(key, helpers[hop], *binding, node, tick - 1),
+                 StorageCode::kEcGrantAwaitingActivation);
+    ASSERT_OK(storage::verifyEcClockSampleGrant(key, helpers[hop], *binding, node, tick));
+    ASSERT_LE(reads[hop].claims.issuedAtSeconds, tick);
+    ASSERT_LT(tick, reads[hop].claims.expiresAtSeconds);
+  }
+  // A successful clock proposal must not precede the direct grant or its
+  // underlying Append/Query windows, even if Meta crossed a second boundary.
+  ASSERT_LE(delegation.directGrant.claims.issuedAtSeconds, tick);
+  ASSERT_OK(storage::verifyEcHelperDirectDelegation(key, plan, delegation, 0, tick));
+}
+
 // Real FDB issuance, real Meta70 response loss, ten TCP helpers and twelve
 // Engine outputs. This is a file-mode4 integration test, not an external fence.
 TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwelvePublication) {
@@ -128,6 +154,12 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     auto plan = storage::EcRepairPlan::create(a.base.plan);
     ASSERT_OK(plan);
     ASSERT_EQ((*plan)->blockCount(), 4);
+    const auto &original = *committed.access;
+    for (const auto *reply : {&original, &a}) {
+      ASSERT_TRUE(reply->base.helpers);
+      ASSERT_NO_FATAL_FAILURE(checkFileDirectActivation(
+          **helperKey, **plan, *reply->base.helpers, reply->base.pipelineReads, reply->delegation));
+    }
     for (uint32_t b = 0; b < (*plan)->blockCount(); ++b) {
       ASSERT_OK(storage::validateEcHelperDirectDelegation(**plan, a.delegation, b));
       const auto now = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(

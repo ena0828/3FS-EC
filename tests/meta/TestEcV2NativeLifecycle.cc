@@ -46,6 +46,7 @@
 #include "core/user/UserStore.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcAuthorizedV2.h"
+#include "fbs/storage/EcHelperClock.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "fdb/FDBKVEngine.h"
 #include "fuse/EcFileMount.h"

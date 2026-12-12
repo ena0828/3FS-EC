@@ -226,6 +226,13 @@ TEST_F(TestEcSharedHelperScope, AdminRediscoversTheOriginalOneOrTwoPublishedRepl
     ASSERT_TRUE(issued->access);
     const auto plan = storage::EcRepairPlan::create(issued->access->base.plan);
     ASSERT_OK(plan);
+    ASSERT_EQ(issued->access->delegation.has_value(), intent.mode == EcFileRepairMode::HelperChainDirect);
+    if (issued->access->delegation) {
+      auto key = storage::EcHelperKey::loadFile(helperKeyPath_.string());
+      ASSERT_OK(key);
+      ASSERT_NO_FATAL_FAILURE(checkFileDirectActivation(
+          **key, **plan, issued->access->helpers, issued->access->base.sourceReads, *issued->access->delegation));
+    }
     EcFileOutputIdentity identity{intent.object, intent.owner, intent.operation, intent.child,
                                   EcFileOutputOwner::Repair};
     auto auth = fileOutputRequest(identity);
