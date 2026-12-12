@@ -82,10 +82,15 @@ TEST(TestEcAppendJournal, AcceptedOffsetAndBarrierSurviveExclusiveResumeWithoutN
   ASSERT_OK(sync);
   EcAppendJournalState bs;
   bs.issued = true;
+  for (size_t i = 0; i < 4097; ++i) ASSERT_OK((*sync)->append(bs));
+  ASSERT_EQ((*sync)->latest()->sequence, 0u);
   bs.synced.emplace();
   bs.synced->intent = barrier->syncIntent;
   bs.synced->root = a.acceptedRoot;
   ASSERT_OK((*sync)->append(bs));
+  ASSERT_EQ((*sync)->latest()->sequence, 1u);
+  ASSERT_OK((*sync)->append(bs));
+  ASSERT_EQ((*sync)->latest()->sequence, 1u);
   auto changed = bs;
   changed.synced->root.sequence++;
   EXPECT_FALSE((*sync)->append(changed));

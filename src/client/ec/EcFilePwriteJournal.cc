@@ -13,7 +13,6 @@
 
 namespace hf3fs::client::ec {
 namespace {
-constexpr uint64_t kMaximumStates = 4096;
 constexpr size_t kMaximumFileBytes = 256u << 10;
 struct Fd {
   int value = -1;
@@ -120,7 +119,7 @@ Result<std::unique_ptr<EcFilePwriteJournal>> EcFilePwriteJournal::open(const std
       uint64_t sequence = 0;
       const auto parsed = std::from_chars(name.data() + 6, name.data() + 26, sequence);
       if (parsed.ec != std::errc{} || parsed.ptr != name.data() + 26 || name != stateName(sequence) ||
-          ++count > kMaximumStates)
+          ++count > kEcPwriteMaxStates)
         return makeError(StatusCode::kInvalidFormat, "invalid/excessive file run sequence");
       maximum = std::max(maximum, sequence);
       errno = 0;
@@ -189,8 +188,14 @@ Result<Void> EcFilePwriteJournal::append(EcPwriteRunProgress progress) {
   if (poisoned_)
     return makeError(StatusCode::kIOError, "file run requires close and explicit resume after persistence error");
   try {
-    if (latest_ && latest_->sequence >= kMaximumStates - 1)
-      return makeError(StatusCode::kInvalidArg, "file run observation limit");
+    if (latest_) {
+      // A retry under the same exclusive lock can reuse the exact durable
+      // state. Never bypass the inspection or persistence guards above.
+      progress.sequence = latest_->sequence;
+      if (serde::serialize(progress) == serde::serialize(*latest_)) return Void{};
+      if (latest_->sequence >= kEcPwriteMaxStates - 1)
+        return makeError(StatusCode::kInvalidArg, "file run observation limit");
+    }
     progress.sequence = latest_ ? latest_->sequence + 1 : 0;
     RETURN_ON_ERROR(progress.validate(record_, latest_ ? &*latest_ : nullptr));
     CHECK_RESULT(encoded, encodeEcPwriteRunProgress(progress));

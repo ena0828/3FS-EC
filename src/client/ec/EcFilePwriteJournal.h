@@ -7,6 +7,7 @@
 namespace hf3fs::client::ec {
 // Local recovery format, never a network authority or bearer container.
 inline constexpr size_t kEcPwriteClientMaxChildren = 64;
+inline constexpr uint64_t kEcPwriteMaxStates = 4096;
 enum class EcPwriteRunKind : uint8_t { Session = 1, Write = 2, AcceptedAppend = 3 };
 struct EcPwriteChildIds {
   SERDE_STRUCT_FIELD(intent, meta::EcFileChildIntent{});

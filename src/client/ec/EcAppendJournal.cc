@@ -191,8 +191,13 @@ Result<Void> EcAppendJournal::append(EcAppendJournalState progress) {
   if (poisoned_)
     return makeError(StatusCode::kIOError, "file run requires close and explicit resume after persistence error");
   try {
-    if (latest_ && latest_->sequence >= kMaximumStates - 1)
-      return makeError(StatusCode::kInvalidArg, "file run observation limit");
+    if (latest_) {
+      // Reissuing the same sync or append under the lock adds no evidence.
+      progress.sequence = latest_->sequence;
+      if (serde::serialize(progress) == serde::serialize(*latest_)) return Void{};
+      if (latest_->sequence >= kMaximumStates - 1)
+        return makeError(StatusCode::kInvalidArg, "file run observation limit");
+    }
     progress.sequence = latest_ ? latest_->sequence + 1 : 0;
     RETURN_ON_ERROR(progress.validate(record_, latest_ ? &*latest_ : nullptr));
     CHECK_RESULT(encoded, encodeEcAppendState(progress));

@@ -441,7 +441,14 @@ EcPwriteOutcome EcFilePwriteClient::execute(EcFilePwriteJournal &j,
   } catch (...) {
     failure = Status(mutationInvoked_ ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
   }
-  if (failure && !j.poisoned()) {
+  // Repeated failures can alternate with a successful Query of the very
+  // same parent. Leave room for issued, initial parent, seal, and the last
+  // diagnostic reset, plus plan, publication and cleanup per child. Errors
+  // still reach the caller even when we stop logging diagnostics.
+  constexpr uint64_t recoveryStates = 4 + 3 * kEcPwriteClientMaxChildren;
+  static_assert(recoveryStates < kEcPwriteMaxStates);
+  if (failure && !j.poisoned() &&
+      (!j.latest() || j.latest()->sequence + 1 < kEcPwriteMaxStates - recoveryStates)) {
     try {
       auto state = j.latest().value_or(EcPwriteRunProgress{});
       state.errorCode = failure->code();

@@ -111,7 +111,7 @@ Result<Void> EcPwriteRunRecord::validate() const {
   return prefix == length ? Result<Void>(Void{}) : bad();
 }
 Result<Void> EcPwriteRunProgress::validate(const EcPwriteRunRecord &r, const EcPwriteRunProgress *old) const {
-  if (version != 1 || sequence >= 4096 ||
+  if (version != 1 || sequence >= kEcPwriteMaxStates ||
       (old && (sequence != old->sequence + 1 || (old->issued && !issued) ||
                (cleanedMask & old->cleanedMask) != old->cleanedMask)))
     return bad();

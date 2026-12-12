@@ -57,6 +57,7 @@ struct State {
   std::optional<EcPwriteRunRecord> run;
   size_t opens = 0, begins = 0, queries = 0, advances = 0;
   bool lostBegin = true, completeOnBegin = true, wrongOwner = false, queryMissing = false, t0AlreadyClosed = false;
+  bool failCleanup = false;
   std::set<Uuid> cleaned;
   std::vector<Uuid> beginIds, operations, queryIds;
 };
@@ -172,6 +173,7 @@ class Service : public meta::MockMetaService {
         }
     }
     if (r.action != meta::EcFileAdvanceAction::CleanupChild) co_return makeError(MetaCode::kNoPermission);
+    if (state_->failCleanup) co_return makeError(StatusCode::kIOError);
     for (size_t n = 0; n < state_->run->count; ++n) {
       const auto &c = state_->run->children[n];
       if (c.intent.child == r.child) {
@@ -289,6 +291,51 @@ TEST_F(TestEcFilePwriteClient, UnknownBeginReopensSameIdentityAndObservesPublish
   EXPECT_EQ(state_->advances, 2u);  // No new Plan/Publish; only each original source debt.
   EXPECT_EQ(state_->beginIds.front(), journal_->record().beginRequest);
   EXPECT_EQ(state_->operations.front(), journal_->record().operation);
+}
+TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipts) {
+  auto first = write();
+  ASSERT_TRUE(first.failure);
+  ASSERT_EQ(first.failure->code(), TransactionCode::kMaybeCommitted);
+  ASSERT_TRUE(journal_->latest()->issued);
+  ASSERT_FALSE(journal_->latest()->parent);
+  // Start with a valid old journal: three slots remain for the first
+  // confirmed parent and the two independent cleanup receipts.
+  auto progress = *journal_->latest();
+  while (journal_->latest()->sequence < kEcPwriteMaxStates - 4) {
+    progress.errorCode = progress.errorCode ? 0 : StatusCode::kIOError;
+    ASSERT_OK(journal_->append(progress));
+  }
+  state_->failCleanup = true;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    auto observed = client_->hasWriteParent(*journal_, control());
+    ASSERT_OK(observed);
+    ASSERT_TRUE(*observed);
+    auto retry = write();
+    ASSERT_TRUE(retry.failure);
+    ASSERT_EQ(retry.failure->code(), StatusCode::kIOError);
+    ASSERT_FALSE(retry.allCleanupComplete);
+    ASSERT_EQ(journal_->latest()->cleanedMask, 0u);
+    ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 3);
+  }
+  journal_.reset();
+  auto resumed = EcFilePwriteJournal::resume(path("write"));
+  ASSERT_OK(resumed);
+  journal_ = std::move(*resumed);
+  state_->failCleanup = false;
+  auto completed = write();
+  ASSERT_FALSE(completed.failure);
+  ASSERT_TRUE(completed.allCleanupComplete);
+  ASSERT_EQ(journal_->latest()->cleanedMask, 3u);
+  ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 1);
+  EXPECT_EQ(state_->begins, 1u);
+  EXPECT_EQ(state_->advances, 10u);
+  EXPECT_EQ(state_->cleaned.size(), 2u);
+  auto duplicate = client_->query(*journal_, control());
+  ASSERT_FALSE(duplicate.failure);
+  EXPECT_TRUE(duplicate.allCleanupComplete);
+  auto changed = *journal_->latest();
+  changed.errorCode = StatusCode::kIOError;
+  EXPECT_FALSE(journal_->append(changed));
 }
 TEST_F(TestEcFilePwriteClient, MissingObservationNeverCreatesAnotherIdentityOrBeginsFromQuery) {
   auto first = write();
