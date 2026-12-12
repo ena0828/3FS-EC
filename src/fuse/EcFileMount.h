@@ -110,6 +110,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
     EcMountOpenRecord original;
     std::filesystem::path directory;
     std::shared_ptr<client::ec::EcFilePwriteJournal> accepted;
+    bool confirmed = false;  // Both Meta and the local journal agreed on this session.
     bool debt = false;
     bool archived = false;
     struct PendingRead {
@@ -199,7 +200,10 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   Result<std::unique_ptr<client::ec::EcFilePwriteClient>> writer(const flat::UserInfo &);
   Result<std::shared_ptr<client::ec::EcFileClient>> reader(const flat::UserInfo &);
   Result<Void> closeReader(std::shared_ptr<client::ec::EcFileClient> &);
-  Result<meta::OpenEcFileSessionRsp> reopen(Session &, flat::UserInfo);
+  Result<meta::OpenEcFileSessionRsp> issueOpen(Session &, flat::UserInfo);
+  Result<Void> rememberOpen(Session &, const meta::OpenEcFileSessionRsp &);
+  Result<std::optional<meta::OpenEcFileSessionRsp>> resolveOpen(Session &, flat::UserInfo);
+  Result<Void> retireOpen(Session &, flat::UserInfo);
   Result<EcMountOpenResult> openOwned(EcMountOpenRecord, flat::UserInfo);
   Result<std::unique_ptr<client::ec::EcFilePwriteClient>> recoverSession(Session &, flat::UserInfo);
   Result<Void> closeSession(Session &, flat::UserInfo);

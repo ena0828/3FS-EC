@@ -172,14 +172,7 @@ void EcFileMount::loop() noexcept {
     try {
       auto user = s.original.request.user;
       user.token = token_;
-      if (!s.accepted) {
-        auto observed = reopen(s, user);
-        if (!observed) {
-          remoteDebt_ = true;
-          continue;
-        }
-      }
-      if (!closeSession(s, user)) remoteDebt_ = true;
+      if (!retireOpen(s, user)) remoteDebt_ = true;
     } catch (...) {
       remoteDebt_ = true;
     }
@@ -220,7 +213,7 @@ Result<EcFileMount::Session *> EcFileMount::find(const EcMountHandle &h, const f
     return makeError(StatusCode::kTokenMismatch);
   return &s;
 }
-Result<meta::OpenEcFileSessionRsp> EcFileMount::reopen(Session &s, flat::UserInfo u) {
+Result<meta::OpenEcFileSessionRsp> EcFileMount::issueOpen(Session &s, flat::UserInfo u) {
   RETURN_ON_ERROR(active(control()));
   RETURN_ON_ERROR(owner(s.original, state_->clientNamespace()));
   if (u.uid != s.original.request.user.uid || u.gid != s.original.request.user.gid)
@@ -229,18 +222,65 @@ Result<meta::OpenEcFileSessionRsp> EcFileMount::reopen(Session &s, flat::UserInf
   request.user = std::move(u);
   auto rsp = blockingWait(deps_.meta->openEcFileSession(std::move(request)));
   if (!rsp) return makeError(std::move(rsp.error()));
-  const auto &i = rsp->session.intent;
+  RETURN_ON_ERROR(rememberOpen(s, *rsp));
+  return std::move(*rsp);
+}
+
+Result<std::optional<meta::OpenEcFileSessionRsp>> EcFileMount::resolveOpen(Session &s, flat::UserInfo u) {
+  RETURN_ON_ERROR(active(control()));
+  RETURN_ON_ERROR(owner(s.original, state_->clientNamespace()));
+  if (u.uid != s.original.request.user.uid || u.gid != s.original.request.user.gid)
+    return makeError(MetaCode::kNoPermission);
+  meta::ResolveEcFileOpenReq request;
+  static_cast<meta::OpenEcFileSessionReq &>(request) = s.original.request;
+  request.user = std::move(u);
+  // The first local operation or an acceptance journal is positive evidence.
+  // In that case a missing remote record is not grounds to cancel the open.
+  bool positive = bool(s.accepted);
+  if (!positive) {
+    CHECK_RESULT(next, state_->read(s.directory, "next-operation"));
+    if (!next) return makeError(StatusCode::kInvalidFormat);
+    CHECK_RESULT(ops, state_->operations(s.directory));
+    CHECK_RESULT(closed, state_->read(s.directory, "closed"));
+    positive = *next != "0" || !ops.empty() || closed.has_value() ||
+               std::filesystem::exists(std::filesystem::symlink_status(s.directory / "accepted"));
+  }
+  request.requireAccepted = positive;
+  CHECK_RESULT(resolved, blockingWait(deps_.meta->resolveEcFileOpen(std::move(request))));
+  if (resolved.canceled == resolved.accepted.has_value() ||
+      encode(resolved.request) != encode(meta::canonicalEcFileOpen(s.original.request)))
+    return makeError(StatusCode::kTokenMismatch);
+  if (resolved.canceled) {
+    if (positive) return makeError(StatusCode::kDataCorruption);
+    RETURN_ON_ERROR(state_->archiveSession(s.directory, evidence("open-canceled", s.original, resolved)));
+    s.archived = true;
+    return std::nullopt;
+  }
+  RETURN_ON_ERROR(rememberOpen(s, *resolved.accepted));
+  return std::move(resolved.accepted);
+}
+
+Result<Void> EcFileMount::retireOpen(Session &s, flat::UserInfo u) {
+  if (!s.confirmed) {
+    CHECK_RESULT(observed, resolveOpen(s, u));
+    if (!observed) return Void{};  // A committed cancellation has no session to close.
+  }
+  return closeSession(s, std::move(u));
+}
+
+Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSessionRsp &rsp) {
+  const auto &i = rsp.session.intent;
   const auto &r = s.original.request;
   if (i.session != r.session || i.openRequest != r.uuid || i.owner.uid != r.user.uid ||
       i.owner.client != state_->clientNamespace() || i.rights != r.rights || (!r.createNew && i.object != r.object) ||
-      (!r.resolveBirth && !r.createNew && i.birth != r.birth) || i.birth.is_nil() || rsp->object.object != i.object ||
-      rsp->root.object != i.object || rsp->root.birth != i.birth || !rsp->root.sequence || !rsp->root.epoch ||
-      rsp->inode.id != i.object.inode || !rsp->inode.isFile() || !rsp->inode.asFile().layout.ecLayout() ||
-      rsp->inode.asFile().layout.ecLayout()->incarnation != i.object.incarnation)
+      (!r.resolveBirth && !r.createNew && i.birth != r.birth) || i.birth.is_nil() || rsp.object.object != i.object ||
+      rsp.root.object != i.object || rsp.root.birth != i.birth || !rsp.root.sequence || !rsp.root.epoch ||
+      rsp.inode.id != i.object.inode || !rsp.inode.isFile() || !rsp.inode.asFile().layout.ecLayout() ||
+      rsp.inode.asFile().layout.ecLayout()->incarnation != i.object.incarnation)
     return makeError(StatusCode::kTokenMismatch);
   if (!s.accepted) {
-    // This resolved bridge is ONLY consumed by preparePwrite/close, never used
-    // to replay Open46. The immutable original above remains the replay source.
+    // The local journal is used only by write/close. Recovery uses the
+    // immutable open request, including its original path or incarnation.
     auto existing = EcFilePwriteJournal::resume(s.directory / "accepted");
     if (existing)
       s.accepted = std::shared_ptr<EcFilePwriteJournal>(std::move(*existing));
@@ -252,7 +292,7 @@ Result<meta::OpenEcFileSessionRsp> EcFileMount::reopen(Session &s, flat::UserInf
       record.owner = i.owner;
       record.object = i.object;
       record.birth = i.birth;
-      record.shardBytes = rsp->object.shardBytes;
+      record.shardBytes = rsp.object.shardBytes;
       record.session = i.session;
       record.openRequest = i.openRequest;
       record.closeRequest = Uuid::random();
@@ -267,21 +307,22 @@ Result<meta::OpenEcFileSessionRsp> EcFileMount::reopen(Session &s, flat::UserInf
   if (accepted.object != i.object || accepted.birth != i.birth || accepted.owner.uid != i.owner.uid ||
       accepted.owner.client != i.owner.client || accepted.session != i.session ||
       accepted.openRequest != i.openRequest || accepted.rights != i.rights ||
-      accepted.shardBytes != rsp->object.shardBytes)
+      accepted.shardBytes != rsp.object.shardBytes)
     return makeError(StatusCode::kTokenMismatch);
   // A session journal records acceptance and closure, not every changing root.
   // Truncate uses this RPC's returned root directly. Avoid a lifetime 4096-state
   // limit on an otherwise healthy long-lived session.
   if (!s.accepted->latest() || !s.accepted->latest()->session ||
-      s.accepted->latest()->session->state != rsp->session.state) {
+      s.accepted->latest()->session->state != rsp.session.state) {
     auto progress = s.accepted->latest().value_or(EcPwriteRunProgress{});
     progress.issued = true;
-    progress.session = rsp->session;
-    progress.root = rsp->root;
-    progress.shardBytes = rsp->object.shardBytes;
+    progress.session = rsp.session;
+    progress.root = rsp.root;
+    progress.shardBytes = rsp.object.shardBytes;
     RETURN_ON_ERROR(s.accepted->append(std::move(progress)));
   }
-  return std::move(*rsp);
+  s.confirmed = true;
+  return Void{};
 }
 Result<std::filesystem::path> EcFileMount::next(Session &s, std::string_view kind, uint64_t input) {
   if (s.debt || s.pendingRead || s.archived)
@@ -312,14 +353,21 @@ void EcFileMount::pruneArchived() {
 
 Result<EcMountOpenResult> EcFileMount::openOwned(EcMountOpenRecord original, flat::UserInfo user) {
   if ((original.request.rights & meta::kEcSessionWrite) && readonly(user)) return makeError(StatusCode::kReadOnlyMode);
-  CHECK_RESULT(dir, state_->reserve("session"));
-  RETURN_ON_ERROR(state_->write(dir, "open.bin", encode(original)));
+  CHECK_RESULT(dir, state_->reserveSession(encode(original)));
   Session s;
   s.original = std::move(original);
   s.directory = std::move(dir);
   auto [it, inserted] = sessions_.emplace(s.original.request.session, std::move(s));
   if (!inserted) return makeError(StatusCode::kTokenDuplicated);
-  CHECK_RESULT(rsp, reopen(it->second, user));
+  auto opened = issueOpen(it->second, user);
+  if (!opened) {
+    // Preserve the caller's original error. A transport failure alone says
+    // nothing about commitment, so only Meta can retire the durable intent.
+    auto retired = retireOpen(it->second, user);
+    if (!retired) reportEcLocalMaintenanceFailure();
+    return makeError(std::move(opened.error()));
+  }
+  auto &rsp = *opened;
   if (rsp.session.state != meta::EcFileSessionState::Open) return makeError(StatusCode::kTokenStale);
   if (it->second.original.flags & O_TRUNC) {
     auto trunc = truncateOwned(it->second, user, 0);
@@ -510,7 +558,9 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
     if (readonly(u)) return makeError(StatusCode::kReadOnlyMode);
     if (s.debt) return makeError(StorageClientCode::kResourceBusy);
     stage = "reopen";
-    CHECK_RESULT(current, reopen(s, u));
+    CHECK_RESULT(observed, resolveOpen(s, u));
+    if (!observed) return makeError(StatusCode::kDataCorruption);
+    const auto &current = *observed;
     stage = "reserve";
     CHECK_RESULT(path, next(s, "truncate"));
     stage = "prepare";
@@ -760,8 +810,7 @@ Result<Void> EcFileMount::recover(flat::Token token) {
     user.token = token;
     auto [it, inserted] = sessions_.emplace(s.original.request.session, std::move(s));
     if (!inserted) return makeError(StatusCode::kTokenDuplicated);
-    RETURN_ON_ERROR(reopen(it->second, user));
-    RETURN_ON_ERROR(closeSession(it->second, user));
+    RETURN_ON_ERROR(retireOpen(it->second, user));
     sessions_.erase(it);
   }
   return Void{};

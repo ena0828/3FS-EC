@@ -30,7 +30,7 @@ class EcFileMountState {
   const Uuid &clientNamespace() const { return namespace_; }
   const std::filesystem::path &directory() const { return config_.directory; }
   const std::string &cluster() const { return config_.cluster; }
-  Result<std::filesystem::path> reserve(std::string_view kind);
+  Result<std::filesystem::path> reserveSession(std::string_view original);
   struct Operation {
     std::string name;
     uint64_t inputBytes = 0;

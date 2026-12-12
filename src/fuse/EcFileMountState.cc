@@ -232,8 +232,9 @@ Result<std::vector<EcFileMountState::Operation>> EcFileMountState::operations(
   if (::fsync(fd.value)) return makeError(io().error());
   return out;
 }
-Result<std::filesystem::path> EcFileMountState::reserve(std::string_view kind) {
-  if (poisoned_ || kind != "session" || runs_ >= config_.maximumRuns)
+Result<std::filesystem::path> EcFileMountState::reserveSession(std::string_view original) {
+  if (original.empty() || original.size() > 256u * 1024) return makeError(StatusCode::kInvalidArg);
+  if (poisoned_ || runs_ >= config_.maximumRuns)
     return makeError(StorageClientCode::kResourceBusy);
   const auto name = "session-" + Uuid::random().toHexString();
   const auto path = config_.directory / name;
@@ -245,6 +246,9 @@ Result<std::filesystem::path> EcFileMountState::reserve(std::string_view kind) {
   Fd fd(raw);
   if (::mkdirat(fd.value, "active-operations", 0700)) return makeError(io().error());
   RETURN_ON_ERROR(write(path, "next-operation", "0"));
+  // A crash before publication leaves no active entry and cannot have sent
+  // an RPC. Every visible session already has a durable recovery identity.
+  RETURN_ON_ERROR(write(path, "open.bin", original));
   RETURN_ON_ERROR(write(config_.directory / "active-sessions", name, "2\n" + name));
   ++runs_;
   return path;

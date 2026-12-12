@@ -109,7 +109,8 @@ TEST(TestEcFileMount, DurableNamespaceExclusiveStateAndUnsupportedFlags) {
   ASSERT_FALSE(ns.is_nil());
   auto duplicate = EcFileMountState::open({root, "cluster", false, 2, ns});
   ASSERT_FALSE(duplicate);
-  auto a = (*first)->reserve("session");
+  ASSERT_ERROR((*first)->reserveSession(""), StatusCode::kInvalidArg);
+  auto a = (*first)->reserveSession("test-original");
   ASSERT_OK(a);
   ASSERT_OK((*first)->write(*a, "identity", "original"));
   auto listed = (*first)->sessions();
@@ -121,6 +122,10 @@ TEST(TestEcFileMount, DurableNamespaceExclusiveStateAndUnsupportedFlags) {
   first->reset();
   auto resumed = EcFileMountState::open({root, "cluster", false, 2, ns});
   ASSERT_OK(resumed);
+  auto original = (*resumed)->read(*a, "open.bin");
+  ASSERT_OK(original);
+  ASSERT_TRUE(*original);
+  EXPECT_EQ(**original, "test-original");
   auto bytes = (*resumed)->read(*a, "identity");
   ASSERT_OK(bytes);
   ASSERT_TRUE(*bytes);
@@ -251,10 +256,10 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
   const auto ns = (*state)->clientNamespace();
   std::filesystem::path history;
   for (size_t session = 0; session < 3; ++session) {
-    auto dir = (*state)->reserve("session");
+    auto dir = (*state)->reserveSession("test-original");
     ASSERT_OK(dir);
     history = *dir;
-    EXPECT_FALSE((*state)->reserve("session"));
+    EXPECT_FALSE((*state)->reserveSession("test-original"));
     for (uint64_t n = 0; n < (session == 0 ? 70u : 1u); ++n) {
       auto op = (*state)->reserveOperation(*dir, "write", uint64_t{32} << 20);
       ASSERT_OK(op);
@@ -280,7 +285,7 @@ TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepea
   ASSERT_OK(active);
   EXPECT_TRUE(active->empty());
   EXPECT_TRUE(std::filesystem::exists(history / "terminal-write-0"));
-  auto dir = (*state)->reserve("session");
+  auto dir = (*state)->reserveSession("test-original");
   ASSERT_OK(dir);
   auto pending = (*state)->reserveOperation(*dir, "write", uint64_t{32} << 20);
   ASSERT_OK(pending);
@@ -317,7 +322,7 @@ TEST(TestEcFileMount, OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsReje
   auto state = EcFileMountState::open({root, "cluster", true, 1, Uuid::zero()});
   ASSERT_OK(state);
   const auto ns = (*state)->clientNamespace();
-  auto dir = (*state)->reserve("session");
+  auto dir = (*state)->reserveSession("test-original");
   ASSERT_OK(dir);
   auto op = (*state)->reserveOperation(*dir, "read");
   ASSERT_OK(op);
