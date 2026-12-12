@@ -55,6 +55,7 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "TimedOutReleaseClosesOnlyAfterTheLastReadLease",
 )) + ("TestEcStorageTransportConfig.RejectsImplicitModesAndHotTransportChanges",) + tuple(
     "TestEcFileOutputResolution." + name for name in (
+        "PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
         "UnissuedZeroAndIssuedDataCloseBeforePermanentQualification",
         "BoundAndInconsistentPermanentEvidenceNeverQualify",
         "OriginalFenceConflictsWithLateIssuanceAndCannotReopen",
