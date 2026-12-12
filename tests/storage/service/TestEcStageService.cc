@@ -26,6 +26,7 @@
 #include "client/storage/EcRpcObservation.h"
 #include "client/storage/StorageMessenger.h"
 #include "common/net/Server.h"
+#include "fbs/storage/EcGrantDelay.h"
 #include "fbs/storage/EcSharedRepairRights.h"
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcStageValidationV2.h"

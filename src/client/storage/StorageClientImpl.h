@@ -135,7 +135,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcFragmentReceipt> createEcFragmentImpl(const WireReq &request);
   struct EcStageAttempt {
     bool dispatched = false;
-    bool grantNotActive = false;
+    std::optional<std::chrono::milliseconds> activationDelay;
   };
   template <typename WireReq, typename Response, auto Method>
   CoTryTask<Response> stageRequestV2(const WireReq &,

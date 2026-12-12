@@ -203,6 +203,61 @@ TEST(TestEcHelperClockSamples, FailedOrUnmatchedProbeDoesNotIssueAnotherProposal
   }
 }
 
+TEST(TestEcHelperClockSamples, ActivationDelayRoundsUpAndUnknownFormatsKeepTheFullTick) {
+  using namespace std::chrono_literals;
+  using Wall = std::chrono::system_clock;
+  constexpr auto start = Wall::time_point{999s};
+  for (auto t = 0ms; t < 1s; t += 1ms) {
+    for (const auto extra : {0us, 1us, 999us}) {
+      const auto delay = ecGrantDelay(ecGrantRefusal(999, start + t + extra));
+      ASSERT_TRUE(delay);
+      ASSERT_EQ(*delay, std::min(1000ms, 1002ms - t));
+      ASSERT_GE(*delay, 1s - t - extra);
+    }
+  }
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusal(999, start + 1s)), 1000ms);
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusal(999, start - 1us)), 1000ms);
+  EXPECT_EQ(ecGrantDelay(Status(StorageCode::kEcGrantAwaitingActivation)), 1000ms);
+  for (const auto *bad : {"", "0", "-1", "+4", "2", "0004", "1001", "10000", "10 ", "3.5", "40ms"}) {
+    const auto message = fmt::format("{}{}", kEcGrantDelayPrefix, bad);
+    EXPECT_EQ(ecGrantDelay(Status(StorageCode::kEcGrantAwaitingActivation, message)), 1000ms);
+  }
+  const auto valid = ecGrantRefusal(999, start + 977ms);
+  EXPECT_FALSE(ecGrantDelay(Status(StatusCode::kAuthenticationFail, valid.message())));
+  EXPECT_FALSE(ecGrantDelay(Status(StorageClientCode::kTimeout, valid.message())));
+}
+
+TEST(TestEcHelperClockSamples, RelativeDelayLeavesRoomForOneFreshShortProposal) {
+  using namespace std::chrono_literals;
+  const auto base = proposal();
+  for (const auto phase : {100ms, 960ms}) {
+    std::vector<EcHelperClockBinding> seen;
+    auto prepare = [&](const EcHelperClockPrepareReq &r) -> CoTryTask<EcHelperClockPrepareRsp> {
+      seen.push_back(r.binding);
+      if (seen.size() == 1) {
+        const auto clock = std::chrono::system_clock::time_point{999s + phase};
+        co_return EcHelperClockPrepareRsp{.result = makeError(ecGrantRefusal(999, clock))};
+      }
+      co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{r.binding, Uuid::random()}};
+    };
+    const auto start = ecHelperBootMicros();
+    ASSERT_TRUE(start);
+    auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
+        *start + 600'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, prepare));
+    if (phase == 100ms) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
+      EXPECT_EQ(seen.size(), 1u);
+    } else {
+      ASSERT_TRUE(result);
+      ASSERT_EQ(seen.size(), 2u);
+      EXPECT_NE(seen[0].nonce, seen[1].nonce);
+      EXPECT_EQ(result->binding, seen[1]);
+      EXPECT_LT(seen[1].budgetMicros + 39'000, seen[0].budgetMicros);
+    }
+  }
+}
+
 TEST(TestEcHelperClockSamples, ActivationReproposalConsumesTheSameTwoAttemptBudget) {
   const auto base = proposal();
   std::vector<EcHelperClockBinding> seen;

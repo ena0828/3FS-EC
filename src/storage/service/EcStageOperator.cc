@@ -4,6 +4,7 @@
 
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "fbs/storage/EcGrantDelay.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -89,7 +90,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     auto atIssue = validateAt(issued);
     // No V2 data admission, durable job or queue item
     // exists. Checking at the signed start time can only produce a refusal.
-    if (atIssue) co_return makeError(StorageCode::kEcGrantAwaitingActivation);
+    if (atIssue) co_return makeError(ecGrantRefusal(now));
     if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());
     // A malformed block or changed route retains the original check order.
   }

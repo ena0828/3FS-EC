@@ -3036,7 +3036,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     // Only a matching application reply proves that this attempt never entered
     // admission. A lost reply or transport timeout retains its original status.
     *dispatched = false;
-    attempt->grantNotActive = true;
+    attempt->activationDelay = ecGrantDelay(response->result.error());
     co_return makeError(StatusCode::kAuthenticationFail, "V2 grant is not yet active");
   }
   CO_RETURN_ON_ERROR(response->result);
@@ -3077,9 +3077,9 @@ CoTryTask<Response> StorageClientImpl::controlledStageRequestV2(WireReq request,
   };
   const auto execute = [&]() -> CoTryTask<Response> {
     auto first = co_await stageRequestV2<WireReq, Response, Method>(request, method, durable, &control, &attempt);
-    if (!attempt.grantNotActive) co_return first;
+    if (!attempt.activationDelay) co_return first;
     if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-    constexpr auto tick = std::chrono::seconds(1);
+    const auto tick = *attempt.activationDelay;
     if (control.deadline - std::chrono::steady_clock::now() <= tick) co_return makeError(StorageClientCode::kTimeout);
     // Per-server and global request permits were released when the first call
     // finished. The second attempt uses the same signed operation and deadline.

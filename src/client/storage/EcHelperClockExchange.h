@@ -55,13 +55,14 @@ CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
       using Clock = std::chrono::steady_clock;
       const auto waitStart = Clock::now();
       const auto remaining = std::min(kEcHelperClockMaxMicros, ecHelperClockRemainingMicros(bootDeadlineMicros));
-      if (remaining <= 1'000'000) co_return makeError(StorageClientCode::kTimeout);
+      const auto delay = *ecGrantDelay(response->result.error());
+      if (remaining <= static_cast<uint64_t>(delay.count()) * 1000) co_return makeError(StorageClientCode::kTimeout);
       const auto interval = std::chrono::microseconds(remaining);
       if (waitStart > Clock::time_point::max() - interval) co_return makeError(StorageClientCode::kTimeout);
       SemaphoreGuard slot(ecHelperClockActivationWaiters());
       if (!slot.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
       const EcRequestControl control{waitStart + interval, cancellation};
-      CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control));
+      CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control, delay));
       // The receiver refused before sampling. Repropose once with a fresh nonce
       // and the remaining original BOOTTIME budget; no execute has been sent.
       continue;

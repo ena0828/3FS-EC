@@ -75,6 +75,59 @@ TEST_F(TestEcStageService, ControlledBeginRetriesOnlyAfterVerifiedPreAdmissionRe
   RecordProperty("restored_bytes", static_cast<int>(read->payload.data.size()));
 }
 
+TEST_F(TestEcStageService, ShortGrantDelayRechecksTheReceiverClockOnTheSecondBegin) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  std::atomic<Clock::rep> activation{Clock::time_point::max().time_since_epoch().count()};
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return Clock::now().time_since_epoch().count() >= activation.load() ? uint64_t{1000} : uint64_t{999};
+  });
+  SCOPE_EXIT {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = {};
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  };
+  for (bool advance : {false, true}) {
+    std::string bytes;
+    const auto request = access(4097, advance ? 347 : 346, bytes);
+    const auto token = grant(request);
+    activation.store(Clock::time_point::max().time_since_epoch().count());
+    std::vector<Clock::time_point> seen;
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      // The harness supplies a synthetic fractional phase only after the
+      // actual receiver returned its pre-admission refusal.
+      replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+        seen.push_back(Clock::now());
+        if (seen.size() == 1 && !reply.result &&
+            reply.result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+          if (advance) activation.store((seen.front() + 40ms).time_since_epoch().count());
+          reply.result = makeError(ecGrantRefusal(999, std::chrono::system_clock::time_point{999s + 960ms}));
+        }
+      };
+    }
+    auto clearHook = folly::makeGuard([&] {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = {};
+    });
+    client::EcRequestControl control{Clock::now() + 600ms, {}};
+    auto result = blockingWait(client_->beginEcStageV2Controlled({request, token}, control));
+    if (advance) {
+      ASSERT_OK(result);
+      EXPECT_EQ(result->prefixBytes, 0u);
+    } else {
+      ASSERT_ERROR(result, StatusCode::kAuthenticationFail);
+      activation.store(0);
+      ASSERT_ERROR(blockingWait(client_->queryEcStageV2({request, token})), StorageCode::kChunkMetadataNotFound);
+    }
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_GE(seen[1] - seen[0], 40ms);
+    RecordProperty(advance ? "advancing_gap_us" : "frozen_gap_us",
+                   static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(seen[1] - seen[0]).count()));
+  }
+}
+
 TEST_F(TestEcStageService, FutureGrantDeadlineFrozenClockAndInvalidBindingsLeaveNoStage) {
   using namespace std::chrono_literals;
   using Clock = std::chrono::steady_clock;

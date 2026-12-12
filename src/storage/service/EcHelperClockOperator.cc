@@ -1,4 +1,5 @@
 #include "fbs/storage/EcAuthorizationCrypto.h"
+#include "fbs/storage/EcGrantDelay.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
 
@@ -41,10 +42,15 @@ CoTryTask<EcHelperClockPrepareRsp> StorageOperator::prepareEcHelperClock(const E
   } else if (!ecHelpers_) {
     rsp.result = makeError(StatusCode::kAuthenticationFail);
   } else {
-    auto authorized = verifyEcClockSampleGrant(*ecHelpers_->key, req.grant, req.binding,
-                                                components_.appInfo.nodeId, ecAuthorizationNow_());
-    if (!authorized) rsp.result = makeError(authorized.error());
-    else rsp.result = ecHelpers_->clockSamples.prepare(req.binding);
+    const auto now = ecAuthorizationNow_();
+    auto authorized = verifyEcClockSampleGrant(*ecHelpers_->key, req.grant, req.binding, components_.appInfo.nodeId, now);
+    if (!authorized) {
+      rsp.result = makeError(authorized.error().code() == StorageCode::kEcGrantAwaitingActivation
+                                 ? ecGrantRefusal(now)
+                                 : authorized.error());
+    } else {
+      rsp.result = ecHelpers_->clockSamples.prepare(req.binding);
+    }
   }
   co_return rsp;
 }
