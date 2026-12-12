@@ -1618,6 +1618,7 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
 #include "EcFileAppendNativeTests.inc"
 #include "EcFileTruncateNativeTests.inc"
 #include "EcMountedTruncateNativeTests.inc"
+#include "EcMountedOpenNativeTests.inc"
 // clang-format on
 
 TEST_F(TestEcV2NativeLifecycle, PublicCreateTracksNewObjectsAndLegacyCreateReplayDoesNotUpgrade) {

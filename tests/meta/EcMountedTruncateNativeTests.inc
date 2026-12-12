@@ -24,8 +24,15 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
     smallClient(rmwConfig_);
     rmw_ = std::make_shared<storage::client::EcRmwTransport>(rmwConfig_);
     ASSERT_OK(rmw_->start());
+    ASSERT_NO_FATAL_FAILURE(attachState(true, limit));
+    auto opened = blockingWait(mount_->create(PathAt(parent_, "mounted-file"), user_, O_RDWR, 0600, kShardBytes));
+    ASSERT_OK(opened);
+    handle_ = opened->handle;
+    ASSERT_NE(replyDrop_.mountedTruncate, nullptr);
+  }
+  void attachState(bool create, std::chrono::seconds limit = std::chrono::seconds(120)) {
     auto state = hf3fs::fuse::EcFileMountState::open(
-        {std::filesystem::path(traces_.path().string()) / "mount", "mounted-truncate", true, 8, metaClientId_.uuid});
+        {std::filesystem::path(traces_.path().string()) / "mount", "mounted-truncate", create, 8, metaClientId_.uuid});
     ASSERT_OK(state);
     state_ = *state;
     hf3fs::fuse::EcFileMount::Dependencies dependencies;
@@ -36,10 +43,6 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
     auto mount = hf3fs::fuse::EcFileMount::start(state_, std::move(dependencies), user_.token, limit);
     ASSERT_OK(mount);
     mount_ = *mount;
-    auto opened = blockingWait(mount_->create(PathAt(parent_, "mounted-file"), user_, O_RDWR, 0600, kShardBytes));
-    ASSERT_OK(opened);
-    handle_ = opened->handle;
-    ASSERT_NE(replyDrop_.mountedTruncate, nullptr);
   }
   Result<std::unique_ptr<hf3fs::client::ec::EcTruncateJournal>> journal() {
     CHECK_RESULT(dirs, state_->sessions());
