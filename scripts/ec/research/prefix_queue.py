@@ -4,10 +4,14 @@ from functools import cmp_to_key, lru_cache
 from math import lcm
 
 
-def requirements(demand, scenarios, size):
+def requirements(demand, scenarios, size, *, marginal=None):
     """Aggregate every prefix's demand at its set of still-unreadable files."""
     if type(size) is not int or not 1 <= size <= 32:
         raise ValueError("expected 1 to 32 candidate indices")
+    if marginal is None:
+        marginal = (1,) * size
+    elif len(marginal) != size or any(type(w) is not int or w < 0 for w in marginal):
+        raise ValueError("expected nonnegative marginal values by index")
     masks = tuple(scenarios)
     if not masks or any(type(m) is not int or not 0 <= m < 1 << size for m in masks):
         raise ValueError("invalid joint read scenario")
@@ -20,9 +24,10 @@ def requirements(demand, scenarios, size):
             if type(f) is not int or not 0 <= f < size:
                 raise ValueError("unknown file in prefix")
             prefix |= 1 << f
-            if weight:
+            value = weight * marginal[f]
+            if value:
                 for mask in masks:
-                    result[prefix & ~mask] += weight
+                    result[prefix & ~mask] += value
     return dict(result)
 
 
@@ -40,8 +45,8 @@ class RepairQueue:
             raise ValueError("FIFO must identify every candidate exactly once")
         self.all_files = (1 << self.n) - 1
 
-    def solve(self, weights, *, confirmed=0, force_local=False):
-        """Return an achievable loss, a certified lower bound and one ordered suffix."""
+    def pending(self, weights, confirmed):
+        """Contract already usable stripes and merge equivalent pending requirements."""
         if type(confirmed) is not int or not 0 <= confirmed <= self.all_files:
             raise ValueError("invalid confirmed set")
         remaining = [f for f in self.fifo if not confirmed & (1<<f)]
@@ -55,6 +60,12 @@ class RepairQueue:
             needed = mask & ~confirmed
             if needed and weight:
                 terms[needed] += weight
+
+        return remaining, terms
+
+    def solve(self, weights, *, confirmed=0, force_local=False):
+        """Return an achievable loss, a certified lower bound and one ordered suffix."""
+        remaining, terms = self.pending(weights, confirmed)
 
         @lru_cache(maxsize=4096)
         def unmet(ready):

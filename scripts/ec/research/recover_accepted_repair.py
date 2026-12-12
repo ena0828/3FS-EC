@@ -7,9 +7,9 @@ import sys
 import time
 
 if __package__:
-    from .native_queue import _observed_repair, open_queue
+    from .native_queue import _observed_repair, is_stripe_policy, open_queue
 else:
-    from native_queue import _observed_repair, open_queue
+    from native_queue import _observed_repair, is_stripe_policy, open_queue
 
 
 def read_json(path):
@@ -32,7 +32,7 @@ def native(args, run_dir, command):
 
 def recover(args):
     cfg = read_json(args.registration)
-    if not args.database.is_file() or cfg.get("policy") != "bounded-stripes-v1":
+    if not args.database.is_file() or not is_stripe_policy(cfg):
         raise ValueError("expected an existing native stripe queue")
     with open_queue(args.database, cfg) as queue:
         planner = queue.restore()

@@ -113,6 +113,40 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual(queue.reconcile(lambda _: original, lambda: 1, lambda *_: []), "Published")
             self.assertEqual(queue.db.execute("SELECT value FROM settings").fetchone(), (body,))
 
+    def enable_adaptive(self):
+        self.cfg.update(policy="adaptive-stripes-v2", marginal_work={str(i): i + 1 for i in range(8)},
+                        service_class={str(i): i % 2 for i in range(8)},
+                        repair_ns={str(i): 100 for i in range(8)})
+
+    def test_adaptive_reopen_replays_only_published_observations(self):
+        self.enable_adaptive()
+        for job in self.cfg["jobs"].values():
+            job["expect"]["repair_layout"] = "shared"
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(self.prepared), ("dispatch", 7))
+            no_clock = lambda: self.fail("unconfirmed publication cannot advance the clock")
+            self.assertEqual(q.reconcile(lambda _: self.receipt(7, "Planned"), no_clock, None), "Planned")
+            self.assertEqual(q.reconcile(lambda _: dict(self.receipt(7, "Published"), output_drained=False),
+                                         no_clock, None), "awaiting-output")
+            self.assertFalse(q.restore().delays)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query", 7))
+            self.assertEqual(q.reconcile(lambda _: self.receipt(7, "Published"), lambda: 400,
+                                         lambda *_: [(i, [2]) for i in range(40)]), "Published")
+            plan = q.restore().decide(400)
+            self.assertEqual(plan["selected"], 2)
+            self.assertEqual(plan["predicted_ns"], [100, 200] * 4)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.restore().decide(400), plan)
+            self.assertEqual(q.next_action(self.prepared), ("dispatch", 2))
+        for key, value in (("policy", "bounded-stripes-v1"),
+                           ("marginal_work", self.cfg["repair_ns"]),
+                           ("service_class", {**self.cfg["service_class"], "1": 3})):
+            with self.assertRaises(ValueError), open_queue(self.path, {**self.cfg, key: value}):
+                pass
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("query", 2))
+
     def test_replay_against_same_inode_and_against_same_stripe(self):
         completed = []
         for ordinal in range(8):
@@ -424,7 +458,14 @@ class StripeDispatchTest(unittest.TestCase):
                                          lambda *_: []), "Aborted")
             self.assertEqual(q.next_action(), ("aborted", i))
 
+    def test_adaptive_controller_recovers_superseded_task(self):
+        self.enable_adaptive()
+        self._recover_interrupted_close()
+
     def test_controller_recovers_after_close_reply_and_followup_query_are_lost(self):
+        self._recover_interrupted_close()
+
+    def _recover_interrupted_close(self):
         with open_queue(self.path, self.cfg) as q:
             _, i = q.next_action(self.prepared)
         inputs = dict(registration=self.cfg, arrivals=[], file_cli="unused", client_config="unused")

@@ -8,9 +8,11 @@ import sqlite3
 from uuid import UUID
 
 if __package__:
+    from .adaptive_stripes import AdaptiveStripePlanner
     from .stripe_planner import StripePlanner
     from .timed_risk_planner import TimedRiskPlanner
 else:
+    from adaptive_stripes import AdaptiveStripePlanner
     from stripe_planner import StripePlanner
     from timed_risk_planner import TimedRiskPlanner
 
@@ -21,6 +23,11 @@ _IDS = ("operation", "child", "plan", "source_pin")
 _ROOT = ("captured_root", "captured_sequence_decimal", "captured_epoch_decimal")
 _SOURCE = ("revision_decimal", "generation_decimal", "content_sha256", "endpoint_set_sha256")
 _STRIPES = "bounded-stripes-v1"
+_ADAPTIVE = "adaptive-stripes-v2"
+
+
+def is_stripe_policy(cfg):
+    return cfg.get("policy") in (_STRIPES, _ADAPTIVE)
 
 
 def encode(value):
@@ -28,6 +35,8 @@ def encode(value):
 
 
 def _new_planner(cfg):
+    if cfg.get("policy") == _ADAPTIVE:
+        return AdaptiveStripePlanner(cfg)
     if cfg.get("policy") == _STRIPES:
         return StripePlanner(cfg)
     prior = {tuple(p): n for p, n in cfg["prior"]}
@@ -51,7 +60,7 @@ def open_queue(database, config):
     if normalized["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
         raise ValueError("clock epoch changed; reconcile the domain before resuming")
     jobs = normalized["jobs"]
-    stripe_policy = normalized.get("policy") == _STRIPES
+    stripe_policy = is_stripe_policy(normalized)
     if "policy" in normalized and not stripe_policy:
         raise ValueError("unknown registered dispatch policy")
     if (not stripe_policy and len(jobs) != 4) or {str(i) for i in normalized["reference"]} != set(jobs):
@@ -338,7 +347,7 @@ class NativeQueue:
 
     def restore(self):
         planner = _new_planner(self.config)
-        stripes = self.config.get("policy") == _STRIPES
+        stripes = is_stripe_policy(self.config)
         if stripes:
             orphan = self.db.execute("""SELECT file FROM (
                 SELECT file FROM stripe_inputs UNION SELECT file FROM supersessions UNION SELECT file FROM accepted_closures
@@ -408,7 +417,7 @@ class NativeQueue:
         planner = self.restore()
         if planner.failed_file is not None:
             return ("aborted", planner.failed_file)
-        stripes = self.config.get("policy") == _STRIPES
+        stripes = is_stripe_policy(self.config)
         file = planner.inflight
         if file is not None:
             if stripes and self._closing(file):
@@ -453,7 +462,7 @@ class NativeQueue:
         this decision. A failed or missing query never authorizes cleanup.
         """
         file = self.restore().inflight
-        if self.config.get("policy") != _STRIPES or file is None:
+        if not is_stripe_policy(self.config) or file is None:
             raise ValueError("expected an in-flight stripe repair")
         job = self.config["jobs"][str(file)]
         binding, prepared = self._saved_input(file)
@@ -500,7 +509,7 @@ class NativeQueue:
         """
         planner = self.restore()
         file = planner.inflight
-        if self.config.get("policy") != _STRIPES or file is None or self._saved_binding(file) is not None:
+        if not is_stripe_policy(self.config) or file is None or self._saved_binding(file) is not None:
             raise ValueError("only an unbound stripe reservation can be superseded")
         job = self.config["jobs"][str(file)]
         evidence = inspect(file, json.loads(encode(job)))
@@ -566,7 +575,7 @@ class NativeQueue:
         if file is None:
             raise ValueError("no dispatched repair to reconcile")
         job = self.config["jobs"][str(file)]
-        stripes = self.config.get("policy") == _STRIPES
+        stripes = is_stripe_policy(self.config)
         saved_binding = self._saved_binding(file) if stripes else None
         closing = stripes and self._closing(file)
         if stripes and saved_binding is None:

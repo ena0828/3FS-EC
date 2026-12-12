@@ -64,14 +64,22 @@ class StripePlanner:
             raise ValueError("expected a path of registered stripe indices")
         return tuple(raw)
 
-    def decide(self, now_ns):
-        if (not _timestamp(now_ns) or now_ns != self.boundary or self.inflight is not None
-                or self.failed_file is not None or len(self.completed) + len(self.superseded) == len(self.reference)):
-            raise ValueError("dispatch requires the initial boundary or a confirmed publication")
+    def _forecast(self):
         # The past contributes 16 pseudo-requests distributed using add-half
         # smoothing. Each newly observed request then contributes one unit.
         demand = {p: 16 * (2 * self.history[p] + 1) + self.since_fault[p] * self.prior_den
                   for p in self.paths}
+        return demand, (16 + self.observations) * self.prior_den
+
+    def _plan(self, demand, confirmed):
+        terms = requirements(demand, self.scenarios, len(self.reference))
+        return terms, self.queue.solve(terms, confirmed=confirmed)
+
+    def decide(self, now_ns):
+        if (not _timestamp(now_ns) or now_ns != self.boundary or self.inflight is not None
+                or self.failed_file is not None or len(self.completed) + len(self.superseded) == len(self.reference)):
+            raise ValueError("dispatch requires the initial boundary or a confirmed publication")
+        demand, denominator = self._forecast()
         if self.superseded:
             # A later revision invalidates this batch's prefix at the first old
             # stripe, even in scenarios that could initially read that stripe.
@@ -80,16 +88,15 @@ class StripePlanner:
                 length = next((i for i, stripe in enumerate(path) if stripe in self.superseded), len(path))
                 usable[path[:length]] += weight
             demand = usable
-        terms = requirements(demand, self.scenarios, len(self.reference))
         confirmed = sum(1 << i for i in self.completed)
         retired = sum(1 << i for i in self.superseded)
-        plan = self.queue.solve(terms, confirmed=confirmed | retired)
+        terms, plan = self._plan(demand, confirmed | retired)
         self.inflight = plan["order"][0]
         return dict(**plan, selected=self.inflight, now_ns=now_ns, confirmed=confirmed,
                     completed=self.completed.copy(), superseded=self.superseded.copy(), historical_requests=self.history_size,
                     observations=self.observations, last_observation_ns=self.last_observation,
                     terms=sorted(terms.items()),
-                    prediction_den=(16 + self.observations) * self.prior_den * len(self.scenarios))
+                    prediction_den=denominator * len(self.scenarios))
 
     def observe(self, ns, path):
         if (self.inflight is None or not _timestamp(ns) or ns < self.boundary
@@ -98,9 +105,12 @@ class StripePlanner:
         key = self._path(path)
         if key not in self.paths:
             raise ValueError("request has not been projected to the registered prefix tree")
+        self._record(key)
+        self.last_observation = ns
+
+    def _record(self, key):
         self.since_fault[key] += 1
         self.observations += 1
-        self.last_observation = ns
 
     def _receipt(self, stripe, now_ns):
         if type(stripe) is not int or stripe != self.inflight or self.inflight is None:
