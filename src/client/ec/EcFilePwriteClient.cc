@@ -457,6 +457,13 @@ EcPwriteOutcome EcFilePwriteClient::execute(EcFilePwriteJournal &j,
   out.allCleanupComplete = out.allCleanupComplete && observed_;
   return out;
 }
+Result<bool> EcFilePwriteClient::hasWriteParent(EcFilePwriteJournal &j, EcStripeControl c) {
+  std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock) return makeError(StorageClientCode::kResourceBusy);
+  if (j.record().kind != EcPwriteRunKind::Write) return makeError(StatusCode::kInvalidArg);
+  CHECK_RESULT(rsp, observe(j, std::nullopt, c));
+  return rsp.progress.parent.has_value();
+}
 EcPwriteOutcome EcFilePwriteClient::query(EcFilePwriteJournal &j, EcStripeControl c) {
   return execute(j, nullptr, c, false);
 }

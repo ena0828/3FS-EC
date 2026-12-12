@@ -241,6 +241,59 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
   EXPECT_EQ(*remaining, 0u);
 }
 
+TEST_F(TestEcMountedOpenRecovery, RetiringFailedWritesNeverUploadsTheSavedPayload) {
+  using Fault = PublishReplyDrop::WriteFault;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  const std::array<uint8_t, 5> original{1, 2, 3, 4, 5};
+  const std::array<uint8_t, 3> replacement{13, 17, 19};
+  auto stored = blockingWait(mount_->write(handle_, user_, 0, original));
+  ASSERT_OK(stored);
+  ASSERT_EQ(*stored, original.size());
+  auto raw = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*raw, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  for (const auto mode : {Fault::BeforeBegin, Fault::AfterBegin}) {
+    auto opened = blockingWait(mount_->open(**inode, user_, O_WRONLY));
+    ASSERT_OK(opened);
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.interruptedWrite.reset();
+      replyDrop_.writeParentCommitted = false;
+      replyDrop_.writeFault = mode;
+    }
+    auto failed = blockingWait(mount_->write(opened->handle, user_, 1, replacement));
+    ASSERT_FALSE(failed);
+    BeginEcFilePwriteReq delayed;
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      ASSERT_TRUE(replyDrop_.interruptedWrite);
+      delayed = *replyDrop_.interruptedWrite;
+      EXPECT_EQ(replyDrop_.writeParentCommitted, mode == Fault::AfterBegin);
+      EXPECT_FALSE(replyDrop_.failNextSeal);
+    }
+    ASSERT_EQ(delayed.session, opened->handle.session);
+    if (mode == Fault::BeforeBegin) {
+      ASSERT_ERROR(blockingWait(mount_->flush(opened->handle, user_)), StorageClientCode::kResourceBusy);
+    }
+    ASSERT_OK(blockingWait(mount_->release(opened->handle, user_)));
+    auto late = blockingWait(metaClient_->beginEcFilePwrite(delayed));
+    if (mode == Fault::BeforeBegin) {
+      ASSERT_ERROR(late, StatusCode::kTokenStale);
+    } else {
+      ASSERT_OK(late);
+      ASSERT_TRUE(late->progress.parent);
+      EXPECT_EQ(late->progress.parent->state, EcFileMutationState::ClosedLogical);
+      EXPECT_EQ(late->progress.parent->confirmedPrefix, 0u);
+    }
+    auto active = state_->sessions();
+    ASSERT_OK(active);
+    EXPECT_EQ(active->size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(checkBytes(std::string_view(reinterpret_cast<const char *>(original.data()),
+                                                       original.size())));
+  }
+}
+
 TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease) {
   expectedWork_ = ExpectedWork::SessionRead;
   using hf3fs::fuse::EcFileMount;

@@ -788,28 +788,42 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
   CHECK_RESULT(writer, this->writer(u));
   s.debt = true;
   CHECK_RESULT(ops, state_->operations(s.directory));
+  // next() admits at most one unarchived operation per session. Never
+  // close a session early if another unaccounted operation could own it.
+  if (ops.size() > 1) return makeError(StatusCode::kDataCorruption);
+  auto fenceSession = [&]() -> Result<std::optional<meta::EcFileSessionRecord>> {
+    if (mode != Recovery::Retire) return std::nullopt;
+    CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
+    if (closed.state != meta::EcFileSessionState::Closing && closed.state != meta::EcFileSessionState::Closed)
+      return makeError(StatusCode::kDataCorruption);
+    return std::optional{std::move(closed)};
+  };
   for (const auto &op : ops) {
     const auto &name = op.name;
     const auto path = s.directory / name;
     if (name.starts_with("write-")) {
       CHECK_RESULT(j, EcFilePwriteJournal::resume(path));
-      if (j->record().session != s.original.request.session || j->record().length != op.inputBytes)
+      const auto &record = j->record();
+      const auto &session = s.accepted->record();
+      if (record.kind != EcPwriteRunKind::Write || record.session != s.original.request.session ||
+          record.object != session.object || record.birth != session.birth || record.cluster != state_->cluster() ||
+          record.openRequest != session.openRequest || record.closeRequest != session.closeRequest ||
+          record.length != op.inputBytes || record.inputPath != path.string() + ".input")
         return makeError(StatusCode::kTokenMismatch);
-      auto observed = writer->query(*j, control());
-      // Missing is only an observation. The pwrite library validates the saved
-      // input and may replay this SAME original Begin, never a replacement ID.
-      // Disappearance of an already observed parent is DataCorruption there.
-      if (observed.failure && observed.failure->code() != StatusCode::kKVStoreNotFound)
-        return makeError(std::move(*observed.failure));
-      if (!observed.logicalClosed) {
-        if (readonly(u)) return makeError(StatusCode::kReadOnlyMode);
-        CHECK_RESULT(payload, writer->readInput(j->record().inputPath));
-        observed = writer->pwrite(*j, std::move(payload), control());
+      // An abandoned write can retain its published prefix but must never
+      // publish new bytes during flush, release or mount recovery. Explicit
+      // journal resumption by the standalone pwrite client is independent.
+      CHECK_RESULT(fence, fenceSession());
+      CHECK_RESULT(accepted, writer->hasWriteParent(*j, control()));
+      if (!accepted) {
+        if (!fence || fence->state != meta::EcFileSessionState::Closed)
+          return makeError(StorageClientCode::kResourceBusy);
+        RETURN_ON_ERROR(state_->archiveOperation(
+            s.directory, name, evidence("write-absent-after-close", record, *fence)));
+        continue;
       }
-      if (!observed.logicalClosed)
-        observed = writer->sealAndCleanup(*j, control());
-      else if (!observed.allCleanupComplete)
-        observed = writer->sealAndCleanup(*j, control());
+      auto observed = writer->sealAndCleanup(*j, control());
+      if (observed.failure) return makeError(std::move(*observed.failure));
       CHECK_RESULT(proof, writeEvidence(*j, observed));
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, proof));
     } else if (name.starts_with("sync-")) {
@@ -837,13 +851,8 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       // A failed syscall no longer authorizes Begin or Advance. Closing
       // conflicts with a late Begin on the session key. An already accepted
       // truncate keeps the session Closing until its structural pin is gone.
-      std::optional<meta::EcFileSessionRecord> fence;
-      if (mode == Recovery::Retire) {
-        CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
-        if (closed.state != meta::EcFileSessionState::Closing && closed.state != meta::EcFileSessionState::Closed)
-          return makeError(StatusCode::kDataCorruption);
-        fence = std::move(closed);
-      } else if (j->remainingStates() < 16) {
+      CHECK_RESULT(fence, fenceSession());
+      if (!fence && j->remainingStates() < 16) {
         // A live handle cannot be fenced by flush. Reserve eight states for
         // the eventual final Query and CloseDebt, even after repeated flushes.
         return makeError(StorageClientCode::kResourceBusy);

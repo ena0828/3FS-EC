@@ -28,6 +28,9 @@ class EcFilePwriteClient final {
   Result<EcFilePayload> readInput(const std::filesystem::path &path) { return readEcPwriteInput(*budget_, path); }
   Result<meta::EcFileSessionRecord> open(EcFilePwriteJournal &, EcStripeControl);
   Result<meta::EcFileSessionRecord> closeSession(EcFilePwriteJournal &, EcStripeControl);
+  // False requires a successful Meta query with no parent and no previously
+  // observed acceptance. It does not fence a late Begin on a live session.
+  Result<bool> hasWriteParent(EcFilePwriteJournal &, EcStripeControl);
   EcPwriteOutcome query(EcFilePwriteJournal &, EcStripeControl);
   EcPwriteOutcome pwrite(EcFilePwriteJournal &, EcFilePayload, EcStripeControl);
   // Explicitly stop an incomplete logical batch at its confirmed prefix, then

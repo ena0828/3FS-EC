@@ -117,6 +117,11 @@ struct PublishReplyDrop {
   size_t bindReplies = 0;
   status_code_t bindStatus = StorageClientCode::kNotInitialized;
   bool mountedDropBegin = false;
+  enum class WriteFault { None, BeforeBegin, AfterBegin };
+  WriteFault writeFault = WriteFault::None;
+  std::optional<BeginEcFilePwriteReq> interruptedWrite;
+  bool writeParentCommitted = false;
+  bool failNextSeal = false;
   Uuid withholdResolution = Uuid::zero();
   bool canceledBeforeError = false;
   size_t mountedBeginDrops = 0;
@@ -315,7 +320,31 @@ class DropPublishMetaService : public MetaSerdeService {
     co_return response;
   }
 
+  CoTryTask<EcFilePwriteRsp> beginEcFilePwrite(serde::CallContext &ctx, const BeginEcFilePwriteReq &req) {
+    using Fault = PublishReplyDrop::WriteFault;
+    auto mode = Fault::None;
+    if (fault_.mountedTruncate) {
+      std::lock_guard lock(fault_.mutex);
+      mode = std::exchange(fault_.writeFault, Fault::None);
+      if (mode != Fault::None) fault_.interruptedWrite = req;
+    }
+    if (mode == Fault::BeforeBegin) co_return makeError(StatusCode::kIOError, "Begin not dispatched");
+    auto response = co_await MetaSerdeService::beginEcFilePwrite(ctx, req);
+    if (mode == Fault::AfterBegin && response && response->progress.parent) {
+      std::lock_guard lock(fault_.mutex);
+      fault_.writeParentCommitted = true;
+      fault_.failNextSeal = true;
+      co_return makeError(StatusCode::kIOError, "withheld committed Begin");
+    }
+    co_return response;
+  }
+
   CoTryTask<EcFilePwriteRsp> advanceEcFilePwrite(serde::CallContext &ctx, const AdvanceEcFilePwriteReq &req) {
+    if (fault_.mountedTruncate && req.action == EcFileAdvanceAction::SealPrefix) {
+      std::lock_guard lock(fault_.mutex);
+      if (std::exchange(fault_.failNextSeal, false))
+        co_return makeError(StatusCode::kIOError, "first prefix seal not dispatched");
+    }
     auto response = co_await MetaSerdeService::advanceEcFilePwrite(ctx, req);
     bool drop = false;
     if (response && req.action == EcFileAdvanceAction::Publish && response->progress.child &&
