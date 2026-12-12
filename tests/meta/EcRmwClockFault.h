@@ -20,17 +20,21 @@ struct EcRmwClockFault {
   }
   uint64_t now() {
     std::lock_guard lock(mutex);
-    if (Steady::now() < until) return reading;
+    if (Steady::now() < until) {
+      ++earlySamples;
+      return reading;
+    }
     return wall();
   }
   void setLocked(Mode mode, uint64_t issued) {
     reading = issued - (mode == Mode::Distant ? 2 : 1);
     until = mode == Mode::Normal ? Steady::time_point{} :
-            mode == Mode::CatchUp ? Steady::now() + std::chrono::milliseconds(700) : Steady::time_point::max();
+            mode == Mode::CatchUp ? Steady::now() + catchUpDelay : Steady::time_point::max();
   }
   void installStarted(const storage::EcRmwInstallReq &req) {
     std::lock_guard lock(mutex);
     ++installs;
+    earlySamples = 0;
     captured = req;
     installIssued = req.grant.claims.issuedAtSeconds;
     if (req.reads) dataInstalls++;
@@ -73,6 +77,8 @@ struct EcRmwClockFault {
   }
   std::mutex mutex;
   Mode installMode = Mode::Normal, bindMode = Mode::Normal;
+  std::chrono::milliseconds catchUpDelay{700};
+  size_t earlySamples = 0;
   Steady::time_point until{};
   Steady::time_point boundAt{};
   std::optional<Steady::time_point> workerRevoke;

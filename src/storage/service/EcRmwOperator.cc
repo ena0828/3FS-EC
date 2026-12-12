@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <functional>
 #include <folly/ScopeGuard.h>
+#include <folly/experimental/coro/Sleep.h>
 #include <folly/experimental/coro/WithCancellation.h>
 
 #include "common/utils/SemaphoreGuard.h"
@@ -62,6 +64,35 @@ Result<EcRmwStatus> rmwStatus(Result<EcRmwObservation> observed) {
   out.receivedBlocks = observed->received.count();
   out.executionError = observed->error;
   return out;
+}
+// Only the receiving worker can observe its authorization clock. Bound the
+// wait by both the original request deadline and one second of steady time.
+// Readiness alone grants no authority. Normal admission verifies the MAC,
+// actual target, expiry and revocation state after waking.
+CoTryTask<Void> waitForRmwActivation(const client::EcRequestControl &control,
+                                     const std::function<uint64_t()> &authorizationNow,
+                                     uint64_t sampled) {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const auto limit = std::min(control.deadline, Clock::now() + 1s);
+  auto delay = 8ms;
+  for (;;) {
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    const auto actual = authorizationNow();
+    const auto now = Clock::now();
+    if (now >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+    if (actual > sampled) co_return Void{};
+    if (actual < sampled || now >= limit) co_return makeError(StatusCode::kAuthenticationFail);
+    const auto left = limit - now;
+    const auto nap = std::min<Clock::duration>({delay, std::max<Clock::duration>(1ms, left / 2), left});
+    try {
+      const auto sleep = std::chrono::ceil<std::chrono::microseconds>(nap);
+      co_await folly::coro::co_withCancellation(control.cancellation, folly::coro::sleep(sleep));
+    } catch (const OperationCancelled &) {
+      co_return makeError(StorageClientCode::kRequestCanceled);
+    }
+    delay = std::min(2 * delay, 32ms);
+  }
 }
 }  // namespace
 Result<Void> StorageOperator::initEcRmw() {
@@ -170,8 +201,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       static Semaphore waiters{1, 1};
       SemaphoreGuard waiting(waiters);
       if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
-      CO_RETURN_ON_ERROR(co_await client::waitOneGrantTick(control));
-      if (ecAuthorizationNow_() <= sampled) co_return makeError(StatusCode::kAuthenticationFail);
+      CO_RETURN_ON_ERROR(co_await waitForRmwActivation(control, ecAuthorizationNow_, sampled));
       if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
     }
   }

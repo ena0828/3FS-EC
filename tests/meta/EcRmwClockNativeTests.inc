@@ -53,6 +53,43 @@ class TestEcRmwGrantClock : public TestEcFileNativeWrite {
     }
     RecordProperty("absent_bound_stage_records", "12");
   }
+  // Replay a genuinely signed, refused installation over the native TCP
+  // service. Only the caller's deadline may be shortened, never the grant.
+  template <class Steps>
+  void withShortInstall(Steps steps) {
+    AdvanceEcFilePwriteReq accepted;
+    ASSERT_NO_FATAL_FAILURE(deniedInstall(Mode::Frozen, accepted));
+    auto &probe = *controlFault_.rmwClock;
+    storage::EcRmwInstallReq original;
+    {
+      std::lock_guard lock(probe.mutex);
+      ASSERT_TRUE(probe.captured);
+      original = *probe.captured;
+    }
+    net::Client::Config config;
+    smallClient(config);
+    auto rpc = std::make_shared<storage::client::EcRmwTransport>(config);
+    ASSERT_OK(rpc->start());
+    auto stopped = folly::makeGuard([&] { rpc->stopAndJoin(); });
+    EcV2PhysicalEndpoint endpoint;
+    endpoint.placement.node = original.grant.claims.worker.nodeId;
+    const auto address = workerAddressFor(endpoint);
+    auto install = [&](uint64_t budgetMs) {
+      auto req = original;
+      const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch()).count();
+      req.deadlineUnixMillis = std::min(req.deadlineUnixMillis, now + budgetMs);
+      return blockingWait(rpc->install(address, std::move(req), control()));
+    };
+    auto query = [&] {
+      storage::EcRmwActionReq action;
+      action.planId = original.plan.input.planId;
+      action.grant = original.grant;
+      action.action = storage::EcRmwActionRequest::Query;
+      return blockingWait(rpc->action(address, std::move(action), control()));
+    };
+    steps(accepted, probe, install, query);
+  }
   void deniedInstall(Mode mode, AdvanceEcFilePwriteReq &accepted) {
     auto opened = openFile();
     ASSERT_OK(opened);
@@ -62,6 +99,81 @@ class TestEcRmwGrantClock : public TestEcFileNativeWrite {
     ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, false));
   }
 };
+
+TEST_F(TestEcRmwGrantClock, ShortInstallObservesActualTickAndKeepsTheOriginalDeadline) {
+  withShortInstall([&](const auto &accepted, auto &probe, auto install, auto query) {
+    modes(Mode::Distant, Mode::Normal);
+    ASSERT_ERROR(install(800), StatusCode::kAuthenticationFail);
+    modes(Mode::Frozen, Mode::Normal);
+    ASSERT_ERROR(install(250), StorageClientCode::kTimeout);
+    ASSERT_ERROR(query(), StatusCode::kKVStoreNotFound);
+    ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, false));
+
+    modes(Mode::CatchUp, Mode::Normal);
+    {
+      std::lock_guard lock(probe.mutex);
+      probe.catchUpDelay = std::chrono::milliseconds(100);
+    }
+    const auto started = std::chrono::steady_clock::now();
+    auto status = install(800);
+    const auto installed = std::chrono::steady_clock::now();
+    ASSERT_OK(status);
+    constexpr auto receiving = static_cast<uint8_t>(storage::EcRmwLocalState::Receiving);
+    ASSERT_EQ(status->state, receiving);
+    ASSERT_EQ(status->receivedBlocks, 0);
+    {
+      std::lock_guard lock(probe.mutex);
+      ASSERT_GE(probe.earlySamples, 2);
+      ASSERT_GE(installed, probe.until);
+      RecordProperty("short_install_early_clock_samples", std::to_string(probe.earlySamples));
+      RecordProperty("short_install_elapsed_us",
+                     std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(installed - started).count()));
+    }
+    // The idle upload must lose its ticket on the original deadline, well
+    // before the signed grant expires. Query never submits the job.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (status->state == receiving && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      status = query();
+      ASSERT_OK(status);
+    }
+    ASSERT_EQ(status->state, static_cast<uint8_t>(storage::EcRmwLocalState::Complete));
+    ASSERT_EQ(status->executionError, StorageClientCode::kTimeout);
+    RecordProperty("short_install_timeout_observed_us", std::to_string(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count()));
+    ASSERT_NO_FATAL_FAILURE(checkNoPublication(accepted, false));
+    auto cleanup = accepted;
+    cleanup.action = EcFileAdvanceAction::CleanupChild;
+    cleanup.outputRevocation = Uuid::random();
+    cleanup.sourceRevocation = Uuid::random();
+    auto drained = blockingWait(metaClient_->advanceEcFilePwrite(cleanup));
+    ASSERT_OK(drained);
+    ASSERT_TRUE(drained->progress.outputDrained);
+    ASSERT_ERROR(install(800), StatusCode::kTokenStale);
+    ASSERT_NO_FATAL_FAILURE(counters(5, 0, 0, 0));
+  });
+}
+
+TEST_F(TestEcRmwGrantClock, StopAndJoinDrainsFrozenShortInstallWithoutAdmission) {
+  withShortInstall([&](const auto &, auto &probe, auto install, auto) {
+    auto first = std::async(std::launch::async, [&] { return install(900); });
+    bool waiting = false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < until) {
+      {
+        std::lock_guard lock(probe.mutex);
+        waiting = probe.installs == 2 && probe.earlySamples >= 2;
+      }
+      if (waiting || first.wait_for(std::chrono::milliseconds(2)) == std::future_status::ready) break;
+    }
+    ASSERT_TRUE(waiting);
+    ASSERT_ERROR(install(900), StorageClientCode::kResourceBusy);
+    ASSERT_OK(components_->storageOperator.stopAndJoin());
+    storageInitialized_ = false;
+    ASSERT_ERROR(first.get(), StorageClientCode::kTimeout);
+    ASSERT_NO_FATAL_FAILURE(counters(3, 0, 0, 0));
+  });
+}
 
 TEST_F(TestEcRmwGrantClock, ZeroThenDataActivateAtInstallAndAtOutputBind) {
   auto opened = openFile();
