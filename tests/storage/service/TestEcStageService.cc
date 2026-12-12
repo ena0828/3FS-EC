@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <condition_variable>
 #include <functional>
@@ -1589,8 +1590,10 @@ class TestEcNativeRepairService : public TestEcStageService {
   }
   void expectRecovered(const Case &value,
                        const hf3fs::client::ec::EcRepairSealed &sealed,
-                       const std::array<uint64_t, 2> &before) {
-    ASSERT_EQ(value.plan->shardBytes(), kEcIntegrityBlockBytes + 7);
+                       const std::array<uint64_t, 2> &before,
+                       uint32_t expectedBytes = kEcIntegrityBlockBytes + 7) {
+    ASSERT_EQ(value.plan->shardBytes(), expectedBytes);
+    ASSERT_GT(expectedBytes, kEcIntegrityBlockBytes);
     EXPECT_EQ(sealed.planDigest, value.plan->digest());
     ASSERT_EQ(sealed.targetCount, value.plan->input().targetCount);
     for (uint8_t target = 0; target != sealed.targetCount; ++target) {
@@ -1613,9 +1616,9 @@ class TestEcNativeRepairService : public TestEcStageService {
       EXPECT_EQ(bytes, value.data.shards[fragment.identity.shard]);
       auto used = committedBytes(fragment);
       ASSERT_OK(used);
-      // Used-size accounting is allocation capacity, not logical payload:
-      // the 65543-byte fixture fits one 128 KiB slot, committed only at Seal.
-      EXPECT_EQ(*used, before[target] + 2 * kEcIntegrityBlockBytes);
+      // The engine charges one power-of-two slot at Seal. Derive the size
+      // from the fixture, independently of the observed plan and receipt.
+      EXPECT_EQ(*used, before[target] + std::bit_ceil(expectedBytes));
     }
   }
   Result<EcHelperDirectHopReq> directRequest(const Case &value, uint32_t block = 0, uint8_t mask = 0) {
@@ -1793,7 +1796,8 @@ TEST_F(TestEcNativeRepairFullWindow, ClientPipelineResumesBothFixedTargetsAfterR
 TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(4);
-  auto value = prepare({0, 11}, 7 * kEcIntegrityBlockBytes + 103, 4);
+  constexpr uint32_t bytes = 7 * kEcIntegrityBlockBytes + 103;
+  auto value = prepare({0, 11}, bytes, 4);
   ASSERT_OK(value);
   std::array<uint64_t, 2> before{};
   for (uint8_t target = 0; target != 2; ++target) {
@@ -1835,13 +1839,15 @@ TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOr
   EXPECT_LE(sample.at(EcRepairPoint::NativeRead).peakActive, 4u);
   EXPECT_LE(sample.at(EcRepairPoint::BlockActor).peakActive, 4u);
   EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Reconcile).entered, 2u);
-  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repaired, before));
+  EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Append).entered, 16u);
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repaired, before, bytes));
   const auto count = replyDrop_.snapshot().appendCalls;
+  EXPECT_EQ(count, lost.appendCalls + 16u);
   EcRepairObservation replay;
   auto repeated = run(replay);
   ASSERT_OK(repeated);
   EXPECT_EQ(replyDrop_.snapshot().appendCalls, count);
-  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repeated, before));
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repeated, before, bytes));
 }
 
 TEST_F(TestEcNativeRepairService, ThreeNativeStrategiesRepairSingleAndDoubleTargetsThroughTcp) {
