@@ -53,6 +53,10 @@ class EcTreeReadJournal {
  public:
   static Result<std::unique_ptr<EcTreeReadJournal>> create(const std::filesystem::path &, EcTreeReadRun);
   static Result<std::unique_ptr<EcTreeReadJournal>> resume(const std::filesystem::path &);
+  // One logical cleanup attempt can span several RPC failures and remounts.
+  // Reconfirm the original journal and forbid new data operations on this handle.
+  static Result<std::unique_ptr<EcTreeReadJournal>> resumeRetirement(const std::filesystem::path &);
+  bool retiring() const { return retiring_; }
   // Existing lock only: never creates a lock or permits append. Retains exclusive ownership.
   static Result<std::unique_ptr<EcTreeReadJournal>> inspectExisting(const std::filesystem::path &);
   ~EcTreeReadJournal();
@@ -78,5 +82,6 @@ class EcTreeReadJournal {
   std::optional<EcTreeReadProgress> latest_;
   bool poisoned_ = false;
   bool readOnly_ = false;
+  bool retiring_ = false;
 };
 }  // namespace hf3fs::client::ec

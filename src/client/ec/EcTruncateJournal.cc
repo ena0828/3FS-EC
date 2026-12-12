@@ -54,6 +54,11 @@ Result<std::unique_ptr<EcTruncateJournal>> EcTruncateJournal::create(const std::
 Result<std::unique_ptr<EcTruncateJournal>> EcTruncateJournal::resume(const std::filesystem::path &path) {
   return open(path, std::nullopt);
 }
+Result<std::unique_ptr<EcTruncateJournal>> EcTruncateJournal::resumeRetirement(const std::filesystem::path &path) {
+  CHECK_RESULT(journal, resume(path));
+  journal->retiring_ = true;
+  return std::move(journal);
+}
 Result<std::unique_ptr<EcTruncateJournal>> EcTruncateJournal::inspectExisting(const std::filesystem::path &path) {
   return open(path, std::nullopt, true);
 }
@@ -191,6 +196,10 @@ Result<Void> EcTruncateJournal::append(EcTruncateJournalState progress) {
   if (poisoned_)
     return makeError(StatusCode::kIOError, "file run requires close and explicit resume after persistence error");
   try {
+    if (retiring_ && latest_) {
+      progress.sequence = latest_->sequence;
+      if (serde::serialize(progress) == serde::serialize(*latest_)) return Void{};
+    }
     if (latest_ && latest_->sequence >= kMaximumStates - 1)
       return makeError(StatusCode::kInvalidArg, "file run observation limit");
     progress.sequence = latest_ ? latest_->sequence + 1 : 0;

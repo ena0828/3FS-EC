@@ -49,6 +49,10 @@ class EcTruncateJournal {
  public:
   static Result<std::unique_ptr<EcTruncateJournal>> create(const std::filesystem::path &, EcTruncateRun);
   static Result<std::unique_ptr<EcTruncateJournal>> resume(const std::filesystem::path &);
+  // One logical cleanup attempt can span several RPC failures and remounts.
+  // Reconfirm the original journal and forbid new data operations on this handle.
+  static Result<std::unique_ptr<EcTruncateJournal>> resumeRetirement(const std::filesystem::path &);
+  bool retiring() const { return retiring_; }
   // Existing lock only; no journal writes or durability reconfirmation.
   static Result<std::unique_ptr<EcTruncateJournal>> inspectExisting(const std::filesystem::path &);
   ~EcTruncateJournal();
@@ -77,6 +81,7 @@ class EcTruncateJournal {
   std::optional<EcTruncateJournalState> latest_;
   bool poisoned_ = false;
   bool readOnly_ = false;
+  bool retiring_ = false;
   std::string inspectionRecordBytes_, inspectionLatestStateBytes_;
 };
 }  // namespace hf3fs::client::ec

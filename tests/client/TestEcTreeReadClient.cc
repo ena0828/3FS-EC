@@ -577,6 +577,45 @@ TEST_F(TestEcTreeReadClient, ZeroRangeClipsEofAndReleasesThrough55Only) {
   EXPECT_EQ(calls_->acquire, 1);
 }
 
+TEST_F(TestEcTreeReadClient, RetirementSpansMissingQueriesAndResumesTheOriginalRead) {
+  create(85, 20, 160);
+  calls_->unknownFirst = true;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), TransactionCode::kMaybeCommitted);
+  ASSERT_TRUE(journal_->latest());
+  const auto start = journal_->latest()->sequence;
+  const auto original = journal_->record();
+  calls_->missingQuery = true;
+  for (int i = 0; i < 8; ++i) {
+    journal_.reset();
+    auto resumed = EcTreeReadJournal::resumeRetirement(path_);
+    ASSERT_OK(resumed);
+    journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*resumed));
+    ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kInvalidArg);
+    ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), MetaCode::kNotFound);
+    ASSERT_TRUE(journal_->latest());
+    EXPECT_FALSE(journal_->latest()->localComplete);
+    EXPECT_EQ(journal_->latest()->sequence, start + 1);
+    EXPECT_FALSE(journal_->latest()->snapshot);
+  }
+  EXPECT_EQ(calls_->query, 8u);
+  EXPECT_EQ(calls_->release, 0u);
+  calls_->missingQuery = false;
+  auto released = blockingWait(client_->releaseTree(journal_, control()));
+  ASSERT_OK(released);
+  ASSERT_EQ(released->state, meta::EcTreeReadState::Released);
+  ASSERT_TRUE(journal_->latest()->localComplete);
+  const auto finished = journal_->latest()->sequence;
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(journal_->latest()->sequence, finished);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->release, 1u);
+  EXPECT_EQ(calls_->query, 10u);
+  for (const auto &q : calls_->queries) {
+    EXPECT_EQ(q.uuid, original.queryRequest);
+    EXPECT_TRUE(sameBytes(q.intent, original.intent));
+  }
+}
+
 TEST_F(TestEcTreeReadClient, UnknownAndMissingResumeNeverCreateAnotherSnapshot) {
   create(85, 20, 160);
   calls_->unknownFirst = true;

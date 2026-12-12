@@ -2,9 +2,15 @@
 
 namespace hf3fs::client::ec::detail {
 namespace {
+bool settled(const EcTruncateJournalState &s) {
+  if (!s.progress || !s.progress->observed) return false;
+  const auto &o = *s.progress->observed;
+  return o.state != meta::EcFileTruncateState::Planned && o.outputDrained && o.sourceReleased;
+}
 Result<Void> beginTruncateAttempt(EcTruncateJournal &j) {
   auto s = j.latest().value_or(EcTruncateJournalState{});
   if (j.latest()) {
+    if (j.retiring() && (!s.localComplete || (!s.errorCode && settled(s)))) return j.append(std::move(s));
     if (s.attempt == UINT64_MAX) return makeError(StatusCode::kInvalidArg);
     ++s.attempt;
   }
@@ -14,6 +20,9 @@ Result<Void> beginTruncateAttempt(EcTruncateJournal &j) {
 }
 Result<Void> finish(EcTruncateJournal &j, const std::optional<Status> &error) {
   auto s = j.latest().value_or(EcTruncateJournalState{});
+  // Query and CloseDebt belong to one retirement. Absence still requires
+  // the mount's separate session fence before it can be archived.
+  if (j.retiring() && (error || !settled(s))) return Void{};
   s.localComplete = true;
   s.errorCode = error ? error->code() : 0;
   return j.append(std::move(s));
@@ -34,6 +43,8 @@ CoTryTask<meta::EcFileTruncateProgress> EcFileClientCore::truncateOwned(std::sha
   CO_RETURN_ON_ERROR(j->record().validate());
   CO_RETURN_ON_ERROR(active(control));
   if (j->poisoned()) co_return makeError(StatusCode::kIOError, "truncate journal requires explicit resume");
+  if (j->retiring() && action == EcTruncateClientAction::Advance)
+    co_return makeError(StatusCode::kInvalidArg, "retirement cannot advance a truncate");
   if (serde::serialize(j->record().intent.owner) != serde::serialize(owner))
     co_return makeError(MetaCode::kNoPermission);
   CO_RETURN_ON_ERROR(beginTruncateAttempt(*j));

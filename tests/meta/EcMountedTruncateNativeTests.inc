@@ -273,6 +273,25 @@ TEST_F(TestEcMountedTruncateRecovery, EightConflictsKeepDebtAndRecoveryCapacity)
   saved->reset();
   ASSERT_NO_FATAL_FAILURE(checkDebt());
   EXPECT_EQ(replyDrop_.mountedTruncate->snapshot().count, trace.count);
+  for (unsigned i = 0; i < 8; ++i) {
+    ASSERT_ERROR(blockingWait(mount_->flush(handle_, user_)), StorageClientCode::kResourceBusy);
+    auto retained = journal();
+    ASSERT_OK(retained);
+    ASSERT_TRUE((*retained)->latest());
+    EXPECT_FALSE((*retained)->latest()->localComplete);
+    EXPECT_EQ((*retained)->latest()->sequence + 1, 33u);
+  }
+  auto retries = replyDrop_.mountedTruncate->snapshot();
+  ASSERT_FALSE(retries.overflow);
+  EXPECT_FALSE(retries.changed);
+  EXPECT_EQ(calls(retries, Method::Query), 16u);
+  EXPECT_EQ(calls(retries, Method::Begin), 8u);
+  EXPECT_EQ(calls(retries, Method::Advance), 0u);
+  EXPECT_EQ(calls(retries, Method::Close), 0u);
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  auto active = state_->sessions();
+  ASSERT_OK(active);
+  EXPECT_TRUE(active->empty());
 }
 
 TEST_F(TestEcMountedTruncateRecovery, FixedDeadlineStopsConflictRecovery) {

@@ -834,7 +834,7 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       CHECK_RESULT(synced, client->fsync(*j, control()));
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("sync", j->record(), synced)));
     } else if (name.starts_with("read-")) {
-      CHECK_RESULT(j, EcTreeReadJournal::resume(path));
+      CHECK_RESULT(j, EcTreeReadJournal::resumeRetirement(path));
       if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
           encode(j->record().session) != encode(s.accepted->latest()->session->intent))
         return makeError(StatusCode::kTokenMismatch);
@@ -863,7 +863,7 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       if (released->state != meta::EcTreeReadState::Released) return makeError(StorageClientCode::kResourceBusy);
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("read", journal->record(), *released)));
     } else if (name.starts_with("truncate-")) {
-      CHECK_RESULT(j, EcTruncateJournal::resume(path));
+      CHECK_RESULT(j, EcTruncateJournal::resumeRetirement(path));
       if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
           encode(j->record().session) != encode(s.accepted->latest()->session->intent))
         return makeError(StatusCode::kTokenMismatch);

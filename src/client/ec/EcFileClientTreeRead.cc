@@ -22,6 +22,9 @@ Result<Void> validateTreeRun(const EcFileClientCore &core, const EcTreeReadJourn
 Result<Void> beginTreeAttempt(EcTreeReadJournal &j) {
   auto p = j.latest().value_or(EcTreeReadProgress{});
   if (j.latest()) {
+    if (j.retiring() && (!p.localComplete ||
+                         (!p.errorCode && p.snapshot && p.snapshot->state == meta::EcTreeReadState::Released)))
+      return j.append(std::move(p));
     if (p.attempt == UINT64_MAX) return makeError(StatusCode::kInvalidArg);
     ++p.attempt;
   }
@@ -30,6 +33,9 @@ Result<Void> beginTreeAttempt(EcTreeReadJournal &j) {
   return j.append(std::move(p));
 }
 Result<Void> finishTreeAttempt(EcTreeReadJournal &j, const std::optional<Status> &error) {
+  // A failed release leaves this cleanup attempt outstanding. The caller
+  // still receives the RPC error and must retain the active operation.
+  if (j.retiring() && error) return Void{};
   auto p = j.latest().value_or(EcTreeReadProgress{});
   p.localComplete = true;
   p.errorCode = error ? error->code() : 0;
@@ -89,6 +95,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   CO_RETURN_ON_ERROR(validateTreeRun(*this, *j));
   CO_RETURN_ON_ERROR(active(control));
   if (dataClosed) co_return makeError(StorageClientCode::kNotInitialized, "file data manager closed");
+  if (j->retiring()) co_return makeError(StatusCode::kInvalidArg, "retirement cannot acquire a read");
   CO_RETURN_ON_ERROR(beginTreeAttempt(*j));
   CancellationSource combined;
   folly::CancellationCallback managerStop(stop.getToken(), [&] { combined.requestCancellation(); });
