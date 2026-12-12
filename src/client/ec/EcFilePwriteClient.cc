@@ -11,6 +11,13 @@
 namespace hf3fs::client::ec {
 namespace {
 using folly::coro::blockingWait;
+// Issuance, initial parent, seal, diagnostic reset and up to three
+// transitions (plan, publication, cleanup) per child.
+constexpr uint64_t recoveryStates = 4 + 3 * kEcPwriteClientMaxChildren;
+static_assert(recoveryStates < kEcPwriteMaxStates);
+bool reserveForProgress(const EcFilePwriteJournal &j) {
+  return j.latest() && j.latest()->sequence + 1 >= kEcPwriteMaxStates - recoveryStates;
+}
 Result<Void> active(const EcStripeControl &c) {
   RETURN_ON_ERROR(validateEcStorageTransport(c.transport));
   if (c.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
@@ -216,7 +223,11 @@ Result<Void> EcFilePwriteClient::remember(EcFilePwriteJournal &j,
       return makeError(StatusCode::kDataCorruption);
   } else if (p.worker || p.outputDrained || p.sourceReleased)
     return makeError(StatusCode::kDataCorruption);
-  state.errorCode = 0;
+  // Old journals may have only enough room for the missing receipts.
+  // A repeated parent query must not spend their last slot merely clearing
+  // a diagnostic. Clear it together with the next actual state change.
+  if (!state.errorCode || !reserveForProgress(j) || serde::serialize(state) != serde::serialize(*j.latest()))
+    state.errorCode = 0;
   RETURN_ON_ERROR(j.append(std::move(state)));
   observed_ = true;
   revalidatedPrefix_ = p.parent->confirmedPrefix;
@@ -442,13 +453,9 @@ EcPwriteOutcome EcFilePwriteClient::execute(EcFilePwriteJournal &j,
     failure = Status(mutationInvoked_ ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
   }
   // Repeated failures can alternate with a successful Query of the very
-  // same parent. Leave room for issued, initial parent, seal, and the last
-  // diagnostic reset, plus plan, publication and cleanup per child. Errors
-  // still reach the caller even when we stop logging diagnostics.
-  constexpr uint64_t recoveryStates = 4 + 3 * kEcPwriteClientMaxChildren;
-  static_assert(recoveryStates < kEcPwriteMaxStates);
-  if (failure && !j.poisoned() &&
-      (!j.latest() || j.latest()->sequence + 1 < kEcPwriteMaxStates - recoveryStates)) {
+  // same parent. Errors still reach the caller even when we stop logging
+  // diagnostics to leave room for progress.
+  if (failure && !j.poisoned() && !reserveForProgress(j)) {
     try {
       auto state = j.latest().value_or(EcPwriteRunProgress{});
       state.errorCode = failure->code();

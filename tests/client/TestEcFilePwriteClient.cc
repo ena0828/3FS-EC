@@ -298,14 +298,18 @@ TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipt
   ASSERT_EQ(first.failure->code(), TransactionCode::kMaybeCommitted);
   ASSERT_TRUE(journal_->latest()->issued);
   ASSERT_FALSE(journal_->latest()->parent);
-  // Start with a valid old journal: three slots remain for the first
-  // confirmed parent and the two independent cleanup receipts.
+  // Restore a valid old journal with a known parent, an outstanding
+  // diagnostic and exactly two slots for the independent cleanup receipts.
   auto progress = *journal_->latest();
   for (auto n = progress.sequence + 1; n <= kEcPwriteMaxStates - 4; ++n) {
     progress.errorCode = progress.errorCode ? 0 : StatusCode::kIOError;
     ASSERT_OK(journal_->append(progress));
     ASSERT_EQ(journal_->latest()->sequence, n);
   }
+  ASSERT_TRUE(state_->parent);
+  progress.parent = state_->parent;
+  progress.errorCode = StatusCode::kIOError;
+  ASSERT_OK(journal_->append(progress));
   state_->failCleanup = true;
   for (int attempt = 0; attempt < 8; ++attempt) {
     auto observed = client_->hasWriteParent(*journal_, control());
@@ -315,6 +319,7 @@ TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipt
     ASSERT_TRUE(retry.failure);
     ASSERT_EQ(retry.failure->code(), StatusCode::kIOError);
     ASSERT_FALSE(retry.allCleanupComplete);
+    ASSERT_EQ(journal_->latest()->errorCode, StatusCode::kIOError);
     ASSERT_EQ(journal_->latest()->cleanedMask, 0u);
     ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 3);
   }
@@ -327,6 +332,7 @@ TEST_F(TestEcFilePwriteClient, RepeatedCleanupErrorsLeaveRoomForBothChildReceipt
   ASSERT_FALSE(completed.failure);
   ASSERT_TRUE(completed.allCleanupComplete);
   ASSERT_EQ(journal_->latest()->cleanedMask, 3u);
+  EXPECT_EQ(journal_->latest()->errorCode, 0u);
   ASSERT_EQ(journal_->latest()->sequence, kEcPwriteMaxStates - 1);
   EXPECT_EQ(state_->begins, 1u);
   EXPECT_EQ(state_->advances, 10u);
