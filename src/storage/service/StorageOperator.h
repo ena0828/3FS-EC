@@ -270,7 +270,8 @@ class StorageOperator {
 
   Result<TargetPtr> ecTarget(VersionedChainId chain, TargetId targetId, bool writing) const;
   Result<Void> validateEcTarget(const TargetPtr &expected, bool writing) const;
-  using EcValidation = std::function<Result<Void>()>;
+  enum class EcValidationPhase { BeforeAdmission, Recheck };
+  using EcValidation = std::function<Result<Void>(EcValidationPhase)>;
   Result<Void> validateUnsafeEcAccess() const;
   EcValidation ecAuthorization(const EcCapability &grant, EcGrantBinding expected, EcGrantRight right) const;
   CoTryTask<EcCreateRsp> createEcFragmentImpl(const EcCreateReq &req, EcValidation authorization);

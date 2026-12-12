@@ -574,6 +574,84 @@ TEST(TestEcCapabilityComponents, InvalidConfiguredKeyFailsBeforeStartingWorkers)
   ASSERT_ERROR(components.storageOperator.init(1), StatusCode::kIOError);
 }
 
+TEST_F(TestEcAuthorizedService, AdjacentGrantRetriesCreationReadAndReconciliationBeforeAdmissionOnly) {
+  using namespace std::chrono_literals;
+  const auto create = createRequest(4097, 410);
+  const auto grant = grantFor(create);
+  std::atomic<size_t> calls{0};
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return ++calls == 1 ? uint64_t{999} : uint64_t{1000};
+  });
+  SCOPE_EXIT { StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; }); };
+  ASSERT_OK(blockingWait(client_->authorizedCreateEcFragment({create, grant})));
+  EXPECT_EQ(calls.load(), 5u);
+  calls = 0;
+  auto read = blockingWait(client_->authorizedReadEcFragment({readFor(create), grant}));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->payload.data, create.payload.data);
+  EXPECT_EQ(calls.load(), 4u);
+  calls = 0;
+  ASSERT_OK(blockingWait(client_->authorizedReconcileEcFragment({reconcileFor(create), grant})));
+  EXPECT_EQ(calls.load(), 5u);
+  calls = 0;
+  client::EcRequestControl ctl{std::chrono::steady_clock::now() + 600ms, {}};
+  ASSERT_ERROR(blockingWait(client_->authorizedReadEcFragmentControlled({readFor(create), grant}, ctl)),
+               StorageClientCode::kTimeout);
+  EXPECT_EQ(calls.load(), 1u);
+  calls = 0;
+  ctl.deadline = std::chrono::steady_clock::now() + 4s;
+  auto controlled = blockingWait(client_->authorizedReadEcFragmentControlled({readFor(create), grant}, ctl));
+  ASSERT_OK(controlled);
+  EXPECT_EQ(controlled->payload.data, create.payload.data);
+  EXPECT_EQ(calls.load(), 4u);
+}
+
+TEST_F(TestEcAuthorizedService, ClockRegressionAfterAdmissionNeverStartsAnotherLegacyCreate) {
+  const auto create = createRequest(4097, 411);
+  const auto grant = grantFor(create);
+  std::atomic<size_t> calls{0};
+  SCOPE_EXIT { StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; }); };
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return ++calls == 3 ? uint64_t{999} : uint64_t{1000};
+  });
+  ASSERT_ERROR(blockingWait(client_->authorizedCreateEcFragment({create, grant})), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(calls.load(), 3u);
+  calls = 0;
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return ++calls == 4 ? uint64_t{999} : uint64_t{1000};
+  });
+  ASSERT_ERROR(blockingWait(client_->authorizedCreateEcFragment({create, grant})), StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_EQ(calls.load(), 4u);
+  auto read = blockingWait(client_->authorizedReadEcFragment({readFor(create), grant}));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->payload.data, create.payload.data);
+}
+
+TEST_F(TestEcAuthorizedService, AdjacentRefusalRequiresValidPayloadAndNeverOverridesExpiry) {
+  const auto create = createRequest(257, 412);
+  const auto grant = grantFor(create);
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{999}; });
+  SCOPE_EXIT { StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; }); };
+  EcAuthorizedCreateReq wire{create, grant};
+  auto early = blockingWait(messenger_->authorizedCreateEcFragment(address_, wire, &options_));
+  ASSERT_OK(early);
+  ASSERT_ERROR(early->result, StorageCode::kEcGrantAwaitingActivation);
+  wire.request.payload.data.back() ^= 1;
+  auto bad = blockingWait(messenger_->authorizedCreateEcFragment(address_, wire, &options_));
+  ASSERT_OK(bad);
+  ASSERT_ERROR(bad->result, StorageCode::kChecksumMismatch);
+  auto wrong = grantFor(create, static_cast<uint8_t>(EcGrantRight::Read));
+  ASSERT_ERROR(blockingWait(client_->authorizedCreateEcFragment({create, wrong})), StatusCode::kAuthenticationFail);
+  std::atomic<size_t> calls{0};
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [&] {
+    return ++calls == 1 ? uint64_t{999} : uint64_t{1100};
+  });
+  ASSERT_ERROR(blockingWait(client_->authorizedCreateEcFragment({create, grant})), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(calls.load(), 2u);
+  StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+  ASSERT_OK(blockingWait(client_->authorizedCreateEcFragment({create, grant})));
+}
+
 TEST_F(TestEcAuthorizedService, WorkerExpiryRejectsBeforeIoAndCompletionExpiryRetainsCommittedData) {
   const auto rejected = createRequest(257, 401);
   const auto rejectedGrant = grantFor(rejected);

@@ -15,6 +15,7 @@
 namespace hf3fs::storage::client {
 
 class ClientRequestContext;
+struct EcFragmentAttempt;
 
 namespace detail {
 // Pointer borrows nodeInfo. No network call or fallback after dispatch is made.
@@ -132,7 +133,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcTargetRetirementObservation> controlEcTargetRetirement(
       EcTargetRetirementRequest, std::shared_ptr<const EcScopeControlKey>, EcRequestControl, EcTargetRetirementAction);
   template <typename WireReq>
-  CoTryTask<EcFragmentReceipt> createEcFragmentImpl(const WireReq &request);
+  CoTryTask<EcFragmentReceipt> createEcFragmentImpl(const WireReq &request, EcFragmentAttempt *attempt = nullptr);
   struct EcStageAttempt {
     bool dispatched = false;
     std::optional<std::chrono::milliseconds> activationDelay;
@@ -146,9 +147,11 @@ class StorageClientImpl : public StorageClient {
   template <typename WireReq, typename Response, auto Method>
   CoTryTask<Response> controlledStageRequestV2(WireReq, MethodType, bool durable, EcRequestControl);
   template <typename WireReq>
-  CoTryTask<EcReadResult> readEcFragmentImpl(const WireReq &request, const EcRequestControl *control = nullptr);
+  CoTryTask<EcReadResult> readEcFragmentImpl(const WireReq &request,
+                                            const EcRequestControl *control = nullptr,
+                                            EcFragmentAttempt *attempt = nullptr);
   template <typename WireReq>
-  CoTryTask<EcFragmentReceipt> reconcileEcFragmentImpl(const WireReq &request);
+  CoTryTask<EcFragmentReceipt> reconcileEcFragmentImpl(const WireReq &request, EcFragmentAttempt *attempt = nullptr);
 
   CoTryTask<void> batchReadWithRetry(ClientRequestContext &requestCtx,
                                      const std::vector<ReadIO *> &readIOs,

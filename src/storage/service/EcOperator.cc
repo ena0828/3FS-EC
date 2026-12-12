@@ -2,6 +2,7 @@
 #include <folly/ScopeGuard.h>
 
 #include "common/monitor/Recorder.h"
+#include "fbs/storage/EcGrantDelay.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
 
@@ -33,6 +34,23 @@ EcGrantBinding grantBinding(const Request &request, const EcCapability &grant, N
   expected.scopeId = grant.claims.scopeId;
   return expected;
 }
+
+// Keep ordinary refusal precedence. Even a valid future grant cannot invite
+// another transmission of malformed data.
+template <class Request>
+Result<Void> checkFragmentRequest(const Request &req, Result<Void> authorization) {
+  if (!authorization && authorization.error().code() != StorageCode::kEcGrantAwaitingActivation)
+    return authorization;
+  RETURN_ON_ERROR(req.validate());
+  if constexpr (std::is_same_v<Request, EcCreateReq>) {
+    const auto checksum = ChecksumInfo::create(ChecksumType::CRC32C,
+                                               reinterpret_cast<const uint8_t *>(req.payload.data.data()),
+                                               req.payload.data.size());
+    if (checksum != req.checksum)
+      return makeError(StorageCode::kChecksumMismatch, "EC creation payload differs from its checksum");
+  }
+  return authorization;
+}
 }  // namespace
 
 Result<Void> StorageOperator::validateUnsafeEcAccess() const {
@@ -45,26 +63,35 @@ Result<Void> StorageOperator::validateUnsafeEcAccess() const {
 StorageOperator::EcValidation StorageOperator::ecAuthorization(const EcCapability &grant,
                                                                EcGrantBinding expected,
                                                                EcGrantRight right) const {
-  return [this, &grant, expected = std::move(expected), right]() -> Result<Void> {
+  return [this, &grant, expected = std::move(expected), right](EcValidationPhase phase) -> Result<Void> {
     const auto *key = components_.getEcCapabilityKey();
     if (!key) return makeError(StatusCode::kAuthenticationFail, "EC capability verification key is not configured");
     if (right != EcGrantRight::Read && expected.scopeKind != EcGrantScope::WriteOperation) {
       return makeError(StatusCode::kAuthenticationFail, "EC durable operations require a write-operation grant");
     }
-    return verifyEcGrant(*key, grant, expected, right, ecAuthorizationNow_(), kEcGrantMaxTtlSeconds);
+    const auto now = ecAuthorizationNow_();
+    const auto issued = grant.claims.issuedAtSeconds;
+    // A check at the signed start can only produce a refusal before the
+    // original admission. Rechecks may follow a durable write and must never
+    // be taken as evidence that a new create is safe.
+    if (phase == EcValidationPhase::BeforeAdmission && issued > now && issued - now == 1 &&
+        verifyEcGrant(*key, grant, expected, right, issued, kEcGrantMaxTtlSeconds)) {
+      return makeError(ecGrantRefusal(now));
+    }
+    return verifyEcGrant(*key, grant, expected, right, now, kEcGrantMaxTtlSeconds);
   };
 }
 
 CoTryTask<EcCreateRsp> StorageOperator::createEcFragment(const EcCreateReq &req) {
-  return createEcFragmentImpl(req, [this] { return validateUnsafeEcAccess(); });
+  return createEcFragmentImpl(req, [this](EcValidationPhase) { return validateUnsafeEcAccess(); });
 }
 
 CoTryTask<EcReadRsp> StorageOperator::readEcFragment(const EcReadReq &req) {
-  return readEcFragmentImpl(req, [this] { return validateUnsafeEcAccess(); });
+  return readEcFragmentImpl(req, [this](EcValidationPhase) { return validateUnsafeEcAccess(); });
 }
 
 CoTryTask<EcReconcileRsp> StorageOperator::reconcileEcFragment(const EcReconcileReq &req) {
-  return reconcileEcFragmentImpl(req, [this] { return validateUnsafeEcAccess(); });
+  return reconcileEcFragmentImpl(req, [this](EcValidationPhase) { return validateUnsafeEcAccess(); });
 }
 
 CoTryTask<EcCreateRsp> StorageOperator::authorizedCreateEcFragment(const EcAuthorizedCreateReq &req) {
@@ -138,21 +165,9 @@ CoTryTask<EcCreateRsp> StorageOperator::createEcFragmentImpl(const EcCreateReq &
   auto record = ecCreateRecorder.record();
   EcCreateRsp rsp;
   rsp.tag = req.tag;
-  auto authorized = authorization();
-  if (!authorized) {
-    rsp.result = makeError(authorized.error());
-    co_return rsp;
-  }
-  auto valid = req.validate();
+  auto valid = checkFragmentRequest(req, authorization(EcValidationPhase::BeforeAdmission));
   if (!valid) {
     rsp.result = makeError(valid.error());
-    co_return rsp;
-  }
-  const auto checksum = ChecksumInfo::create(ChecksumType::CRC32C,
-                                             reinterpret_cast<const uint8_t *>(req.payload.data.data()),
-                                             req.payload.data.size());
-  if (checksum != req.checksum) {
-    rsp.result = makeError(StorageCode::kChecksumMismatch, "EC creation payload differs from its checksum");
     co_return rsp;
   }
   auto targetResult = ecTarget(req.vChainId, req.targetId, true);
@@ -178,7 +193,7 @@ CoTryTask<EcCreateRsp> StorageOperator::createEcFragmentImpl(const EcCreateReq &
   if (!lock.locked()) co_await lock.lock();
 
   auto validateRoute = [this, target, &authorization]() -> Result<Void> {
-    RETURN_ON_ERROR(authorization());
+    RETURN_ON_ERROR(authorization(EcValidationPhase::Recheck));
     return validateEcTarget(target, true);
   };
   auto route = validateRoute();
@@ -215,12 +230,7 @@ CoTryTask<EcReadRsp> StorageOperator::readEcFragmentImpl(const EcReadReq &req, E
   auto record = ecReadRecorder.record();
   EcReadRsp rsp;
   rsp.tag = req.tag;
-  auto authorized = authorization();
-  if (!authorized) {
-    rsp.result = makeError(authorized.error());
-    co_return rsp;
-  }
-  auto valid = req.validate();
+  auto valid = checkFragmentRequest(req, authorization(EcValidationPhase::BeforeAdmission));
   if (!valid) {
     rsp.result = makeError(valid.error());
     co_return rsp;
@@ -237,7 +247,7 @@ CoTryTask<EcReadRsp> StorageOperator::readEcFragmentImpl(const EcReadReq &req, E
   auto admission = folly::makeGuard([this] { ecFragmentSemaphore_.signal(); });
   auto target = std::move(*targetResult);
   auto validateRoute = [this, target, &authorization]() -> Result<Void> {
-    RETURN_ON_ERROR(authorization());
+    RETURN_ON_ERROR(authorization(EcValidationPhase::Recheck));
     return validateEcTarget(target, false);
   };
   try {
@@ -264,12 +274,7 @@ CoTryTask<EcReconcileRsp> StorageOperator::reconcileEcFragmentImpl(const EcRecon
   auto record = ecReconcileRecorder.record();
   EcReconcileRsp rsp;
   rsp.tag = req.tag;
-  auto authorized = authorization();
-  if (!authorized) {
-    rsp.result = makeError(authorized.error());
-    co_return rsp;
-  }
-  auto valid = req.validate();
+  auto valid = checkFragmentRequest(req, authorization(EcValidationPhase::BeforeAdmission));
   if (!valid) {
     rsp.result = makeError(valid.error());
     co_return rsp;
@@ -296,7 +301,7 @@ CoTryTask<EcReconcileRsp> StorageOperator::reconcileEcFragmentImpl(const EcRecon
   auto lock = target->storageTarget->lockChunk(baton, *key, fmt::to_string(req.tag));
   if (!lock.locked()) co_await lock.lock();
   auto validateRoute = [this, target, &authorization]() -> Result<Void> {
-    RETURN_ON_ERROR(authorization());
+    RETURN_ON_ERROR(authorization(EcValidationPhase::Recheck));
     return validateEcTarget(target, false);
   };
   auto route = validateRoute();

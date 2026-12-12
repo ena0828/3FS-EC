@@ -2656,8 +2656,53 @@ decltype(auto) ecRequest(WireReq &wire) {
 }
 }  // namespace
 
+// V1 has no deadline on the wire. Charge queueing and the single activation
+// wait to the original local timer. Only a correlated application refusal
+// sets delay, never an outer transport status or an uncertain durable outcome.
+struct EcFragmentAttempt {
+  std::chrono::steady_clock::time_point deadline;
+  std::optional<std::chrono::milliseconds> delay{};
+
+  Result<Void> beforeDispatch(ClientRequestContext &ctx) const {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return makeError(StorageClientCode::kTimeout);
+    ctx.requestTimeout = Duration(deadline - now);
+    return Void{};
+  }
+
+  template <class T>
+  Result<Void> checkReply(const Result<T> &reply) {
+    if (reply) return Void{};
+    delay = ecGrantDelay(reply.error());
+    if (delay) return makeError(StatusCode::kAuthenticationFail, "EC fragment grant is not yet active");
+    return makeError(reply.error());
+  }
+};
+
+namespace {
+Semaphore &fragmentActivationWaiters() {
+  // A pending legacy create borrows a full fragment, at most 1 MiB.
+  static Semaphore waiters{2, 2};
+  return waiters;
+}
+
+template <class Output, class Submit>
+CoTryTask<Output> authorizedFragment(EcRequestControl control, Submit submit) {
+  EcFragmentAttempt attempt{control.deadline};
+  auto first = co_await submit(attempt);
+  if (!attempt.delay) co_return first;
+  {
+    SemaphoreGuard waiting(fragmentActivationWaiters());
+    if (!waiting.tryWait()) co_return first;
+    CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control, *attempt.delay));
+  }
+  attempt.delay.reset();
+  co_return co_await submit(attempt);
+}
+}  // namespace
+
 template <typename WireReq>
-CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireReq &wire) {
+CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireReq &wire, EcFragmentAttempt *attempt) {
   const auto &req = ecRequest(wire);
   constexpr bool authorized = std::is_same_v<WireReq, EcAuthorizedCreateReq>;
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
@@ -2704,6 +2749,7 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
     else
       return &StorageMessenger::createEcFragment;
   }();
+  if (attempt) CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
   auto response = co_await callMessengerMethod<WireReq, EcCreateRsp, method>(getStorageMessengerForUpdates(),
                                                                              requestCtx,
                                                                              *nodeInfo,
@@ -2723,7 +2769,11 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
   }
   // A correlated application error is authoritative. In particular, existence
   // is not proof that this operation sealed the requested bytes.
-  CO_RETURN_ON_ERROR(response->result);
+  if (attempt) {
+    CO_RETURN_ON_ERROR(attempt->checkReply(response->result));
+  } else {
+    CO_RETURN_ON_ERROR(response->result);
+  }
   auto validReceipt = validateEcReceipt(*response->result,
                                         request.identity,
                                         request.vChainId,
@@ -2736,7 +2786,9 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
 }
 
 template <typename WireReq>
-CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wire, const EcRequestControl *control) {
+CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wire,
+                                                              const EcRequestControl *control,
+                                                              EcFragmentAttempt *attempt) {
   const auto &req = ecRequest(wire);
   constexpr bool authorized = std::is_same_v<WireReq, EcAuthorizedReadReq>;
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
@@ -2788,6 +2840,7 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
     CO_RETURN_ON_ERROR(checkControl());
     requestCtx.requestTimeout = Duration(control->deadline - std::chrono::steady_clock::now());
   }
+  if (attempt) CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
   auto response = co_await callMessengerMethod<WireReq, EcReadRsp, method>(
       messenger_, requestCtx, *nodeInfo, wireRequest, 1, nullptr, true,
       control && control->transport == EcTransportPolicy::TcpOnly,
@@ -2801,7 +2854,11 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
   if (!matchesEcMessageTag(response->tag, request.tag)) {
     co_return makeError(StorageClientCode::kProtocolMismatch, "EC read response tag differs from the request");
   }
-  CO_RETURN_ON_ERROR(response->result);
+  if (attempt) {
+    CO_RETURN_ON_ERROR(attempt->checkReply(response->result));
+  } else {
+    CO_RETURN_ON_ERROR(response->result);
+  }
   auto &result = *response->result;
   CO_RETURN_ON_ERROR(validateEcReceipt(result.receipt,
                                        request.identity,
@@ -2823,7 +2880,7 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
 }
 
 template <typename WireReq>
-CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const WireReq &wire) {
+CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const WireReq &wire, EcFragmentAttempt *attempt) {
   const auto &req = ecRequest(wire);
   constexpr bool authorized = std::is_same_v<WireReq, EcAuthorizedReconcileReq>;
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
@@ -2865,6 +2922,7 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const Wi
     else
       return &StorageMessenger::reconcileEcFragment;
   }();
+  if (attempt) CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
   auto response = co_await callMessengerMethod<WireReq, EcReconcileRsp, method>(getStorageMessengerForUpdates(),
                                                                                 requestCtx,
                                                                                 *nodeInfo,
@@ -2882,7 +2940,11 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const Wi
     co_return makeError(ecSealOutcomeUnknown(
         Status(StorageClientCode::kProtocolMismatch, "EC reconciliation response tag differs from the request")));
   }
-  CO_RETURN_ON_ERROR(response->result);
+  if (attempt) {
+    CO_RETURN_ON_ERROR(attempt->checkReply(response->result));
+  } else {
+    CO_RETURN_ON_ERROR(response->result);
+  }
   auto validReceipt = validateEcReceipt(*response->result,
                                         request.identity,
                                         request.vChainId,
@@ -2902,10 +2964,16 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragment(const EcReco
   return reconcileEcFragmentImpl(req);
 }
 CoTryTask<EcFragmentReceipt> StorageClientImpl::authorizedCreateEcFragment(const EcAuthorizedCreateReq &req) {
-  return createEcFragmentImpl(req);
+  const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
+  return authorizedFragment<EcFragmentReceipt>(control, [this, &req](EcFragmentAttempt &attempt) {
+    return createEcFragmentImpl(req, &attempt);
+  });
 }
 CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragment(const EcAuthorizedReadReq &req) {
-  return readEcFragmentImpl(req);
+  const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
+  return authorizedFragment<EcReadResult>(control, [this, &req](EcFragmentAttempt &attempt) {
+    return readEcFragmentImpl(req, nullptr, &attempt);
+  });
 }
 CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragmentControlled(EcAuthorizedReadReq req,
                                                                               EcRequestControl control) {
@@ -2919,12 +2987,15 @@ CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragmentControlled(Ec
     co_return makeError(StatusCode::kNotImplemented, "controlled EC reads require an explicit TCP-only or RDMA-only policy");
   }
   try {
+    auto submit = [this, &req, &control](EcFragmentAttempt &attempt) {
+      return readEcFragmentImpl(req, &control, &attempt);
+    };
     // Folly timeout waits for its child to finish after requesting cancellation.
     // Queue semaphore waits observe that token; an already sent ClientContext
     // keeps its borrowed Waiter::Item alive until the native timeout/response.
     co_return co_await folly::coro::co_withCancellation(
         control.cancellation,
-        folly::coro::timeout(readEcFragmentImpl(req, &control),
+        folly::coro::timeout(authorizedFragment<EcReadResult>(control, submit),
                              std::chrono::ceil<std::chrono::microseconds>(control.deadline - now)));
   } catch (const folly::FutureTimeout &) {
     co_return makeError(StorageClientCode::kTimeout);
@@ -2934,7 +3005,10 @@ CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragmentControlled(Ec
   }
 }
 CoTryTask<EcFragmentReceipt> StorageClientImpl::authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &req) {
-  return reconcileEcFragmentImpl(req);
+  const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
+  return authorizedFragment<EcFragmentReceipt>(control, [this, &req](EcFragmentAttempt &attempt) {
+    return reconcileEcFragmentImpl(req, &attempt);
+  });
 }
 
 template <typename WireReq, typename Response, auto Method>
