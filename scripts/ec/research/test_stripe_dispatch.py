@@ -568,11 +568,29 @@ class StripeDispatchTest(unittest.TestCase):
             entry["source_snapshot"]["range"] = str(UUID(int=0))
             with q.db:
                 q.db.execute("UPDATE stripe_inputs SET binding=? WHERE file=?", (json.dumps(entry), i))
-        with open_queue(self.path, self.cfg) as q:
-            with self.assertRaises(ValueError):
-                q.begin_accepted_close(lambda _: self.accepted_query(i), lambda *_: self.accepted_snapshots(i))
-            self.assertEqual(q.next_action(), ("query", i))
+            actions = q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall()
+
+            def unexpected(*_):
+                self.fail("a damaged snapshot must not authorize a query, replacement or close")
+
+            for attempt in (q.restore, q.next_action, lambda: q.begin_accepted_close(unexpected, unexpected)):
+                with self.assertRaisesRegex(ValueError, "nonzero canonical UUID"):
+                    attempt()
             self.assertEqual(q.db.execute("SELECT COUNT(*) FROM accepted_closures").fetchone(), (0,))
+        with self.assertRaisesRegex(ValueError, "nonzero canonical UUID"):
+            with open_queue(self.path, self.cfg, create=False):
+                self.fail("reopened an invalid historical export")
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall(), actions)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM accepted_closures").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT binding FROM stripe_inputs WHERE file=?", (i,)).fetchone(),
+                             (json.dumps(entry),))
+            # Restore only the original bytes in this fixture, then check the reserved action.
+            db.execute("UPDATE stripe_inputs SET binding=? WHERE file=?", (raw, i))
+        db.close()
+        with open_queue(self.path, self.cfg, create=False) as q:
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall(), actions)
 
     def test_reopen_uses_original_allocations_saved_at_binding(self):
         def prepare(i, job):
