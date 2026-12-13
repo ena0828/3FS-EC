@@ -81,10 +81,8 @@ Result<Void> EcTreeRepairState::validate(const EcTreeRepairRun &r, const EcTreeR
   // Legacy files may include repeated observations. Only the extension was
   // written under the strictly advancing protocol.
   if (version == 2 && old) RETURN_ON_ERROR(checkAdvance(*old));
-  if (!p.record) {
-    if (p.outputDrained || p.sourceReleased || p.outputClosing || dataComplete) return bad();
-    return Void{};
-  }
+  if (!p.validPhase() || (!p.record && dataComplete)) return bad();
+  if (!p.record) return Void{};
   const auto &a = *p.record;
   const auto &c = a.child;
   const auto &i = r.intent;
@@ -100,8 +98,7 @@ Result<Void> EcTreeRepairState::validate(const EcTreeRepairRun &r, const EcTreeR
        : a.state == meta::EcFileRepairState::Published ? c.state != meta::EcFileChildState::Published
        : a.state == meta::EcFileRepairState::Aborted   ? c.state != meta::EcFileChildState::Fenced
                                                        : true) ||
-      ((a.state == meta::EcFileRepairState::Published) != c.publishedRoot.has_value()) ||
-      (a.state == meta::EcFileRepairState::Published && !p.outputDrained) || (p.sourceReleased && !p.outputDrained))
+      ((a.state == meta::EcFileRepairState::Published) != c.publishedRoot.has_value()))
     return bad();
   if (old && old->progress.record) {
     auto before = old->progress.record->child, after = c;

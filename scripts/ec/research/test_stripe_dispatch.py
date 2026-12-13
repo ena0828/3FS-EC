@@ -723,6 +723,52 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual(q.pending_cleanup(), [])
             self.assertEqual(q.next_action(), ("aborted", f))
 
+    def test_contradictory_terminal_flags_cannot_charge_time_or_consume_requests(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            published = self.accepted_query(f, "Published", True)
+            rows = q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall()
+
+            def forbidden(*args):
+                self.fail("contradictory progress cannot move the scheduler boundary")
+
+            for invalid in (dict(published, output_closing=True),
+                            dict(published, source_released=True),
+                            dict(published, all_cleanup_complete=True),
+                            dict(published, journal_data_complete=1),
+                            dict(published, source_released=0),
+                            dict(self.accepted_query(f, "Aborted", True, True), output_closing=True),
+                            self.accepted_query(f, "Planned", True, True)):
+                with self.subTest(receipt=invalid), self.assertRaisesRegex(ValueError, "cleanup"):
+                    q.reconcile(lambda _: invalid, forbidden, forbidden)
+                self.assertEqual(rows, q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall())
+                self.assertEqual(q.restore().inflight, f)
+
+            # Aborted can precede output drain. It is terminal for scheduling
+            # while the source may still need to be closed.
+            abort = dict(self.accepted_query(f, "Aborted", True), output_closing=True)
+            self.assertEqual(q.reconcile(lambda _: abort, lambda: 17, lambda *_: []), "Aborted")
+            self.assertEqual(q.pending_cleanup(), [f])
+        with open_queue(self.path, self.cfg, create=False) as q:
+            final = self.accepted_query(f, "Aborted", True, True)
+            with self.assertRaisesRegex(ValueError, "cleanup"):
+                q.settle(f, query=lambda _: dict(final, output_closing=True), close=forbidden)
+            self.assertEqual(q.pending_cleanup(), [f])
+            self.assertEqual(q.settle(f, query=lambda _: final, close=forbidden), "settled")
+            self.assertEqual(q.pending_cleanup(), [])
+
+    def test_closed_source_cannot_reopen_as_closing_during_ledger_replay(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            terminal = dict(self.accepted_query(f, "Published", True, True), output_closing=False)
+            self.assertEqual(q.reconcile(lambda _: terminal, lambda: 1, lambda *_: []), "Published")
+            self.assertEqual(q.pending_cleanup(), [])
+            with q.db:
+                q.db.execute("UPDATE stripe_settlements SET terminal=? WHERE file=?",
+                             (encode(dict(terminal, output_closing=True)), f))
+        with self.assertRaisesRegex(ValueError, "cleanup"), open_queue(self.path, self.cfg, create=False):
+            self.fail("a contradictory settlement was replayed")
+
     def test_terminal_receipt_is_atomic_and_rechecked_during_recovery(self):
         with open_queue(self.path, self.cfg) as q:
             _, f = q.next_action(self.prepared)

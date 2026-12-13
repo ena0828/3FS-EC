@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <filesystem>
+#include <initializer_list>
 #include <folly/experimental/TestUtil.h>
 #include <gtest/gtest.h>
 
@@ -272,6 +274,20 @@ TEST(TestEcTreeRepairJournal, FullLegacyPrefixCanPersistEveryRemainingTransition
   child.source.kind = meta::EcTreeSlotKind::Data;
   child.targetRevision = 1;
   ASSERT_OK(journal->append(state));
+  // Enumerate the observations independently of the validator. Bits 0, 1
+  // and 2 stand for output closing, output drained and source released.
+  auto phases = [&](EcTreeRepairState sample, std::initializer_list<unsigned> allowed) {
+    for (unsigned bits = 0; bits < 8; ++bits) {
+      sample.progress.outputClosing = (bits & 1) != 0;
+      sample.progress.outputDrained = (bits & 2) != 0;
+      sample.progress.sourceReleased = (bits & 4) != 0;
+      const bool expected = std::find(allowed.begin(), allowed.end(), bits) != allowed.end();
+      EXPECT_EQ(bool(sample.validate(*run)), expected)
+          << "repair state " << (sample.progress.record ? int(sample.progress.record->state) : 0) << " bits " << bits;
+    }
+  };
+  phases(EcTreeRepairState{}, {0});
+  phases(state, {0, 1, 3});
   state.dataComplete = true;
   ASSERT_OK(journal->append(state));
   {
@@ -280,6 +296,7 @@ TEST(TestEcTreeRepairJournal, FullLegacyPrefixCanPersistEveryRemainingTransition
     published.progress.record->child.state = meta::EcFileChildState::Published;
     published.progress.record->child.publishedRoot = root;
     published.progress.outputDrained = true;
+    phases(published, {2, 6});
     auto changed = published;
     changed.progress.record->child.publishedRoot->root = Uuid::random();
     changed.progress.sourceReleased = true;
@@ -288,6 +305,7 @@ TEST(TestEcTreeRepairJournal, FullLegacyPrefixCanPersistEveryRemainingTransition
   // An abort can logically fence the repair before T0 starts.
   record.state = meta::EcFileRepairState::Aborted;
   child.state = meta::EcFileChildState::Fenced;
+  phases(state, {0, 1, 2, 3, 6});
   ASSERT_OK(journal->append(state));
   state.progress.outputClosing = true;
   ASSERT_OK(journal->append(state));

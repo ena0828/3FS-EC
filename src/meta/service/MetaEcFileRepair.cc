@@ -73,6 +73,8 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   if (*raw && EcSharedRepairCatalog::hasTag(**raw)) {
     auto shared = co_await EcSharedRepairCatalog::get(tx, ownerOf(req), i.object, i.child);
     CO_RETURN_ON_ERROR(shared);
+    if (((**r).state == EcFileRepairState::Published) != (shared->state == EcSharedRepairState::Published))
+      co_return makeError(StatusCode::kDataCorruption);
     out.progress.outputClosing = shared->state == EcSharedRepairState::Closing || shared->state == EcSharedRepairState::Drained;
     out.progress.outputDrained = shared->state == EcSharedRepairState::Drained ||
                                  shared->state == EcSharedRepairState::Published || shared->state == EcSharedRepairState::Aborted;
@@ -98,7 +100,7 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
   CO_RETURN_ON_ERROR(source);
   out.progress.sourceReleased = source->state == EcTreeSourcePinState::Released;
-  if (out.progress.sourceReleased && !out.progress.outputDrained) co_return makeError(StatusCode::kDataCorruption);
+  if (!out.progress.validPhase()) co_return makeError(StatusCode::kDataCorruption);
   co_return out;
 }
 CoTryTask<EcFileRepairDirectRsp> observeDirect(Tx &tx, const EcFileRepairReq &req) {

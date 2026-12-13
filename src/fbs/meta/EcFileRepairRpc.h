@@ -35,5 +35,22 @@ struct EcFileRepairProgress {
   SERDE_STRUCT_FIELD(outputDrained, false);
   SERDE_STRUCT_FIELD(outputClosing, false);
   SERDE_STRUCT_FIELD(sourceReleased, false);
+
+  // Closing includes the durable Drained phase. Publication switches both
+  // records to Published in one transaction. Cancellation fences the child
+  // first and may still be waiting for any of the output drain phases.
+  bool validPhase() const {
+    if (!record) return !outputClosing && !outputDrained && !sourceReleased;
+    if (sourceReleased && (outputClosing || !outputDrained)) return false;
+    switch (record->state) {
+      case EcFileRepairState::Planned:
+        return !sourceReleased && (!outputDrained || outputClosing);
+      case EcFileRepairState::Published:
+        return outputDrained && !outputClosing;
+      case EcFileRepairState::Aborted:
+        return true;
+    }
+    return false;
+  }
 };
 }  // namespace hf3fs::meta

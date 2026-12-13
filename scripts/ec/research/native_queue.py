@@ -295,6 +295,22 @@ def _selected_source(manifest, stripe):
             **{k: [row for row in manifest[k] if row["stripe_decimal"] == stripe] for k in ("slots", "revisions")}}
 
 
+def _check_progress(result, *, require_flags):
+    # The early observation API recorded publication with just the drain
+    # flag. Never infer a settlement from such a partial receipt.
+    state = result["state"]
+    flags = ("output_drained", "source_released", "all_cleanup_complete")
+    closing = result.get("output_closing", False)
+    drained, released, complete = (result.get(k, False) for k in flags)
+    if (any(type(v) is not bool for v in (drained, released, complete, closing,
+                                         result.get("journal_data_complete", False)))
+            or (require_flags and any(k not in result for k in flags))
+            or ("all_cleanup_complete" in result and complete != (drained and released))
+            or (released and (not drained or closing or state == "Planned"))
+            or (closing and state == "Published")):
+        raise ValueError("inconsistent native repair terminal or cleanup evidence")
+
+
 def _observed_repair(job, binding, result):
     if (not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] != 1
             or result.get("command") != "mode4-query-repair" or result.get("revalidated") is not True
@@ -302,12 +318,9 @@ def _observed_repair(job, binding, result):
             or _binding(job, result) != binding):
         raise ValueError("expected an independently revalidated query of the original repair")
     state = result.get("state")
-    flags = [result.get(k) for k in ("output_drained", "source_released", "all_cleanup_complete")]
-    if (state not in ("Planned", "Published", "Aborted") or result.get("published") is not (state == "Published")
-            or any(type(result.get(k, False)) is not bool for k in ("output_closing", "journal_data_complete"))
-            or any(type(v) is not bool for v in flags) or flags[2] != (flags[0] and flags[1])
-            or (flags[1] and (not flags[0] or state == "Planned"))):
+    if state not in ("Planned", "Published", "Aborted") or result.get("published") is not (state == "Published"):
         raise ValueError("inconsistent native repair terminal or cleanup evidence")
+    _check_progress(result, require_flags=True)
     return state
 
 
@@ -839,6 +852,8 @@ class NativeQueue:
             _observed_repair(job, saved_binding, result)
             if state == "Planned" or not result["all_cleanup_complete"]:
                 return "close-debt"
+        elif stripes:
+            _check_progress(result, require_flags=False)
         if stripes and state == "Published":
             if type(result.get("output_drained")) is not bool:
                 raise ValueError("published stripe lacks a native output drain observation")
