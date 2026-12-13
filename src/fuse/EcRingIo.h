@@ -33,53 +33,69 @@ class EcRingReadBatch {
   static constexpr size_t kMaxItems = 16;
   static constexpr size_t kMaxBytes = 1u << 20;
 
+  explicit EcRingReadBatch(bool mergeOverlaps = false) : mergeOverlaps_(mergeOverlaps) {}
+
   bool append(uint64_t pos, std::span<uint8_t> out, uint32_t shard) {
-    if (!shard || !out.data() || out.empty() || count_ == kMaxItems || out.size() > kMaxBytes - bytes_ ||
+    // Bound the total scatter work even when every request reads the same page.
+    if (!shard || !out.data() || out.empty() || count_ == kMaxItems || out.size() > kMaxBytes - requested_ ||
         pos > UINT64_MAX - out.size())
       return false;
+    const uint64_t end = pos + out.size();
+    if (count_) {
+      if (shard != shard_ || end < start_ || pos > end_) return false;
+      if (!mergeOverlaps_ && pos != end_) return false;
+    }
     const uint64_t stripe = uint64_t(shard) * 10;
-    if (count_ && (shard_ != shard || pos != start_ + bytes_)) return false;
-    const auto start = count_ ? start_ : pos;
-    if (start % stripe + bytes_ + out.size() > stripe) return false;
+    const auto start = count_ ? std::min(start_, pos) : pos;
+    const auto stop = std::max(end_, end);
+    if (start / stripe != (stop - 1) / stripe) return false;
     start_ = start;
+    end_ = stop;
     shard_ = shard;
-    outputs_[count_++] = out;
-    bytes_ += out.size();
+    outputs_[count_++] = {pos, out};
+    requested_ += out.size();
     return true;
   }
 
   size_t count() const { return count_; }
-  size_t bytes() const { return bytes_; }
+  size_t bytes() const { return end_ - start_; }
   uint64_t offset() const { return start_; }
   uint32_t shardBytes() const { return shard_; }
 
   // The whole range has passed verification before the first copy. Scatter
   // in SQ order even if destinations overlap. Short reads leave tails intact.
   void scatter(std::span<const uint8_t> data) const {
-    for (size_t i = 0; i < count_ && !data.empty(); ++i) {
-      const auto n = std::min(data.size(), outputs_[i].size());
-      std::memcpy(outputs_[i].data(), data.data(), n);
-      data = data.subspan(n);
+    for (size_t i = 0; i < count_; ++i) {
+      const auto &item = outputs_[i];
+      const auto n = delivered(item, data.size());
+      if (n) std::memcpy(item.out.data(), data.data() + (item.pos - start_), n);
     }
   }
 
   void complete(ssize_t result, std::span<ssize_t> results) const {
     for (size_t i = 0; i < count_; ++i) {
-      if (result < 0) {
-        results[i] = result;
-      } else {
-        results[i] = std::min(result, static_cast<ssize_t>(outputs_[i].size()));
-        result -= results[i];
-      }
+      results[i] = result < 0 ? result : static_cast<ssize_t>(delivered(outputs_[i], result));
     }
   }
 
  private:
-  std::array<std::span<uint8_t>, kMaxItems> outputs_{};
+  struct Item {
+    uint64_t pos;
+    std::span<uint8_t> out;
+  };
+  // Each completion is the intersection with the verified prefix. A request
+  // ending past EOF must not consume bytes belonging to a later SQE.
+  size_t delivered(const Item &item, size_t verified) const {
+    const size_t from = item.pos - start_;
+    return verified > from ? std::min(verified - from, item.out.size()) : 0;
+  }
+
+  std::array<Item, kMaxItems> outputs_{};
   size_t count_ = 0;
-  size_t bytes_ = 0;
-  uint64_t start_ = 0;
+  size_t requested_ = 0;
+  uint64_t start_ = 0, end_ = 0;
   uint32_t shard_ = 0;
+  bool mergeOverlaps_;
 };
 
 // The default independently opens each SQE. A read batch explicitly shares

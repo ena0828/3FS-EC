@@ -122,6 +122,27 @@ TEST(TestEcRingIo, BatchStopsAtGapsOverflowLimitsAndStripeBoundaries) {
   EcRingReadBatch large;
   ASSERT_TRUE(large.append(0, bytes, 1u << 20));
   EXPECT_FALSE(large.append(bytes.size(), dst, 1u << 20));
+
+  EcRingReadBatch reverse(true);
+  ASSERT_TRUE(reverse.append(40968, dst, 4096));
+  EXPECT_FALSE(reverse.append(40959, dst, 4096));  // Gap before the first byte.
+  ASSERT_TRUE(reverse.append(40960, dst, 4096));
+  EXPECT_FALSE(reverse.append(40952, dst, 4096));  // Touches the previous stripe.
+  EXPECT_FALSE(reverse.append(40959, dst, 4096));
+  EXPECT_FALSE(reverse.append(40977, dst, 4096));
+  EXPECT_FALSE(reverse.append(40960, dst, 8192));
+  EXPECT_FALSE(reverse.append(UINT64_MAX - 1, dst, 4096));
+  EXPECT_EQ(reverse.offset(), 40960u);
+  EXPECT_EQ(reverse.bytes(), 16u);
+  EXPECT_EQ(reverse.count(), 2u);
+
+  EcRingReadBatch duplicate(true);
+  auto half = std::span(bytes).first(bytes.size() / 2);
+  ASSERT_TRUE(duplicate.append(0, half, 1u << 20));
+  ASSERT_TRUE(duplicate.append(0, half, 1u << 20));
+  EXPECT_FALSE(duplicate.append(0, dst, 1u << 20));
+  EXPECT_EQ(duplicate.bytes(), half.size());
+  EXPECT_EQ(duplicate.count(), 2u);
 }
 
 TEST(TestEcRingIo, BatchScattersShortReadsInOrderAndLeavesEveryTailIntact) {
@@ -146,6 +167,35 @@ TEST(TestEcRingIo, BatchScattersShortReadsInOrderAndLeavesEveryTailIntact) {
   EXPECT_EQ(job.mount.opens, 9u);
   EXPECT_EQ(job.mount.reads, 9u);
   EXPECT_EQ(job.mount.releases, 9u);
+
+  // Both the file ranges and the registered destinations may overlap. The
+  // first SQE can start beyond EOF while a later SQE still returns bytes.
+  EcRingReadBatch overlap(true);
+  constexpr std::array<size_t, 4> offsets{11, 8, 8, 6}, lengths{3, 5, 5, 2}, destinations{0, 2, 3, 1};
+  for (size_t i = 0; i < offsets.size(); ++i)
+    ASSERT_TRUE(overlap.append(offsets[i], std::span(job.buffer).subspan(destinations[i], lengths[i]), job.mount.shard));
+  ASSERT_EQ(overlap.offset(), 6u);
+  ASSERT_EQ(overlap.bytes(), 8u);
+  for (size_t eof = 5; eof <= 15; ++eof) {
+    job.buffer.fill(88);
+    auto expected = job.buffer;
+    std::vector<ssize_t> completions(offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      for (size_t j = 0; j < lengths[i] && offsets[i] + j < eof; ++j) {
+        expected[destinations[i] + j] = uint8_t(offsets[i] + j);
+        ++completions[i];
+      }
+    }
+    job.mount.fileLength = eof;
+    job.mount.returnedBytes = std::clamp<size_t>(eof, 6, 14) - 6;
+    EXPECT_EQ(job.batch(overlap), completions) << eof;
+    EXPECT_EQ(job.buffer, expected) << eof;
+    EXPECT_EQ(job.length, eof);
+    EXPECT_TRUE(job.mount.closedAfterPayload);
+  }
+  EXPECT_EQ(job.mount.opens, 20u);
+  EXPECT_EQ(job.mount.reads, 20u);
+  EXPECT_EQ(job.mount.releases, 20u);
 }
 
 TEST(TestEcRingIo, BatchSharesOneSnapshotButReauthorizesTheNextGroup) {
@@ -188,6 +238,18 @@ TEST(TestEcRingIo, BatchRejectsUnverifiedRangesBeforeAnyCopy) {
   EXPECT_EQ(job.mount.reads, 4u);
   EXPECT_EQ(job.mount.releases, 5u);
   EXPECT_EQ(job.observed, 0u);
+
+  EcRingReadBatch overlap(true);
+  ASSERT_TRUE(overlap.append(2, std::span(job.buffer).last(4), job.mount.shard));
+  ASSERT_TRUE(overlap.append(0, std::span(job.buffer).first(4), job.mount.shard));
+  job.mount.returnedBytes = 5;
+  for (auto fault : {RingMount::None, RingMount::ReadOversize, RingMount::ReadCorrupt}) {
+    job.mount.dataFault = fault;
+    EXPECT_EQ(job.batch(overlap), std::vector<ssize_t>(2, -ssize_t(StatusCode::kDataCorruption)));
+    EXPECT_EQ(job.buffer, before);
+  }
+  EXPECT_EQ(job.observed, 0u);
+  EXPECT_EQ(job.mount.releases, 8u);
 }
 
 TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
@@ -197,6 +259,11 @@ TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   ASSERT_TRUE(group.append(4, std::span(job.buffer).last(4), job.mount.shard));
   EXPECT_EQ(job.batch(group, false, false), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
   EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EcRingReadBatch reverse(true);
+  ASSERT_TRUE(reverse.append(4, std::span(job.buffer).last(4), job.mount.shard));
+  ASSERT_TRUE(reverse.append(2, std::span(job.buffer).first(4), job.mount.shard));
+  EXPECT_EQ(job.batch(reverse, false, false), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.batch(reverse, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
   EXPECT_EQ(job.mount.opens, 0u);
   job.mount.interiorHole = true;
   job.buffer.fill(16);

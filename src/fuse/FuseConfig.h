@@ -47,6 +47,8 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // Consecutive reads in one claimed job may share a permission check,
   // snapshot and failure result. One retains independent SQE admission.
   CONFIG_ITEM(ec_usrbio_read_batch, 1u, [](auto n) { return n >= 1 && n <= 16; });
+  // Within an enabled batch, allow overlapping and backward-adjacent ranges.
+  CONFIG_ITEM(ec_usrbio_merge_overlaps, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
     CONFIG_ITEM(state_directory, "");

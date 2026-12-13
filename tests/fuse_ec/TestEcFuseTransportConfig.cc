@@ -36,7 +36,11 @@ TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
   EXPECT_FALSE(config.ec_rmw_completion_wait());
   EXPECT_EQ(config.ec_file_read_window(), 1u);
   EXPECT_EQ(config.ec_usrbio_read_batch(), 1u);
+  EXPECT_FALSE(config.ec_usrbio_merge_overlaps());
   auto set = [&](std::string_view text, bool hot = false) { return config.atomicallyUpdate(text, hot); };
+  ASSERT_OK(set("ec_usrbio_merge_overlaps = true"));
+  EXPECT_FALSE(set("ec_usrbio_merge_overlaps = false", true));
+  EXPECT_TRUE(config.ec_usrbio_merge_overlaps());
   ASSERT_OK(set("ec_recover_read_blocks = true"));
   ASSERT_OK(set("ec_verified_padding = true"));
   EXPECT_TRUE(config.ec_verified_padding());
