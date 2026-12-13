@@ -6,6 +6,11 @@ class TestEcPublicationAdmission : public TestEcFileNativeWrite {
     const auto slots = publicationSlots();
     ASSERT_GE(slots, 1u);
     ASSERT_LE(slots, 4u);
+    // Holding a reply also holds one global and one per-server read permit.
+    // The duplicate and the refused file must reach Meta while all slots are occupied.
+    ASSERT_GE(storageClientConfig_.traffic_control().read().max_concurrent_requests(), slots);
+    ASSERT_GE(storageClientConfig_.traffic_control().read().max_concurrent_requests_per_server(), slots);
+    ASSERT_GT(metaClientConfig_.max_concurrent_requests(), slots);
     for (size_t i = 0; i <= slots; ++i) {
       auto open = request<OpenEcFileSessionReq>();
       open.createNew = true;
@@ -28,6 +33,7 @@ class TestEcPublicationAdmission : public TestEcFileNativeWrite {
         if (gate) gate->release.post();
     });
     for (size_t i = 0; i < slots; ++i) {
+      SCOPED_TRACE(i);
       gates[i] = std::make_shared<PublicationReadGate>();
       gates[i]->child = publish[i].child;
       {
@@ -38,6 +44,7 @@ class TestEcPublicationAdmission : public TestEcFileNativeWrite {
         return blockingWait(metaClient_->advanceEcFilePwrite(publish[i]));
       });
       ASSERT_TRUE(gates[i]->waitForRead());
+      ASSERT_EQ(running[i].wait_for(std::chrono::seconds(0)), std::future_status::timeout);
       // A duplicate cannot start verification, including when a slot is free.
       ASSERT_ERROR(blockingWait(metaClient_->advanceEcFilePwrite(publish[i])), StorageClientCode::kResourceBusy);
     }
@@ -104,6 +111,8 @@ class TestEcFourPublicationSlots : public TestEcPublicationAdmission {
  protected:
   uint32_t publicationSlots() const override { return 4; }
   uint32_t ecAdmissionLimit() const override { return 16; }
+  uint32_t clientReadLimit() const override { return publicationSlots(); }
+  uint32_t metaRequestLimit() const override { return publicationSlots() + 1; }
 };
 
 TEST_F(TestEcFourPublicationSlots, FourFilesOverlapAndFifthKeepsIdentity) { checkAdmission(); }

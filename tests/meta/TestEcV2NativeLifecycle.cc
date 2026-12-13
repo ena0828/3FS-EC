@@ -1029,6 +1029,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   static constexpr uint32_t kShardBytes = 4096;
   virtual uint32_t ecAdmissionLimit() const { return 2; }
   virtual uint32_t clientReadLimit() const { return 2; }
+  virtual uint32_t metaRequestLimit() const { return 4; }
   virtual uint32_t publicationSlots() const { return 1; }
   virtual bool localReadback() const { return false; }
   virtual bool enableHelperIssuance() const { return false; }
@@ -1518,7 +1519,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     fakeMgmtd_->setRoutingInfo(routing_);
     ASSERT_OK(components_->targetMap.updateRouting(fakeMgmtd_->getRoutingInfo()));
     metaClientConfig_.set_network_type(net::Address::TCP);
-    metaClientConfig_.set_max_concurrent_requests(4);
+    metaClientConfig_.set_max_concurrent_requests(metaRequestLimit());
     metaClientConfig_.retry_default().set_rpc_timeout(20_s);
     metaClientConfig_.retry_default().set_retry_total_time(30_s);
     // Persist the client UUID used for operation ownership before Begin. The
