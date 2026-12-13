@@ -1774,10 +1774,12 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     std::array<uint32_t, 2> completed;
     bool reuse;
     bool loseLastReply = false;
+    bool beginUnconfirmed = false;
   };
   const Trial trials[] = {
       {{0}, {3, 0}, true},     {{0, 11}, {0, 0}, true},       {{0, 11}, {3, 1}, false},
       {{0, 11}, {3, 1}, true}, {{0, 11}, {2, 4}, true, true}, {{0, 11}, {4, 4}, true},
+      {{11}, {1, 0}, true, false, true},
   };
   folly::CPUThreadPoolExecutor executor(2);
   for (const auto &trial : trials) {
@@ -1833,6 +1835,21 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     auto adapter = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
         &observation, wire->delegation, EcStorageTransportPolicy::TcpOnly, trial.reuse);
     ASSERT_OK(adapter);
+    std::vector<EcStageStateV2> reservations;
+    if (trial.beginUnconfirmed) {
+      // The storage operation completes. Return an explicit uncertain
+      // result for its first reply, without changing the engine or route.
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+        if (!reply.result) return;
+        reservations.push_back(*reply.result);
+        if (reservations.size() == 1) reply.result = makeError(StorageCode::kEcSealOutcomeUnknown);
+      };
+    }
+    SCOPE_EXIT {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = {};
+    };
     const auto first = clockDirects_.load(), probes = clockProbes_.load();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     auto sealed = blockingWait(EcRepairPipeline::run(value->plan, *adapter, EcRepairMode::HelperChain,
@@ -1848,6 +1865,17 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::HelperDirect).entered, chains);
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Reconcile).entered, trial.missing.size());
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Seal).entered, trial.missing.size());
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Begin).entered, trial.missing.size() + trial.beginUnconfirmed);
+    if (trial.beginUnconfirmed) {
+      std::lock_guard lock(replyDrop_.mutex);
+      ASSERT_EQ(reservations.size(), 2u);
+      EXPECT_TRUE(serde::equals(reservations[0].receipt, reservations[1].receipt));
+      EXPECT_EQ(reservations[0].revision, reservations[1].revision);
+      EXPECT_EQ(reservations[0].prefixBytes, kEcIntegrityBlockBytes);
+      EXPECT_EQ(reservations[0].prefixBytes, reservations[1].prefixBytes);
+      EXPECT_TRUE(reservations[0].needsReconcile);
+      EXPECT_FALSE(reservations[1].needsReconcile);
+    }
     auto trace = directTrace();
     std::sort(expected.begin(), expected.end());
     std::sort(trace.appendAttempts.begin(), trace.appendAttempts.end());

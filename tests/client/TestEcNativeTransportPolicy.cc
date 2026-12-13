@@ -39,7 +39,10 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   };
   std::vector<Call> calls;
   bool dispatchClockedDirect = false;
+  std::optional<status_code_t> beginError;
+  std::optional<status_code_t> queryError;
   std::optional<EcStageStateV2> beginReply;
+  std::optional<EcStageStateV2> queryReply;
   std::optional<EcStageStateV2> reconcileReply;
   void note(std::string method, const Control &control) {
     calls.push_back({std::move(method), control.transport, control.deadline, control.helperBootDeadlineMicros});
@@ -54,11 +57,18 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   }
   CoTryTask<EcStageStateV2> beginEcStageV2Controlled(EcBeginStageV2Req, Control c) override {
     note("begin", c);
+    if (beginError) {
+      const auto code = *beginError;
+      beginError.reset();
+      co_return makeError(code);
+    }
     if (beginReply) co_return *beginReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
   CoTryTask<EcStageStateV2> queryEcStageV2Controlled(EcQueryStageV2Req, Control c) override {
     note("query", c);
+    if (queryError) co_return makeError(*queryError);
+    if (queryReply) co_return *queryReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
   CoTryTask<EcStageStateV2> reconcileEcStageV2Controlled(EcReconcileStageV2Req, Control c) override {
@@ -392,6 +402,50 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
   // A new attempt must discard the previous snapshot. A failed barrier
   // cannot leave a skip decision available for a later call.
   state.receipt = repair_test::receipt(target);
+  client->beginReply = state;
+  client->reconcileReply = state;
+  for (auto code : {StatusCode::kTokenMismatch, StorageClientCode::kProtocolMismatch}) {
+    client->calls.clear();
+    client->beginError = code;
+    ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_EQ(client->calls.size(), 1u);
+    EXPECT_EQ(client->calls.front().method, "begin");
+    client->calls.clear();
+    client->queryError = code;
+    ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_EQ(client->calls.size(), 2u);
+    EXPECT_EQ(client->calls.back().method, "query");
+    client->queryError.reset();
+  }
+  for (auto code : {StorageCode::kEcSealOutcomeUnknown, StorageCode::kChecksumMismatch}) {
+    client->calls.clear();
+    client->beginError = code;
+    ASSERT_OK(blockingWait((*suffix)->begin(*plan, 0, control)));
+    ASSERT_EQ(client->calls.size(), 4u);
+    EXPECT_EQ(client->calls[0].method, "begin");
+    EXPECT_EQ(client->calls[1].method, "query");
+    EXPECT_EQ(client->calls[2].method, "reconcile");
+    EXPECT_EQ(client->calls[3].method, "begin");
+    for (const auto &call : client->calls) EXPECT_EQ(call.deadline, control.deadline);
+  }
+  // A later observation cannot silently upgrade the confirmed revision.
+  client->beginError = StorageCode::kEcSealOutcomeUnknown;
+  ++client->beginReply->revision;
+  client->calls.clear();
+  ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_EQ(client->calls.size(), 4u);
+  client->beginReply = state;
+  client->queryReply = state;
+  client->queryReply->state = 2;
+  ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  client->queryReply.reset();
+  client->beginReply->prefixBytes = 0;
+  client->beginReply->pendingBlock = true;
+  ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  client->beginReply = state;
+  client->beginReply->state = 2;
+  ++client->reconcileReply->revision;
+  ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
   client->beginReply = state;
   for (auto fault : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(fault);

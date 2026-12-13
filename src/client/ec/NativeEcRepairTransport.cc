@@ -73,6 +73,25 @@ Result<Void> stage(const EcRepairFragment &expected,
   }
   return Void{};
 }
+// An intent, a completed block and a terminal transition each advance the
+// durable revision. Reopening may change needsReconcile without changing it.
+struct StageProgress {
+  uint64_t revision = 0;
+  uint32_t prefix = 0;
+  uint8_t state = 0;
+  bool pending = false;
+
+  bool observe(const EcStageStateV2 &next) {
+    if (next.revision < revision || next.prefixBytes < prefix) return false;
+    if (next.revision == revision)
+      return next.prefixBytes == prefix && next.state == state && next.pendingBlock == pending;
+    if (revision && state != 1) return false;
+    if (pending && next.state == 1 && !next.pendingBlock && next.prefixBytes == prefix) return false;
+    *this = {next.revision, next.prefixBytes, next.state, next.pendingBlock};
+    return true;
+  }
+};
+
 storage::client::EcRequestControl options(EcRepairControl control, EcRepairObservation *observation,
                                          EcStorageTransportPolicy transport) {
   return {control.deadline, control.cancellation, transport,
@@ -218,19 +237,25 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (direct_) unconfirmed_[target].store(true);
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
-  uint32_t observedPrefix = 0;
-  uint64_t observedRevision = 0;
+  StageProgress progress;
+  const bool confirmWriter = !result;
   if (!result) {
-    auto error = preserveOutcome(target, result.error());
-    if (error.code() != StorageCode::kEcSealOutcomeUnknown) co_return makeError(error);
+    // Classify the actual reply before preserving uncertainty about earlier
+    // writes. A conflicting Begin cannot be overruled by a narrower Query.
+    // A held initial reservation missing its first durable record can report
+    // ChecksumMismatch until Reconcile reasserts that same position.
+    const auto code = result.error().code();
+    if (code != StorageCode::kEcSealOutcomeUnknown &&
+        !(code == StorageCode::kChecksumMismatch && unconfirmed_[target].load()))
+      co_return failure(result.error());
+    unconfirmed_[target].store(true);
   } else {
     auto valid = validateEcStageStateV2(*result, request.request, request.grant.claims);
     if (!valid) {
       unconfirmed_[target].store(true);
       co_return failure(valid.error());
     }
-    observedPrefix = result->prefixBytes;
-    observedRevision = result->revision;
+    if (!progress.observe(*result)) co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
     if (result->needsReconcile || result->pendingBlock) unconfirmed_[target].store(true);
   }
   if (direct_ || unconfirmed_[target].load()) {
@@ -246,8 +271,13 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
       if (observed) {
         auto valid = validateEcStageStateV2(*observed, request.request, request.grant.claims);
         if (!valid) co_return failure(valid.error());
-        observedPrefix = std::max(observedPrefix, observed->prefixBytes);
-        observedRevision = std::max(observedRevision, observed->revision);
+        if (!progress.observe(*observed))
+          co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "inconsistent repair query progress"));
+      } else {
+        const auto code = observed.error().code();
+        if (code != StorageCode::kEcSealOutcomeUnknown && code != StorageCode::kChunkMetadataNotFound &&
+            code != StorageCode::kChecksumMismatch)
+          co_return failure(observed.error());
       }
     }
     // Query is not a barrier. Even a missing/unconfirmed observation may be a
@@ -260,10 +290,21 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     if (!result) co_return failure(result.error());
     auto valid = validateEcStageStateV2(*result, request.request, request.grant.claims);
     if (!valid) co_return failure(valid.error());
-    if (result->needsReconcile || result->prefixBytes < observedPrefix ||
-        (reusePrefix_ && result->revision < observedRevision))
+    if (result->needsReconcile || !progress.observe(*result))
       co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "repair reconciliation is not confirmed"));
     if (auto active = check(plan, control); !active) co_return failure(active.error());
+    if (confirmWriter) {
+      // The durable reservation now exists. Only Begin checks the complete
+      // writer spec. Require an idempotent observation of the exact revision
+      // just confirmed, once, with the original allocation and deadline.
+      metric.noteInvocation();
+      auto bound = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
+      if (!bound) co_return failure(bound.error());
+      auto shape = validateEcStageStateV2(*bound, request.request, request.grant.claims);
+      if (!shape) co_return failure(shape.error());
+      if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+        co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "repair writer or revision is unconfirmed"));
+    }
     unconfirmed_[target].store(false);
   }
   if (auto active = check(plan, control); !active) {
@@ -273,7 +314,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   // A reconciled pending intent is deliberately not promoted by Rust. Replay
   // its original bound block after the confirmed prefix; exact duplicates of
   // earlier blocks remain checked by Engine::append.
-  auto valid = stage(plan_->input().targets[target], *result, observedPrefix, true);
+  auto valid = stage(plan_->input().targets[target], *result, progress.prefix, true);
   if (!valid) co_return failure(valid.error());
   alreadySealed_[target].store(result->state == 2);
   // Direct Begin always goes through Reconcile, which checks the completed
