@@ -109,7 +109,7 @@ TEST_F(TestEcV2NativeHelperDirect, FlatDirectSingleAndDoubleTargetsKeepPermanent
       if (repair.collectMetrics) {
         const uint64_t targets = std::popcount(mask);
         ASSERT_NO_FATAL_FAILURE(expectFlatRepairMetrics(
-            repaired.repairMetrics, {0, targets, 0, 0, targets, targets, 0, 4}));
+            repaired.repairMetrics, {.begin = targets, .reconcile = targets, .seal = targets, .direct = 4}));
         EXPECT_EQ(repaired.repairMetrics.configuredWindow, window);
         EXPECT_EQ(repaired.repairMetrics.at(EcRepairPoint::SelectedRepair).succeeded, 1);
         EXPECT_EQ(repaired.repairMetrics.at(EcRepairPoint::NativeBegin).apiInvocations, 2 * targets);

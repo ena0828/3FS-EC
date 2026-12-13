@@ -1939,6 +1939,30 @@ class TestEcV2NativeHelperPlan : public TestEcV2NativeLifecycle {
   bool enableHelperIssuance() const override { return true; }
 };
 
+// Expected first hops for successful local repairs without clock faults.
+// The client prepares each helper block once, independently of target count.
+// Subsequent hops are server traffic and must not inflate these samples.
+struct ExpectedRepairRpcs {
+  uint64_t read = 0, begin = 0, append = 0, query = 0, reconcile = 0, seal = 0;
+  uint64_t helper = 0, direct = 0;
+
+  auto byMethod() const {
+    using storage::client::EcRpcMethod;
+    static_assert(size_t(EcRpcMethod::Count) == 9, "account for every observed method");
+    std::array<uint64_t, size_t(EcRpcMethod::Count)> counts{};
+    counts[size_t(EcRpcMethod::Read)] = read;
+    counts[size_t(EcRpcMethod::Begin)] = begin;
+    counts[size_t(EcRpcMethod::Append)] = append;
+    counts[size_t(EcRpcMethod::Query)] = query;
+    counts[size_t(EcRpcMethod::Reconcile)] = reconcile;
+    counts[size_t(EcRpcMethod::Seal)] = seal;
+    counts[size_t(EcRpcMethod::Helper)] = helper;
+    counts[size_t(EcRpcMethod::HelperDirect)] = direct;
+    counts[size_t(EcRpcMethod::HelperClockPrepare)] = helper + direct;
+    return counts;
+  }
+};
+
 // clang-format off
 // The following fragments require TestEcFileNativeWrite to be defined first.
 #include "EcFileNativeWriteTests.inc"
@@ -2747,11 +2771,10 @@ TEST_F(TestEcV2NativeLifecycle, StripeManagerOwnsWriteAndReadsThroughTwoMissingR
 
 // Inspect the final sample from real Meta/FDB + Storage TCP work. Flat repair
 // has no healthy-copy phase: all first-hop samples belong to selected repair.
-void expectFlatRepairMetrics(
-    const hf3fs::client::ec::EcRepairSample &metrics,
-    const std::array<uint64_t, size_t(storage::client::EcRpcMethod::Count)> &expectedCalls) {
+void expectFlatRepairMetrics(const hf3fs::client::ec::EcRepairSample &metrics, const ExpectedRepairRpcs &expected) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethodSample;
+  const auto expectedCalls = expected.byMethod();
   ASSERT_TRUE(metrics.available);
   EXPECT_EQ(metrics.action, 1);
   EXPECT_FALSE(metrics.overflow);
@@ -2817,7 +2840,7 @@ void expectFlatRepairMetrics(
     const auto expectMethod = [&](const char *scope, const folly::dynamic &methods,
                                   const EcRpcMethodSample &sample, uint64_t calls) {
       SCOPED_TRACE(scope);
-      // The opt-in clock handshake extends the schema only in scopes that used it.
+      // The preparation row is present only in scopes that used the handshake.
       const bool required = i != size_t(storage::client::EcRpcMethod::HelperClockPrepare) || calls != 0;
       const auto *method = methods.get_ptr(name);
       ASSERT_EQ(method != nullptr, required);
@@ -2918,7 +2941,8 @@ TEST_F(TestEcV2NativeHelperPlan, StripeManagerRunsAllExplicitRepairStrategiesThr
     const uint64_t targets = std::popcount(repair.replacementMask);
     const bool helper = repair.mode == EcRepairMode::HelperChain;
     ASSERT_NO_FATAL_FAILURE(expectFlatRepairMetrics(
-        dataMetrics, {helper ? 0ULL : 20ULL, targets, 2 * targets, 0, 0, targets, helper ? 2ULL : 0ULL, 0}));
+        dataMetrics, {.read = helper ? 0ULL : 20ULL, .begin = targets, .append = 2 * targets,
+                      .seal = targets, .helper = helper ? 2ULL : 0ULL}));
     EXPECT_EQ(dataMetrics.configuredWindow, repair.blockWindow);
     EXPECT_EQ(dataMetrics.at(EcRepairPoint::Query).entered, 1);
     EXPECT_EQ(dataMetrics.at(EcRepairPoint::Query).succeeded, 0);  // Fresh operation does not exist yet.

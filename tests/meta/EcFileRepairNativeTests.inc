@@ -276,10 +276,14 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
     EXPECT_FALSE(copyRpc.clockAnomaly);
     // One block per fragment, two reconstructed outputs and ten copied outputs.
     // Copy always Reconciles its original allocation; the fresh repair does not.
-    const std::array<uint64_t, static_cast<size_t>(EcRpcMethod::Count)> repairCalls{
-        mode == EcFileRepairMode::HelperChain ? 0ULL : 10ULL, 2, 2, 0, 0, 2,
-        mode == EcFileRepairMode::HelperChain ? 1ULL : 0ULL};
-    const std::array<uint64_t, static_cast<size_t>(EcRpcMethod::Count)> copyCalls{10, 10, 10, 0, 10, 10, 0};
+    const bool usesHelper = mode == EcFileRepairMode::HelperChain;
+    const auto repairCalls = ExpectedRepairRpcs{.read = usesHelper ? 0ULL : 10ULL,
+                                               .begin = 2,
+                                               .append = 2,
+                                               .seal = 2,
+                                               .helper = usesHelper ? 1ULL : 0ULL}.byMethod();
+    const auto copyCalls =
+        ExpectedRepairRpcs{.read = 10, .begin = 10, .append = 10, .reconcile = 10, .seal = 10}.byMethod();
     for (size_t i = 0; i != rpc.methods.size(); ++i) {
       const auto &method = rpc.methods[i];
       const auto &repairMethod = repairRpc.methods[i];
@@ -339,8 +343,11 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
         EXPECT_EQ(method.requestFrameBytes, 0);
         EXPECT_EQ(method.responseFrameBytes, 0);
       }
+      const auto kind = static_cast<EcRpcMethod>(i);
+      const bool helperRpc = kind == EcRpcMethod::Helper || kind == EcRpcMethod::HelperDirect ||
+                             kind == EcRpcMethod::HelperClockPrepare;
+      const auto expected = helperRpc ? 0 : method.entered;
       for (const auto &limiter : method.limiters) {
-        const auto expected = i == size_t(EcRpcMethod::Helper) ? 0 : method.entered;
         EXPECT_EQ(limiter.entered, expected);
         EXPECT_EQ(limiter.acquired, expected);
         EXPECT_EQ(limiter.finished, expected);
