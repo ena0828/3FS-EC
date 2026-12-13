@@ -42,7 +42,7 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
     dependencies.rmw = rmw_;
     auto mount = hf3fs::fuse::EcFileMount::start(state_, std::move(dependencies), user_.token, limit,
                                                 storage::client::EcRequestControl::TransportPolicy::TcpOnly,
-                                                false, waitRmwCompletion_);
+                                                false, waitRmwCompletion_, false, readWindow_);
     ASSERT_OK(mount);
     mount_ = *mount;
   }
@@ -141,6 +141,7 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
     EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), expected);
   }
   bool waitRmwCompletion_ = false;
+  unsigned readWindow_ = 1;
   net::Client::Config rmwConfig_;
   std::shared_ptr<storage::client::EcRmwTransport> rmw_;
   std::shared_ptr<hf3fs::fuse::EcFileMountState> state_;

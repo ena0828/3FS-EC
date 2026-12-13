@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <string>
 #include <string_view>
 
 #include "fuse/FuseConfig.h"
@@ -26,5 +27,33 @@ TEST(TestEcFuseTransportConfig, ExplicitPolicyCannotChangeDuringAMount) {
   ASSERT_OK(config.atomicallyUpdate(std::string_view{"ec_storage_transport = 'rdma'"}, true));
   ASSERT_OK(config.atomicallyUpdate(std::string_view{"ec_storage_transport = 'tcp'"}, false));
   EXPECT_EQ(config.ec_storage_transport(), "tcp");
+}
+
+TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
+  FuseConfig config;
+  EXPECT_FALSE(config.ec_recover_read_blocks());
+  EXPECT_FALSE(config.ec_rmw_completion_wait());
+  EXPECT_EQ(config.ec_file_read_window(), 1u);
+  EXPECT_EQ(config.ec_usrbio_read_batch(), 1u);
+  auto set = [&](std::string_view text, bool hot = false) { return config.atomicallyUpdate(text, hot); };
+  ASSERT_OK(set("ec_recover_read_blocks = true"));
+  EXPECT_TRUE(config.ec_recover_read_blocks());
+  EXPECT_FALSE(config.ec_read_quorum_first());
+  EXPECT_FALSE(config.ec_rmw_completion_wait());
+  EXPECT_EQ(config.ec_file_read_window(), 1u);
+  EXPECT_FALSE(set("ec_recover_read_blocks = false", true));
+  EXPECT_TRUE(config.ec_recover_read_blocks());
+  ASSERT_OK(set("ec_rmw_completion_wait = true"));
+  EXPECT_FALSE(set("ec_rmw_completion_wait = false", true));
+  EXPECT_TRUE(config.ec_rmw_completion_wait());
+  for (std::string name : {"ec_file_read_window", "ec_usrbio_read_batch"}) {
+    EXPECT_FALSE(set(name + " = 0"));
+    EXPECT_FALSE(set(name + " = 17"));
+    ASSERT_OK(set(name + " = 16"));
+    EXPECT_FALSE(set(name + " = 4", true));
+    ASSERT_OK(set(name + " = 16", true));
+  }
+  EXPECT_EQ(config.ec_file_read_window(), 16u);
+  EXPECT_EQ(config.ec_usrbio_read_batch(), 16u);
 }
 }  // namespace hf3fs::fuse

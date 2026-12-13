@@ -32,6 +32,9 @@ struct EcFileMountTestAccess {
   static Result<std::filesystem::path> stageTruncate(EcFileMountState &s, const std::filesystem::path &dir) {
     return s.allocateOperation(dir, "truncate", 0);
   }
+  static Result<Void> order(std::vector<EcFileMountState::Operation> &ops) {
+    return EcFileMount::orderRecovery(ops);
+  }
   static void failIndexSync(EcFileMountState &s) { s.failNextIndexSyncForTest_ = true; }
   static void pendingOutput(std::shared_ptr<EcFileMount> core,
                             const std::filesystem::path &dir,
@@ -97,6 +100,23 @@ struct EcFileMountTestAccess {
   }
   static bool accepts(std::shared_ptr<EcFileMount> core) { return bool(core->admit()); }
 };
+TEST(TestEcFileMount, RecoveryOrdersCanonicalReadCountersAndRejectsMixedDebt) {
+  std::vector<EcFileMountState::Operation> ops{
+      {"read-10", 0}, {"read-18446744073709551614", 0}, {"read-2", 0}, {"read-1", 0}, {"read-11", 0}};
+  ASSERT_OK(EcFileMountTestAccess::order(ops));
+  EXPECT_EQ(ops[0].name, "read-1");
+  EXPECT_EQ(ops[1].name, "read-2");
+  EXPECT_EQ(ops[2].name, "read-10");
+  EXPECT_EQ(ops[3].name, "read-11");
+  EXPECT_EQ(ops[4].name, "read-18446744073709551614");
+  for (auto name : {"write-3", "truncate-4", "sync-5"}) {
+    ops[2] = {name, 0};
+    ASSERT_ERROR(EcFileMountTestAccess::order(ops), StatusCode::kDataCorruption);
+  }
+  ops[2] = {"read-10", 1};
+  ASSERT_ERROR(EcFileMountTestAccess::order(ops), StatusCode::kDataCorruption);
+}
+
 TEST(TestEcFileMount, DurableNamespaceExclusiveStateAndUnsupportedFlags) {
   folly::test::TemporaryDirectory temporary;
   ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);

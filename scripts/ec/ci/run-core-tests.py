@@ -59,6 +59,9 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "MissingReadCannotRetireUntilTheSessionExcludesLateAcquire",
     "RestartReleasesReadAfterLostAcquireReply",
     "TimedOutReleaseClosesOnlyAfterTheLastReadLease",
+    "DefaultReadWindowRetainsExclusiveDebtUntilFlush",
+    "ReadWindowReclaimsOnlyAfterReleaseAndExcludesMutation",
+    "RestartDrainsOlderReadsBeforeFencingTenthUnobservedAcquire",
 )) + ("TestEcStorageTransportConfig.RejectsImplicitModesAndHotTransportChanges",) + tuple(
     "TestEcFileOutputResolution." + name for name in (
         "PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
@@ -125,7 +128,9 @@ FUSE_CASES = (
     "TestEcFileMount.TimeoutDoesNotStealTheSlotOrLeaveAWaiter",
     "TestEcFileMount.TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepeat",
     "TestEcFileMount.OutputLeaseDefersTerminalIndexRemovalAndLegacyFormatIsRejected",
+    "TestEcFileMount.RecoveryOrdersCanonicalReadCountersAndRejectsMixedDebt",
     "TestEcFuseTransportConfig.ExplicitPolicyCannotChangeDuringAMount",
+    "TestEcFuseTransportConfig.EcReadAndWaitPoliciesHaveSeparateFixedLimits",
     "TestEcRingIo.OpenDenialHasNoTransferOrRelease",
     "TestEcRingIo.ThrownReadAndWriteStillReleaseAndKeepTheirActualStatus",
     "TestEcRingIo.CloseErrorsPreserveDeliveredBytesAndOverlappingReadsKeepSubmissionOrder",

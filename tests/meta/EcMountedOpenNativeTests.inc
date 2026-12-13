@@ -2,6 +2,62 @@
 // prepares two precise pre-restart journal states without simulating a reply.
 class TestEcMountedOpenRecovery : public TestEcMountedTruncateRecovery {
  protected:
+  void prepareReadBacklog(unsigned window, size_t count) {
+    expectedWork_ = ExpectedWork::SessionReadWrite;
+    readWindow_ = window;
+    ASSERT_NO_FATAL_FAILURE(startMount());
+    auto written = blockingWait(mount_->write(handle_, user_, 0, sample_));
+    ASSERT_OK(written);
+    ASSERT_EQ(*written, sample_.size());
+    auto dirs = state_->sessions();
+    ASSERT_OK(dirs);
+    ASSERT_EQ(dirs->size(), 1u);
+    dir_ = dirs->front();
+
+    // Positive, deliberately insufficient budget for 12 sequential
+    // revocations and FDB receipts. Data acquisition is unchanged.
+    metaConfig_.set_ec_v2_drain_timeout(1_ms);
+    for (size_t i = 0; i < count; ++i) {
+      auto offset = i % sample_.size();
+      auto read = blockingWait(mount_->read(handle_, user_, offset, sample_.size() - offset, true));
+      ASSERT_OK(read);
+      EXPECT_FALSE(read->allReleased);
+      auto data = read->data.bytes();
+      ASSERT_EQ(data.size(), sample_.size() - offset);
+      EXPECT_TRUE(std::equal(data.begin(), data.end(), sample_.begin() + offset));
+      ASSERT_ERROR(blockingWait(mount_->read(handle_, user_, 0, 1, true)), StorageClientCode::kResourceBusy);
+    }
+    ASSERT_NO_FATAL_FAILURE(checkReadBacklog(count, count, EcFileSessionState::Open));
+    for (size_t i = 1; i <= count; ++i) {
+      const auto path = dir_ / ("read-" + std::to_string(i));
+      auto saved = hf3fs::client::ec::EcTreeReadJournal::inspectExisting(path);
+      ASSERT_OK(saved);
+      ASSERT_TRUE((*saved)->latest());
+      const auto &p = *(*saved)->latest();
+      ASSERT_TRUE(p.dataReady && p.localComplete && p.releaseIssued && p.snapshot);
+      EXPECT_EQ(p.errorCode, MetaCode::kOperationTimeout);
+      auto raw = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget tx(*raw, EcFileTreeReadCatalog::transactionProfile());
+      auto range = blockingWait(EcFileTreeReadCatalog::query(tx, (*saved)->record().intent));
+      ASSERT_OK(range);
+      EXPECT_EQ(range->state, EcTreeReadState::Closing);
+      EXPECT_EQ(range->revocations[0], (*saved)->record().revocations[0]);
+    }
+  }
+  void checkReadBacklog(size_t local, size_t remote, EcFileSessionState expected) {
+    auto ops = state_->operations(dir_);
+    ASSERT_OK(ops);
+    EXPECT_EQ(ops->size(), local);
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeReadCatalog::transactionProfile());
+    auto session = blockingWait(EcFileSessionCatalog::get(tx, handle_.object, handle_.session, handle_.owner));
+    ASSERT_OK(session);
+    EXPECT_EQ(session->state, expected);
+    EXPECT_EQ(session->activeReadRanges, remote);
+  }
+  std::filesystem::path dir_;
+  const std::array<uint8_t, 7> sample_{31, 0, 255, 13, 17, 0, 23};
+
   void loseCommittedReply() {
     std::lock_guard lock(replyDrop_.mutex);
     replyDrop_.mountedLoss.session = handle_.session;
@@ -614,4 +670,71 @@ TEST_F(TestEcMountedOpenRecovery, TimedOutReleaseClosesOnlyAfterTheLastReadLease
   auto after = sessionCount();
   ASSERT_OK(after);
   EXPECT_EQ(*after, 0u);
+}
+
+TEST_F(TestEcMountedOpenRecovery, DefaultReadWindowRetainsExclusiveDebtUntilFlush) {
+  ASSERT_NO_FATAL_FAILURE(prepareReadBacklog(1, 1));
+  metaConfig_.set_ec_v2_drain_timeout(60_s);
+  ASSERT_ERROR(blockingWait(mount_->read(handle_, user_, 1, 1, true)), StorageClientCode::kResourceBusy);
+  ASSERT_OK(blockingWait(mount_->flush(handle_, user_)));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Open));
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Closed));
+}
+
+TEST_F(TestEcMountedOpenRecovery, ReadWindowReclaimsOnlyAfterReleaseAndExcludesMutation) {
+  ASSERT_NO_FATAL_FAILURE(prepareReadBacklog(3, 3));
+  ASSERT_ERROR(blockingWait(mount_->fsync(handle_, user_)), StorageClientCode::kResourceBusy);
+  ASSERT_ERROR(blockingWait(mount_->truncate(handle_, user_, 0)), StorageClientCode::kResourceBusy);
+  ASSERT_ERROR(blockingWait(mount_->write(handle_, user_, 1, sample_)), StorageClientCode::kResourceBusy);
+  ASSERT_FALSE(blockingWait(mount_->read(handle_, user_, 2, 1, true)));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(3, 3, EcFileSessionState::Open));
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "read-4"));
+  metaConfig_.set_ec_v2_drain_timeout(60_s);
+  {
+    auto read = blockingWait(mount_->read(handle_, user_, 2, 1, true));
+    ASSERT_OK(read);
+    EXPECT_TRUE(read->allReleased);
+    ASSERT_EQ(read->data.size(), 1u);
+    EXPECT_EQ(read->data.bytes()[0], sample_[2]);
+  }
+  EXPECT_TRUE(std::filesystem::exists(dir_ / "terminal-read-1"));
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "terminal-read-2"));
+  ASSERT_ERROR(blockingWait(mount_->fsync(handle_, user_)), StorageClientCode::kResourceBusy);
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(2, 2, EcFileSessionState::Open));
+  ASSERT_OK(blockingWait(mount_->flush(handle_, user_)));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Open));
+  ASSERT_OK(blockingWait(mount_->write(handle_, user_, 1, sample_)));
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Closed));
+}
+
+TEST_F(TestEcMountedOpenRecovery, RestartDrainsOlderReadsBeforeFencingTenthUnobservedAcquire) {
+  ASSERT_NO_FATAL_FAILURE(prepareReadBacklog(10, 9));
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.rejectNextAcquire = true;
+  }
+  ASSERT_ERROR(blockingWait(mount_->read(handle_, user_, 0, 1, true)), StatusCode::kIOError);
+  ASSERT_ERROR(blockingWait(mount_->read(handle_, user_, 0, 1, true)), StorageClientCode::kResourceBusy);
+  AcquireEcTreeReadReq delayed;
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_TRUE(replyDrop_.interruptedAcquire);
+    delayed = *replyDrop_.interruptedAcquire;
+  }
+  ASSERT_OK(mount_->stop());
+  EXPECT_FALSE(mount_->remoteCleanupComplete());
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(10, 9, EcFileSessionState::Open));
+  mount_.reset();
+  state_.reset();
+  readWindow_ = 1;  // Reduced admission must not block recovery of existing indices.
+  metaConfig_.set_ec_v2_drain_timeout(60_s);
+  ASSERT_NO_FATAL_FAILURE(attachState(false));
+  ASSERT_OK(blockingWait(mount_->recoverState()));
+  ASSERT_OK(blockingWait(mount_->recoverState()));
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Closed));
+  for (size_t i = 1; i <= 10; ++i)
+    EXPECT_TRUE(std::filesystem::exists(dir_ / ("terminal-read-" + std::to_string(i))));
+  ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeRead(delayed)), StatusCode::kTokenStale);
 }

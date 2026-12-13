@@ -41,6 +41,8 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_ITEM(ec_read_quorum_first, false);
   CONFIG_ITEM(ec_rmw_completion_wait, false);
   CONFIG_ITEM(ec_recover_read_blocks, false);
+  // Counts the current read and joined reads still awaiting remote retirement.
+  CONFIG_ITEM(ec_file_read_window, 1u, [](auto n) { return n >= 1 && n <= 16; });
   // Consecutive reads in one claimed job may share a permission check,
   // snapshot and failure result. One retains independent SQE admission.
   CONFIG_ITEM(ec_usrbio_read_batch, 1u, [](auto n) { return n >= 1 && n <= 16; });

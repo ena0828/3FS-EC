@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include "EcFileMountState.h"
 #include "client/ec/EcFileAppendClient.h"
@@ -71,7 +72,8 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                                                         storage::client::EcRequestControl::TransportPolicy::TcpOnly,
                                                     bool readQuorumFirst = false,
                                                     bool waitRmwCompletion = false,
-                                                    bool recoverReadBlocks = false);
+                                                    bool recoverReadBlocks = false,
+                                                    unsigned readWindow = 1);
   ~EcFileMount();
   // Only synchronous FUSE callbacks may wait here. Ring coroutines must
   // never block the executor that delivers the outstanding result.
@@ -117,10 +119,15 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
     std::shared_ptr<client::ec::EcFilePwriteJournal> accepted;
     bool confirmed = false;  // Both Meta and the local journal agreed on this session.
     bool recovering = false;  // Only recovery may resume this entry, never a live handle.
-    bool debt = false;
+    bool debt = false;  // Exclusive until completion, or explicit recovery.
+    // Only the worker can enqueue these, after a successful read and local
+    // join. The active indices, not this FIFO, are authoritative on restart.
+    std::list<std::string> deferredReads;
+    bool blocksMutation() const { return debt || !deferredReads.empty(); }
     bool archived = false;
     struct PendingRead {
-      std::string name, evidence;
+      std::string name;
+      std::optional<std::string> evidence;  // Absent means remote release is still owed.
       std::weak_ptr<void> output;
     };
     std::optional<PendingRead> pendingRead;
@@ -199,7 +206,8 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                   storage::client::EcRequestControl::TransportPolicy::TcpOnly,
               bool readQuorumFirst = false,
               bool waitRmwCompletion = false,
-              bool recoverReadBlocks = false)
+              bool recoverReadBlocks = false,
+              unsigned readWindow = 1)
       : state_(std::move(s)),
         deps_(std::move(d)),
         time_(t),
@@ -207,6 +215,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
         readQuorumFirst_(readQuorumFirst),
         waitRmwCompletion_(waitRmwCompletion),
         recoverReadBlocks_(recoverReadBlocks),
+        readWindow_(readWindow),
         executor_(std::make_unique<folly::CPUThreadPoolExecutor>(2)) {}
   client::ec::EcStripeControl control() const;
   bool readonly(const flat::UserInfo &u) const { return deps_.readonly && deps_.readonly(u); }
@@ -223,6 +232,12 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   Result<EcMountOpenResult> openOwned(EcMountOpenRecord, flat::UserInfo);
   enum class Recovery { Flush, Retire };
   Result<std::unique_ptr<client::ec::EcFilePwriteClient>> recoverSession(Session &, flat::UserInfo, Recovery);
+  static Result<Void> orderRecovery(std::vector<EcFileMountState::Operation> &);
+  Result<Void> retireRead(Session &,
+                          const std::string &name,
+                          const flat::UserInfo &,
+                          client::ec::EcStripeControl,
+                          client::ec::EcFilePwriteClient *closeIfUnobserved);
   Result<Void> closeSession(Session &, flat::UserInfo);
   Result<std::filesystem::path> next(Session &, std::string_view, uint64_t inputBytes = 0);
   Result<Void> reapCompleted();
@@ -235,6 +250,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   const bool readQuorumFirst_;
   const bool waitRmwCompletion_;
   const bool recoverReadBlocks_;
+  const unsigned readWindow_;
   // Written/read only by the owned worker after accepted jobs have completed.
   std::optional<std::chrono::steady_clock::time_point> shutdownDeadline_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;

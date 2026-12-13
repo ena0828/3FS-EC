@@ -32,6 +32,18 @@ Result<Void> active(EcStripeControl c) {
   if (std::chrono::steady_clock::now() >= c.deadline) return makeError(StorageClientCode::kTimeout);
   return Void{};
 }
+bool canDeferRelease(const EcTreeReadJournal &journal, const Status &error) {
+  const auto &p = journal.latest();
+  const auto code = error.code();
+  if (journal.poisoned() || !p || !p->localComplete || !p->dataReady || !p->snapshot || !p->releaseIssued ||
+      p->errorCode != code || p->snapshot->state == meta::EcTreeReadState::Released)
+    return false;
+  return code == MetaCode::kOperationTimeout || code == StorageClientCode::kNotAvailable ||
+         code == StorageClientCode::kCommError || code == StorageClientCode::kRoutingError ||
+         code == StorageClientCode::kTimeout || code == StorageCode::kTargetStateInvalid ||
+         code == RPCCode::kTimeout || code == RPCCode::kSocketError || code == RPCCode::kConnectFailed ||
+         code == RPCCode::kSocketClosed || code == RPCCode::kSendFailed;
+}
 uint8_t rights(int flags) {
   return (flags & O_ACCMODE) == O_RDONLY   ? meta::kEcSessionRead
          : (flags & O_ACCMODE) == O_WRONLY ? meta::kEcSessionWrite
@@ -94,13 +106,15 @@ Result<std::shared_ptr<EcFileMount>> EcFileMount::start(std::shared_ptr<EcFileMo
                                                         storage::client::EcRequestControl::TransportPolicy transport,
                                                         bool readQuorumFirst,
                                                         bool waitRmwCompletion,
-                                                        bool recoverReadBlocks) {
+                                                        bool recoverReadBlocks,
+                                                        unsigned readWindow) {
   if (!s || !d.meta || !d.storage || !d.mgmtd || !d.rmw || d.meta->clientId().uuid != s->clientNamespace() ||
-      time < std::chrono::seconds(1) || time > std::chrono::hours(1) ||
+      readWindow < 1 || readWindow > 16 || time < std::chrono::seconds(1) || time > std::chrono::hours(1) ||
       !storage::client::isExplicitEcTransportPolicy(transport))
     return makeError(StatusCode::kInvalidArg);
   auto self = std::shared_ptr<EcFileMount>(
-      new EcFileMount(std::move(s), std::move(d), time, transport, readQuorumFirst, waitRmwCompletion, recoverReadBlocks));
+      new EcFileMount(std::move(s), std::move(d), time, transport, readQuorumFirst, waitRmwCompletion, recoverReadBlocks,
+                      readWindow));
   self->token_ = std::move(token);
   self->thread_ = std::thread([self] { self->loop(); });
   self->stopped_ = false;
@@ -371,7 +385,8 @@ Result<Void> EcFileMount::rememberOpen(Session &s, const meta::OpenEcFileSession
   return Void{};
 }
 Result<std::filesystem::path> EcFileMount::next(Session &s, std::string_view kind, uint64_t input) {
-  if (s.debt || s.pendingRead || s.archived)
+  if (s.debt || s.pendingRead || s.archived ||
+      (!s.deferredReads.empty() && (kind != "read" || s.deferredReads.size() >= readWindow_)))
     return makeError(StorageClientCode::kResourceBusy, "unresolved mount operation");
   return state_->allocateOperation(s.directory, kind, input);
 }
@@ -380,7 +395,11 @@ Result<Void> EcFileMount::reapCompleted() {
   for (auto &[id, s] : sessions_) {
     (void)id;
     if (s.pendingRead && s.pendingRead->output.expired()) {
-      RETURN_ON_ERROR(state_->archiveOperation(s.directory, s.pendingRead->name, s.pendingRead->evidence));
+      if (s.pendingRead->evidence) {
+        RETURN_ON_ERROR(state_->archiveOperation(s.directory, s.pendingRead->name, *s.pendingRead->evidence));
+      } else {
+        s.deferredReads.push_back(std::move(s.pendingRead->name));
+      }
       s.pendingRead.reset();
       s.debt = false;
     }
@@ -501,6 +520,11 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
         layout.incarnation = h.object.incarnation;
         layout.shardBytes = h.shardBytes;
         CHECK_RESULT(size, ecReadWindowLength(layout, off, len, shortWindow));
+        if (s->deferredReads.size() >= self->readWindow_) {
+          // Backpressure only. Never close the caller's session for room.
+          RETURN_ON_ERROR(self->retireRead(*s, s->deferredReads.front(), u, self->control(), nullptr));
+          s->deferredReads.pop_front();
+        }
         CHECK_RESULT(path, self->next(*s, "read"));
         CHECK_RESULT(
             record,
@@ -512,12 +536,18 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
         CHECK_RESULT(client, self->reader(u));
         auto read = blockingWait(client->readTree(journal, self->control()));
         std::optional<meta::EcTreeReadRecord> terminal;
+        bool defer = false;
         if (!client->localJoinUnconfirmed()) {
           auto cleanup = blockingWait(client->releaseTree(journal, self->control()));
-          if (cleanup && cleanup->state == meta::EcTreeReadState::Released) terminal = std::move(*cleanup);
+          if (cleanup && cleanup->state == meta::EcTreeReadState::Released) {
+            terminal = std::move(*cleanup);
+          } else if (!cleanup && read && self->readWindow_ > 1 && !client->localJoinUnconfirmed()) {
+            defer = canDeferRelease(*journal, cleanup.error());
+          }
         }
         RETURN_ON_ERROR(self->closeReader(client));
         const bool released = terminal.has_value();
+        if (defer) s->pendingRead = Session::PendingRead{path.filename().string(), std::nullopt, lease};
         if (terminal) {
           auto proof = evidence("read", journal->record(), *terminal);
           if (read)
@@ -557,7 +587,7 @@ CoTryTask<uint64_t> EcFileMount::write(EcMountHandle h,
       [self, h, u = std::move(u), off, size, bytes = std::move(bytes)](auto) mutable -> Result<uint64_t> {
         CHECK_RESULT(s, self->find(h, u));
         if (!(h.rights & meta::kEcSessionWrite)) return makeError(MetaCode::kNoPermission);
-        if (s->debt) return makeError(StorageClientCode::kResourceBusy);
+        if (s->blocksMutation()) return makeError(StorageClientCode::kResourceBusy);
         if (self->readonly(u)) return makeError(StatusCode::kReadOnlyMode);
         if (!size) return uint64_t{0};
         CHECK_RESULT(path, self->next(*s, "write", size));
@@ -609,7 +639,7 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
   };
   auto run = [&]() -> Result<uint64_t> {
     if (readonly(u)) return makeError(StatusCode::kReadOnlyMode);
-    if (s.debt) return makeError(StorageClientCode::kResourceBusy);
+    if (s.blocksMutation()) return makeError(StorageClientCode::kResourceBusy);
     stage = "reopen";
     CHECK_RESULT(observed, resolveOpen(s, u));
     if (!observed) return makeError(StatusCode::kDataCorruption);
@@ -766,7 +796,8 @@ CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::User
         CHECK_RESULT(s, self->find(h, u));
         // Admission proves every earlier local operation returned. It does not
         // prove an uncertain one committed: reject debt before creating a barrier.
-        if (s->debt) return makeError(StorageClientCode::kResourceBusy, "resolve original mount journal before fsync");
+        if (s->blocksMutation())
+          return makeError(StorageClientCode::kResourceBusy, "resolve original mount journal before fsync");
         CHECK_RESULT(path, self->next(*s, "sync"));
         CHECK_RESULT(record, prepareEcSync(*s->accepted->latest()->session, self->state_->cluster()));
         CHECK_RESULT(j, EcAppendJournal::create(path, std::move(record)));
@@ -784,6 +815,50 @@ CoTryTask<meta::EcFileSyncRecord> EcFileMount::fsync(EcMountHandle h, flat::User
         return std::move(*result);
       });
 }
+Result<Void> EcFileMount::orderRecovery(std::vector<EcFileMountState::Operation> &ops) {
+  if (ops.size() < 2) return Void{};
+  // Multiple active entries can only be independent reads. Their suffixes
+  // are canonical decimal counters, validated by operations(). The newest
+  // may have crashed before observing Acquire, so retire that one last.
+  for (const auto &op : ops)
+    if (!op.name.starts_with("read-") || op.inputBytes) return makeError(StatusCode::kDataCorruption);
+  std::sort(ops.begin(), ops.end(), [](const auto &a, const auto &b) {
+    return a.name.size() == b.name.size() ? a.name < b.name : a.name.size() < b.name.size();
+  });
+  return Void{};
+}
+Result<Void> EcFileMount::retireRead(Session &s,
+                                     const std::string &name,
+                                     const flat::UserInfo &u,
+                                     EcStripeControl budget,
+                                     EcFilePwriteClient *closeIfUnobserved) {
+  RETURN_ON_ERROR(active(budget));
+  CHECK_RESULT(j, EcTreeReadJournal::resumeRetirement(s.directory / name));
+  if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
+      encode(j->record().session) != encode(s.accepted->latest()->session->intent))
+    return makeError(StatusCode::kTokenMismatch);
+  // A missing range on a live session cannot retire the read. Closing
+  // conflicts with Acquire's retainReadRange on the session key.
+  std::optional<meta::EcFileSessionRecord> fence;
+  if (!j->latest() || !j->latest()->snapshot) {
+    if (!closeIfUnobserved) return makeError(StorageClientCode::kResourceBusy);
+    CHECK_RESULT(closed, closeIfUnobserved->closeSession(*s.accepted, budget));
+    if (closed.state != meta::EcFileSessionState::Closing && closed.state != meta::EcFileSessionState::Closed)
+      return makeError(StatusCode::kDataCorruption);
+    fence = std::move(closed);
+  }
+  auto journal = std::shared_ptr<EcTreeReadJournal>(std::move(j));
+  CHECK_RESULT(client, reader(u));
+  auto released = blockingWait(client->releaseTree(journal, budget));
+  RETURN_ON_ERROR(closeReader(client));
+  if (!released && released.error().code() == MetaCode::kNotFound && fence &&
+      fence->state == meta::EcFileSessionState::Closed && !fence->activeReadRanges && !journal->poisoned() &&
+      journal->latest() && !journal->latest()->snapshot)
+    return state_->archiveOperation(s.directory, name, evidence("read-fenced-without-snapshot", journal->record(), *fence));
+  if (!released) return makeError(std::move(released.error()));
+  if (released->state != meta::EcTreeReadState::Released) return makeError(StorageClientCode::kResourceBusy);
+  return state_->archiveOperation(s.directory, name, evidence("read", journal->record(), *released));
+}
 Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session &s, flat::UserInfo u, Recovery mode) {
   // Only ACTIVE indices are enumerated, never the unbounded audit history.
   // Missing or incomplete identity journals remain charged and fail closed.
@@ -792,9 +867,8 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
   CHECK_RESULT(writer, this->writer(u));
   s.debt = true;
   CHECK_RESULT(ops, state_->operations(s.directory));
-  // next() admits at most one unarchived operation per session. Never
-  // close a session early if another unaccounted operation could own it.
-  if (ops.size() > 1) return makeError(StatusCode::kDataCorruption);
+  RETURN_ON_ERROR(orderRecovery(ops));
+  const auto readBudget = control();
   auto fenceSession = [&]() -> Result<std::optional<meta::EcFileSessionRecord>> {
     if (mode != Recovery::Retire) return std::nullopt;
     CHECK_RESULT(closed, writer->closeSession(*s.accepted, control()));
@@ -838,34 +912,8 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
       CHECK_RESULT(synced, client->fsync(*j, control()));
       RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("sync", j->record(), synced)));
     } else if (name.starts_with("read-")) {
-      CHECK_RESULT(j, EcTreeReadJournal::resumeRetirement(path));
-      if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
-          encode(j->record().session) != encode(s.accepted->latest()->session->intent))
-        return makeError(StatusCode::kTokenMismatch);
-      // The job may have stopped before sending Acquire or before seeing
-      // its reply. A missing range on a live session cannot retire the read.
-      // Closing conflicts with Acquire's retainReadRange on the session key.
-      const bool noSnapshot = !j->latest() || !j->latest()->snapshot;
-      if (noSnapshot && mode == Recovery::Flush) return makeError(StorageClientCode::kResourceBusy);
-      std::optional<meta::EcFileSessionRecord> fence;
-      if (noSnapshot) {
-        CHECK_RESULT(closed, fenceSession());
-        fence = std::move(closed);
-      }
-      auto journal = std::shared_ptr<EcTreeReadJournal>(std::move(j));
-      CHECK_RESULT(client, reader(u));
-      auto released = blockingWait(client->releaseTree(journal, control()));
-      RETURN_ON_ERROR(closeReader(client));
-      if (!released && released.error().code() == MetaCode::kNotFound && fence &&
-          fence->state == meta::EcFileSessionState::Closed && !fence->activeReadRanges && !journal->poisoned() &&
-          journal->latest() && !journal->latest()->snapshot) {
-        RETURN_ON_ERROR(state_->archiveOperation(
-            s.directory, name, evidence("read-fenced-without-snapshot", journal->record(), *fence)));
-        continue;
-      }
-      if (!released) return makeError(std::move(released.error()));
-      if (released->state != meta::EcTreeReadState::Released) return makeError(StorageClientCode::kResourceBusy);
-      RETURN_ON_ERROR(state_->archiveOperation(s.directory, name, evidence("read", journal->record(), *released)));
+      auto *closer = mode == Recovery::Retire && &op == &ops.back() ? writer.get() : nullptr;
+      RETURN_ON_ERROR(retireRead(s, name, u, readBudget, closer));
     } else if (name.starts_with("truncate-")) {
       CHECK_RESULT(j, EcTruncateJournal::resumeRetirement(path));
       if (j->record().cluster != state_->cluster() || !s.accepted->latest() || !s.accepted->latest()->session ||
@@ -904,6 +952,7 @@ Result<std::unique_ptr<EcFilePwriteClient>> EcFileMount::recoverSession(Session 
     } else
       return makeError(StatusCode::kInvalidFormat);
   }
+  s.deferredReads.clear();
   s.debt = false;
   return std::move(writer);
 }
