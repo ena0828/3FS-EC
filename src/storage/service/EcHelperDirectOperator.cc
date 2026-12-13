@@ -6,7 +6,7 @@
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
-#include "storage/ec_repair/EcHelperDirectAuthorization.h"
+#include "storage/ec_repair/EcHelperDirectFrame.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/EcHelperDirectForward.h"
@@ -155,9 +155,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       RETURN_ON_ERROR(checkTarget());
       return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
     };
+    ec_helper_direct_detail::DirectFrame frame(*ecHelpers_->key, *plan, request);
     const auto predecessor = [&](uint64_t proofTime, uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(checkSource(now));
-      return verifyEcHelperDirectPredecessor(*ecHelpers_->key, *plan, request, proofTime);
+      return frame.authenticate(proofTime);
     };
     const auto grantsActive = [&](uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(checkSource(now));
@@ -172,7 +173,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       RETURN_ON_ERROR(checkTarget());
       const auto now = sampled ? *sampled : ecAuthorizationNow_();
       RETURN_ON_ERROR(verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now));
-      return ec_helper_direct_detail::recheckDirectInputTimes(*plan, request, now);
+      return frame.current(now);
     };
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
@@ -236,7 +237,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     auto packet = helperPacket(std::move(*computed));
     EcHelperDirectHopResult result;
     if (position != 9) {
-      auto stamp = ec_helper_direct_detail::stamp(*ecHelpers_->key, *plan, request, packet, ecAuthorizationNow_());
+      auto stamp = frame.forward(packet, ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(stamp);
       auto nextAddress = address(plan->input().sources[position + 1].endpoint,
                                   request.sourceRouteVersions[position + 1]);
@@ -358,14 +359,13 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         // Keep the authenticated complete packet for finish's hash validation.
         packet.outputs[i].data = std::move(append.payload.data);
       }
-      auto finished = ec_helper_direct_detail::finish(*ecHelpers_->key, *plan, request, packet,
-                                                       std::move(appended), ecAuthorizationNow_());
+      auto finished = frame.complete(packet, std::move(appended), ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(finished);
       if (plan->input().maxBlocksInFlight > 1) ecHelpers_->notifySuccessor(windowKey, block);
       result = std::move(*finished);
     }
     const auto finalProof = [&](uint64_t now, uint64_t) {
-      return verifyEcHelperDirectResult(*ecHelpers_->key, *plan, request, result, now);
+      return frame.verifyResult(result, now);
     };
     CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
         ecAuthorizationNow_, finalProof, check));

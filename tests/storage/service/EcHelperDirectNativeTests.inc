@@ -691,6 +691,44 @@ TEST_F(TestEcNativeRepairService, HelperDirectMissingPredecessorAndDuplicateHave
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcNativeRepairService, DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask) {
+  auto value = prepare({0, 11}, 31);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto left = directRequest(*value, 0, 1);
+  auto retry = directRequest(*value, 0, 1);
+  auto right = directRequest(*value, 0, 2);
+  ASSERT_OK(left);
+  ASSERT_OK(retry);
+  ASSERT_OK(right);
+  auto first = blockingWait(client_->executeEcHelperDirect(*left, control()));
+  ASSERT_OK(first);
+  ASSERT_OK(verifyEcHelperDirectResult(*helperKey_, *value->plan, *left, *first, 1000));
+  // A renewed delegation changes the context even with the same plan,
+  // position, block, mask and deadline. A prior receipt cannot satisfy it.
+  retry->deadlineUnixMillis = left->deadlineUnixMillis;
+  auto renewed = digestEcHelperDirectContext(*value->plan, *retry);
+  ASSERT_OK(renewed);
+  ASSERT_NE(first->contextDigest, *renewed);
+  ASSERT_ERROR(verifyEcHelperDirectResult(*helperKey_, *value->plan, *retry, *first, 1000),
+               StatusCode::kDataCorruption);
+  auto replayed = blockingWait(client_->executeEcHelperDirect(*retry, control()));
+  ASSERT_OK(replayed);
+  EXPECT_EQ(replayed->contextDigest, *renewed);
+  ASSERT_OK(verifyEcHelperDirectResult(*helperKey_, *value->plan, *retry, *replayed, 1000));
+  EXPECT_TRUE(serde::equals(first->states[0], replayed->states[0]));
+  EXPECT_TRUE(serde::equals(replayed->states[1], EcStageStateV2{}));
+  ASSERT_ERROR(verifyEcHelperDirectResult(*helperKey_, *value->plan, *right, *replayed, 1000),
+               StatusCode::kDataCorruption);
+  auto other = blockingWait(client_->executeEcHelperDirect(*right, control()));
+  ASSERT_OK(other);
+  ASSERT_OK(verifyEcHelperDirectResult(*helperKey_, *value->plan, *right, *other, 1000));
+  EXPECT_TRUE(serde::equals(other->states[0], EcStageStateV2{}));
+  EXPECT_EQ(other->appendedTargetMask, 2);
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
 TEST_F(TestEcNativeRepairService, HelperDirectMaskSkipsSealedTargetAndBadDataMacCannotAppend) {
   auto value = prepare({0, 11}, 31);
   ASSERT_OK(value);

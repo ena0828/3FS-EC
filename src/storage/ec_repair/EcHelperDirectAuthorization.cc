@@ -1,4 +1,4 @@
-#include "EcHelperDirectAuthorization.h"
+#include "storage/ec_repair/EcHelperDirectFrame.h"
 
 #include <algorithm>
 #include <openssl/evp.h>
@@ -282,7 +282,7 @@ Result<Void> validateEcHelperDirectDelegation(const EcRepairPlan &plan,
 
 namespace {
 // Request validation already checks the delegation's structure and bindings.
-// The signed grant and its current time window are checked on every invocation.
+// Each new frame authenticates the grant. Time is checked again after waits.
 Result<Void> authenticateDirectGrant(const EcHelperKey &key, const EcHelperDirectGrant &grant, uint64_t now) {
   RETURN_ON_ERROR(time(grant.claims.issuedAtSeconds, grant.claims.expiresAtSeconds, now));
   CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(grant.claims)));
@@ -345,16 +345,17 @@ Result<Void> ec_helper_direct_detail::recheckDirectInputTimes(const EcRepairPlan
   return Void{};
 }
 
-Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
-                                             const EcRepairPlan &plan,
-                                             const EcHelperDirectHopReq &r,
-                                             uint64_t now) {
+namespace {
+Result<EcSha256> authenticateContext(const EcHelperKey &key,
+                                     const EcRepairPlan &plan,
+                                     const EcHelperDirectHopReq &r,
+                                     uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, r));
   RETURN_ON_ERROR(ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(key, plan, r, now));
   if (!r.packet.nextHelper) {
     if (!ec_helper_direct_detail::Access::empty(r.predecessor))
       return makeError(StatusCode::kAuthenticationFail, "first direct predecessor must be empty");
-    return Void{};
+    return digestContextFields(plan, r);
   }
   const auto &s = r.predecessor;
   if (s.version != kEcHelperDirectVersion || s.senderPosition != r.packet.nextHelper - 1 ||
@@ -368,13 +369,13 @@ Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
   CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(s, "3FSECDP1")));
   if (!ec_helper_direct_detail::Access::matches(s, signature))
     return makeError(StatusCode::kAuthenticationFail, "direct predecessor MAC mismatch");
-  return Void{};
+  return context;
 }
 
-Result<Void> validateEcHelperDirectResult(const EcRepairPlan &plan,
-                                         const EcHelperDirectHopReq &request,
-                                         const EcHelperDirectHopResult &result) {
-  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+Result<Void> validateResult(const EcRepairPlan &plan,
+                            const EcHelperDirectHopReq &request,
+                            const EcHelperDirectHopResult &result,
+                            const EcSha256 &context) {
   RETURN_ON_ERROR(resultFields(plan, request, result, context));
   CHECK_RESULT(digest, resultDigest(result));
   const auto &stamp = result.finalStamp;
@@ -388,6 +389,30 @@ Result<Void> validateEcHelperDirectResult(const EcRepairPlan &plan,
   return Void{};
 }
 
+Result<Void> verifyFinalStamp(const EcHelperKey &key, const EcHelperDirectHopResult &result, uint64_t now) {
+  RETURN_ON_ERROR(time(result.finalStamp.issuedAtSeconds, result.finalStamp.expiresAtSeconds, now));
+  CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(result.finalStamp, "3FSECDF1")));
+  if (!ec_helper_direct_detail::Access::matches(result.finalStamp, signature))
+    return makeError(StatusCode::kAuthenticationFail, "direct final result MAC mismatch");
+  return Void{};
+}
+}  // namespace
+
+Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
+                                             const EcRepairPlan &plan,
+                                             const EcHelperDirectHopReq &r,
+                                             uint64_t now) {
+  RETURN_ON_ERROR(authenticateContext(key, plan, r, now));
+  return Void{};
+}
+
+Result<Void> validateEcHelperDirectResult(const EcRepairPlan &plan,
+                                         const EcHelperDirectHopReq &request,
+                                         const EcHelperDirectHopResult &result) {
+  CHECK_RESULT(context, digestEcHelperDirectContext(plan, request));
+  return validateResult(plan, request, result, context);
+}
+
 Result<Void> verifyEcHelperDirectResult(const EcHelperKey &key,
                                        const EcRepairPlan &plan,
                                        const EcHelperDirectHopReq &request,
@@ -395,34 +420,53 @@ Result<Void> verifyEcHelperDirectResult(const EcHelperKey &key,
                                        uint64_t now) {
   RETURN_ON_ERROR(validateEcHelperDirectResult(plan, request, result));
   RETURN_ON_ERROR(ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(key, plan, request, now));
-  RETURN_ON_ERROR(time(result.finalStamp.issuedAtSeconds, result.finalStamp.expiresAtSeconds, now));
-  CHECK_RESULT(signature, ec_helper_direct_detail::Access::mac(key, canonical(result.finalStamp, "3FSECDF1")));
-  if (!ec_helper_direct_detail::Access::matches(result.finalStamp, signature))
-    return makeError(StatusCode::kAuthenticationFail, "direct final result MAC mismatch");
-  return Void{};
+  return verifyFinalStamp(key, result, now);
 }
 
 namespace ec_helper_direct_detail {
+Result<Void> DirectFrame::authenticate(uint64_t now) {
+  context_.reset();
+  CHECK_RESULT(verified, authenticateContext(key_, plan_, request_, now));
+  context_ = verified;
+  return Void{};
+}
+
+Result<Void> DirectFrame::current(uint64_t now) const {
+  if (!context_) return makeError(StatusCode::kAuthenticationFail);
+  return recheckDirectInputTimes(plan_, request_, now);
+}
+
+Result<Void> DirectFrame::verifyResult(const EcHelperDirectHopResult &result, uint64_t now) const {
+  RETURN_ON_ERROR(current(now));
+  RETURN_ON_ERROR(validateResult(plan_, request_, result, *context_));
+  return verifyFinalStamp(key_, result, now);
+}
+
 Result<EcHelperDirectStamp> stamp(const EcHelperKey &key,
                                   const EcRepairPlan &plan,
                                   const EcHelperDirectHopReq &request,
                                   const EcHelperPacket &computed,
                                   uint64_t now) {
-  RETURN_ON_ERROR(verifyEcHelperDirectPredecessor(key, plan, request, now));
-  if (request.packet.nextHelper >= 9 || computed.nextHelper != request.packet.nextHelper + 1 ||
-      computed.blockIndex != request.packet.blockIndex)
+  DirectFrame frame(key, plan, request);
+  RETURN_ON_ERROR(frame.authenticate(now));
+  return frame.forward(computed, now);
+}
+
+Result<EcHelperDirectStamp> DirectFrame::forward(const EcHelperPacket &computed, uint64_t now) const {
+  RETURN_ON_ERROR(current(now));
+  if (request_.packet.nextHelper >= 9 || computed.nextHelper != request_.packet.nextHelper + 1 ||
+      computed.blockIndex != request_.packet.blockIndex)
     return makeError(StatusCode::kInvalidArg, "direct predecessor must advance exactly one non-final helper");
-  RETURN_ON_ERROR(EcRepairBlockCore::validate(plan, computed, computed.nextHelper));
+  RETURN_ON_ERROR(EcRepairBlockCore::validate(plan_, computed, computed.nextHelper));
   EcHelperDirectStamp result;
-  CHECK_RESULT(context, digestContextFields(plan, request));
-  CHECK_RESULT(value, EcRepairBlockCore::digestPacket(plan, computed));
-  result.contextDigest = context;
+  CHECK_RESULT(value, EcRepairBlockCore::digestPacket(plan_, computed));
+  result.contextDigest = *context_;
   result.valueDigest = value;
-  result.senderPosition = request.packet.nextHelper;
+  result.senderPosition = request_.packet.nextHelper;
   result.recipientPosition = computed.nextHelper;
   result.issuedAtSeconds = now;
-  result.expiresAtSeconds = expires(plan, request);
-  CHECK_RESULT(signature, Access::mac(key, canonical(result, "3FSECDP1")));
+  result.expiresAtSeconds = expires(plan_, request_);
+  CHECK_RESULT(signature, Access::mac(key_, canonical(result, "3FSECDP1")));
   Access::set(result, signature);
   return result;
 }
@@ -433,20 +477,28 @@ Result<EcHelperDirectHopResult> finish(const EcHelperKey &key,
                                       const EcHelperPacket &complete,
                                       std::array<EcStageStateV2, 2> states,
                                       uint64_t now) {
-  RETURN_ON_ERROR(verifyEcHelperDirectPredecessor(key, plan, request, now));
-  if (request.packet.nextHelper != 9 || complete.blockIndex != request.packet.blockIndex)
+  DirectFrame frame(key, plan, request);
+  RETURN_ON_ERROR(frame.authenticate(now));
+  return frame.complete(complete, std::move(states), now);
+}
+
+Result<EcHelperDirectHopResult> DirectFrame::complete(const EcHelperPacket &packet,
+                                                       std::array<EcStageStateV2, 2> states,
+                                                       uint64_t now) const {
+  RETURN_ON_ERROR(current(now));
+  if (request_.packet.nextHelper != 9 || packet.blockIndex != request_.packet.blockIndex)
     return makeError(StatusCode::kInvalidArg, "only the last direct helper may finish the requested block");
-  RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, complete));
+  RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan_, packet));
   EcHelperDirectHopResult result;
-  result.planDigest = plan.digest();
-  CHECK_RESULT(context, digestContextFields(plan, request));
+  result.planDigest = plan_.digest();
+  const auto &context = *context_;
   result.contextDigest = context;
-  result.blockIndex = request.packet.blockIndex;
-  result.targetCount = plan.input().targetCount;
-  result.activeTargetMask = request.activeTargetMask;
-  result.appendedTargetMask = request.activeTargetMask;
+  result.blockIndex = request_.packet.blockIndex;
+  result.targetCount = plan_.input().targetCount;
+  result.activeTargetMask = request_.activeTargetMask;
+  result.appendedTargetMask = request_.activeTargetMask;
   result.states = std::move(states);
-  RETURN_ON_ERROR(resultFields(plan, request, result, context));
+  RETURN_ON_ERROR(resultFields(plan_, request_, result, context));
   auto &stamp = result.finalStamp;
   stamp.contextDigest = context;
   CHECK_RESULT(value, resultDigest(result));
@@ -454,10 +506,10 @@ Result<EcHelperDirectHopResult> finish(const EcHelperKey &key,
   stamp.senderPosition = 9;
   stamp.recipientPosition = 255;
   stamp.issuedAtSeconds = now;
-  stamp.expiresAtSeconds = expires(plan, request);
-  CHECK_RESULT(signature, Access::mac(key, canonical(stamp, "3FSECDF1")));
+  stamp.expiresAtSeconds = expires(plan_, request_);
+  CHECK_RESULT(signature, Access::mac(key_, canonical(stamp, "3FSECDF1")));
   Access::set(stamp, signature);
-  RETURN_ON_ERROR(validateEcHelperDirectResult(plan, request, result));
+  RETURN_ON_ERROR(validateResult(plan_, request_, result, context));
   return result;
 }
 }  // namespace ec_helper_direct_detail
