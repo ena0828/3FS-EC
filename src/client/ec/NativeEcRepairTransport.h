@@ -24,6 +24,8 @@ struct EcRepairNativeBindings {
 class NativeEcRepairTransport final : public EcRepairTransport {
  public:
   // Optional observation must outlive this adapter and all its joined calls.
+  // reusePrefix is local to a direct repair. Only a successful Reconcile
+  // can remove already durable blocks from this adapter's helper requests.
   static Result<std::shared_ptr<NativeEcRepairTransport>> create(
       Plan plan,
       std::shared_ptr<storage::client::StorageClient> client,
@@ -31,7 +33,8 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       std::optional<std::array<storage::EcHelperCapability, 10>> helpers = std::nullopt,
       EcRepairObservation *observation = nullptr,
       std::optional<storage::EcHelperDirectDelegation> direct = std::nullopt,
-      EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly);
+      EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly,
+      bool reusePrefix = false);
   static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
       Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport, bool verifiedPadding = false);
@@ -40,7 +43,8 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   static Result<std::shared_ptr<NativeEcRepairTransport>> createSharedHelper(
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
       std::array<storage::EcHelperCapability, 10> helpers, EcRepairObservation *observation,
-      std::optional<storage::EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport);
+      std::optional<storage::EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport,
+      bool reusePrefix = false);
   bool supportsHelperChain() const override { return helpers_.has_value(); }
   bool usesHelperClockHandshake() const override { return client_->useEcHelperClockHandshake(); }
   bool supportsHelperDirect() const override { return helpers_.has_value() && direct_.has_value(); }
@@ -56,7 +60,7 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       Plan, std::shared_ptr<storage::client::StorageClient>, EcRepairNativeBindings,
       std::optional<std::array<storage::EcHelperCapability, 10>>, EcRepairObservation *,
       std::optional<storage::EcHelperDirectDelegation>, EcStorageTransportPolicy, std::optional<Uuid> sourcePin,
-      bool verifiedPadding);
+      bool verifiedPadding, bool reusePrefix);
   NativeEcRepairTransport(Plan plan,
                           std::shared_ptr<storage::client::StorageClient> client,
                           EcRepairNativeBindings bindings,
@@ -64,7 +68,8 @@ class NativeEcRepairTransport final : public EcRepairTransport {
                           EcRepairObservation *observation,
                           std::optional<storage::EcHelperDirectDelegation> direct,
                           EcStorageTransportPolicy transport,
-                          bool verifiedPadding)
+                          bool verifiedPadding,
+                          bool reusePrefix)
       : observation_(observation),
         plan_(std::move(plan)),
         client_(std::move(client)),
@@ -72,7 +77,8 @@ class NativeEcRepairTransport final : public EcRepairTransport {
         helpers_(std::move(helpers)),
         direct_(std::move(direct)),
         transport_(transport),
-        verifiedPadding_(verifiedPadding) {}
+        verifiedPadding_(verifiedPadding),
+        reusePrefix_(reusePrefix) {}
   Result<Void> check(const Plan &, const EcRepairControl &) const;
   Status preserveOutcome(uint8_t target, Status error);
   // Borrowed only until the enclosing owned pipeline and every call join.
@@ -84,6 +90,10 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   std::optional<storage::EcHelperDirectDelegation> direct_;
   const EcStorageTransportPolicy transport_;
   const bool verifiedPadding_;
+  const bool reusePrefix_;
+  // Snapshot taken before launching block workers, never advanced by a
+  // helper ACK. A pending write starts at this offset, outside the prefix.
+  std::array<std::atomic<uint32_t>, 2> reconciledBytes_{};
   std::array<std::atomic<bool>, 2> alreadySealed_{};
   // A failed observer or pre-admission check cannot resolve a previously
   // dispatched mutation. Only a verified Reconcile/Seal clears this state.

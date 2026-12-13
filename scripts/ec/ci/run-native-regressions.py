@@ -242,8 +242,11 @@ CLIENT_MANDATORY |= {
 SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.ActivationDelayRoundsUpAndUnknownFormatsKeepTheFullTick",
     "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
+    "TestEcHelperClockSamples.ShortProofBudgetMayCatchUpButNeverExtends",
+    "TestEcHelperClockSamples.ProofClockRollbackCancellationAndNewFenceStopAdmission",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
     "TestEcDefaultRepairClock.DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen",
+    "TestEcDefaultRepairClock.DirectResumeUsesOnlyConfirmedBlocksPerAllocation",
     "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
     "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",

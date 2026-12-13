@@ -6,6 +6,7 @@
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/detail/EcVerifiedPadding.h"
+#include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/EcRequestControl.h"
 #include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcSharedRepairRights.h"
@@ -86,9 +87,10 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
     std::optional<std::array<storage::EcHelperCapability, 10>> helpers,
     EcRepairObservation *observation,
     std::optional<EcHelperDirectDelegation> direct,
-    EcStorageTransportPolicy transport) {
+    EcStorageTransportPolicy transport,
+    bool reusePrefix) {
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
-                       std::move(direct), transport, std::nullopt, false);
+                       std::move(direct), transport, std::nullopt, false, reusePrefix);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createPinned(
@@ -97,13 +99,13 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   if (sourcePin.is_nil() || !plan || sourcePin == plan->input().operationId)
     return makeError(StatusCode::kInvalidArg, "shared repair requires a distinct fixed source pin");
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::nullopt, observation,
-                       std::nullopt, transport, sourcePin, verifiedPadding);
+                       std::nullopt, transport, sourcePin, verifiedPadding, false);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createSharedHelper(
     Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
     std::array<EcHelperCapability, 10> helpers, EcRepairObservation *observation,
-    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport) {
+    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport, bool reusePrefix) {
   if (!plan) return makeError(StatusCode::kInvalidArg, "shared helper requires a fixed repair plan");
   const auto &p = plan->input();
   const auto mask = static_cast<uint16_t>((uint32_t{1} << plan->blockCount()) - 1);
@@ -141,16 +143,18 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   // create checks all source and target bindings against the child operation
   // and validates the direct delegation. Storage authenticates the MACs.
   return create(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
-                std::move(direct), transport);
+                std::move(direct), transport, reusePrefix);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createChecked(
     Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
     std::optional<std::array<EcHelperCapability, 10>> helpers, EcRepairObservation *observation,
     std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport, std::optional<Uuid> sourcePin,
-    bool verifiedPadding) {
+    bool verifiedPadding, bool reusePrefix) {
   RETURN_ON_ERROR(validateEcStorageTransport(transport));
   if (!plan || !client) return makeError(StatusCode::kInvalidArg, "native repair requires plan and StorageClient");
+  if (reusePrefix && (!direct || direct->directGrant.claims.blockMask != (1u << plan->blockCount()) - 1))
+    return makeError(StatusCode::kInvalidArg, "prefix reuse requires direct delivery for the entire repair plan");
   for (size_t i = 0; i != 10; ++i) {
     RETURN_ON_ERROR(binding(*plan,
                             plan->input().sources[i],
@@ -180,7 +184,7 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   return std::shared_ptr<NativeEcRepairTransport>(
       new NativeEcRepairTransport(
           std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation, std::move(direct),
-          transport, verifiedPadding));
+          transport, verifiedPadding, reusePrefix));
 }
 
 Result<Void> NativeEcRepairTransport::check(const Plan &plan, const EcRepairControl &control) const {
@@ -201,6 +205,10 @@ Status NativeEcRepairTransport::preserveOutcome(uint8_t target, Status error) {
 CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepairControl control) {
   EcRepairObservation::Scope metric(observation_, EcRepairPoint::NativeBegin);
   if (target >= plan_->input().targetCount) co_return makeError(StatusCode::kInvalidArg);
+  if (reusePrefix_) {
+    reconciledBytes_[target].store(0);
+    alreadySealed_[target].store(false);
+  }
   const auto failure = [&](Status error) { return makeError(preserveOutcome(target, std::move(error))); };
   if (auto active = check(plan, control); !active) co_return failure(active.error());
   const auto request = bindings_.targets[target];
@@ -211,6 +219,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
   uint32_t observedPrefix = 0;
+  uint64_t observedRevision = 0;
   if (!result) {
     auto error = preserveOutcome(target, result.error());
     if (error.code() != StorageCode::kEcSealOutcomeUnknown) co_return makeError(error);
@@ -221,9 +230,10 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
       co_return failure(valid.error());
     }
     observedPrefix = result->prefixBytes;
+    observedRevision = result->revision;
     if (result->needsReconcile || result->pendingBlock) unconfirmed_[target].store(true);
   }
-  if (unconfirmed_[target].load()) {
+  if (direct_ || unconfirmed_[target].load()) {
     // Begin supplies a verified prefix for an initial reservation. Reconcile
     // observes progress since Begin and confirms it under the allocation lock.
     const bool initialReservation = result && result->state == 1 && result->revision == 1 &&
@@ -237,6 +247,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
         auto valid = validateEcStageStateV2(*observed, request.request, request.grant.claims);
         if (!valid) co_return failure(valid.error());
         observedPrefix = std::max(observedPrefix, observed->prefixBytes);
+        observedRevision = std::max(observedRevision, observed->revision);
       }
     }
     // Query is not a barrier. Even a missing/unconfirmed observation may be a
@@ -249,7 +260,8 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     if (!result) co_return failure(result.error());
     auto valid = validateEcStageStateV2(*result, request.request, request.grant.claims);
     if (!valid) co_return failure(valid.error());
-    if (result->needsReconcile || result->prefixBytes < observedPrefix)
+    if (result->needsReconcile || result->prefixBytes < observedPrefix ||
+        (reusePrefix_ && result->revision < observedRevision))
       co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "repair reconciliation is not confirmed"));
     if (auto active = check(plan, control); !active) co_return failure(active.error());
     unconfirmed_[target].store(false);
@@ -264,6 +276,10 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   auto valid = stage(plan_->input().targets[target], *result, observedPrefix, true);
   if (!valid) co_return failure(valid.error());
   alreadySealed_[target].store(result->state == 2);
+  // Direct Begin always goes through Reconcile, which checks the completed
+  // prefix on disk under the original allocation's lock. Never use a Begin
+  // or Query observation by itself, even if it reports the whole fragment.
+  if (reusePrefix_) reconciledBytes_[target].store(result->prefixBytes);
   metric.success();
   co_return Void{};
 }
@@ -449,14 +465,26 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
     if (!supportsHelperDirect())
       co_return makeError(failure(Status(StatusCode::kNotImplemented, "native helper direct delegation was not supplied")));
-    auto seed = EcRepairBlockCore::begin(*plan_, block);
-    if (!seed) co_return makeError(failure(seed.error()));
+    if (reusePrefix_ || !activeMask) {
+      auto length = plan_->blockLength(block);
+      if (!length) co_return makeError(failure(length.error()));
+      const auto end = uint64_t(block) * kEcIntegrityBlockBytes + *length;
+      for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
+        if (!unconfirmed_[target].load() && reconciledBytes_[target].load() >= end)
+          activeMask &= ~(uint8_t{1} << target);
+      }
+    }
     if (!activeMask) {
-      // Every target was already sealed by a previous attempt. The enclosing
-      // pipeline still performs a real Seal for each original allocation.
+      // No target needs this block. The pipeline still performs a real Seal
+      // with trusted-descriptor readback for every original allocation.
+      if (control.helperBootDeadlineMicros &&
+          !storage::client::ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros))
+        co_return makeError(StorageClientCode::kTimeout);
       metric.success();
       co_return Void{};
     }
+    auto seed = EcRepairBlockCore::begin(*plan_, block);
+    if (!seed) co_return makeError(failure(seed.error()));
     EcHelperDirectHopReq request;
     request.plan = plan_->input();
     request.helpers = *helpers_;

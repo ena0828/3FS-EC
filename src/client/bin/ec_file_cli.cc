@@ -81,6 +81,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_delivery, "");
   CONFIG_ITEM(repair_source_order, "");
   CONFIG_ITEM(repair_client_read_order, "");
+  CONFIG_ITEM(repair_reuse_prefix, false);
   CONFIG_ITEM(repair_window_decimal, "");
   CONFIG_ITEM(repair_copy_window, uint32_t{1});
   CONFIG_ITEM(repair_metrics, false);
@@ -185,6 +186,7 @@ int execute(int argc, char **argv) {
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
+                 "Direct mode4-resume-repair: repair_reuse_prefix=true skips blocks verified by Reconcile (default false).\n"
                  "Pipeline repair/resume: repair_client_read_order=plan|staggered|block-first (default plan, local to this call).\n"
                  "Optional repair_layout=full|shared (default full). Shared repairs replace only the missing shards.\n"
                  "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"
@@ -222,6 +224,10 @@ int execute(int argc, char **argv) {
   // This outer guard outlives every command's manager, worker and network.
   // Arm it before start so a partial IB initialization is also cleaned up.
   const std::string command = argv[1];
+  if (cfg.repair_reuse_prefix() && command != "mode4-resume-repair") {
+    std::cerr << "repair_reuse_prefix applies only to mode4-resume-repair\n";
+    return 2;
+  }
   if (cfg.verified_padding() && command != "mode4-read" && command != "mode4-resume-read" &&
       command != "mode4-repair" && command != "mode4-resume-repair") {
     std::cerr << "verified_padding applies only to mode4 read or shared client repair, including resume\n";

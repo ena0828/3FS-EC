@@ -276,7 +276,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
 CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const EcTreeRepairRun &r, EcStripeControl c,
                                            EcRepairObservation *observation,
                                            uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
-                                           std::optional<EcHelperDirectDelegation> direct) {
+                                           std::optional<EcHelperDirectDelegation> direct, bool reusePrefix) {
   if ((r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value())
     co_return makeError(StatusCode::kTokenMismatch);
   // validate() was completed against the fixed accepted record before entry.
@@ -303,7 +303,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
       bindings.targets[index++] = {access(a.targets[n], *v), a.writes[n]};
     }
   auto transport = NativeEcRepairTransport::create(
-      *plan, storage_, std::move(bindings), a.helpers, observation, std::move(direct), c.transport);
+      *plan, storage_, std::move(bindings), a.helpers, observation, std::move(direct), c.transport, reusePrefix);
   CO_RETURN_ON_ERROR(transport);
   auto mode = r.intent.mode == meta::EcFileRepairMode::CentralSerial    ? EcRepairMode::CentralSerial
               : r.intent.mode == meta::EcFileRepairMode::ClientPipeline ? EcRepairMode::ClientPipeline
@@ -333,7 +333,8 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
                                                              EcRepairObservation *observation,
                                                              EcClientSourceOrder sourceOrder,
                                                              std::optional<std::array<EcHelperCapability, 10>> helpers,
-                                                             std::optional<EcHelperDirectDelegation> direct) {
+                                                             std::optional<EcHelperDirectDelegation> direct,
+                                                             bool reusePrefix) {
   CO_RETURN_ON_ERROR(active(control));
   auto plan = EcRepairPlan::create(access.plan);
   CO_RETURN_ON_ERROR(plan);
@@ -385,7 +386,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
   }
   auto transport = sharedHelper
       ? NativeEcRepairTransport::createSharedHelper(*plan, storage_, std::move(bindings), std::move(*helpers),
-                                                    observation, std::move(direct), control.transport)
+                                                    observation, std::move(direct), control.transport, reusePrefix)
       : NativeEcRepairTransport::createPinned(*plan, storage_, std::move(bindings), i.sourcePin, observation,
                                               control.transport, control.verifiedPadding);
   CO_RETURN_ON_ERROR(transport);
@@ -404,7 +405,8 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
                                                EcStripeControl c,
                                                uint8_t action,
                                                bool collectMetrics,
-                                               uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder) {
+                                               uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
+                                               bool reusePrefix) {
   EcTreeRepairOutcome out;
   if (healthyCopyWindow == 0 || healthyCopyWindow > detail::kMaxHealthyCopyWindow) {
     out.failure.emplace(StatusCode::kInvalidArg);
@@ -451,6 +453,8 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     const auto &r = j.record();
     if (action == 1 && c.verifiedPadding && r.intent.version != meta::kEcSharedFileRepairVersion)
       return fail(Status(StatusCode::kInvalidArg, "verified padding requires a pinned client repair"));
+    if (reusePrefix && r.intent.mode != meta::EcFileRepairMode::HelperChainDirect)
+      return fail(Status(StatusCode::kInvalidArg, "prefix reuse requires direct delivery"));
     if (!validClientSourceOrder(sourceOrder, r.intent.mode == meta::EcFileRepairMode::ClientPipeline))
       return fail(Status(StatusCode::kInvalidArg));
     auto state = j.latest().value_or(EcTreeRepairState{});
@@ -543,7 +547,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
       if (!state.progress.outputClosing) {
         if (!access) return fail(Status(StatusCode::kDataCorruption));
         auto sealed = blockingWait(transferShared(std::move(*access), *state.progress.record, c, metrics, sourceOrder,
-                                                 std::move(helpers), std::move(direct)));
+                                                 std::move(helpers), std::move(direct), reusePrefix));
         if (!sealed) return fail(std::move(sealed.error()));
         ok = saveTransfer();
         if (!ok) return fail(std::move(ok.error()));
@@ -587,7 +591,8 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         ok = validateEcHelperDirectDelegation(**plan, *direct, 0);
         if (!ok) return fail(std::move(ok.error()));
       }
-      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, sourceOrder, std::move(direct)));
+      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, sourceOrder,
+                                         std::move(direct), reusePrefix));
       if (!moved) return fail(std::move(moved.error()));
       ok = saveTransfer();
       if (!ok) return fail(std::move(ok.error()));
@@ -616,8 +621,9 @@ EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeC
   return execute(j, c, 1, collectMetrics, healthyCopyWindow);
 }
 EcTreeRepairOutcome EcFileRepairClient::repair(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics,
-                                              uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder) {
-  return execute(j, c, 1, collectMetrics, healthyCopyWindow, sourceOrder);
+                                              uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
+                                              bool reusePrefix) {
+  return execute(j, c, 1, collectMetrics, healthyCopyWindow, sourceOrder, reusePrefix);
 }
 EcTreeRepairOutcome EcFileRepairClient::query(EcTreeRepairJournal &j, EcStripeControl c, bool collectMetrics) {
   return execute(j, c, 0, collectMetrics);

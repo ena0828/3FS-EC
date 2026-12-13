@@ -33,8 +33,10 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
   auto helperKey = storage::EcHelperKey::loadFile(std::filesystem::path(helperKeyPath_.string()));
   ASSERT_OK(helperKey);
-  const std::array<std::pair<uint16_t, uint16_t>, 3> cases{{{1, 1}, {3, 2}, {3, 4}}};
+  const std::array<std::pair<uint16_t, uint16_t>, 4> cases{{{1, 1}, {3, 2}, {3, 4}, {3, 1}}};
   for (const auto &[mask, window] : cases) {
+    const bool reusePrefix = mask == 3 && window == 1;
+    SCOPED_TRACE(fmt::format("mask={} window={} reuse={}", mask, window, reusePrefix));
     auto open = request<OpenEcFileSessionReq>();
     open.createNew = true;
     open.path = PathAt(parent_, fmt::format("native-direct-{}-{}", mask, window));
@@ -181,12 +183,72 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     auto broadened = a.delegation;
     broadened.appendGrants[0].claims.rights |= uint16_t(storage::EcGrantRightV2::Seal);
     EXPECT_FALSE(storage::validateEcHelperDirectDelegation(**plan, broadened, 0));
+    namespace fault = hf3fs::test::ec_pending;
+    SCOPE_EXIT { fault::reset(); };
+    fault::Observation first;
+    if (reusePrefix) {
+      // One target has three durable blocks. The other has one durable
+      // block and a synced intent for the next one whose pwrite fails.
+      // Only block zero is common to both completed prefixes.
+      constexpr auto blockBytes = storage::kEcIntegrityBlockBytes;
+      const auto directory = std::filesystem::canonical(data_.path().string()) / "engine-ec-v2" / "256KiB";
+      const auto pendingBytes = (*encoded)[1].substr(blockBytes, blockBytes);
+      for (size_t i = 0; i < 2; ++i) {
+        const auto target = access(a.base.targets[i]);
+        const auto &grant = a.base.writes[i];
+        ASSERT_OK(blockingWait(storageClient_->beginEcStageV2Controlled({target, grant}, control())));
+        for (uint32_t b = 0; b < (i ? 1u : 3u); ++b) {
+          storage::EcAppendStageV2Req append{target, b, {}, grant};
+          append.payload.data = (*encoded)[i].substr(b * blockBytes, blockBytes);
+          if (i == 1) fault::captureNext(directory, append.payload.data);
+          auto state = blockingWait(storageClient_->appendEcStageV2Controlled(std::move(append), control()));
+          ASSERT_OK(state);
+          ASSERT_EQ(state->prefixBytes, (b + 1) * blockBytes);
+        }
+      }
+      first = fault::observation();
+      ASSERT_EQ(first.captures, 1u);
+      ASSERT_EQ(first.interceptionErrors, 0u);
+      fault::failNext(first, blockBytes, pendingBytes);
+      const auto target = access(a.base.targets[1]);
+      const auto &grant = a.base.writes[1];
+      storage::EcAppendStageV2Req append{target, 1, {}, grant};
+      append.payload.data = pendingBytes;
+      ASSERT_ERROR(blockingWait(storageClient_->appendEcStageV2Controlled(std::move(append), control())),
+                   StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(fault::observation().failures, 1u);
+      ASSERT_EQ(fault::observation().interceptionErrors, 0u);
+      fault::reset();
+      journal.reset();
+      ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+      auto again = EcTreeRepairJournal::resume(path);
+      ASSERT_OK(again);
+      journal = std::move(*again);
+      ASSERT_EQ(serde::serialize(journal->record()), serde::serialize(*run));
+      auto pendingState = blockingWait(storageClient_->queryEcStageV2Controlled({target, grant}, control()));
+      ASSERT_OK(pendingState);
+      ASSERT_TRUE(pendingState->needsReconcile);
+      ASSERT_TRUE(pendingState->pendingBlock);
+      ASSERT_EQ(pendingState->prefixBytes, blockBytes);
+      fault::captureNext(directory, pendingBytes);
+    }
     auto borrowed = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
     auto connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
     ASSERT_OK(connected);
     auto client = std::move(*connected);
-    auto complete = client->repair(*journal, ctl(), true);
-    ASSERT_FALSE(complete.failure);
+    auto complete = reusePrefix ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::Plan, true)
+                                : client->repair(*journal, ctl(), true);
+    ASSERT_FALSE(complete.failure) << complete.failure->describe();
+    if (reusePrefix) {
+      const auto replayed = fault::observation();
+      EXPECT_EQ(replayed.captures, 1u);
+      EXPECT_EQ(replayed.failures, 0u);
+      EXPECT_EQ(replayed.interceptionErrors, 0u);
+      EXPECT_EQ(replayed.device, first.device);
+      EXPECT_EQ(replayed.inode, first.inode);
+      EXPECT_EQ(replayed.offset, first.offset + storage::kEcIntegrityBlockBytes);
+      fault::reset();
+    }
     ASSERT_TRUE(complete.progress.record);
     EXPECT_EQ(complete.progress.record->state, EcFileRepairState::Published);
     EXPECT_TRUE(complete.progress.outputDrained);
@@ -195,7 +257,9 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     EXPECT_TRUE(journal->latest()->dataComplete);
     EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::Append).entered, 0);
     EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::Helper).entered, 0);
-    EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::HelperDirect).entered, 4);
+    EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::HelperDirect).entered, reusePrefix ? 3u : 4u);
+    EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::Reconcile).entered, std::popcount(mask));
+    EXPECT_EQ(complete.metrics.selectedRepairRpc.at(EcRpcMethod::Seal).entered, std::popcount(mask));
     EXPECT_EQ(complete.metrics.healthyCopyRpc.at(EcRpcMethod::Append).entered,
               uint64_t(12 - std::popcount(mask)) * 4);
     for (const auto &method : complete.metrics.storageRpc.methods) {

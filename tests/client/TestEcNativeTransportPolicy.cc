@@ -354,6 +354,61 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
   ASSERT_EQ(client->calls.size(), 3);
   EXPECT_EQ(client->calls[1].method, "query");
   EXPECT_EQ(client->calls[2].method, "reconcile");
+  ASSERT_ERROR(NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, std::nullopt,
+                                                Policy::TcpOnly, true), StatusCode::kInvalidArg);
+  auto suffix = NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct,
+                                                Policy::TcpOnly, true);
+  ASSERT_OK(suffix);
+  // The entire 17-byte tail is complete, but still unsealed. Even a
+  // no-transfer block must validate the plan, index and original budgets.
+  state.pendingBlock = false;
+  state.revision = 3;
+  state.prefixBytes = target.integrity.wholeLength;
+  for (uint8_t i = 0; i != data.input.targetCount; ++i) {
+    state.receipt = repair_test::receipt(data.input.targets[i]);
+    client->beginReply = state;
+    client->reconcileReply = state;
+    ASSERT_OK(blockingWait((*suffix)->begin(*plan, i, control)));
+  }
+  client->calls.clear();
+  ASSERT_OK(blockingWait((*suffix)->helperDirectBlock(*plan, 0, control)));
+  ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 1, control)), StatusCode::kInvalidArg);
+  auto other = data.input;
+  other.planId = Uuid::random();
+  auto unrelated = EcRepairPlan::create(other);
+  ASSERT_OK(unrelated);
+  ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*unrelated, 0, control)), StatusCode::kInvalidArg);
+  auto late = control;
+  late.helperBootDeadlineMicros = 0;
+  ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 0, late)), StorageClientCode::kTimeout);
+  late.deadline = std::chrono::steady_clock::now();
+  ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 0, late)), StorageClientCode::kTimeout);
+  CancellationSource canceled;
+  canceled.requestCancellation();
+  ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 0, {control.deadline, canceled.getToken()})),
+               StorageClientCode::kRequestCanceled);
+  EXPECT_TRUE(client->calls.empty());
+
+  // A new attempt must discard the previous snapshot. A failed barrier
+  // cannot leave a skip decision available for a later call.
+  state.receipt = repair_test::receipt(target);
+  client->beginReply = state;
+  for (auto fault : {0, 1, 2, 3, 4}) {
+    SCOPED_TRACE(fault);
+    client->reconcileReply = state;
+    switch (fault) {
+      case 0: client->reconcileReply->needsReconcile = true; break;
+      case 1: client->reconcileReply->receipt.integrityRoot[0] ^= 1; break;
+      case 2: client->reconcileReply->receipt.identity.allocation = Uuid::random(); break;
+      case 3: --client->reconcileReply->revision; break;
+      case 4: client->reconcileReply->prefixBytes = 0; break;
+    }
+    ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+    client->calls.clear();
+    ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_EQ(client->calls.size(), 1u);
+    EXPECT_EQ(client->calls[0].method, "clocked-direct");
+  }
   for (auto policy : {Policy::Automatic, static_cast<Policy>(255)}) {
     client->calls.clear();
     ASSERT_ERROR(NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, policy),
@@ -423,9 +478,9 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
       }
     };
     ASSERT_NO_FATAL_FAILURE(issue(**plan));
-    auto bind = [&](std::optional<EcHelperDirectDelegation> direct = std::nullopt) {
+    auto bind = [&](std::optional<EcHelperDirectDelegation> direct = std::nullopt, bool reusePrefix = false) {
       return NativeEcRepairTransport::createSharedHelper(*plan, client, bindings, helpers, nullptr,
-                                                        std::move(direct), Policy::TcpOnly);
+                                                        std::move(direct), Policy::TcpOnly, reusePrefix);
     };
     auto ordinary = bind();
     ASSERT_OK(ordinary);
@@ -436,9 +491,14 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
     auto actual = bind(*direct);
     ASSERT_OK(actual);
     EXPECT_TRUE((*actual)->supportsHelperDirect());
+    ASSERT_OK(bind(*direct, true));
+    ASSERT_ERROR(bind(std::nullopt, true), StatusCode::kInvalidArg);
     auto oneBlock = issueEcHelperDirectDelegation(**helperKey, **plan, append, query, 1, 1000, 30);
     ASSERT_OK(oneBlock);
     ASSERT_ERROR(bind(*oneBlock), StatusCode::kTokenMismatch);
+    ASSERT_ERROR(bind(*oneBlock, true), StatusCode::kTokenMismatch);
+    ASSERT_ERROR(NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *oneBlock,
+                                                  Policy::TcpOnly, true), StatusCode::kInvalidArg);
 
     const auto read = bindings.sources[0].grant;
     auto pin = read.claims;

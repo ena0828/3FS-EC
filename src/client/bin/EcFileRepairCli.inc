@@ -98,6 +98,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.mode == meta::EcFileRepairMode::ClientPipeline)
       out["requested_client_read_order"] = readOrderOption.empty() ? "plan" : readOrderOption;
     if (transfers && cfg.verified_padding()) out["requested_verified_padding"] = true;
+    if (cfg.repair_reuse_prefix()) out["requested_repair_reuse_prefix"] = true;
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -205,6 +206,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto old = EcTreeRepairJournal::resume(cfg.run_dir());
       if (!old) return fail(std::move(old.error()));
       journal = std::move(*old);
+      if (cfg.repair_reuse_prefix() && journal->record().intent.mode != meta::EcFileRepairMode::HelperChainDirect)
+        return fail(Status(StatusCode::kInvalidArg, "repair_reuse_prefix requires direct delivery"), 2);
       if (cfg.verified_padding() && journal->record().intent.version != meta::kEcSharedFileRepairVersion)
         return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
       if (!readOrderOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)
@@ -281,7 +284,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
     result = command == "mode4-query-repair"        ? client->query(*journal, control(cfg), cfg.repair_metrics())
              : command == "mode4-close-repair-debt" ? client->closeDebt(*journal, control(cfg), cfg.repair_metrics())
                                                     : client->repair(*journal, control(cfg), cfg.repair_metrics(),
-                                                                     cfg.repair_copy_window(), readOrder);
+                                                                     cfg.repair_copy_window(), readOrder,
+                                                                     cfg.repair_reuse_prefix());
     emit();
     if (result.failure) {
       std::cerr << "repair unconfirmed: " << result.failure->describe() << "; retain the original run and IDs\n";

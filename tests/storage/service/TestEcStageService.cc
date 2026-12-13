@@ -1765,6 +1765,99 @@ TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalP
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocation) {
+  using namespace hf3fs::client::ec;
+  using client::EcRpcMethod;
+  constexpr uint32_t bytes = 3 * kEcIntegrityBlockBytes + 37;
+  struct Trial {
+    std::vector<uint16_t> missing;
+    std::array<uint32_t, 2> completed;
+    bool reuse;
+    bool loseLastReply = false;
+  };
+  const Trial trials[] = {
+      {{0}, {3, 0}, true},     {{0, 11}, {0, 0}, true},       {{0, 11}, {3, 1}, false},
+      {{0, 11}, {3, 1}, true}, {{0, 11}, {2, 4}, true, true}, {{0, 11}, {4, 4}, true},
+  };
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const auto &trial : trials) {
+    SCOPED_TRACE(fmt::format("targets={} prefix={}/{} reuse={}", trial.missing.size(),
+                             trial.completed[0], trial.completed[1], trial.reuse));
+    auto value = prepare(trial.missing, bytes, 2);
+    ASSERT_OK(value);
+    ASSERT_OK(beginDirect(*value));
+    armDirect(*value);
+    std::array<uint64_t, 2> before{};
+    uint32_t common = value->plan->blockCount();
+    std::vector<std::pair<TargetId, uint32_t>> expected;
+    for (uint8_t i = 0; i < trial.missing.size(); ++i) {
+      const auto &fixed = value->bindings.targets[i];
+      const auto &fragment = value->plan->input().targets[i];
+      auto used = committedBytes(fragment);
+      ASSERT_OK(used);
+      before[i] = *used;
+      for (uint32_t b = 0; b < trial.completed[i]; ++b) {
+        EcAppendStageV2Req append{fixed.request, b, {}, fixed.grant};
+        append.payload.data = repair_test::blockBytes(value->data, fragment, b);
+        if (trial.loseLastReply && i == 1 && b + 1 == trial.completed[i]) {
+          replyDrop_.armAppend(fixed.request, b);
+          ASSERT_ERROR(blockingWait(client_->appendEcStageV2Controlled(std::move(append), control())),
+                       StorageCode::kEcSealOutcomeUnknown);
+          ASSERT_TRUE(replyDrop_.waitDirect([](const auto &t) { return t.shutdownCalls == 1; }));
+          const auto lost = replyDrop_.snapshot();
+          ASSERT_TRUE(lost.droppedAppend);
+          ASSERT_EQ(lost.droppedAppend->prefixBytes, bytes);
+          ASSERT_TRUE(directTrace().tcp);
+          ASSERT_EQ(directTrace().shutdownResult, 0);
+        } else {
+          ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(std::move(append), control())));
+        }
+      }
+      const auto start = trial.reuse ? trial.completed[i] : 0u;
+      common = std::min(common, start);
+      for (uint32_t b = start; b < value->plan->blockCount(); ++b) expected.emplace_back(fixed.request.targetId, b);
+    }
+    ASSERT_NO_FATAL_FAILURE(reopenStorage());
+    armDirect(*value);
+    for (uint8_t i = 0; i < trial.missing.size(); ++i) {
+      const auto &fixed = value->bindings.targets[i];
+      auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+      ASSERT_OK(state);
+      ASSERT_TRUE(state->needsReconcile);
+      ASSERT_EQ(state->state, 1);
+      ASSERT_EQ(state->prefixBytes, std::min(bytes, trial.completed[i] * kEcIntegrityBlockBytes));
+    }
+    auto wire = directRequest(*value);
+    ASSERT_OK(wire);
+    EcRepairObservation observation;
+    auto adapter = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+        &observation, wire->delegation, EcStorageTransportPolicy::TcpOnly, trial.reuse);
+    ASSERT_OK(adapter);
+    const auto first = clockDirects_.load(), probes = clockProbes_.load();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    auto sealed = blockingWait(EcRepairPipeline::run(value->plan, *adapter, EcRepairMode::HelperChain,
+        {deadline, {}}, executor, &observation, EcRepairDelivery::HelperDirect));
+    ASSERT_OK(sealed);
+    const auto chains = value->plan->blockCount() - common;
+    EXPECT_EQ(clockDirects_.load() - first, 10u * chains);
+    EXPECT_GE(clockProbes_.load() - probes, 10u * chains);
+    EXPECT_LE(clockProbes_.load() - probes, 20u * chains);
+    const auto metrics = observation.snapshot();
+    EXPECT_EQ(metrics.at(EcRepairPoint::NativeHelper).succeeded, value->plan->blockCount());
+    EXPECT_EQ(metrics.at(EcRepairPoint::NativeHelper).apiInvocations, chains);
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::HelperDirect).entered, chains);
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Reconcile).entered, trial.missing.size());
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Seal).entered, trial.missing.size());
+    auto trace = directTrace();
+    std::sort(expected.begin(), expected.end());
+    std::sort(trace.appendAttempts.begin(), trace.appendAttempts.end());
+    std::sort(trace.appends.begin(), trace.appends.end());
+    EXPECT_EQ(trace.appendAttempts, expected);
+    EXPECT_EQ(trace.appends, expected);
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before, bytes));
+  }
+}
+
 TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);

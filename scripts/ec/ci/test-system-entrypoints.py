@@ -209,10 +209,11 @@ class SystemEntrypoints(unittest.TestCase):
             "storage/store": (regression.MANDATORY, 5, (
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 5, (
+            "storage/service": (regression.SERVICE_MANDATORY, 8, (
                 "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",
                 "TestEcGcAbsentDiscoveryService.AdjacentSeconds", "TestEcNativeRepairService.DirectSameBlock",
-                "TestEcHelperClockSamples.ActivationDelay")),
+                "TestEcHelperClockSamples.ActivationDelay", "TestEcHelperClockSamples.ShortProofBudget",
+                "TestEcHelperClockSamples.ProofClockRollback", "TestEcDefaultRepairClock.DirectResume")),
         }
         for folder, selection in (("client", driver.CLIENT_FILTER),
                                   ("storage/store", driver.STORAGE_FILTER),
