@@ -25,6 +25,7 @@ struct EcRmwClockFault {
   }
   uint64_t now(bool dataPlane = false) {
     std::lock_guard lock(mutex);
+    if (!dataPlane && drainRound && drainRound->issued) return drainRound->reading;
     const auto sampled = Steady::now();
     if (dataPlane && sampled >= until && sampled < dataUntil) ++lateDataSamples;
     if (sampled < until || (dataPlane && sampled < dataUntil)) {
@@ -63,7 +64,19 @@ struct EcRmwClockFault {
   void observeControl(const storage::EcScopeControlRequest &request) {
     std::lock_guard lock(mutex);
     const auto &claims = request.claims;
-    if (claims.action == watchedAction && claims.scopeId == revokeScope && claims.targetId == revokeTarget) {
+    if (drainRound && claims.scopeId == revokeScope) {
+      // Model the serial drain hitting the slow side at each new second.
+      // The first delivery sees the preceding tick. Once the clock catches
+      // up, every other target issued at that tick can proceed immediately.
+      if (revokeCalls.empty()) drainRound->firstArrival = wall();
+      revokeCalls.emplace_back(Steady::now(), serde::serialize(request));
+      if (claims.issuedAtSeconds > drainRound->issued) {
+        drainRound->issued = claims.issuedAtSeconds;
+        drainRound->reading = drainRound->issued - 1;
+      } else {
+        drainRound->reading = drainRound->issued;
+      }
+    } else if (claims.action == watchedAction && claims.scopeId == revokeScope && claims.targetId == revokeTarget) {
       revokeCalls.emplace_back(Steady::now(), serde::serialize(request));
       // Switch only at the second delivery, so scheduling alone cannot mask
       // a missing early refusal. The test independently measures the wait.
@@ -108,6 +121,10 @@ struct EcRmwClockFault {
   size_t installs = 0, dataInstalls = 0, binds = 0, begins = 0;
   Uuid revokeScope = Uuid::zero();
   storage::TargetId revokeTarget{};
+  struct DrainRound {
+    uint64_t firstArrival = 0, issued = 0, reading = 0;
+  };
+  std::optional<DrainRound> drainRound;
   storage::EcScopeControlAction watchedAction = storage::EcScopeControlAction::Revoke;
   Mode revokeMode = Mode::Normal;
   std::vector<std::pair<Steady::time_point, std::string>> revokeCalls;

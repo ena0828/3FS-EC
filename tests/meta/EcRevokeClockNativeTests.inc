@@ -45,6 +45,105 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     return blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(),
                                         detail::EcRmwClockFault::wall, budget, action));
   }
+  void resumeReadDrainAcrossOneTick() {
+    auto create = request<CreateEcFileV2Req>();
+    create.path = PathAt(parent_, "read-drain-round");
+    create.shardBytes = kShardBytes;
+    auto file = blockingWait(metaClient_->createEcFileV2(create));
+    ASSERT_OK(file);
+    const auto object = file->object.object;
+    Mutation mutation;
+    ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 87));
+    ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+    ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(mutation.publish)));
+    const auto acquire = readRequest(object);
+    auto pin = blockingWait(metaClient_->acquireEcReadV2(acquire));
+    ASSERT_OK(pin);
+    ASSERT_OK(readOne(*pin, 0));
+
+    // Resume after T0 and one real T1. Neither the completed endpoint nor
+    // its receipt may be replaced by the next round of revocations.
+    const EcOwner owner{user_.uid, metaClientId_.uuid};
+    auto tx = kv_->createReadWriteTransaction();
+    auto started =
+        blockingWait(EcV2DrainCatalog::startRead(*tx, object, acquire.pin, owner, authority_, Uuid::random()));
+    ASSERT_OK(started);
+    ASSERT_EQ(started->state, EcV2DrainState::Closing);
+    ASSERT_EQ(started->identity.endpoints.count, 12u);
+    ASSERT_OK(blockingWait(tx->commit()));
+    tx.reset();
+    auto prior = exchange(*started, control());
+    ASSERT_OK(prior);
+    EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+    const auto &key = coordinator.controlKey();
+    auto evidence = EcVerifiedDrainAck::verify(key, *started, 0, prior->request, prior->ack);
+    ASSERT_OK(evidence);
+    tx = kv_->createReadWriteTransaction();
+    ASSERT_OK(blockingWait(EcV2DrainCatalog::recordAck(*tx, *evidence)));
+    ASSERT_OK(blockingWait(tx->commit()));
+    tx.reset();
+    ASSERT_NO_FATAL_FAILURE(checkPin(object, acquire.pin, false));
+
+    auto release = request<ReleaseEcReadV2Req>();
+    release.object = object;
+    release.pin = acquire.pin;
+    auto &probe = *controlFault_.rmwClock;
+    {
+      std::lock_guard lock(probe.mutex);
+      probe.revokeScope = acquire.pin;
+      probe.revokeCalls.clear();
+      probe.drainRound = detail::EcRmwClockFault::DrainRound{};
+    }
+    SCOPE_EXIT {
+      std::lock_guard lock(probe.mutex);
+      probe.drainRound.reset();
+    };
+    const auto before = detail::EcRmwClockFault::wall();
+    auto released = blockingWait(metaClient_->releaseEcReadV2(release));
+    ASSERT_OK(released);
+    ASSERT_EQ(released->drain.state, EcV2DrainState::ReadReleased);
+    ASSERT_NO_FATAL_FAILURE(checkPin(object, acquire.pin, true));
+    tx = kv_->createReadWriteTransaction();
+    auto saved = blockingWait(EcV2DrainCatalog::get(*tx, object, storage::EcGrantScope::ReadPin, acquire.pin, owner));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    const auto &drain = **saved;
+    ASSERT_EQ(drain.state, EcV2DrainState::ReadReleased);
+    ASSERT_EQ(serde::serialize(drain.identity), serde::serialize(started->identity));
+    ASSERT_TRUE(drain.observations[0]);
+    EXPECT_EQ(serde::serialize(*drain.observations[0]), serde::serialize(*prior));
+
+    const auto delivered = calls();
+    const size_t pending = drain.identity.endpoints.count - 1;
+    RecordProperty("read_drain_deliveries", std::to_string(delivered.size()));
+    EXPECT_EQ(delivered.size(), pending + 1);
+    ASSERT_GE(delivered.size(), 2u);
+    EXPECT_EQ(delivered[0].second, delivered[1].second);
+    EXPECT_GE(delivered[1].first - delivered[0].first, std::chrono::seconds(1));
+    std::set<Uuid> nonces;
+    std::set<uint64_t> issued;
+    for (size_t i = 0; i < drain.identity.endpoints.count; ++i) {
+      ASSERT_TRUE(drain.observations[i]);
+      const auto &observation = *drain.observations[i];
+      ASSERT_OK(EcVerifiedDrainAck::verify(key, drain, i, observation.request, observation.ack));
+      const auto &claims = observation.request.claims;
+      EXPECT_TRUE(nonces.insert(claims.nonce).second);
+      EXPECT_EQ(claims.action, storage::EcScopeControlAction::Revoke);
+      const auto wire = serde::serialize(observation.request);
+      const auto count = std::count_if(delivered.begin(), delivered.end(), [&](const auto &delivery) {
+        return delivery.second == wire;
+      });
+      EXPECT_EQ(count, i == 0 ? 0 : (wire == delivered.front().second ? 2 : 1)) << "endpoint " << i;
+      if (i != 0) issued.insert(claims.issuedAtSeconds);
+    }
+    RecordProperty("read_drain_issue_seconds", std::to_string(issued.size()));
+    ASSERT_EQ(issued.size(), 1u);
+    EXPECT_GE(*issued.begin(), before);
+    {
+      std::lock_guard lock(probe.mutex);
+      EXPECT_LE(*issued.begin(), probe.drainRound->firstArrival);
+    }
+  }
 };
 
 TEST_F(TestEcRevokeGrantClock, CatchUpReturnsDurableAckForTheOriginalRequest) {
@@ -75,6 +174,8 @@ TEST_F(TestEcRevokeGrantClock, CatchUpReturnsDurableAckForTheOriginalRequest) {
   ASSERT_TRUE(*saved);
   EXPECT_EQ((**saved).state, EcV2DrainState::Aborted);
   EXPECT_EQ((**saved).identity.revocationId, record.identity.revocationId);
+  tx.reset();
+  ASSERT_NO_FATAL_FAILURE(resumeReadDrainAcrossOneTick());
 }
 
 TEST_F(TestEcRevokeGrantClock, FrozenDistantAndShortBudgetCannotProduceADeny) {
