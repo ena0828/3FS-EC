@@ -221,6 +221,7 @@ class StripeDispatchTest(unittest.TestCase):
                 q.next_action()
             for field, value in (("schema", True), ("revalidated", True), ("failure", {}), ("observed", True),
                                  ("window", True), ("state", "Planned"), ("command", "mode4-repair"),
+                                 ("journal_data_complete", True), ("output_closing", True), ("source_released", 0),
                                  ("captured_root", str(UUID(int=0))), ("captured_epoch_decimal", "01"),
                                  ("captured_sequence_decimal", str(1 << 64)), ("source_pin", None)):
                 def malformed(i, job):
@@ -228,6 +229,36 @@ class StripeDispatchTest(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     q.next_action(malformed, malformed)
             self.assertEqual(q.next_action()[0], "unbound")
+
+    def test_missing_repair_with_progress_cannot_bind_retire_or_advance_a_reservation(self):
+        with open_queue(self.path, self.cfg) as q:
+            action, i = q.next_action(lambda *_: None)
+            self.assertEqual(action, "unbound")
+            original = self.receipt(i, "Missing")
+            newer, snapshot = self.newer(i)
+            invalid = (("journal_data_complete", True), ("journal_data_complete", 0),
+                       ("journal_data_complete", None), ("output_closing", True), ("output_drained", True),
+                       ("source_released", True), ("all_cleanup_complete", True))
+
+            def never(*_):
+                self.fail("an inconsistent receipt cannot advance the request boundary")
+
+            for key, value in invalid:
+                fields = {key: value}
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        q.next_action(recover_prepared=lambda *_: (dict(original, **fields), self.manifest(i)))
+                    with self.assertRaises(ValueError):
+                        q.supersede_unbound(lambda *_: (dict(newer, **fields), snapshot), never, never)
+                    self.assertEqual(q.next_action(), ("unbound", i))
+            self.assertEqual(q.next_action(recover_prepared=lambda *_: (original, self.manifest(i))), ("dispatch", i))
+            for key, value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    q.reconcile(lambda _: dict(original, **{key: value}), never, never)
+            self.assertEqual(q.reconcile(lambda _: dict(original, journal_data_complete=False), never, never),
+                             "Missing")
+            self.assertEqual(q.next_action(), ("query", i))
+            self.assertEqual(q.restore().boundary, 0)
 
     def test_revision_frozen_at_enrollment_even_after_other_stripes_change_root(self):
         with open_queue(self.path, self.cfg) as q:
@@ -417,6 +448,7 @@ class StripeDispatchTest(unittest.TestCase):
                 self.assertEqual(dispatch.step(args), ("unknown", 7))
         for key, val in (("schema", True), ("state", "Planned"), ("observed", True), ("output_closing", True),
                          ("published", True), ("output_drained", True), ("source_released", True),
+                         ("journal_data_complete", True), ("journal_data_complete", 0), ("journal_data_complete", None),
                          ("all_cleanup_complete", True), ("captured_root", str(UUID(int=2000))),
                          ("command", "mode4-prepare-repair"), ("stripe_decimal", "3")):
             with self.subTest(key=key), patch.object(dispatch, "native", return_value=dict(missing, **{key: val})), \

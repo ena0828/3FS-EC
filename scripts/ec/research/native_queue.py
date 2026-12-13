@@ -245,6 +245,23 @@ def _snapshot_source(job, binding, manifest):
     return source
 
 
+def _unused_repair(result, *, query=True, complete=False):
+    """An unobserved repair cannot have transferred data or started cleanup.
+
+    Historical receipts omit some progress fields. When present, each must
+    explicitly be false. Current dispatch and replacement proofs require all
+    remote fields even if the SDK predates the local transfer observation.
+    """
+    remote = ("output_closing", "output_drained", "source_released", "all_cleanup_complete")
+    return (isinstance(result, dict) and type(result.get("schema")) is int and result["schema"] == 1
+            and result.get("command") == ("mode4-query-repair" if query else "mode4-prepare-repair")
+            and result.get("state") == "Missing" and result.get("revalidated") is query
+            and result.get("observed") is False and result.get("published") is False
+            and "failure" in result and result["failure"] is None
+            and result.get("journal_data_complete", False) is False
+            and all(result.get(k, None if complete else False) is False for k in remote))
+
+
 def _verify_supersession(job, evidence):
     if isinstance(evidence, dict):
         if (set(evidence) != {"missing", "original", "current"} or not _reservation_changed(job, **evidence)):
@@ -254,10 +271,7 @@ def _verify_supersession(job, evidence):
     if not isinstance(evidence, (tuple, list)) or len(evidence) != 2:
         raise ValueError("expected a native Missing query and a pinned allocation snapshot")
     result, snapshot = evidence
-    if (not isinstance(result, dict) or type(result.get("schema")) is not int or result["schema"] != 1
-            or result.get("command") != "mode4-query-repair" or result.get("state") != "Missing"
-            or result.get("revalidated") is not True or result.get("observed") is not False
-            or result.get("published") is not False or "failure" not in result or result["failure"] is not None):
+    if not _unused_repair(result):
         raise ValueError("only a revalidated Missing operation can retire an unbound reservation")
     current = _snapshot_source(job, _binding(job, result), snapshot)
     old = job["source"]
@@ -290,6 +304,7 @@ def _observed_repair(job, binding, result):
     state = result.get("state")
     flags = [result.get(k) for k in ("output_drained", "source_released", "all_cleanup_complete")]
     if (state not in ("Planned", "Published", "Aborted") or result.get("published") is not (state == "Published")
+            or any(type(result.get(k, False)) is not bool for k in ("output_closing", "journal_data_complete"))
             or any(type(v) is not bool for v in flags) or flags[2] != (flags[0] and flags[1])
             or (flags[1] and (not flags[0] or state == "Planned"))):
         raise ValueError("inconsistent native repair terminal or cleanup evidence")
@@ -367,11 +382,7 @@ def _export_root(table):
 
 
 def _reservation_changed(job, missing, original, current):
-    flags = ("observed", "published", "output_closing", "output_drained", "source_released", "all_cleanup_complete")
-    if (type(missing.get("schema")) is not int or missing["schema"] != 1
-            or missing.get("command") != "mode4-query-repair" or missing.get("state") != "Missing"
-            or missing.get("revalidated") is not True or "failure" not in missing or missing["failure"] is not None
-            or any(missing.get(k) is not False for k in flags)):
+    if not _unused_repair(missing, complete=True):
         raise ValueError("expected an unused, revalidated repair journal")
     if any(m.get("metadata_observation_only") is not True or m.get("gc_authorized") is not False
            for m in (original, current)):
@@ -545,17 +556,12 @@ class NativeQueue:
         def observe():
             record = query(job["run_dir"])
             if record is not None and record.get("failure") is None and record.get("revalidated") is True:
-                closing = record.get("output_closing")
-                if type(closing) is not bool:
-                    raise ValueError("missing native output closure state")
-                transferred = record.get("journal_data_complete", False)
-                if type(transferred) is not bool:
-                    raise ValueError("invalid local transfer evidence")
                 if record.get("state") == "Missing":
-                    flags = ("observed", "published", "output_drained", "source_released", "all_cleanup_complete")
-                    if closing or transferred or any(record.get(k) is not False for k in flags):
+                    if not _unused_repair(record, complete=True):
                         raise ValueError("inconsistent unused native journal")
                 else:
+                    if "output_closing" not in record:
+                        raise ValueError("missing native output closure state")
                     _observed_repair(job, binding, record)
             state = self.reconcile(lambda _: record, clock, arrivals)
             return state, record
@@ -763,12 +769,8 @@ class NativeQueue:
         if not isinstance(evidence, (tuple, list)) or len(evidence) != 2:
             raise ValueError("provide the SDK receipt and the original allocation export")
         result, manifest = evidence
-        query = recovering and result.get("command") == "mode4-query-repair"
-        if (type(result.get("schema")) is not int or result["schema"] != 1
-                or (not query and result.get("command") != "mode4-prepare-repair")
-                or result.get("revalidated") is not query or result.get("observed") is not False
-                or result.get("published") is not False or result.get("state") != "Missing"
-                or "failure" not in result or result["failure"] is not None):
+        query = recovering and isinstance(result, dict) and result.get("command") == "mode4-query-repair"
+        if not _unused_repair(result, query=query):
             raise ValueError("expected an unused native repair journal")
         binding = _binding(job, result)
         _verify_source(job, binding, manifest)
@@ -819,6 +821,8 @@ class NativeQueue:
             raise ValueError("native query does not match the prepared operation and captured root")
         if (stripes and result.get("observed") is False and result.get("state") == "Missing"
                 and result.get("published") is False):
+            if not _unused_repair(result):
+                raise ValueError("inconsistent unused native journal")
             return "unknown" if closing else "Missing"
         if result.get("observed") is not True:
             return "unknown"
