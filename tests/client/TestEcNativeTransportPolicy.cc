@@ -12,6 +12,7 @@
 #include "client/ec/NativeEcReadTransport.h"
 #include "client/ec/NativeEcRepairTransport.h"
 #include "client/ec/detail/EcStripeClientCore.h"
+#include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/StorageClientInMem.h"
 #include "fbs/storage/EcSharedRepairRights.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -34,12 +35,14 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
     std::string method;
     Policy transport;
     std::chrono::steady_clock::time_point deadline;
+    std::optional<uint64_t> helperBootDeadlineMicros;
   };
   std::vector<Call> calls;
+  bool dispatchClockedDirect = false;
   std::optional<EcStageStateV2> beginReply;
   std::optional<EcStageStateV2> reconcileReply;
   void note(std::string method, const Control &control) {
-    calls.push_back({std::move(method), control.transport, control.deadline});
+    calls.push_back({std::move(method), control.transport, control.deadline, control.helperBootDeadlineMicros});
   }
   CoTryTask<EcReadResult> authorizedReadEcFragmentControlled(EcAuthorizedReadReq, Control c) override {
     note("read", c);
@@ -71,13 +74,31 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
     note("seal", c);
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
-  CoTryTask<EcHelperHopResult> executeEcHelper(EcHelperHopReq, Control c) override {
+  CoTryTask<EcHelperHopResult> executeEcHelper(EcHelperHopReq request, Control c) override {
     note("helper", c);
+    EXPECT_GT(request.deadlineUnixMillis, 0u);
     co_return makeError(StatusCode::kNotImplemented);
   }
-  CoTryTask<EcHelperDirectHopResult> executeEcHelperDirect(EcHelperDirectHopReq, Control c) override {
+  CoTryTask<EcHelperDirectHopResult> executeEcHelperDirect(EcHelperDirectHopReq request, Control c) override {
     note("direct", c);
+    EXPECT_EQ(request.version, kEcHelperDirectVersion);
+    EXPECT_GT(request.deadlineUnixMillis, 0u);
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+  }
+  CoTryTask<EcHelperHopResult> executeClockedEcHelper(EcHelperHopReq request, Control c) override {
+    note("clocked-helper", c);
+    EXPECT_EQ(request.deadlineUnixMillis, 0u);
+    co_return makeError(StatusCode::kNotImplemented);
+  }
+  CoTryTask<EcHelperDirectHopResult> executeClockedEcHelperDirect(EcHelperDirectHopReq request,
+                                                                  Control c,
+                                                                  bool &dispatched) override {
+    note("clocked-direct", c);
+    EXPECT_EQ(request.version, kEcHelperClockedDirectVersion);
+    EXPECT_EQ(request.deadlineUnixMillis, 0u);
+    EXPECT_FALSE(dispatched);
+    dispatched = dispatchClockedDirect;
+    co_return makeError(StatusCode::kIOError);
   }
 };
 
@@ -227,22 +248,61 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
   auto direct = issueEcHelperDirectDelegation(**helperKey, **plan, append, query, 1, 1000, 30);
   ASSERT_OK(direct);
   EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
-  for (auto policy : {Policy::TcpOnly, Policy::RdmaOnly}) {
-    auto transport = NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, policy);
-    ASSERT_OK(transport);
-    client->calls.clear();
-    ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
-    EXPECT_FALSE(blockingWait((*transport)->read(*plan, 0, 0, control)));
-    EXPECT_FALSE(blockingWait((*transport)->append(*plan, 0, 0, data.shards[data.input.targets[0].identity.shard], control)));
-    EXPECT_FALSE(blockingWait((*transport)->seal(*plan, 0, control)));
-    EXPECT_FALSE(blockingWait((*transport)->helperBlock(*plan, 0, control)));
-    ASSERT_ERROR(blockingWait((*transport)->helperDirectBlock(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
-    const std::vector<std::string> expected{"begin", "query", "reconcile", "block", "append", "seal", "helper", "direct"};
-    ASSERT_EQ(client->calls.size(), expected.size());
-    for (size_t i = 0; i != expected.size(); ++i) {
-      EXPECT_EQ(client->calls[i].method, expected[i]);
-      EXPECT_EQ(client->calls[i].transport, policy);
-      EXPECT_EQ(client->calls[i].deadline, control.deadline);
+  storage::client::StorageClient::Config legacyConfig;
+  legacyConfig.set_ec_helper_clock_handshake(false);
+  auto legacy = std::make_shared<CapturingStorage>(ClientId::random(), legacyConfig, *mgmtd);
+  for (bool clocked : {true, false}) {
+    SCOPED_TRACE(clocked ? "default handshake" : "legacy deadline");
+    const auto &sdk = clocked ? client : legacy;
+    ASSERT_EQ(sdk->useEcHelperClockHandshake(), clocked);
+    auto request = control;
+    if (clocked) {
+      request.helperBootDeadlineMicros = storage::client::ecHelperOriginBootDeadline(control.deadline);
+      ASSERT_GT(*request.helperBootDeadlineMicros, 0u);
+    }
+    for (auto policy : {Policy::TcpOnly, Policy::RdmaOnly}) {
+      SCOPED_TRACE(policy == Policy::TcpOnly ? "tcp" : "rdma");
+      auto transport = NativeEcRepairTransport::create(*plan, sdk, bindings, helpers, nullptr, *direct, policy);
+      ASSERT_OK(transport);
+      ASSERT_EQ((*transport)->usesHelperClockHandshake(), clocked);
+      sdk->calls.clear();
+      ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
+      EXPECT_FALSE(blockingWait((*transport)->read(*plan, 0, 0, request)));
+      const auto &shard = data.shards[data.input.targets[0].identity.shard];
+      EXPECT_FALSE(blockingWait((*transport)->append(*plan, 0, 0, shard, request)));
+      EXPECT_FALSE(blockingWait((*transport)->seal(*plan, 0, request)));
+      ASSERT_ERROR(blockingWait((*transport)->helperBlock(*plan, 0, request)), StatusCode::kNotImplemented);
+      ASSERT_ERROR(blockingWait((*transport)->helperDirectBlock(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
+      const std::vector<std::string> expected{"begin", "query", "reconcile", "block", "append", "seal",
+                                              clocked ? "clocked-helper" : "helper",
+                                              clocked ? "clocked-direct" : "direct"};
+      ASSERT_EQ(sdk->calls.size(), expected.size());
+      for (size_t i = 0; i != expected.size(); ++i) {
+        EXPECT_EQ(sdk->calls[i].method, expected[i]);
+        EXPECT_EQ(sdk->calls[i].transport, policy);
+        EXPECT_EQ(sdk->calls[i].deadline, request.deadline);
+        if (i >= 6) EXPECT_EQ(sdk->calls[i].helperBootDeadlineMicros, request.helperBootDeadlineMicros);
+      }
+      if (!clocked) continue;
+
+      // Begin above already left an unconfirmed mutation. Start clean to
+      // distinguish a failed preparation from a lost reply after dispatch.
+      auto fresh = NativeEcRepairTransport::create(*plan, sdk, bindings, helpers, nullptr, *direct, policy);
+      ASSERT_OK(fresh);
+      sdk->calls.clear();
+      sdk->dispatchClockedDirect = false;
+      ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, request)), StatusCode::kIOError);
+      sdk->dispatchClockedDirect = true;
+      ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
+      sdk->dispatchClockedDirect = false;
+      ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(sdk->calls.size(), 3u);
+      for (const auto &call : sdk->calls) {
+        EXPECT_EQ(call.method, "clocked-direct");
+        EXPECT_EQ(call.transport, policy);
+        EXPECT_EQ(call.deadline, request.deadline);
+        EXPECT_EQ(call.helperBootDeadlineMicros, request.helperBootDeadlineMicros);
+      }
     }
   }
   auto transport = NativeEcRepairTransport::create(*plan, client, bindings, helpers, nullptr, *direct, Policy::TcpOnly);
