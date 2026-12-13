@@ -384,7 +384,14 @@ class StripeDispatchTest(unittest.TestCase):
         args.database, args.initialize = self.path.parent / "similar.db", True
         self.assertEqual(dispatch.step(args), ("registered", None))
         with open_queue(args.database, self.cfg, create=False) as q:
+            with self.assertRaisesRegex(ValueError, "preparation callback"):
+                q.next_action()
+            self.assertEqual(q.next_action(prepare=lambda *_: None), ("unbound", 7))
+        with open_queue(args.database, self.cfg, create=False) as q:
             self.assertEqual(q.next_action(), ("unbound", 7))
+            self.assertEqual(q.next_action(recover_prepared=self.prepared), ("dispatch", 7))
+        with open_queue(args.database, self.cfg, create=False) as q:
+            self.assertEqual(q.next_action(), ("query", 7))
 
     def test_command_rejects_invalid_geometry_before_creating_a_database(self):
         args = self._dispatcher()

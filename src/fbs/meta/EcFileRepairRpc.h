@@ -36,6 +36,7 @@ struct EcFileRepairProgress {
   SERDE_STRUCT_FIELD(outputClosing, false);
   SERDE_STRUCT_FIELD(sourceReleased, false);
 
+ public:
   // Closing includes the durable Drained phase. Publication switches both
   // records to Published in one transaction. Cancellation fences the child
   // first and may still be waiting for any of the output drain phases.
