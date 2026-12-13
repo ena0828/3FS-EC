@@ -71,7 +71,7 @@ jobs:
               "traces/test_kv_trace.py": 18,
               "traces/test_replay_input.py": 5,
               "traces/test_replay_model.py": 8,
-              "cluster/test-experiment-runner.py": 25,
+              "cluster/test-experiment-runner.py": 27,
               "cluster/test-experiment-menu.py": 13,
               "cluster/test-prepare-fuse-file.py": 8,
               "ci/test-run-file-lab.py": 41,
