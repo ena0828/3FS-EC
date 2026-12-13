@@ -244,6 +244,8 @@ SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
     "TestEcDefaultRepairClock.DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen",
+    "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
+    "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
