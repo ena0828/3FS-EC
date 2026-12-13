@@ -50,6 +50,15 @@ def step(args):
             return state, args.settle
 
         stream = RequestStream(queue, args.arrivals)
+        if args.inspect_reservation is not None:
+            index = args.inspect_reservation
+            if str(index) not in cfg["jobs"]:
+                raise ValueError("unknown stripe reservation")
+            original = Path(cfg["jobs"][str(index)]["source_export"])
+            state = queue.inspect_reservation(index, query=query,
+                                              snapshots=lambda: (read_json(original), read_json(args.current)),
+                                              clock=stream.receipt_time, arrivals=stream.arrivals)
+            return state, index
 
         def prepare(_, job, recovering=False):
             run = job["run_dir"]
@@ -82,6 +91,9 @@ def main():
     action.add_argument("--initialize", action="store_true", help="register only, before preparing any SDK journals")
     action.add_argument("--list-cleanup", action="store_true", help="list terminal entries without a cleanup receipt")
     action.add_argument("--settle", type=int, metavar="FILE", help="close and verify one terminal entry")
+    action.add_argument("--inspect-reservation", type=int, metavar="FILE",
+                        help="check an unsubmitted journal after a concurrent root change, without resuming")
+    parser.add_argument("--current", type=Path, help="independent active export at the prepared root")
     parser.add_argument("--registration", required=True, type=Path,
                         help="stripe JSON with session_run_dir and active source_export paths per job")
     parser.add_argument("--database", required=True, type=Path)
@@ -89,6 +101,8 @@ def main():
     parser.add_argument("--file-cli", type=Path, help="native ec_file_cli executable")
     parser.add_argument("--client-config", type=Path)
     args = parser.parse_args()
+    if (args.inspect_reservation is None) != (args.current is None):
+        parser.error("--inspect-reservation and --current are required together")
     if not args.initialize and not args.list_cleanup:
         if not args.file_cli or not args.client_config:
             parser.error("native operation requires --file-cli and --client-config")
@@ -98,7 +112,7 @@ def main():
     field = "files" if args.list_cleanup else "file"
     print(json.dumps({"status": status, field: value}))
     return 0 if status in ("registered", "Published", "finished", "finished-with-superseded",
-                            "settled", "cleanup-list") else 1
+                            "settled", "cleanup-list", "bound", "Superseded") else 1
 
 
 if __name__ == "__main__":

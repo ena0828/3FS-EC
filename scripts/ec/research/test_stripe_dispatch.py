@@ -293,6 +293,7 @@ class StripeDispatchTest(unittest.TestCase):
             if helper:
                 job["expect"].update(strategy="helper", delivery="direct", repair_layout="shared")
         args = SimpleNamespace(database=self.path, initialize=True, list_cleanup=False, settle=None,
+                               inspect_reservation=None, current=None,
                                registration=self.path.parent / "batch",
                                arrivals=self.path.parent / "requests", file_cli="unused", client_config="unused")
         args.registration.write_text(encode(self.cfg))
@@ -306,6 +307,109 @@ class StripeDispatchTest(unittest.TestCase):
         record["output_closing"] = False
         record.update(changes)
         return record
+
+    def _unbound_inspection(self):
+        args = self._dispatcher(helper=True)
+        with patch.object(dispatch, "native", return_value=None):
+            self.assertEqual(dispatch.step(args), ("unbound", 7))
+        args.inspect_reservation = 7
+        args.current = self.path.parent / "active"
+        old, new = self.accepted_snapshots(7)
+        new.update(metadata_observation_only=True, gc_authorized=False)
+        args.current.write_text(encode(new))
+        receipt = self._query(captured_root=new["root"]["node"], captured_sequence_decimal="80")
+        return args, old, new, receipt
+
+    def test_unsubmitted_neighbour_change_binds_only_then_rechecks_before_resume(self):
+        args, old, changed, missing = self._unbound_inspection()
+        changed.update(slots=old["slots"], revisions=old["revisions"])
+        args.current.write_text(encode(changed))
+        published = self._query("Published", captured_root=missing["captured_root"], captured_sequence_decimal="80")
+        with patch.object(dispatch, "native", side_effect=[missing, missing, None, published]) as cli:
+            for _ in range(2):
+                self.assertEqual(dispatch.step(args), ("bound", 7))
+            self.assertEqual(cli.call_count, 1)
+            with open_queue(self.path, self.cfg) as q:
+                self.assertEqual(q.restore().boundary, 0)
+                self.assertEqual(q._saved_input(7)[1]["root"], changed["root"])
+            args.inspect_reservation = args.current = None
+            self.assertEqual(dispatch.step(args), ("Published", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list],
+                             ["mode4-query-repair"] * 2 + ["mode4-resume-repair", "mode4-query-repair"])
+
+    def test_unsubmitted_revision_change_never_submits_or_closes_and_replays_full_proof(self):
+        args, _, new, missing = self._unbound_inspection()
+        args.arrivals.write_text(encode([[0, [3]], [11, []], [12, [7]]]))
+        with patch.object(dispatch, "native", return_value=missing) as cli, \
+                patch.object(controller.time, "monotonic_ns", return_value=12):
+            for _ in range(2):
+                self.assertEqual(dispatch.step(args), ("Superseded", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list], ["mode4-query-repair"])
+        with open_queue(self.path, self.cfg) as q:
+            p = q.restore()
+            self.assertEqual((p.superseded, p.completed, p.observations, p.boundary), ([7], [], 2, 12))
+            self.assertIsNone(q._saved_binding(7))
+            self.assertEqual(q.pending_cleanup(), [])
+            row = q.db.execute("SELECT evidence FROM supersessions WHERE file=7").fetchone()
+            proof = json.loads(row[0])
+            self.assertEqual(proof["current"], new)
+            proof["original"]["revisions"][0]["allocations"].pop()
+            with q.db:
+                q.db.execute("UPDATE supersessions SET evidence=?", (encode(proof),))
+        with self.assertRaisesRegex(ValueError, "twelve distinct"), open_queue(self.path, self.cfg):
+            pass
+
+    def test_inspection_cannot_retire_a_journal_after_ambiguous_or_accepted_work(self):
+        args, _, _, missing = self._unbound_inspection()
+        with patch.object(dispatch, "native", side_effect=[None, dict(missing, revalidated=False),
+                                                          dict(missing, failure={"code": 76})]):
+            for _ in range(3):
+                self.assertEqual(dispatch.step(args), ("unknown", 7))
+        for key, val in (("schema", True), ("state", "Planned"), ("observed", True), ("output_closing", True),
+                         ("published", True), ("output_drained", True), ("source_released", True),
+                         ("all_cleanup_complete", True), ("captured_root", str(UUID(int=2000))),
+                         ("command", "mode4-prepare-repair"), ("stripe_decimal", "3")):
+            with self.subTest(key=key), patch.object(dispatch, "native", return_value=dict(missing, **{key: val})), \
+                    self.assertRaises(ValueError):
+                dispatch.step(args)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("unbound", 7))
+            self.assertEqual(q.restore().boundary, 0)
+
+    def test_inspection_requires_two_consistent_native_snapshots_and_correct_candidate(self):
+        args, old, new, missing = self._unbound_inspection()
+        args.inspect_reservation = 0
+        with patch.object(dispatch, "native") as cli, self.assertRaises(ValueError):
+            dispatch.step(args)
+        cli.assert_not_called()
+        args.inspect_reservation = 7
+        for attr, value in (("range", old["range"]), ("gc_authorized", True),
+                            ("metadata_observation_only", False), ("birth", str(UUID(int=1888))),
+                            ("journal", {"snapshot_state": "released"})):
+            args.current.write_text(encode(dict(new, **{attr: value})))
+            with self.subTest(attr=attr), patch.object(dispatch, "native", return_value=missing), \
+                    self.assertRaises(ValueError):
+                dispatch.step(args)
+        new["revisions"][0]["allocations"][0]["allocation"] = old["revisions"][0]["allocations"][0]["allocation"]
+        args.current.write_text(encode(new))
+        with patch.object(dispatch, "native", return_value=missing), self.assertRaises(ValueError):
+            dispatch.step(args)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("unbound", 7))
+
+    def test_inspection_persists_neither_observation_nor_retirement_after_commit_failure(self):
+        args, _, _, missing = self._unbound_inspection()
+        with open_queue(self.path, self.cfg) as q, q.db:
+            q.db.execute("""CREATE TRIGGER deny_evidence BEFORE INSERT ON supersessions
+                BEGIN SELECT RAISE(ABORT, 'injected rejection'); END""")
+        with patch.object(dispatch, "native", return_value=missing), self.assertRaises(sqlite3.IntegrityError):
+            dispatch.step(args)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.next_action(), ("unbound", 7))
+            self.assertEqual(q.restore().boundary, 0)
+            q.db.execute("DROP TRIGGER deny_evidence")
+        with patch.object(dispatch, "native", return_value=missing):
+            self.assertEqual(dispatch.step(args), ("Superseded", 7))
 
     def test_dispatch_rechecks_the_original_journal_even_after_a_success_reply(self):
         args = self._dispatcher(helper=True)

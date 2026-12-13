@@ -217,6 +217,11 @@ def _snapshot_source(job, binding, manifest):
 
 
 def _verify_supersession(job, evidence):
+    if isinstance(evidence, dict):
+        if (set(evidence) != {"missing", "original", "current"} or not _reservation_changed(job, **evidence)):
+            raise ValueError("the unused journal does not establish a superseded revision")
+        return
+    # Historical reservations stored just the query and revision metadata.
     if not isinstance(evidence, (tuple, list)) or len(evidence) != 2:
         raise ValueError("expected a native Missing query and a pinned allocation snapshot")
     result, snapshot = evidence
@@ -321,14 +326,39 @@ def _source_replaced(job, binding, witness):
     planned, original, current = witness
     if _observed_repair(job, binding, planned) != "Planned":
         raise ValueError("cleanup requires an accepted, unfinished repair")
+    return _revision_changed(job, binding, original, current)
+
+
+def _export_root(table):
+    root = table["root"]
+    _uuid(root["node"])
+    _uint64(root["sequence_decimal"])
+    _uint64(root["epoch_decimal"])
+    return dict(zip(_ROOT, (root["node"], root["sequence_decimal"], root["epoch_decimal"])))
+
+
+def _reservation_changed(job, missing, original, current):
+    flags = ("observed", "published", "output_closing", "output_drained", "source_released", "all_cleanup_complete")
+    if (type(missing.get("schema")) is not int or missing["schema"] != 1
+            or missing.get("command") != "mode4-query-repair" or missing.get("state") != "Missing"
+            or missing.get("revalidated") is not True or "failure" not in missing or missing["failure"] is not None
+            or any(missing.get(k) is not False for k in flags)):
+        raise ValueError("expected an unused, revalidated repair journal")
+    if any(m.get("metadata_observation_only") is not True or m.get("gc_authorized") is not False
+           for m in (original, current)):
+        raise ValueError("expected two native read allocation exports")
+    # The unused journal captured the later root. For an accepted repair it is
+    # the earlier root that is bound to the operation instead.
+    _snapshot_source(job, _binding(job, missing), current)
+    return _revision_changed(job, _export_root(original), original, current)
+
+
+def _revision_changed(job, binding, original, current):
     _verify_source(job, binding, original)
     old = job["source"]
     prior_ids = _allocations(job, old, original)
     root = current["root"]
-    _uuid(root["node"])
-    _uint64(root["sequence_decimal"])
-    new_root = dict(zip(_ROOT, (root["node"], root["sequence_decimal"], root["epoch_decimal"])))
-    observed = _snapshot_source(job, new_root, current)
+    observed = _snapshot_source(job, _export_root(current), current)
     new_ids = _allocations(job, observed, current)
     if (original["range"] == current["range"] or original["birth"] != current["birth"]
             or current["shard_bytes"] != original["shard_bytes"]
@@ -622,6 +652,37 @@ class NativeQueue:
             if cursor.rowcount != 1:
                 raise ValueError("repair already resolved or binding changed")
         return "close-debt"
+
+    def inspect_reservation(self, file, *, query, snapshots, clock, arrivals):
+        """Resolve a root change between registration and native preparation.
+
+        Never submit or close here. For an unchanged stripe only the new root
+        is bound. A replacement retires the old candidate with both witnesses.
+        """
+        self._require_live_epoch()
+        if type(file) is not int or not is_stripe_policy(self.config):
+            raise ValueError("expected a stripe reservation")
+        planner = self.restore()
+        if file in planner.superseded and self._saved_binding(file) is None:
+            return "Superseded"
+        if planner.inflight != file or self._closing(file):
+            raise ValueError("selected file is not the active reservation")
+        if self._saved_binding(file) is not None:
+            return "bound"
+        job = self.config["jobs"][str(file)]
+        missing = query(job["run_dir"])
+        if missing is None or missing.get("failure") is not None or missing.get("revalidated") is not True:
+            return "unknown"
+        original, current = snapshots()
+        if not _reservation_changed(job, missing, original, current):
+            self._prepare(file, lambda *_: (missing, current), recovering=True)
+            return "bound"
+        stripe = job["expect"]["stripe_decimal"]
+        proof = {"missing": missing}
+        for name, table in (("original", original), ("current", current)):
+            proof[name] = dict(_selected_source(table, stripe), metadata_observation_only=table["metadata_observation_only"],
+                               gc_authorized=table["gc_authorized"])
+        return self.supersede_unbound(lambda *_: proof, clock, arrivals)
 
     def supersede_unbound(self, inspect, clock, arrivals):
         """Retire an unsubmitted reservation after a newer immutable stripe revision is observed.
