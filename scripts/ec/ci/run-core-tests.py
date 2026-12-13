@@ -105,6 +105,11 @@ RECOVERY_CASES = (
     "TestEcRmwCompletion.BusyObserverFallsBackToReadOnlyQuery",
     "TestEcRmwCompletion.LostCompletionCannotPublishData",
     "TestEcRmwCompletion.DifferentPlanCannotPublishData",
+    "TestEcTruncateCompletion.PublishedConflictKeepsTheOriginalTail",
+    "TestEcTruncateCompletion.BusyObserverKeepsTheOriginalTail",
+    "TestEcTruncateCompletion.LostCompletionFencesTheTail",
+    "TestEcTruncateCompletion.DifferentPlanFencesTheTail",
+    "TestEcTruncateCompletion.ExtendingAHoleDoesNotStartAWorker",
     "TestEcFourPublicationSlots.FourFilesOverlapAndFifthKeepsIdentity",
     "TestEcPublicationAdmission.OneFileAtATimeByDefault",
     "TestEcTwoPublicationSlots.DifferentFilesOverlapWithBoundedAdmission",
@@ -144,6 +149,7 @@ RECOVERY_CASES = (
     "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
     "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
     "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
+    "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
 )
 AUTH_USER_CASES = tuple(f"TestAuth/{backend}.{case}" for backend in (0, 1)
                         for case in ("Basic", "ExplicitPrimaryGroup"))
