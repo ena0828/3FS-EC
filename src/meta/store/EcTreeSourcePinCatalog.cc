@@ -4,6 +4,7 @@
 #include <set>
 #include <vector>
 
+#include "fbs/meta/EcFileMutation.h"
 #include "fbs/meta/EcV2Gc.h"
 #include "meta/store/EcCatalog.h"
 #include "meta/store/EcSharedRepairCatalog.h"
@@ -222,6 +223,22 @@ CoTryTask<Void> requireHelperChildClosure(Tx &txn, const EcTreeSourcePinRecord &
   co_return Void{};
 }
 }  // namespace
+
+EcTreeSourcePinIntent EcTreeSourcePinCatalog::forChild(const EcFileChildRecord &c) {
+  EcTreeSourcePinIntent p;
+  p.object = c.intent.object;
+  p.owner = c.owner;
+  p.session = c.session;
+  p.parent = c.intent.parent;
+  p.child = c.intent.child;
+  p.pin = c.intent.sourcePin;
+  p.root = c.sourceRoot;
+  p.sequence = c.sourceSequence;
+  p.epoch = c.epoch;
+  p.lengthAtPlan = c.lengthAtPlan;
+  p.slot = c.source;
+  return p;
+}
 
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const EcTreeSourcePinIntent &intent) {
   return queryWithBirth(txn, intent, nullptr);

@@ -18,6 +18,54 @@ EcTreeSourcePinIntent sourceIntent(const Fixture &f, const EcTreeRoot &root, con
   i.slot = slot;
   return i;
 }
+TEST_F(TestEcFileTree, MutationAndRepairRecoverTheIdenticalSourceIntent) {
+  Fixture f;
+  EcTreeRoot root;
+  root.root = Uuid::random();
+  root.sequence = 29;
+  root.epoch = 7;
+  root.visibleLength = 37 * 640 + 117;
+  EcTreeSlot source;
+  source.kind = EcTreeSlotKind::Data;
+  source.stripe = 37;
+  source.revision = 71;
+  source.generation = 43;
+  source.logicalLength = 117;
+  source.contentSha256[0] = 23;
+  source.contentSha256[31] = 97;
+
+  // Construct the historical representation independently of the child.
+  auto expected = sourceIntent(f, root, source);
+  EcFileRepairRecord repair;
+  auto &c = repair.child;
+  c.intent.object = expected.object;
+  c.owner = expected.owner;
+  c.session = expected.session;
+  c.intent.parent = expected.parent;
+  c.intent.child = expected.child;
+  c.intent.sourcePin = expected.pin;
+  c.sourceRoot = root.root;
+  c.sourceSequence = root.sequence;
+  c.epoch = root.epoch;
+  c.lengthAtPlan = root.visibleLength;
+  c.source = source;
+  c.stripe = source.stripe;
+  c.targetRevision = 72;
+  c.targetGeneration = 45;
+  const auto canonical = serde::serialize(expected);
+  EXPECT_EQ(serde::serialize(SourcePins::forChild(c)), canonical);
+  EXPECT_EQ(serde::serialize(EcFileRepairCatalog::sourceIntent(repair)), canonical);
+  repair.intent.version = kEcSharedFileRepairVersion;
+  EXPECT_EQ(serde::serialize(EcFileRepairCatalog::sourceIntent(repair)), canonical);
+  repair.intent.version = kEcSharedHelperRepairVersion;
+  expected.version = kEcSharedHelperSourcePinVersion;
+  EXPECT_EQ(serde::serialize(EcFileRepairCatalog::sourceIntent(repair)), serde::serialize(expected));
+  // Advancing the candidate does not change the source snapshot.
+  c.state = EcFileChildState::Fenced;
+  EXPECT_EQ(serde::serialize(SourcePins::forChild(c)), canonical);
+  ++c.sourceSequence;
+  EXPECT_NE(serde::serialize(SourcePins::forChild(c)), canonical);
+}
 TEST_F(TestEcFileTree, RealFdbSourcePinKeepsExactHistoryAndConflictsWithClosing) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;

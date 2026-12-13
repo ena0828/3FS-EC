@@ -3,6 +3,10 @@
 #include "meta/store/EcFileTreeCatalog.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
+namespace hf3fs::meta {
+struct EcFileChildRecord;
+}
+
 namespace hf3fs::meta::server {
 inline constexpr uint16_t kEcSharedHelperSourcePinVersion = 2;
 
@@ -59,6 +63,9 @@ class EcTreeSourcePinEvidence final {
 class EcTreeSourcePinCatalog {
  public:
   using Tx = EcFileTreeTxnBudget;
+  // Project an existing child onto its source identity. Helper repairs also
+  // require the version selected by EcFileRepairCatalog::sourceIntent.
+  static EcTreeSourcePinIntent forChild(const EcFileChildRecord &);
   // Reopen and read W0 inside this exact txn; never accept a context from a
   // different txn. Fresh Data pin only; Zero must not call this factory.
   static CoTryTask<EcTreeSourcePinEvidence> pinExactSource(Tx &, const EcTreeSourcePinIntent &);

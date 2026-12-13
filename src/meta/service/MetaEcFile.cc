@@ -56,21 +56,6 @@ CoTryTask<R> transaction(kv::IKVEngine &db, Fn fn, Tx::Profile profile = Tx::Pro
     co_return makeError(commitStarted ? TransactionCode::kMaybeCommitted : StatusCode::kIOError);
   }
 }
-EcTreeSourcePinIntent sourceIntent(const EcFileChildRecord &c) {
-  EcTreeSourcePinIntent pin;
-  pin.object = c.intent.object;
-  pin.owner = c.owner;
-  pin.session = c.session;
-  pin.parent = c.intent.parent;
-  pin.child = c.intent.child;
-  pin.pin = c.intent.sourcePin;
-  pin.root = c.sourceRoot;
-  pin.sequence = c.sourceSequence;
-  pin.epoch = c.epoch;
-  pin.lengthAtPlan = c.lengthAtPlan;
-  pin.slot = c.source;
-  return pin;
-}
 EcFileChildProgress publicChild(const EcFileChildRecord &c) {
   EcFileChildProgress out;
   out.child = c.intent.child;
@@ -119,7 +104,7 @@ CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uu
       }
       rsp.progress.sourceReleased = c.source.kind == EcTreeSlotKind::Zero;
       if (c.source.kind == EcTreeSlotKind::Data) {
-        auto pin = co_await EcTreeSourcePinCatalog::query(txn, sourceIntent(c));
+        auto pin = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
         CO_RETURN_ON_ERROR(pin);
         rsp.progress.sourceReleased = pin->state == EcTreeSourcePinState::Released;
       }
@@ -236,7 +221,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
     }));
   }
   if (c->source.kind == EcTreeSlotKind::Data) {
-    const auto pin = sourceIntent(*c);
+    const auto pin = EcTreeSourcePinCatalog::forChild(*c);
     auto closing = co_await transaction<EcV2DrainRecord>(db, [&](Tx &txn) {
       return EcTreeSourcePinCatalog::startClosing(txn, pin, coordinator.authority(), req.sourceRevocation);
     });

@@ -50,21 +50,6 @@ CoTryTask<R> transaction(kv::IKVEngine &db, Fn fn) {
     co_return makeError(committing ? TransactionCode::kMaybeCommitted : StatusCode::kIOError);
   }
 }
-EcTreeSourcePinIntent sourceIntent(const EcFileChildRecord &c) {
-  EcTreeSourcePinIntent p;
-  p.object = c.intent.object;
-  p.owner = c.owner;
-  p.session = c.session;
-  p.parent = c.intent.parent;
-  p.child = c.intent.child;
-  p.pin = c.intent.sourcePin;
-  p.root = c.sourceRoot;
-  p.sequence = c.sourceSequence;
-  p.epoch = c.epoch;
-  p.lengthAtPlan = c.lengthAtPlan;
-  p.slot = c.source;
-  return p;
-}
 CoTryTask<std::optional<EcFileTruncateRecord>> retained(Tx &tx, const EcFileTruncateReq &req) {
   auto session = co_await EcFileSessionCatalog::get(tx, req.intent.object, req.intent.session, ownerOf(req));
   CO_RETURN_ON_ERROR(session);
@@ -109,7 +94,7 @@ CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req) {
       // issuer. It is not a fabricated remote ACK for an existing execution.
       o.outputDrained = record.state == EcFileTruncateState::Aborted;
     }
-    auto pin = co_await EcTreeSourcePinCatalog::query(tx, sourceIntent(*record.tail));
+    auto pin = co_await EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(*record.tail));
     CO_RETURN_ON_ERROR(pin);
     o.sourceReleased = pin->state == EcTreeSourcePinState::Released;
     if (o.sourceReleased && !o.outputDrained) co_return makeError(StatusCode::kDataCorruption);
@@ -225,7 +210,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   }
   // Only after candidate/worker T2 (or a fenced never-issued candidate) may the
   // independently retained old-source scope stop accepting its own requests.
-  const auto pin = sourceIntent(*child->tail);
+  const auto pin = EcTreeSourcePinCatalog::forChild(*child->tail);
   auto source = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
     return EcTreeSourcePinCatalog::startClosing(tx, pin, coordinator.authority(), req.sourceRevocation);
   });

@@ -257,18 +257,7 @@ CoTryTask<EcFileTruncateRecord> EcFileTruncateCatalog::begin(Tx &txn, const EcFi
       CO_RETURN_ON_ERROR(old);
       if (*old) co_return makeError(StatusCode::kTokenDuplicated, "truncate child ID already exists");
     }
-    EcTreeSourcePinIntent pin;
-    pin.object = intent.object;
-    pin.owner = intent.owner;
-    pin.session = intent.session;
-    pin.parent = intent.operation;
-    pin.child = intent.child;
-    pin.pin = intent.sourcePin;
-    pin.root = root->root;
-    pin.sequence = root->sequence;
-    pin.epoch = root->epoch;
-    pin.lengthAtPlan = root->visibleLength;
-    pin.slot = source;
+    const auto pin = EcTreeSourcePinCatalog::forChild(*r.tail);
     auto pinned = co_await EcTreeSourcePinCatalog::pinExactSource(txn, pin);
     CO_RETURN_ON_ERROR(pinned);
     EcFileTruncateChildIndex x;

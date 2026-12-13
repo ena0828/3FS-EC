@@ -82,21 +82,6 @@ CoTryTask<Void> fence(Tx &txn, const EcFileExecutionRecord &r) {
 std::string key(const EcObjectRef &object, const Uuid &child) {
   return idKey(KeyPrefix::EcFileExecution, object, child);
 }
-EcTreeSourcePinIntent pin(const EcFileChildRecord &c) {
-  EcTreeSourcePinIntent p;
-  p.object = c.intent.object;
-  p.owner = c.owner;
-  p.session = c.session;
-  p.parent = c.intent.parent;
-  p.child = c.intent.child;
-  p.pin = c.intent.sourcePin;
-  p.root = c.sourceRoot;
-  p.sequence = c.sourceSequence;
-  p.epoch = c.epoch;
-  p.lengthAtPlan = c.lengthAtPlan;
-  p.slot = c.source;
-  return p;
-}
 CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcFileExecutionRecord &r) {
   const auto &c = r.child;
   auto birth = co_await EcFileTreeCatalog::getBirth(txn, c.intent.object);
@@ -121,7 +106,7 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcF
   p.stripe = c.stripe;
   p.shardBytes = birth->shardBytes;
   if (c.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::query(txn, pin(c));
+    auto source = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
     CO_RETURN_ON_ERROR(source);
     p.sourceKind = storage::EcRmwSourceKind::Data;
     p.sourcePin = c.intent.sourcePin;
@@ -482,7 +467,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveIssuance(Tx
   if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
     co_return makeError(StorageClientCode::kResourceBusy);
   if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::reserveIssuance(txn, pin(o->record.child));
+    auto source =
+        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
     CO_RETURN_ON_ERROR(source);
   }
   ++o->record.issuanceSequence;
@@ -540,7 +526,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindOutput(
   if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
     co_return makeError(StorageClientCode::kResourceBusy);
   if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::reserveIssuance(txn, pin(o->record.child));
+    auto source =
+        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
     CO_RETURN_ON_ERROR(source);
   }
   ++o->record.issuanceSequence;
@@ -594,7 +581,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindRepairOutput(T
   if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
     co_return makeError(StorageClientCode::kResourceBusy);
   if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::reserveIssuance(txn, pin(o->record.child));
+    auto source =
+        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
     CO_RETURN_ON_ERROR(source);
   }
   ++o->record.issuanceSequence;

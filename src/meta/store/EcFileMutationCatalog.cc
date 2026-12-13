@@ -166,19 +166,18 @@ CoTryTask<EcFileChildRecord> EcFileMutationCatalog::planChild(Tx &txn,
   const uint64_t at = p->intent.offset + p->confirmedPrefix;
   auto source = co_await EcFileTreeCatalog::lookup(*context, at / width);
   CO_RETURN_ON_ERROR(source);
+  EcFileChildRecord c;
+  c.intent = intent;
+  c.session = p->intent.session;
+  c.owner = actual;
+  c.birth = context->birth().createRequest;
+  c.sourceRoot = root->root;
+  c.sourceSequence = root->sequence;
+  c.epoch = root->epoch;
+  c.lengthAtPlan = root->visibleLength;
+  c.source = *source;
   if (source->kind == EcTreeSlotKind::Data) {
-    EcTreeSourcePinIntent pin;
-    pin.object = intent.object;
-    pin.owner = actual;
-    pin.session = p->intent.session;
-    pin.parent = intent.parent;
-    pin.child = intent.child;
-    pin.pin = intent.sourcePin;
-    pin.root = root->root;
-    pin.sequence = root->sequence;
-    pin.epoch = root->epoch;
-    pin.lengthAtPlan = root->visibleLength;
-    pin.slot = *source;
+    const auto pin = EcTreeSourcePinCatalog::forChild(c);
     auto evidence = co_await EcTreeSourcePinCatalog::pinExactSource(txn, pin);
     CO_RETURN_ON_ERROR(evidence);
     // The same transaction creates the accepted child and its precise source
@@ -192,16 +191,6 @@ CoTryTask<EcFileChildRecord> EcFileMutationCatalog::planChild(Tx &txn,
       object->nextGeneration == std::numeric_limits<uint64_t>::max() ||
       object->nextRevision == std::numeric_limits<uint64_t>::max())
     co_return makeError(StorageClientCode::kResourceBusy);
-  EcFileChildRecord c;
-  c.intent = intent;
-  c.session = p->intent.session;
-  c.owner = actual;
-  c.birth = context->birth().createRequest;
-  c.sourceRoot = root->root;
-  c.sourceSequence = root->sequence;
-  c.epoch = root->epoch;
-  c.lengthAtPlan = root->visibleLength;
-  c.source = *source;
   c.stripe = at / width;
   c.patchOffset = at % width;
   c.patchLength = std::min(p->intent.length - p->confirmedPrefix, width - c.patchOffset);

@@ -86,21 +86,9 @@ CoTryTask<Void> save(Tx &t, const EcFileRepairRecord &r) {
 }
 }  // namespace
 EcTreeSourcePinIntent EcFileRepairCatalog::sourceIntent(const EcFileRepairRecord &repair) {
-  const auto &c = repair.child;
-  EcTreeSourcePinIntent p;
-  if (repair.intent.version == kEcSharedHelperRepairVersion) p.version = kEcSharedHelperSourcePinVersion;
-  p.object = c.intent.object;
-  p.owner = c.owner;
-  p.session = c.session;
-  p.parent = c.intent.parent;
-  p.child = c.intent.child;
-  p.pin = c.intent.sourcePin;
-  p.root = c.sourceRoot;
-  p.sequence = c.sourceSequence;
-  p.epoch = c.epoch;
-  p.lengthAtPlan = c.lengthAtPlan;
-  p.slot = c.source;
-  return p;
+  auto pin = EcTreeSourcePinCatalog::forChild(repair.child);
+  if (repair.intent.version == kEcSharedHelperRepairVersion) pin.version = kEcSharedHelperSourcePinVersion;
+  return pin;
 }
 CoTryTask<EcTreeBirth> EcFileRepairCatalog::requireCurrentSource(Tx &t, const EcFileRepairRecord &r) {
   const auto &f = r.intent.object;

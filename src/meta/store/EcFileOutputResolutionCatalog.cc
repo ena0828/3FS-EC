@@ -27,21 +27,6 @@ CoTryTask<EcFileChildRecord> typedChild(Tx &tx, const EcFileOutputIdentity &i) {
   if (!*child) co_return makeError(StatusCode::kDataCorruption, "resolution lost its typed child");
   co_return **child;
 }
-EcTreeSourcePinIntent sourceIntent(const EcFileChildRecord &c) {
-  EcTreeSourcePinIntent p;
-  p.object = c.intent.object;
-  p.owner = c.owner;
-  p.session = c.session;
-  p.parent = c.intent.parent;
-  p.child = c.intent.child;
-  p.pin = c.intent.sourcePin;
-  p.root = c.sourceRoot;
-  p.sequence = c.sourceSequence;
-  p.epoch = c.epoch;
-  p.lengthAtPlan = c.lengthAtPlan;
-  p.slot = c.source;
-  return p;
-}
 Result<EcFileOutputDrain> closure(const EcV2DrainRecord &record) {
   EcFileOutputDrain out;
   out.version = record.version;
@@ -107,7 +92,7 @@ CoTryTask<EcFileOutputResolution> qualify(Tx &tx, const EcFileOutputIdentity &id
   out.outputClosureDigest = out.outputClosure.recordDigest;
   out.sourceKind = r.child.source.kind;
   if (out.sourceKind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::query(tx, sourceIntent(r.child));
+    auto source = co_await EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(r.child));
     CO_RETURN_ON_ERROR(source);
     if (source->state != EcTreeSourcePinState::Released || !source->drain ||
         source->drain->state != EcV2DrainState::ReadReleased)

@@ -122,18 +122,7 @@ CoTryTask<storage::EcSha256> executionOrigin(TreeTxn &t, const EcFileExecutionRe
         (r.state == State::Published ? repair->state != EcFileRepairState::Published
                                      : r.state != State::Aborted || repair->state != EcFileRepairState::Aborted))
       co_return makeError(StatusCode::kDataCorruption, "GC repair origin is not the same terminal child");
-    EcTreeSourcePinIntent pin;
-    pin.object = c.intent.object;
-    pin.owner = c.owner;
-    pin.session = c.session;
-    pin.parent = c.intent.parent;
-    pin.child = c.intent.child;
-    pin.pin = c.intent.sourcePin;
-    pin.root = c.sourceRoot;
-    pin.sequence = c.sourceSequence;
-    pin.epoch = c.epoch;
-    pin.lengthAtPlan = c.lengthAtPlan;
-    pin.slot = c.source;
+    const auto pin = EcTreeSourcePinCatalog::forChild(c);
     auto source = co_await EcTreeSourcePinCatalog::query(t, pin);
     CO_RETURN_ON_ERROR(source);
     uint16_t seen = 0;
