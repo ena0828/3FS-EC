@@ -9,10 +9,11 @@
 #include <type_traits>
 #include <utility>
 
+#include "common/kv/KeyPrefix.h"
 #include "common/kv/mem/MemKVEngine.h"
 #include "meta/components/EcGcCoordinator.h"
-#include "meta/store/EcV2LifecycleUtils.h"
 #include "tests/GtestHelpers.h"
+#include "tests/meta/store/EcGcClaimFixture.h"
 
 namespace hf3fs::storage {
 // Test-only cryptographic observation model. These are not Rust ledger/WAL or
@@ -62,11 +63,6 @@ storage::EcSha256 hash(std::string_view bytes) {
   if (!EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) || size != digest.size())
     throw std::runtime_error("test SHA-256 failed");
   return digest;
-}
-std::string allocationKey(kv::KeyPrefix prefix, const storage::EcFragmentIdentity &identity) {
-  auto chunk = identity.chunkId();
-  if (!chunk) throw std::runtime_error("invalid fixture identity");
-  return std::string(kv::toStr(prefix)) + std::string(chunk->data());
 }
 Control control() {
   return {std::chrono::steady_clock::now() + std::chrono::seconds(10), {}, Control::TransportPolicy::TcpOnly};
@@ -134,33 +130,24 @@ class TestEcGcCompletion : public ::testing::Test {
  protected:
   void SetUp() override {
     engine = std::make_shared<CompletionEngine>();
-    object = {InodeId(1234), Uuid::random()};
-    owner = {flat::Uid(101), Uuid::random()};
-    auto txn = engine->createReadWriteTransaction();
-    createRequest = Uuid::random();
-    ASSERT_OK(blockingWait(EcV2BindingCatalog::createTrackedV2Object(*txn, object, 64, true, owner, createRequest)));
-    ASSERT_OK(blockingWait(txn->commit()));
-    claim.claimId = Uuid::random();
-    claim.enrollment.object = object;
-    claim.enrollment.creator = owner;
-    claim.enrollment.createRequest = createRequest;
-    claim.allocation.object = object;
-    auto &fragment = claim.allocation.fragment;
-    fragment.identity.object = object.incarnation;
-    fragment.identity.generation = 1;
-    fragment.identity.allocation = Uuid::random();
-    fragment.operation = Uuid::random();
-    fragment.placement = {storage::ChainId(101), storage::TargetId(201), flat::NodeId(301)};
-    auto integrity = storage::computeEcIntegrity(fragment.identity, std::string(64, 'a'));
-    ASSERT_OK(integrity);
-    fragment.integrity = *integrity;
-    claim.allocation.writer = owner;
-    claim.allocation.engineUuid = Uuid::random();
-    claim.allocation.targetIncarnation = Uuid::random();
-    claim.registeredScopes = claim.releasedScopes = 3;
-    claim.releaseHistory = hash("synthetic-released-GC-memberships");
-    claim.originDrainEvidence = hash("synthetic-origin-T2-ACK-set");
-    claim.eligibilityDigest = hash(std::string("3FSECGC-CLAIM-v1") + std::string(serde::serialize(claim)));
+    config.authority = Uuid::random();
+    disks.set_target_paths({dataDirectory.path()});
+    disks.set_allow_disk_without_uuid(true);
+    disks.set_ec_only(true);
+    disks.set_ec_staging_v2(true);
+    disks.set_ec_exact_gc(true);
+    disks.set_collect_all_fds(false);
+    targets = std::make_unique<storage::StorageTargets>(disks, map);
+    ASSERT_OK(targets->load(loader));
+    EcGcClaimFixture fixture;
+    const EcPlacement first{storage::ChainId(101), storage::TargetId(201), flat::NodeId(301)};
+    const auto create = [&](const storage::CreateTargetReq &request) { return targets->create(request, true); };
+    ASSERT_NO_FATAL_FAILURE(
+        fixture.prepare(*engine, map, first, directory.path(), config.authority, std::string(64, 'a'), create));
+    claim = std::move(fixture.claim);
+    pendingClaim = std::move(fixture.pending);
+    object = claim.enrollment.object;
+    owner = claim.enrollment.creator;
 
     const auto path = directory.path() / "gc.key";
     std::ofstream file(path.string(), std::ios::binary);
@@ -176,7 +163,6 @@ class TestEcGcCompletion : public ::testing::Test {
     model = std::make_shared<ObservationModel>();
     model->key = key;
     model->actual = {claim.allocation.endpoint().controlEndpoint(), 2, 3, 1, true};
-    config.authority = Uuid::random();
     config.targets = {model->actual};
     config.nowSeconds = [] { return uint64_t{1700000000}; };
     auto value = EcGcCoordinator::create(config, engine, key, model);
@@ -184,30 +170,18 @@ class TestEcGcCompletion : public ::testing::Test {
     coordinator = std::move(*value);
   }
 
-  // Deliberate metadata fixture: models already-qualified claim records and
-  // their consistent immutable links. It does not exercise eligibility/T2 or
-  // create an actual fragment. Those belong to TestEcV2GcCatalog/native tests.
-  Result<Void> seed(kv::IReadWriteTransaction &txn) {
-    EcGcAllocationRecord allocation;
-    allocation.object = object;
-    allocation.allocation = {claim.allocation.fragment.identity,
-                             claim.allocation.fragment.operation,
-                             claim.allocation.endpoint(),
-                             claim.allocation.writer};
-    allocation.registered = allocation.released = claim.registeredScopes;
-    allocation.releaseHistory = claim.releaseHistory;
-    allocation.claimId = claim.claimId;
-    RETURN_ON_ERROR(blockingWait(
-        txn.set(allocationKey(kv::KeyPrefix::EcV2Allocation, identity()), serde::serialize(claim.allocation))));
-    RETURN_ON_ERROR(
-        blockingWait(txn.set(allocationKey(kv::KeyPrefix::EcGcAllocation, identity()), serde::serialize(allocation))));
-    RETURN_ON_ERROR(
-        blockingWait(txn.set(allocationKey(kv::KeyPrefix::EcGcClaim, identity()), serde::serialize(claim))));
-    return Void{};
+  void TearDown() override {
+    pendingClaim.reset();
+    auto snapshot = map.release();
+    if (snapshot) {
+      for (const auto &[id, target] : snapshot->getTargets())
+        if (target.storageTarget) EXPECT_TRUE(target.storageTarget->release());
+      snapshot.reset();
+    }
+    if (targets) EXPECT_TRUE(targets->globalFileStore().clear(loader));
   }
   Result<Void> seedCommitted() {
-    auto txn = engine->createReadWriteTransaction();
-    RETURN_ON_ERROR(seed(*txn));
+    auto txn = std::move(pendingClaim);
     RETURN_ON_ERROR(blockingWait(txn->commit()));
     return Void{};
   }
@@ -236,11 +210,15 @@ class TestEcGcCompletion : public ::testing::Test {
                                                      *key,
                                                      config.authority);
   }
-  folly::test::TemporaryDirectory directory;
+  folly::test::TemporaryDirectory directory, dataDirectory;
+  CPUExecutorGroup loader{1, "EcCompletion"};
+  storage::StorageTargets::Config disks;
+  storage::AtomicallyTargetMap map;
+  std::unique_ptr<storage::StorageTargets> targets;
   std::shared_ptr<CompletionEngine> engine;
+  std::unique_ptr<kv::IReadWriteTransaction> pendingClaim;
   EcObjectRef object;
   EcOwner owner;
-  Uuid createRequest;
   EcGcClaim claim;
   std::shared_ptr<const storage::EcGcKey> key;
   std::shared_ptr<ObservationModel> model;
@@ -266,12 +244,11 @@ TEST_F(TestEcGcCompletion, FullProjectionKeepsIdentityEvidenceAndIndependentVers
 }
 
 TEST_F(TestEcGcCompletion, UncommittedClaimCannotReachSignerOrTransport) {
-  auto pending = engine->createReadWriteTransaction();
-  ASSERT_OK(seed(*pending));
+  ASSERT_NE(pendingClaim, nullptr);
   auto before = blockingWait(coordinator->collect(object, identity(), claim.claimId, control()));
-  ASSERT_FALSE(before);
+  ASSERT_ERROR(before, StatusCode::kTokenStale);
   EXPECT_EQ(model->calls, 0);
-  ASSERT_OK(blockingWait(pending->commit()));
+  ASSERT_OK(seedCommitted());
   ASSERT_ERROR(blockingWait(coordinator->collect(object, identity(), Uuid::random(), control())),
                StatusCode::kTokenMismatch);
   EXPECT_EQ(model->calls, 0);

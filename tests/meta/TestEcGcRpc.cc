@@ -18,11 +18,11 @@
 #include "common/kv/mem/MemKVEngine.h"
 #include "common/net/Server.h"
 #include "meta/components/NativeEcGcTransport.h"
-#include "meta/store/EcV2LifecycleUtils.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/meta/store/EcGcClaimFixture.h"
 #include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
@@ -42,11 +42,6 @@ void smallGcClient(net::Client::Config &config) {
   config.processor().set_max_coroutines_num(16);
   config.processor().set_response_compression_level(0);
   config.set_default_timeout(10_s);
-}
-Uuid fromBytes(const std::array<uint8_t, 16> &bytes) {
-  Uuid value;
-  std::copy(bytes.begin(), bytes.end(), std::begin(value.data));
-  return value;
 }
 class TestEcGcRpc : public ::testing::Test {
  protected:
@@ -117,20 +112,6 @@ class TestEcGcRpc : public ::testing::Test {
     ASSERT_OK(components->storageTargets.load(loader));
     ASSERT_OK(components->storageOperator.init(1));
     initialized = true;
-    CreateTargetReq create;
-    create.chainId = chainId;
-    create.targetId = targetId;
-    create.onlyChunkEngine = true;
-    EcCreateTargetReq createRequest;
-    createRequest.settings = create;
-    ASSERT_OK(blockingWait(components->storageOperator.createEcTarget(createRequest)));
-    auto found = components->targetMap.getByTargetId(targetId);
-    ASSERT_OK(found);
-    auto state = (*found)->storageTarget->ecScopeState();
-    ASSERT_OK(state);
-    target = (*found)->storageTarget;
-    scope = state->first;
-    identity = state->second;
 
     smallGcThreads(serverConfig.thread_pool());
     smallGcThreads(serverConfig.independent_thread_pool());
@@ -175,7 +156,6 @@ class TestEcGcRpc : public ::testing::Test {
     smallGcClient(clientConfig.net_client_for_updates());
     storageClient = client::StorageClient::create(ClientId::random(), clientConfig, *mgmtd->asCommon());
     ASSERT_NE(storageClient, nullptr);
-    ASSERT_NO_FATAL_FAILURE(prepareClaim());
   }
   void TearDown() override {
     coordinator.reset();
@@ -188,7 +168,6 @@ class TestEcGcRpc : public ::testing::Test {
     }
     storageClient.reset();
     server.reset();
-    scope.reset();
     target.reset();
     if (components) {
       auto map = components->targetMap.release();
@@ -200,72 +179,23 @@ class TestEcGcRpc : public ::testing::Test {
       components.reset();
     }
   }
-  static EcSha256 hash(std::string_view bytes) {
-    EcSha256 out{};
-    unsigned int length = 0;
-    if (!EVP_Digest(bytes.data(), bytes.size(), out.data(), &length, EVP_sha256(), nullptr) || length != out.size())
-      throw std::runtime_error("fixture SHA256 failed");
-    return out;
-  }
-  static std::string allocationKey(kv::KeyPrefix prefix, const EcFragmentIdentity &identity) {
-    auto chunk = identity.chunkId();
-    if (!chunk) throw std::runtime_error("fixture identity invalid");
-    return std::string(kv::toStr(prefix)) + chunk->data();
-  }
-  void prepareClaim() {
+  void seal() {
     metadata = std::make_shared<kv::MemKVEngine>();
-    const meta::EcObjectRef object{meta::InodeId(1234), Uuid::random()};
-    const meta::EcOwner owner{flat::Uid(101), Uuid::random()};
-    stage.identity.object = object.incarnation;
-    stage.identity.generation = 1;
-    stage.identity.allocation = Uuid::random();
-    stage.operationId = Uuid::random();
-    stage.writerNamespace = owner.client;
-    stage.vChainId = {chainId, ChainVer(1)};
-    stage.targetId = targetId;
-    data.resize(kEcIntegrityBlockBytes + 17);
+    std::string data(kEcIntegrityBlockBytes + 17, '\0');
     for (size_t i = 0; i != data.size(); ++i) data[i] = static_cast<char>((i * 19 + 31) & 255);
-    auto integrity = computeEcIntegrity(stage.identity, data);
-    ASSERT_OK(integrity);
-    stage.integrity = *integrity;
-    claim.claimId = Uuid::random();
-    claim.enrollment.object = object;
-    claim.enrollment.creator = owner;
-    claim.enrollment.createRequest = Uuid::random();
-    claim.allocation.object = object;
-    claim.allocation.fragment.identity = stage.identity;
-    claim.allocation.fragment.operation = stage.operationId;
-    claim.allocation.fragment.placement = {chainId, targetId, nodeId};
-    claim.allocation.fragment.integrity = stage.integrity;
-    claim.allocation.writer = owner;
-    claim.allocation.engineUuid = fromBytes(identity.engine);
-    claim.allocation.targetIncarnation = fromBytes(identity.incarnation);
-    claim.registeredScopes = claim.releasedScopes = 2;
-    claim.releaseHistory = hash("synthetic-qualified-Meta-G0-history");
-    claim.originDrainEvidence = hash("synthetic-qualified-Meta-G0-origin-T2");
-    claim.eligibilityDigest = hash(std::string("3FSECGC-CLAIM-v1") + std::string(serde::serialize(claim)));
-    auto txn = metadata->createReadWriteTransaction();
-    ASSERT_OK(blockingWait(meta::server::EcV2BindingCatalog::createTrackedV2Object(*txn,
-                                                                                   object,
-                                                                                   data.size(),
-                                                                                   true,
-                                                                                   owner,
-                                                                                   claim.enrollment.createRequest)));
-    // Qualification is a synthetic metadata fixture. Actual G0 eligibility,
-    // all-scope drain and private FDB are tested separately; do not claim them
-    // from this RPC test. G1/G2 use the real catalog and a committed DB record.
-    meta::EcGcAllocationRecord allocation;
-    allocation.object = object;
-    allocation.allocation = {stage.identity, stage.operationId, claim.allocation.endpoint(), owner};
-    allocation.registered = allocation.released = 2;
-    allocation.releaseHistory = claim.releaseHistory;
-    allocation.claimId = claim.claimId;
-    ASSERT_OK(blockingWait(
-        txn->set(allocationKey(kv::KeyPrefix::EcV2Allocation, stage.identity), serde::serialize(claim.allocation))));
-    ASSERT_OK(blockingWait(
-        txn->set(allocationKey(kv::KeyPrefix::EcGcAllocation, stage.identity), serde::serialize(allocation))));
-    ASSERT_OK(blockingWait(txn->set(allocationKey(kv::KeyPrefix::EcGcClaim, stage.identity), serde::serialize(claim))));
-    ASSERT_OK(blockingWait(txn->commit()));
+    const auto create = [&](const CreateTargetReq &settings) {
+      EcCreateTargetReq request;
+      request.settings = settings;
+      return blockingWait(components->storageOperator.createEcTarget(request));
+    };
+    EcGcClaimFixture fixture;
+    const meta::EcPlacement first{chainId, targetId, nodeId};
+    ASSERT_NO_FATAL_FAILURE(
+        fixture.prepare(*metadata, components->targetMap, first, keys.path(), authority, data, create));
+    ASSERT_OK(blockingWait(fixture.pending->commit()));
+    target = std::move(fixture.target);
+    stage = std::move(fixture.stage);
+    claim = std::move(fixture.claim);
     auto native = meta::server::NativeEcGcTransport::create(storageClient, key);
     ASSERT_OK(native);
     transport = *native;
@@ -280,16 +210,6 @@ class TestEcGcRpc : public ::testing::Test {
     auto result = stage;
     result.operation = kind;
     return result;
-  }
-  void seal() {
-    ASSERT_OK(target->executeEcStage(op(EcStageOperation::Begin)));
-    for (uint32_t i = 0; i != stage.integrity.blockCount; ++i) {
-      auto append = op(EcStageOperation::Append);
-      append.blockIndex = i;
-      append.payload = data.substr(size_t(i) * kEcIntegrityBlockBytes, kEcIntegrityBlockBytes);
-      ASSERT_OK(target->executeEcStage(append));
-    }
-    ASSERT_OK(target->executeEcStage(op(EcStageOperation::Seal)));
   }
   EcGcRequest sign(EcGcRequestClaims claims) {
     const auto body = Codec::encode(claims);
@@ -324,8 +244,6 @@ class TestEcGcRpc : public ::testing::Test {
   std::unique_ptr<Components> components;
   bool initialized = false;
   std::shared_ptr<StorageTarget> target;
-  std::shared_ptr<EcScope> scope;
-  EcScopeTargetIdentity identity{};
   std::shared_ptr<const EcGcKey> key;
   net::Server::Config serverConfig;
   std::unique_ptr<net::Server> server;
@@ -341,7 +259,6 @@ class TestEcGcRpc : public ::testing::Test {
   std::shared_ptr<kv::MemKVEngine> metadata;
   meta::EcGcClaim claim;
   EcStageRequest stage;
-  std::string data;
   std::shared_ptr<meta::server::NativeEcGcTransport> transport;
   std::unique_ptr<meta::server::EcGcCoordinator> coordinator;
   std::unique_ptr<hf3fs::test::FakeMgmtdClient> mgmtd;
