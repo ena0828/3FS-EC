@@ -53,14 +53,20 @@ def _new_planner(cfg):
 
 
 @contextmanager
-def open_queue(database, config, *, create=True):
-    """Hold the local dispatcher lock through dispatch, native query and checkpoint."""
+def open_queue(database, config, *, create=True, cleanup_only=False):
+    """Hold the dispatcher lock through native query and checkpoint.
+
+    Only terminal receipts can be settled from a previous boot. Such a view
+    cannot reserve actions, consume arrivals or resume an outstanding repair.
+    """
     path = Path(database)
     body = encode(config)
     # Compare the normalized configuration on every restart, including candidate
     # IDs, SDK journal paths, placement, cost calibration and the monotonic epoch.
     normalized = json.loads(body)
-    if normalized["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+    if cleanup_only and (create or not is_stripe_policy(normalized)):
+        raise ValueError("cleanup requires an existing stripe registration")
+    if normalized["boot_id"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip() and not cleanup_only:
         raise ValueError("clock epoch changed; reconcile the domain before resuming")
     jobs = normalized["jobs"]
     stripe_policy = is_stripe_policy(normalized)
@@ -111,6 +117,8 @@ def open_queue(database, config, *, create=True):
                         file INTEGER PRIMARY KEY, evidence TEXT NOT NULL)""")
                     db.execute("""CREATE TABLE IF NOT EXISTS accepted_closures (
                         file INTEGER PRIMARY KEY, witness TEXT NOT NULL, terminal TEXT)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS stripe_settlements (
+                        file INTEGER PRIMARY KEY, terminal TEXT NOT NULL)""")
                 if db.execute("SELECT 1 FROM settings WHERE id=1").fetchone() is None:
                     if db.execute("SELECT 1 FROM actions LIMIT 1").fetchone():
                         raise ValueError("dispatch history has lost its registration")
@@ -122,7 +130,7 @@ def open_queue(database, config, *, create=True):
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            queue = NativeQueue(db, normalized)
+            queue = NativeQueue(db, normalized, cleanup_only=cleanup_only)
             queue.restore()
             yield queue
         finally:
@@ -346,9 +354,14 @@ def _source_replaced(job, binding, witness):
 
 
 class NativeQueue:
-    def __init__(self, db, config):
+    def __init__(self, db, config, *, cleanup_only=False):
         self.db = db
         self.config = config
+        self._cleanup_only = cleanup_only
+
+    def _require_live_epoch(self):
+        if self._cleanup_only:
+            raise ValueError("cleanup-only view cannot advance a dispatch epoch")
 
     def restore(self):
         planner = _new_planner(self.config)
@@ -356,6 +369,7 @@ class NativeQueue:
         if stripes:
             orphan = self.db.execute("""SELECT file FROM (
                 SELECT file FROM stripe_inputs UNION SELECT file FROM supersessions UNION SELECT file FROM accepted_closures
+                UNION SELECT file FROM stripe_settlements
             ) EXCEPT SELECT file FROM actions LIMIT 1""").fetchone()
             if orphan:
                 raise ValueError("stripe evidence has no durable reservation")
@@ -372,6 +386,13 @@ class NativeQueue:
                     raise ValueError("durable operation differs from the prepared repair")
                 proof = self.db.execute("SELECT evidence FROM supersessions WHERE file=?", (file,)).fetchone()
                 closure = self.db.execute("SELECT witness,terminal FROM accepted_closures WHERE file=?", (file,)).fetchone()
+                settled = self.db.execute("SELECT terminal FROM stripe_settlements WHERE file=?", (file,)).fetchone()
+                if settled:
+                    terminal = json.loads(settled[0])
+                    if (closure or proof or saved is None or outcome not in ("Published", "Aborted")
+                            or _observed_repair(self.config["jobs"][str(file)], saved, terminal) != outcome
+                            or not terminal["all_cleanup_complete"]):
+                        raise ValueError("invalid durable stripe settlement")
                 if closure:
                     job = self.config["jobs"][str(file)]
                     witness = json.loads(closure[0])
@@ -419,6 +440,7 @@ class NativeQueue:
         After interruption, recover_prepared can query the original directory or prepare it
         if never created. A terminal or Planned operation cannot be adopted retroactively.
         """
+        self._require_live_epoch()
         planner = self.restore()
         if planner.failed_file is not None:
             return ("aborted", planner.failed_file)
@@ -486,6 +508,53 @@ class NativeQueue:
             state, _ = observe()
         return state, file
 
+    def pending_cleanup(self):
+        """List terminal SDK runs without durable cleanup evidence, including older registrations."""
+        if not is_stripe_policy(self.config):
+            raise ValueError("expected a stripe policy")
+        self.restore()
+        return [file for file, in self.db.execute("""
+            SELECT a.file FROM actions a
+            LEFT JOIN stripe_settlements s ON s.file=a.file
+            LEFT JOIN accepted_closures c ON c.file=a.file
+            WHERE a.outcome IN ('Published','Aborted') AND s.file IS NULL AND c.file IS NULL
+            ORDER BY a.ordinal""")]
+
+    def settle(self, file, *, query, close):
+        """Discharge terminal debt without changing the scheduling boundary.
+
+        An original journal can be temporarily unreachable. A lost close reply
+        never proves completion. After restart, query before attempting close.
+        """
+        if type(file) is not int or not is_stripe_policy(self.config):
+            raise ValueError("expected a stripe entry")
+        remaining = self.pending_cleanup()
+        row = self.db.execute("SELECT outcome FROM actions WHERE file=?", (file,)).fetchone()
+        if not row or row[0] not in ("Published", "Aborted"):
+            raise ValueError("only a terminal native repair can be settled")
+        if file not in remaining:
+            return "settled"
+        job = self.config["jobs"][str(file)]
+        binding = self._saved_binding(file)
+        for attempt in range(2):
+            result = query(job["run_dir"])
+            if result is None or result.get("failure") is not None or result.get("revalidated") is not True:
+                return "unknown"
+            if (_observed_repair(job, binding, result) != row[0]
+                    or (row[0] == "Published" and not result["output_drained"])):
+                raise ValueError("native query contradicts the recorded terminal state")
+            if result["all_cleanup_complete"]:
+                with self.db:
+                    cursor = self.db.execute("""INSERT INTO stripe_settlements(file,terminal)
+                        SELECT file,? FROM actions WHERE file=? AND outcome=? AND operation=? AND child=?""",
+                        (encode(result), file, row[0], binding["operation"], binding["child"]))
+                    if cursor.rowcount != 1:
+                        raise ValueError("terminal action changed during cleanup")
+                return "settled"
+            if not attempt:
+                close(job["run_dir"])
+        return "pending"
+
     def _saved_input(self, file):
         row = self.db.execute("SELECT operation,binding FROM stripe_inputs WHERE file=?", (file,)).fetchone()
         if row is None:
@@ -514,6 +583,7 @@ class NativeQueue:
         the source saved at bind) and the inspection export. Keep the inspection range pinned through
         this decision. A failed or missing query never authorizes cleanup.
         """
+        self._require_live_epoch()
         file = self.restore().inflight
         if not is_stripe_policy(self.config) or file is None:
             raise ValueError("expected an in-flight stripe repair")
@@ -560,6 +630,7 @@ class NativeQueue:
         receipt and the active range export at its captured root. This only
         discharges work for the old revision; a replacement has its own lifecycle.
         """
+        self._require_live_epoch()
         planner = self.restore()
         file = planner.inflight
         if not is_stripe_policy(self.config) or file is None or self._saved_binding(file) is not None:
@@ -583,6 +654,7 @@ class NativeQueue:
         return "Superseded"
 
     def _prepare(self, file, callback, *, recovering):
+        self._require_live_epoch()
         job = self.config["jobs"][str(file)]
         evidence = callback(file, json.loads(encode(job)))
         if evidence is None:
@@ -623,6 +695,7 @@ class NativeQueue:
         arrivals(begin,end) replays the dispatcher's durable input in [begin,end).
         An unavailable journal, an unconfirmed RPC or a planned repair remains in flight.
         """
+        self._require_live_epoch()
         planner = self.restore()
         file = planner.inflight
         if file is None:
@@ -690,4 +763,7 @@ class NativeQueue:
                 raise ValueError("repair already resolved or operation changed")
             if closing:
                 self.db.execute("UPDATE accepted_closures SET terminal=? WHERE file=?", (encode(result), file))
+            elif stripes and outcome is not None and result.get("all_cleanup_complete") is True:
+                _observed_repair(job, saved_binding, result)
+                self.db.execute("INSERT INTO stripe_settlements VALUES (?,?)", (file, encode(result)))
         return outcome or state

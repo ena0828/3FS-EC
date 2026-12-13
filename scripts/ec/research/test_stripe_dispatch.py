@@ -292,7 +292,8 @@ class StripeDispatchTest(unittest.TestCase):
             job.update(source_export=str(path), session_run_dir=str(self.path.parent / "session"))
             if helper:
                 job["expect"].update(strategy="helper", delivery="direct", repair_layout="shared")
-        args = SimpleNamespace(database=self.path, initialize=True, registration=self.path.parent / "batch",
+        args = SimpleNamespace(database=self.path, initialize=True, list_cleanup=False, settle=None,
+                               registration=self.path.parent / "batch",
                                arrivals=self.path.parent / "requests", file_cli="unused", client_config="unused")
         args.registration.write_text(encode(self.cfg))
         args.arrivals.write_text("[]")
@@ -412,6 +413,114 @@ class StripeDispatchTest(unittest.TestCase):
                 q.db.execute("UPDATE stripe_inputs SET binding=?", (encode(record),))
         with self.assertRaisesRegex(ValueError, "twelve distinct"):
             dispatch.step(args)
+
+    def test_cleanup_never_repeats_a_lost_close_after_terminal_query(self):
+        args = self._dispatcher(helper=True)
+        first = self._query("Published")
+        final = dict(first, all_cleanup_complete=True, source_released=True)
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            self.assertEqual(q.reconcile(lambda _: first, lambda: 100, lambda *_: [[30, [7]]]), "Published")
+            _, other = q.next_action(self.prepared)
+            before = q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall()
+        args.arrivals = None
+        args.list_cleanup = True
+        self.assertEqual(dispatch.step(args), ("cleanup-list", [f]))
+        args.list_cleanup = False
+        args.settle = f
+        with patch.object(dispatch, "native", side_effect=[first, final, None]) as cli:
+            self.assertEqual(dispatch.step(args), ("unknown", f))
+            self.assertEqual([c.args[2] for c in cli.call_args_list],
+                             ["mode4-query-repair", "mode4-close-repair-debt", "mode4-query-repair"])
+            self.assertEqual({c.args[1] for c in cli.call_args_list}, {self.cfg["jobs"][str(f)]["run_dir"]})
+        with patch.object(dispatch, "native", side_effect=[final]) as cli:
+            self.assertEqual(dispatch.step(args), ("settled", f))
+            self.assertEqual(dispatch.step(args), ("settled", f))
+            self.assertEqual(cli.call_count, 1)
+        with open_queue(self.path, self.cfg, create=False) as q:
+            self.assertEqual(q.pending_cleanup(), [])
+            self.assertEqual(q.restore().inflight, other)
+            self.assertEqual(q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall(), before)
+
+    def test_cleanup_refuses_uncommitted_or_inconsistent_journal_before_close(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            never = lambda _: self.fail("cannot close an unconfirmed terminal operation")
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                q.settle(f, query=never, close=never)
+            first = self.accepted_query(f, "Published", True)
+            q.reconcile(lambda _: first, lambda: 1, lambda *_: [])
+            for bad in (self.accepted_query(f), self.accepted_query(f, "Aborted", True, True),
+                        dict(first, captured_sequence_decimal="99"), dict(first, output_drained=False),
+                        dict(first, command="mode4-close-repair-debt"), dict(first, source_released=True)):
+                with self.subTest(receipt=bad), self.assertRaises(ValueError):
+                    q.settle(f, query=lambda _: bad, close=never)
+            for unavailable in (None, dict(first, revalidated=False), dict(first, failure={"code": 3})):
+                self.assertEqual(q.settle(f, query=lambda _: unavailable, close=never), "unknown")
+            self.assertEqual(q.settle(f, query=lambda _: first, close=lambda _: None), "pending")
+            self.assertEqual(q.pending_cleanup(), [f])
+
+    def test_previous_clock_epoch_can_only_clear_proven_terminal_debt(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            q.reconcile(lambda _: self.accepted_query(f, "Published", True), lambda: 1, lambda *_: [])
+            _, other = q.next_action(self.prepared)
+            before = q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall()
+        with patch("native_queue.Path.read_text", return_value="another-boot"):
+            with self.assertRaisesRegex(ValueError, "clock epoch"), open_queue(self.path, self.cfg, create=False):
+                self.fail("reopened previous scheduling epoch")
+            with self.assertRaisesRegex(ValueError, "existing"), open_queue(self.path, self.cfg, cleanup_only=True):
+                self.fail("created a queue in cleanup-only mode")
+            with open_queue(self.path, self.cfg, create=False, cleanup_only=True) as q:
+                def never(*_):
+                    self.fail("unexpected dispatch, arrival or close action")
+                for call in (lambda: q.next_action(never, never), lambda: q.reconcile(never, never, never),
+                             lambda: q.begin_accepted_close(never, never),
+                             lambda: q.supersede_unbound(never, never, never)):
+                    with self.assertRaisesRegex(ValueError, "cleanup-only"):
+                        call()
+                self.assertEqual(q.pending_cleanup(), [f])
+                with self.assertRaisesRegex(ValueError, "terminal"):
+                    q.settle(other, query=never, close=never)
+                complete = self.accepted_query(f, "Published", True, True)
+                self.assertEqual(q.settle(f, query=lambda _: complete, close=never), "settled")
+                self.assertEqual(q.pending_cleanup(), [])
+                self.assertEqual(q.db.execute("SELECT * FROM actions ORDER BY ordinal").fetchall(), before)
+
+    def test_cleanup_of_old_aborted_action_preserves_original_failure(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            aborted = self.accepted_query(f, "Aborted")
+            q.reconcile(lambda _: aborted, lambda: 2, lambda *_: [])
+            q.db.execute("DROP TABLE stripe_settlements")
+        args = SimpleNamespace(file=f, database=self.path, registration=self.path.parent / "config")
+        args.registration.write_text(encode(self.cfg))
+        final = self.accepted_query(f, "Aborted", True, True)
+        with patch.object(controller, "native", side_effect=[aborted, None, final]) as cli:
+            self.assertEqual(controller.recover(args), "Aborted")
+            self.assertEqual(controller.recover(args), "Aborted")
+            self.assertEqual(cli.call_count, 3)
+        with open_queue(self.path, self.cfg) as q:
+            self.assertEqual(q.pending_cleanup(), [])
+            self.assertEqual(q.next_action(), ("aborted", f))
+
+    def test_terminal_receipt_is_atomic_and_rechecked_during_recovery(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, f = q.next_action(self.prepared)
+            terminal = self.accepted_query(f, "Published", True, True)
+            q.db.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON stripe_settlements
+                BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "receipt unavailable"):
+                q.reconcile(lambda _: terminal, lambda: 1, lambda *_: [])
+            self.assertEqual(q.restore().inflight, f)
+            q.db.execute("DROP TRIGGER interrupt")
+            self.assertEqual(q.reconcile(lambda _: terminal, lambda: 2, lambda *_: []), "Published")
+            self.assertEqual(q.pending_cleanup(), [])
+            with q.db:
+                q.db.execute("UPDATE stripe_settlements SET terminal=?",
+                             (encode(dict(terminal, captured_epoch_decimal="2")),))
+        with self.assertRaises(ValueError), open_queue(self.path, self.cfg, create=False):
+            self.fail("accepted a settlement for another epoch")
 
     def test_invalid_full_export_cannot_be_bound_or_dispatched(self):
         cases = [

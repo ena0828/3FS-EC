@@ -1,4 +1,4 @@
-"""Register a native repair batch or advance one durable stripe on this host."""
+"""Register, advance or settle a durable native stripe on this host."""
 import argparse
 import json
 from pathlib import Path
@@ -32,15 +32,24 @@ def step(args):
         if args.initialize and _exists(Path(job["run_dir"])):
             raise ValueError("a new registration requires unused SDK journals")
 
-    with open_queue(args.database, cfg, create=args.initialize) as queue:
+    cleanup = args.list_cleanup or args.settle is not None
+    with open_queue(args.database, cfg, create=args.initialize, cleanup_only=cleanup) as queue:
         if args.initialize:
             if queue.db.execute("SELECT 1 FROM actions LIMIT 1").fetchone():
                 raise ValueError("batch has already started")
             return "registered", None
-        stream = RequestStream(queue, args.arrivals)
+        if args.list_cleanup:
+            return "cleanup-list", queue.pending_cleanup()
 
         def query(run):
             return native(args, run, "mode4-query-repair")
+
+        if args.settle is not None:
+            state = queue.settle(args.settle, query=query,
+                                 close=lambda run: native(args, run, "mode4-close-repair-debt"))
+            return state, args.settle
+
+        stream = RequestStream(queue, args.arrivals)
 
         def prepare(_, job, recovering=False):
             run = job["run_dir"]
@@ -69,16 +78,27 @@ def step(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--initialize", action="store_true", help="register only, before preparing any SDK journals")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--initialize", action="store_true", help="register only, before preparing any SDK journals")
+    action.add_argument("--list-cleanup", action="store_true", help="list terminal entries without a cleanup receipt")
+    action.add_argument("--settle", type=int, metavar="FILE", help="close and verify one terminal entry")
     parser.add_argument("--registration", required=True, type=Path,
                         help="stripe JSON with session_run_dir and active source_export paths per job")
     parser.add_argument("--database", required=True, type=Path)
-    parser.add_argument("--arrivals", required=True, type=Path, help="durable array of [monotonic_ns, path] from start")
-    parser.add_argument("--file-cli", required=True, type=Path, help="native ec_file_cli executable")
-    parser.add_argument("--client-config", required=True, type=Path)
-    status, file = step(parser.parse_args())
-    print(json.dumps({"status": status, "file": file}))
-    return 0 if status in ("registered", "Published", "finished", "finished-with-superseded") else 1
+    parser.add_argument("--arrivals", type=Path, help="durable array of [monotonic_ns, path] from start")
+    parser.add_argument("--file-cli", type=Path, help="native ec_file_cli executable")
+    parser.add_argument("--client-config", type=Path)
+    args = parser.parse_args()
+    if not args.initialize and not args.list_cleanup:
+        if not args.file_cli or not args.client_config:
+            parser.error("native operation requires --file-cli and --client-config")
+        if args.settle is None and not args.arrivals:
+            parser.error("dispatch requires --arrivals")
+    status, value = step(args)
+    field = "files" if args.list_cleanup else "file"
+    print(json.dumps({"status": status, field: value}))
+    return 0 if status in ("registered", "Published", "finished", "finished-with-superseded",
+                            "settled", "cleanup-list") else 1
 
 
 if __name__ == "__main__":

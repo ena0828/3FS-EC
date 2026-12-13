@@ -74,17 +74,22 @@ def recover(args):
     if not args.database.is_file() or not is_stripe_policy(cfg):
         raise ValueError("expected an existing native stripe queue")
     with open_queue(args.database, cfg, create=False) as queue:
+        def query(run):
+            return native(args, run, "mode4-query-repair")
+
         planner = queue.restore()
         if args.file != planner.inflight:
             outcome = queue.db.execute("SELECT outcome FROM actions WHERE file=?", (args.file,)).fetchone()
             if outcome and outcome[0]:
+                if outcome[0] in ("Published", "Aborted"):
+                    state = queue.settle(args.file, query=query,
+                                         close=lambda run: native(args, run, "mode4-close-repair-debt"))
+                    if state != "settled":
+                        return state
                 return outcome[0]
             raise ValueError("selected file is not the in-flight entry")
         action, _ = queue.next_action()
         run_dir = cfg["jobs"][str(args.file)]["run_dir"]
-
-        def query(run):
-            return native(args, run, "mode4-query-repair")
 
         stream = RequestStream(queue, args.arrivals)
         if action == "query":
@@ -93,13 +98,13 @@ def recover(args):
                 return "unknown"
             if current.get("state") in ("Published", "Aborted"):
                 state = _observed_repair(cfg["jobs"][str(args.file)], queue._saved_binding(args.file), current)
-                if state == "Published" and not current["all_cleanup_complete"]:
+                if not current["all_cleanup_complete"]:
                     native(args, run_dir, "mode4-close-repair-debt")
                     current = query(run_dir)
                     if current is None:
                         return "unknown"
                     if (_observed_repair(cfg["jobs"][str(args.file)], queue._saved_binding(args.file), current)
-                            != "Published" or not current["all_cleanup_complete"]):
+                            != state or not current["all_cleanup_complete"]):
                         return "unknown"
                 return queue.reconcile(lambda _: current, stream.receipt_time, stream.arrivals)
             if not args.current:
