@@ -4,7 +4,6 @@
 
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
-#include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
 
@@ -161,8 +160,9 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       return verifyEcHelperPredecessor(*ecHelpers_->key, *plan, request.packet, request.predecessor,
                                        position, now, budget.bootDeadlineMicros.has_value());
     };
-    CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, request.predecessor.issuedAtSeconds,
-        ecAuthorizationNow_, predecessor, validate));
+    const auto activation = co_await verifyEcHelperProofWhenActive(
+        budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, validate);
+    CO_RETURN_ON_ERROR(activation);
     if (budget.bootDeadlineMicros && position)
       incomingWindow = Lifetime{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
@@ -179,10 +179,9 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     binding.client_namespace = bytes(plan->input().clientNamespace);
     // RocksDB cold fence loading runs on the separate helper executor. Do not
     // register a target here or keep any DB transaction across a remote await.
-    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), budget.receivedAt, deadline};
     auto grantExpires = verified->expires();
     if (position != 0) grantExpires = std::min(grantExpires, request.predecessor.expiresAtSeconds);
-    auto wait = loadBudget.remaining(EcScopeLoadBudget::Clock::now(), grantExpires, ecAuthorizationNow_());
+    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), grantExpires, ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());

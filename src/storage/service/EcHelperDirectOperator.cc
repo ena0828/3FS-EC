@@ -7,7 +7,6 @@
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
 #include "storage/ec_repair/EcHelperDirectFrame.h"
-#include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/EcHelperDirectForward.h"
 #include "storage/service/StorageOperator.h"
@@ -164,8 +163,9 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       RETURN_ON_ERROR(checkSource(now));
       return ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(*ecHelpers_->key, *plan, request, now);
     };
-    CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, request.predecessor.issuedAtSeconds,
-                                                              ecAuthorizationNow_, predecessor, grantsActive));
+    const auto activation = co_await verifyEcHelperProofWhenActive(
+        budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, grantsActive);
+    CO_RETURN_ON_ERROR(activation);
     // The entire incoming frame stays const through stamp/finish and the
     // final result verification. Recheck every grant and predecessor lifetime
     // after waits without rehashing the same packet or descriptor.
@@ -189,8 +189,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     binding.client_namespace = directBytes(plan->input().clientNamespace);
     auto expires = std::min(verified->expires(), request.delegation.directGrant.claims.expiresAtSeconds);
     if (position) expires = std::min(expires, request.predecessor.expiresAtSeconds);
-    const EcScopeLoadBudget loadBudget{config_.ec_scope_load_wait_ms(), budget.receivedAt, deadline};
-    auto wait = loadBudget.remaining(EcScopeLoadBudget::Clock::now(), expires, ecAuthorizationNow_());
+    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), expires, ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());

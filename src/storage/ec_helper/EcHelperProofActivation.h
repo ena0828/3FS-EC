@@ -4,13 +4,36 @@
 
 #include "client/storage/EcHelperClockExchange.h"
 #include "fbs/storage/EcHelperDeadline.h"
+#include "storage/ec_scope/EcScopeLoadBudget.h"
 
 namespace hf3fs::storage {
+
+// Only a verified predecessor's clock sleeps are disjoint from the extra
+// cold-loader wait. Queueing, verification and late wakeups still count.
+// Both waits consume the same operation lifetime.
+struct EcHelperProofActivation {
+  using Clock = EcHelperDeadline::Clock;
+  Clock::duration slept{};
+
+  Result<uint32_t> scopeWait(const EcHelperDeadline &budget, uint32_t limitMs,
+                             uint64_t expires, uint64_t authNow) const {
+    const auto now = Clock::now();
+    const auto pause = budget.bootDeadlineMicros ? std::min(slept, now - budget.receivedAt) : Clock::duration{};
+    const EcScopeLoadBudget load{limitMs, budget.receivedAt + pause, budget.localDeadline};
+    auto wait = load.remaining(now, expires, authNow);
+    RETURN_ON_ERROR(wait);
+    if (!budget.bootDeadlineMicros) return wait;
+    const auto left = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
+    if (!left) return makeError(StorageClientCode::kTimeout);
+    return static_cast<uint32_t>(std::min<uint64_t>(*wait, left / 1000));
+  }
+};
 
 namespace ec_helper_detail {
 // The receiver can observe its own authorization clock without another RPC.
 inline CoTryTask<uint64_t> observeProofClock(const EcHelperDeadline &budget, uint64_t start, uint64_t issued,
-                                            const std::function<uint64_t()> &clock, CancellationToken cancel) {
+                                            const std::function<uint64_t()> &clock, CancellationToken cancel,
+                                            EcHelperProofActivation &activation) {
   using namespace std::chrono_literals;
   using Steady = EcHelperDeadline::Clock;
   SemaphoreGuard slot(client::ecHelperClockActivationWaiters());
@@ -38,7 +61,9 @@ inline CoTryTask<uint64_t> observeProofClock(const EcHelperDeadline &budget, uin
     const auto nap = std::min<Steady::duration>({backoff, std::max<Steady::duration>(1ms, remaining / 2), remaining});
     try {
       const auto sleep = std::chrono::ceil<std::chrono::microseconds>(nap);
+      const auto before = Steady::now();
       co_await folly::coro::co_withCancellation(cancel, folly::coro::sleep(sleep));
+      activation.slept += std::min(nap, Steady::now() - before);
     } catch (const OperationCancelled &) {
       co_return makeError(StorageClientCode::kRequestCanceled);
     }
@@ -51,24 +76,28 @@ inline CoTryTask<uint64_t> observeProofClock(const EcHelperDeadline &budget, uin
 // Only the proof may be probed at issuance. Other credentials and live fences
 // always use the receiver's actual clock. This function never redispatches work.
 template <class Verify, class CheckLive>
-CoTryTask<Void> verifyEcHelperProofWhenActive(const EcHelperDeadline &budget, uint64_t issued,
-                                              const std::function<uint64_t()> &clock, Verify verify,
-                                              CheckLive checkLive, CancellationToken cancel = {}) {
+CoTryTask<EcHelperProofActivation> verifyEcHelperProofWhenActive(
+    const EcHelperDeadline &budget, uint64_t issued, const std::function<uint64_t()> &clock, Verify verify,
+    CheckLive checkLive, CancellationToken cancel = {}) {
+  EcHelperProofActivation activation;
   const auto now = clock();
-  if (!budget.bootDeadlineMicros || !client::nextGrantTick(issued, now)) co_return verify(now, now);
+  if (!budget.bootDeadlineMicros || !client::nextGrantTick(issued, now)) {
+    CO_RETURN_ON_ERROR(verify(now, now));
+    co_return activation;
+  }
   if (cancel.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
   const auto start = ecHelperBootMicros();
   if (!start) co_return makeError(StorageClientCode::kTimeout);
   CO_RETURN_ON_ERROR(checkLive(now));
   CO_RETURN_ON_ERROR(verify(issued, now));
-  auto actual = co_await ec_helper_detail::observeProofClock(budget, *start, issued, clock, cancel);
+  auto actual = co_await ec_helper_detail::observeProofClock(budget, *start, issued, clock, cancel, activation);
   CO_RETURN_ON_ERROR(actual);
   CO_RETURN_ON_ERROR(checkLive(*actual));
   CO_RETURN_ON_ERROR(verify(*actual, *actual));
   if (cancel.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
-  co_return Void{};
+  co_return activation;
 }
 
 }  // namespace hf3fs::storage

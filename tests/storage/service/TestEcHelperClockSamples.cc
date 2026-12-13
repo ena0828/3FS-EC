@@ -390,13 +390,17 @@ TEST(TestEcHelperClockSamples, ProofWaitRequiresLiveAuthorityAuthenticProofAndSh
 }
 
 TEST(TestEcHelperClockSamples, ShortProofBudgetMayCatchUpButNeverExtends) {
-  for (const bool catches : {false, true}) {
+  using namespace std::chrono_literals;
+  // The long observation exceeds the default 250 ms follower cap. The
+  // shorter observations retain the original catch-up and timeout cases.
+  for (const size_t activationSample : {0u, 4u, 14u}) {
+    const bool catches = activationSample != 0;
     const auto boot = ecHelperBootMicros();
     ASSERT_TRUE(boot);
     const auto budget = EcHelperDeadline::fromBootDeadline(*boot + (catches ? 800'000 : 60'000));
     ASSERT_TRUE(budget);
     size_t samples = 0;
-    const auto clock = [&] { return ++samples >= 4 && catches ? uint64_t{1001} : uint64_t{1000}; };
+    const auto clock = [&] { return ++samples >= activationSample && catches ? uint64_t{1001} : uint64_t{1000}; };
     std::vector<uint64_t> checked;
     const auto verify = [&](uint64_t at, uint64_t actual) -> Result<Void> {
       EXPECT_EQ(at, 1001u);
@@ -408,6 +412,38 @@ TEST(TestEcHelperClockSamples, ShortProofBudgetMayCatchUpButNeverExtends) {
     if (catches) {
       ASSERT_TRUE(result);
       EXPECT_EQ(checked, (std::vector<uint64_t>{1000, 1001}));
+      ASSERT_GT(result->slept, 0ms);
+      EXPECT_LE(result->slept, EcHelperDeadline::Clock::now() - budget->receivedAt);
+      if (activationSample == 14) {
+        ASSERT_GT(result->slept, 250ms);
+        auto wait = result->scopeWait(*budget, 250, 1002, 1001);
+        ASSERT_TRUE(wait);
+        EXPECT_GT(*wait, 0u);
+        EXPECT_LE(*wait, 250u);
+        const auto nonwaiting = result->scopeWait(*budget, 0, 1002, 1001);
+        ASSERT_TRUE(nonwaiting);
+        EXPECT_EQ(*nonwaiting, 0u);
+
+        auto queued = *budget;
+        queued.receivedAt -= 250ms;
+        const auto consumed = result->scopeWait(queued, 250, 1002, 1001);
+        ASSERT_TRUE(consumed);
+        EXPECT_EQ(*consumed, 0u);
+        const auto expired = result->scopeWait(*budget, 250, 1001, 1001);
+        ASSERT_FALSE(expired);
+        EXPECT_EQ(expired.error().code(), StatusCode::kAuthenticationFail);
+        auto shorter = *budget;
+        const auto now = ecHelperBootMicros();
+        ASSERT_TRUE(now);
+        shorter.bootDeadlineMicros = *now + 100'000;
+        const auto bounded = result->scopeWait(shorter, 250, 1002, 1001);
+        ASSERT_TRUE(bounded);
+        EXPECT_LT(*bounded, 100u);
+        shorter.localDeadline = EcHelperDeadline::Clock::now();
+        const auto late = result->scopeWait(shorter, 250, 1002, 1001);
+        ASSERT_FALSE(late);
+        EXPECT_EQ(late.error().code(), StorageClientCode::kTimeout);
+      }
     } else {
       ASSERT_FALSE(result);
       EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
