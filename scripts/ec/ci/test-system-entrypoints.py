@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
@@ -182,6 +183,27 @@ class SystemEntrypoints(unittest.TestCase):
             for name in names:
                 with self.subTest(suite=kind, case=name):
                     self.assertTrue(any(fnmatch.fnmatchcase(name, pattern) for pattern in filters[kind].split(":")))
+
+    def test_native_filters_cover_ec_cases_in_sources_and_includes(self):
+        root = Path(__file__).resolve().parents[3]
+        driver = regression.module(root / "scripts/ec/test-native-fragments.py", "inventory_native_driver")
+        # Filtered --gtest_list_tests alone cannot detect a missing fixture.
+        declaration = re.compile(r"^\s*TEST(?:_F)?\(\s*(TestEc[A-Z]\w*|EcHealthyCopy)\s*,\s*(\w+)\s*\)", re.M)
+        for folder, selection in (("client", driver.CLIENT_FILTER),
+                                  ("storage/store", driver.STORAGE_FILTER),
+                                  ("storage/service", driver.SERVICE_FILTER)):
+            cases = set()
+            for path in (root / "tests" / folder).rglob("*"):
+                if path.suffix not in {".cc", ".inc"}:
+                    continue
+                for suite, case in declaration.findall(path.read_text(encoding="utf-8")):
+                    name = f"{suite}.{case}"
+                    self.assertNotIn(name, cases, path)
+                    cases.add(name)
+            self.assertTrue(cases, folder)
+            missed = sorted(name for name in cases if not any(
+                fnmatch.fnmatchcase(name, part) for part in selection.split(":")))
+            self.assertEqual(missed, [], folder)
 
     def test_other_green_cases_do_not_satisfy_target_retirement_acceptance(self):
         required = {"storage": {"Retirement.DurableAndHeldTicket"},

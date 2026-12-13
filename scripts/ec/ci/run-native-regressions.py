@@ -196,6 +196,21 @@ SERVICE_MANDATORY |= {
     )
 }
 
+CLIENT_MANDATORY |= {
+    "EcHealthyCopy.JoinsAdmittedSiblingOnFailure",
+    "TestEcReadSpool.ReopensNamespaceWithMaximumEscapedCluster",
+    "TestEcFilePwritePoll.WaitRequiresAnOptedInRunningJobAndTimeForTheReply",
+    "TestEcTreeReadClient.RangeQuorumVerifiesUnrequestedDecodedShardBeforeDelivery",
+    "TestEcTreeReadClient.VerifiedPaddingSelectsOnlyIndependentRowsForEveryLossUpToThree",
+}
+SERVICE_MANDATORY |= {
+    "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
+    "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
+    "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
+    "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
+    "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
+}
+
 # Strict transport policy cases are functional checks, not RDMA hardware acceptance.
 TRANSPORT_REQUIRED = {
     "storage": {
@@ -429,6 +444,10 @@ def main():
         source / "src/client/cli/admin/EcExternalFenceCommands.cc",
         source / "src/fbs/meta/EcHostFence.cc",
         source / "tests/client/TestEcRpcFrameSizes.cc", source / "tests/client/TestEcRepairPipeline.cc",
+        source / "tests/client/TestEcHealthyCopy.cc", source / "tests/client/TestEcReadSpool.cc",
+        source / "tests/client/TestEcBlockRead.cc", source / "tests/client/TestEcFilePwriteClient.cc",
+        source / "tests/storage/service/TestEcHelperClockSamples.cc",
+        source / "tests/storage/service/TestEcHelperDeadline.cc",
         source / "tests/storage/service/TestEcStageService.cc",
         source / "tests/storage/service/TestEcService.cc",
         source / "tests/storage/service/EcAdmissionDeadline.h",
