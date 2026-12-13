@@ -82,7 +82,7 @@ Result<std::string> writeEvidence(const EcFilePwriteJournal &j, const EcPwriteOu
 }  // namespace
 EcStripeControl EcFileMount::control() const {
   return {shutdownDeadline_.value_or(std::chrono::steady_clock::now() + time_), {}, transport_, readQuorumFirst_,
-          false, waitRmwCompletion_};
+          false, waitRmwCompletion_, recoverReadBlocks_};
 }
 EcFileMount::~EcFileMount() {
   if (!stopped_) std::terminate();
@@ -93,13 +93,14 @@ Result<std::shared_ptr<EcFileMount>> EcFileMount::start(std::shared_ptr<EcFileMo
                                                         std::chrono::seconds time,
                                                         storage::client::EcRequestControl::TransportPolicy transport,
                                                         bool readQuorumFirst,
-                                                        bool waitRmwCompletion) {
+                                                        bool waitRmwCompletion,
+                                                        bool recoverReadBlocks) {
   if (!s || !d.meta || !d.storage || !d.mgmtd || !d.rmw || d.meta->clientId().uuid != s->clientNamespace() ||
       time < std::chrono::seconds(1) || time > std::chrono::hours(1) ||
       !storage::client::isExplicitEcTransportPolicy(transport))
     return makeError(StatusCode::kInvalidArg);
   auto self = std::shared_ptr<EcFileMount>(
-      new EcFileMount(std::move(s), std::move(d), time, transport, readQuorumFirst, waitRmwCompletion));
+      new EcFileMount(std::move(s), std::move(d), time, transport, readQuorumFirst, waitRmwCompletion, recoverReadBlocks));
   self->token_ = std::move(token);
   self->thread_ = std::thread([self] { self->loop(); });
   self->stopped_ = false;

@@ -209,6 +209,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     output.verifiedPayloadBytes += range->verifiedPayloadBytes.load(std::memory_order_relaxed);
     output.wholeStripesVerified += range->verifiedWholeStripe;
     output.fallbackStripes += range->fellBack;
+    output.rangeQuorumColumns += range->rangeQuorumColumns;
   }
   if (!error && copied != output.data.size()) error.emplace(StatusCode::kDataCorruption);
   if (!error) {

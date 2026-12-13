@@ -11,6 +11,7 @@ struct EcPinnedReadRange {
   std::atomic<uint32_t> storageCalls{}, verifiedPayloadBytes{};
   bool verifiedWholeStripe = false;
   bool fellBack = false;
+  uint16_t rangeQuorumColumns = 0;
 };
 
 }  // namespace hf3fs::client::ec::detail

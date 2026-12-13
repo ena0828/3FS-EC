@@ -40,6 +40,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_ITEM(ec_storage_transport, "tcp", [](const auto &value) { return value == "tcp" || value == "rdma"; });
   CONFIG_ITEM(ec_read_quorum_first, false);
   CONFIG_ITEM(ec_rmw_completion_wait, false);
+  CONFIG_ITEM(ec_recover_read_blocks, false);
   // Consecutive reads in one claimed job may share a permission check,
   // snapshot and failure result. One retains independent SQE admission.
   CONFIG_ITEM(ec_usrbio_read_batch, 1u, [](auto n) { return n >= 1 && n <= 16; });

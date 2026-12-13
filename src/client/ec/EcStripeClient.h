@@ -17,6 +17,9 @@ struct EcStripeControl {
   bool verifyWholeStripe = false;
   // Pwrite only. Enable after all potential workers support read-only Wait.
   bool waitRmwCompletion = false;
+  // Tree reads only. Verify and reconstruct just the unavailable block columns.
+  // An explicit whole-stripe digest check always takes precedence.
+  bool recoverReadBlocks = false;
 };
 
 // All IDs are supplied and persisted by the caller. Request UUIDs are separate

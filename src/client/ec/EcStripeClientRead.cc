@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 #include <folly/CancellationToken.h>
 
@@ -21,13 +22,22 @@ EcStripeReadOptions foregroundEcReadOptions(const std::array<std::optional<Statu
   return options;
 }
 
-Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShardView, 10> sources,
-                                                uint32_t shardBytes,
-                                                uint32_t offset,
-                                                uint32_t length,
-                                                std::span<char> logical) {
+namespace {
+using ReadColumns = std::bitset<storage::kEcIntegrityMaxBlocks>;
+
+// In range mode the buffer represents [begin, begin + size) in the pinned
+// stripe. Logical tail validation still uses the full stripe length.
+Result<EcReadBlockAssembly> assembleColumn(std::array<storage::EcCodecShardView, 10> sources,
+                                          uint32_t shardBytes,
+                                          uint32_t offset,
+                                          uint32_t length,
+                                          std::span<char> output,
+                                          size_t begin,
+                                          const meta::EcManifest *rangeManifest) {
+  const size_t logicalSize = rangeManifest ? rangeManifest->logicalLength : output.size();
   if (!shardBytes || shardBytes > storage::EcCodec::kMaxShardBytes || offset >= shardBytes || !length ||
-      length > shardBytes - offset || logical.size() > uint64_t(shardBytes) * sources.size())
+      length > shardBytes - offset || logicalSize > uint64_t(shardBytes) * sources.size() ||
+      begin > logicalSize || output.size() > logicalSize - begin)
     return makeError(StatusCode::kInvalidArg, "invalid EC read block extent");
   std::sort(sources.begin(), sources.end(), [](const auto &a, const auto &b) { return a.index < b.index; });
   std::array<size_t, 10> valid{};
@@ -36,11 +46,14 @@ Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShard
     if (sources[i].data.size() != length || sources[i].index >= 12 || (i && sources[i - 1].index == sources[i].index))
       return makeError(StatusCode::kInvalidArg, "invalid EC read block sources");
     const size_t start = i * shardBytes + offset;
-    if (start < logical.size()) valid[i] = std::min<size_t>(length, logical.size() - start);
+    if (start < logicalSize) valid[i] = std::min<size_t>(length, logicalSize - start);
     logicalBlockLength += valid[i];
   }
   auto copy = [&](size_t i, std::string_view bytes) {
-    if (valid[i]) std::copy_n(bytes.data(), valid[i], logical.data() + i * shardBytes + offset);
+    const size_t blockStart = i * shardBytes + offset;
+    const size_t left = std::max(begin, blockStart);
+    const size_t right = std::min(begin + output.size(), blockStart + valid[i]);
+    if (left < right) std::copy_n(bytes.data() + (left - blockStart), right - left, output.data() + (left - begin));
   };
   if (sources.back().index == 9) {
     // All ten distinct sources are data. No independently observed parity
@@ -55,6 +68,16 @@ Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShard
   // Stable source/byte pairs give all arrival permutations the same codec plan key.
   auto recovered = storage::EcCodec::recoverMissingData(sources, logicalBlockLength, length);
   RETURN_ON_ERROR(recovered);
+  if (rangeManifest) {
+    // No full logical SHA will be computed. Verify every decoded block,
+    // including padding and missing shards outside the requested interval.
+    const auto block = offset / storage::kEcIntegrityBlockBytes;
+    for (size_t i = 0; i < recovered->size(); ++i) {
+      if ((*recovered)[i].empty()) continue;
+      const auto &fragment = rangeManifest->fragments[i];
+      RETURN_ON_ERROR(storage::verifyEcIntegrityBlock(fragment.identity, fragment.integrity, block, (*recovered)[i]));
+    }
+  }
   for (const auto &source : sources) {
     if (source.index < valid.size()) copy(source.index, source.data);
   }
@@ -62,6 +85,15 @@ Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShard
     if (!(*recovered)[i].empty()) copy(i, (*recovered)[i]);
   }
   return EcReadBlockAssembly::Recovered;
+}
+}  // namespace
+
+Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShardView, 10> sources,
+                                                uint32_t shardBytes,
+                                                uint32_t offset,
+                                                uint32_t length,
+                                                std::span<char> logical) {
+  return assembleColumn(sources, shardBytes, offset, length, logical, 0, nullptr);
 }
 
 namespace {
@@ -151,7 +183,13 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   for (size_t i = 0; i != 10; ++i) views[i] = {selected->shards[i].index, selected->shards[i].result.payload.data};
   // Each actor writes disjoint ranges into a pre-sized logical buffer. No
   // resize, allocation or publication can occur while other actors write it.
-  CO_RETURN_ON_ERROR(assembleEcReadBlock(views, shardBytes, offset, length, work->logical));
+  const auto &range = work->session->range;
+  if (range && range->rangeQuorumColumns) {
+    CO_RETURN_ON_ERROR(assembleColumn(views, shardBytes, offset, length, work->logical, range->offset,
+                                     &work->pinned.manifest));
+  } else {
+    CO_RETURN_ON_ERROR(assembleEcReadBlock(views, shardBytes, offset, length, work->logical));
+  }
   // Local selector cleanup remains owned by EcBlockRead after this ready path.
   // Its 10+2 lease and this manager's outer lease both remain continuously held.
   co_return Void{};
@@ -188,14 +226,22 @@ CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
   co_return Void{};
 }
 
-// A true result verifies only the requested logical interval against pinned
-// systematic fragment descriptors. A false result requires full quorum recovery
-// on this very pin, including verification of the complete logical SHA.
-CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
-                                    RoutedReadTransport &transport,
-                                    const EcStripeClientReadState &state,
-                                    const EcStripeClientCore &core,
-                                    std::string &output) {
+bool unavailableForRange(const Status &error) {
+  const auto code = error.code();
+  return code == StorageClientCode::kChunkNotFound || code == StorageClientCode::kNotAvailable ||
+         code == StorageClientCode::kCommError || code == StorageClientCode::kRoutingError ||
+         code == StorageClientCode::kTimeout || code == StorageCode::kTargetStateInvalid ||
+         code == RPCCode::kTimeout || code == RPCCode::kSocketError || code == RPCCode::kConnectFailed ||
+         code == RPCCode::kSocketClosed || code == RPCCode::kSendFailed;
+}
+
+// Empty means all requested bytes were verified. All bits set requests
+// full recovery with the logical SHA, including on any integrity error.
+CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
+                                           RoutedReadTransport &transport,
+                                           const EcStripeClientReadState &state,
+                                           const EcStripeClientCore &core,
+                                           std::string &output) {
   const auto &range = *state.range;
   const auto &manifest = initial.pinned.manifest;
   const uint32_t width = manifest.fragments[0].integrity.wholeLength;
@@ -206,6 +252,9 @@ CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
   if (now >= state.control.deadline) co_return makeError(StorageClientCode::kTimeout);
   const auto directDeadline = now + (state.control.deadline - now) / 2;
   std::vector<CoTryTask<Void>> tasks;
+  // collectAllWindowed returns results in input order. A contiguous range
+  // intersects at most one interval in each systematic block.
+  std::array<uint8_t, 10 * storage::kEcIntegrityMaxBlocks> columns{};
   for (uint32_t copied = 0; copied < range.length;) {
     const auto cursor = range.offset + copied;
     const auto shard = cursor / width;
@@ -214,25 +263,31 @@ CoTryTask<bool> readSystematicRange(const EcBlockReadInput &initial,
     const auto bytes = manifest.fragments[shard].integrity.blocks[block].validLength;
     if (bytes <= skip) co_return makeError(StatusCode::kDataCorruption, "invalid systematic block extent");
     const auto length = std::min(range.length - copied, bytes - skip);
+    if (tasks.size() >= columns.size()) co_return makeError(StatusCode::kDataCorruption);
+    columns[tasks.size()] = block;
     tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, skip,
                                    std::span<char>(output).subspan(copied, length),
                                    {directDeadline, state.stop.getToken()}));
     copied += length;
   }
-  bool healthy = true;
+  ReadColumns missing;
   auto results = co_await folly::coro::collectAllWindowed(std::move(tasks), core.limits.readBlocks);
   CO_RETURN_ON_ERROR(core.active(state.control));
   if (state.stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-  for (const auto &result : results) {
+  for (size_t i = 0; i < results.size(); ++i) {
+    const auto &result = results[i];
     if (result) continue;
     const auto code = result.error().code();
     if (code == StatusCode::kAuthenticationFail || code == StatusCode::kTokenMismatch ||
         code == StatusCode::kTokenStale || code == MetaCode::kNoPermission ||
         code == StorageClientCode::kRequestCanceled)
       co_return makeError(result.error());
-    healthy = false;
+    if (state.control.recoverReadBlocks && unavailableForRange(result.error()))
+      missing.set(columns[i]);
+    else
+      missing.set();
   }
-  co_return healthy;
+  co_return missing;
 }
 
 CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core,
@@ -297,25 +352,37 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       (state->range->offset >= pinned.manifest.logicalLength ||
        state->range->length > pinned.manifest.logicalLength - state->range->offset))
     co_return makeError(StatusCode::kDataCorruption, "range exceeds pinned logical length");
+  ReadColumns required;
+  required.set();
   if (state->range && !state->control.verifyWholeStripe && state->range->length < pinned.manifest.logicalLength) {
     auto direct = co_await readSystematicRange(*initial, *transport, *state, *core, output.logicalData);
     CO_RETURN_ON_ERROR(direct);
-    if (*direct) {
+    if (direct->none()) {
       output.readyElapsed = std::chrono::steady_clock::now() - started;
       co_return output;
     }
     state->range->fellBack = true;
+    if (direct->count() < blocks) {
+      required = *direct;
+      state->range->rangeQuorumColumns = required.count();
+    }
   }
   reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds);
-  output.logicalData.resize(pinned.manifest.logicalLength);
+  if (required.all()) output.logicalData.resize(pinned.manifest.logicalLength);
   auto work = std::make_shared<BlockWork>(core, state, *reader, pinned, std::move(grants), routes, options, output.logicalData);
   std::vector<CoTask<void>> tasks;
   tasks.reserve(blocks);
-  for (uint32_t block = 0; block != blocks; ++block) tasks.push_back(blockOwned(work, block));
+  for (uint32_t block = 0; block != blocks; ++block) {
+    if (required.test(block)) tasks.push_back(blockOwned(work, block));
+  }
   co_await folly::coro::collectAllWindowed(std::move(tasks), core->limits.readBlocks);
   if (work->error) co_return makeError(*work->error);
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  if (!required.all()) {
+    output.readyElapsed = std::chrono::steady_clock::now() - started;
+    co_return output;
+  }
   std::array<std::string_view, 10> data{};
   data[0] = output.logicalData;
   auto actual = meta::computeEcLogicalSha256(data, output.logicalData.size());
