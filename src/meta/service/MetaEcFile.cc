@@ -4,6 +4,7 @@
 
 #include "MetaOperator.h"
 #include "client/storage/EcRmwTransport.h"
+#include "meta/components/EcMutationSourceDrain.h"
 #include "meta/components/EcRmwPlanIssuer.h"
 #include "meta/components/EcRmwPublicationVerifier.h"
 #include "meta/store/EcFileDataInstaller.h"
@@ -240,26 +241,8 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
       return EcTreeSourcePinCatalog::startClosing(txn, pin, coordinator.authority(), req.sourceRevocation);
     });
     CO_RETURN_ON_ERROR(closing);
-    for (size_t i = 0; i < closing->identity.endpoints.count; ++i) {
-      if (ecTerminalAt(*closing, i)) continue;
-      auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &txn) {
-        return EcTreeSourcePinCatalog::recordRetirement(txn, pin, i, coordinator.controlKey());
-      });
-      CO_RETURN_ON_ERROR(retired);
-      if (ecTerminalAt(*retired, i)) continue;
-      CO_RETURN_ON_ERROR(ready(control));
-      auto observation = co_await exchangeEcDrain(storage, *closing, i, coordinator.controlKey(), wallSeconds, control);
-      CO_RETURN_ON_ERROR(observation);
-      if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
-        co_return makeError(StorageClientCode::kResourceBusy,
-                            "source drain is pending; retry the same child and revocations");
-      CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
-        auto stored = co_await EcTreeSourcePinCatalog::recordAck(
-            txn, pin, i, coordinator.controlKey(), observation->request, observation->ack);
-        CO_RETURN_ON_ERROR(stored);
-        co_return Void{};
-      }));
-    }
+    CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
+        db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*closing), wallSeconds, control));
     CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
       auto released = co_await EcTreeSourcePinCatalog::finishRelease(txn, pin, coordinator.controlKey());
       CO_RETURN_ON_ERROR(released);

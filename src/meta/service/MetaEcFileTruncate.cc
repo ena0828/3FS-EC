@@ -4,6 +4,7 @@
 
 #include "MetaOperator.h"
 #include "client/storage/EcRmwTransport.h"
+#include "meta/components/EcMutationSourceDrain.h"
 #include "meta/components/EcRmwPlanIssuer.h"
 #include "meta/components/EcRmwPublicationVerifier.h"
 #include "meta/store/EcFileTruncateCatalog.h"
@@ -229,25 +230,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     return EcTreeSourcePinCatalog::startClosing(tx, pin, coordinator.authority(), req.sourceRevocation);
   });
   CO_RETURN_ON_ERROR(source);
-  for (size_t n = 0; n < source->identity.endpoints.count; ++n) {
-    if (ecTerminalAt(*source, n)) continue;
-    auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
-      return EcTreeSourcePinCatalog::recordRetirement(tx, pin, n, coordinator.controlKey());
-    });
-    CO_RETURN_ON_ERROR(retired);
-    if (ecTerminalAt(*retired, n)) continue;
-    CO_RETURN_ON_ERROR(ready(control));
-    auto observation = co_await exchangeEcDrain(storage, *source, n, coordinator.controlKey(), wallSeconds, control);
-    CO_RETURN_ON_ERROR(observation);
-    if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
-      co_return makeError(StorageClientCode::kResourceBusy);
-    CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
-      auto stored = co_await EcTreeSourcePinCatalog::recordAck(
-          tx, pin, n, coordinator.controlKey(), observation->request, observation->ack);
-      CO_RETURN_ON_ERROR(stored);
-      co_return Void{};
-    }));
-  }
+  CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
+      db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*source), wallSeconds, control));
   CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
     auto released = co_await EcTreeSourcePinCatalog::finishRelease(tx, pin, coordinator.controlKey());
     CO_RETURN_ON_ERROR(released);

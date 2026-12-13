@@ -5,14 +5,13 @@
 
 #include "MetaOperator.h"
 #include "client/storage/EcRmwTransport.h"
+#include "meta/components/EcMutationSourceDrain.h"
 #include "meta/components/EcRmwPlanIssuer.h"
 #include "meta/components/EcRmwPublicationVerifier.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/EcFileRepairCatalog.h"
 #include "meta/store/EcSharedRepairCatalog.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
-#include "meta/store/detail/EcSourceEvidenceTxn.h"
-#include "meta/store/detail/EcTreeSourceAck.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -227,27 +226,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
     return EcTreeSourcePinCatalog::startClosing(tx, pin, coordinator.authority(), req.sourceRevocation);
   });
   CO_RETURN_ON_ERROR(source);
-  ec_tree_detail::SourceEvidenceTransaction receipts(db, Tx::Profile::Repair);
-  if (!ecAllTerminal(*source)) {
-    auto retired = co_await receipts.record([&](Tx &tx) {
-      return ec_tree_detail::recordSourceRetirements(tx, pin, source->identity, coordinator.controlKey());
-    });
-    CO_RETURN_ON_ERROR(retired);
-    source = std::move(retired);
-  }
-  for (size_t n = 0; n < source->identity.endpoints.count; ++n) {
-    if (ecTerminalAt(*source, n)) continue;
-    CO_RETURN_ON_ERROR(ready(control));
-    auto observation = co_await exchangeEcDrain(storage, *source, n, coordinator.controlKey(), wallSeconds, control);
-    CO_RETURN_ON_ERROR(observation);
-    if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
-      co_return makeError(StorageClientCode::kResourceBusy);
-    auto stored = co_await receipts.record([&](Tx &tx) {
-      return EcTreeSourcePinCatalog::recordAck(tx, pin, n, coordinator.controlKey(),
-                                                observation->request, observation->ack);
-    });
-    CO_RETURN_ON_ERROR(stored);
-  }
+  CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
+      db, Tx::Profile::Repair, storage, coordinator.controlKey(), pin, std::move(*source), wallSeconds, control));
   CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
     auto released = co_await EcTreeSourcePinCatalog::finishRelease(tx, pin, coordinator.controlKey());
     CO_RETURN_ON_ERROR(released);
