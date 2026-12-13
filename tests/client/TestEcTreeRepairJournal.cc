@@ -1,6 +1,10 @@
 #include <algorithm>
+#include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
+#include <sys/resource.h>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
 #include <gtest/gtest.h>
 
@@ -67,7 +71,73 @@ LegacyRepairIntentV1 legacyIntent(const meta::EcFileRepairIntent &i) {
   old.nodeIds = i.nodeIds;
   return old;
 }
+
+Result<EcTreeRepairRun> initialRun() {
+  meta::EcFileSessionRecord s;
+  s.intent.object = {meta::InodeId(715), Uuid::random()};
+  s.intent.birth = Uuid::random();
+  s.intent.owner = {flat::Uid(701), Uuid::random()};
+  s.intent.session = Uuid::random();
+  s.intent.rights = 3;
+  meta::EcTreeRoot root;
+  root.object = s.intent.object;
+  root.birth = s.intent.birth;
+  root.root = Uuid::random();
+  return prepareEcTreeRepair(s, root, "creation", 0, 3, meta::EcFileRepairMode::ClientPipeline,
+                             {2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+}
+
+// Run with private process limits. Return through this function so the
+// temporary directory is reclaimed before the death-test child exits.
+int failInitialWrite(const EcTreeRepairRun &run) {
+  folly::test::TemporaryDirectory temp;
+  const auto path = std::filesystem::path(temp.path().string()) / "repair";
+  struct rlimit saved {};
+  if (::getrlimit(RLIMIT_FSIZE, &saved) || std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) return 10;
+  auto limited = saved;
+  limited.rlim_cur = 0;
+  if (::setrlimit(RLIMIT_FSIZE, &limited)) return 11;
+  auto first = EcTreeRepairJournal::create(path, run);
+  if (::setrlimit(RLIMIT_FSIZE, &saved)) return 12;
+  if (first || first.error().code() != StatusCode::kIOError) return 13;
+  if (std::filesystem::exists(path)) return 14;
+  auto retry = EcTreeRepairJournal::create(path, run);
+  if (!retry) return 15;
+  retry->reset();
+  auto opened = EcTreeRepairJournal::resume(path);
+  if (!opened || (*opened)->latest() || serde::serialize((*opened)->record()) != serde::serialize(run)) return 16;
+  return 0;
+}
 }  // namespace
+
+TEST(TestEcTreeRepairJournal, FailedInitialWriteDoesNotOccupyTheReservedPath) {
+  auto run = initialRun();
+  ASSERT_OK(run);
+  const auto priorStyle = ::testing::GTEST_FLAG(death_test_style);
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  SCOPE_EXIT { ::testing::GTEST_FLAG(death_test_style) = priorStyle; };
+  ASSERT_EXIT(std::_Exit(failInitialWrite(*run)), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(TestEcTreeRepairJournal, NeverReplacesAnExistingDirectoryOrAnUnlockedRecord) {
+  auto first = initialRun();
+  auto second = initialRun();
+  ASSERT_OK(first);
+  ASSERT_OK(second);
+  ASSERT_NE(first->intent.operation, second->intent.operation);
+  folly::test::TemporaryDirectory temp;
+  const auto parent = std::filesystem::path(temp.path().string());
+  ASSERT_TRUE(std::filesystem::create_directory(parent / "empty"));
+  EXPECT_FALSE(EcTreeRepairJournal::create(parent / "empty", *first));
+  EXPECT_TRUE(std::filesystem::is_empty(parent / "empty"));
+  auto created = EcTreeRepairJournal::create(parent / "chosen", *first);
+  ASSERT_OK(created);
+  created->reset();
+  EXPECT_FALSE(EcTreeRepairJournal::create(parent / "chosen", *second));
+  auto reopened = EcTreeRepairJournal::resume(parent / "chosen");
+  ASSERT_OK(reopened);
+  EXPECT_EQ(serde::serialize((*reopened)->record()), serde::serialize(*first));
+}
 
 TEST(TestEcTreeRepairJournal, LegacyIntentRecordAndJournalBytesRemainCompatible) {
   meta::EcFileSessionRecord session;

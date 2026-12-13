@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
@@ -69,16 +70,25 @@ Result<std::unique_ptr<EcTreeRepairJournal>> EcTreeRepairJournal::open(const std
     Fd parent(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (parent.value < 0) return makeError(io("open run parent").error());
     const auto name = path.filename().string();
-    if (initial && ::mkdirat(parent.value, name.c_str(), 0700))
-      return makeError(io("create new run directory").error());
-    Fd directory(::openat(parent.value, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    // Dispatch distinguishes an unprepared reservation from a run with a fixed
+    // identity by the existence of this path. Never expose a partial first record.
+    auto staging = name;
+    if (initial) {
+      struct stat existing {};
+      if (::fstatat(parent.value, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0)
+        return makeError(StatusCode::kIOError, "repair run already exists");
+      if (errno != ENOENT) return makeError(io("check repair run name").error());
+      staging = fmt::format(".pending-repair-{}", Uuid::random().toHexString());
+      if (staging == name) return makeError(StatusCode::kInvalidArg);
+      if (::mkdirat(parent.value, staging.c_str(), 0700)) return makeError(io("stage repair run").error());
+    }
+    Fd directory(::openat(parent.value, staging.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.value < 0) return makeError(io("open run directory").error());
     struct stat st {};
     if (::fstat(directory.value, &st)) return makeError(io("stat run directory").error());
     if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0077))
       return makeError(StatusCode::kInvalidFormat, "run directory must be owner-only");
-    if (initial && (::fchmod(directory.value, 0700) || ::fsync(parent.value)))
-      return makeError(io("persist new run directory").error());
+    if (initial && ::fchmod(directory.value, 0700)) return makeError(io("set repair run permissions").error());
     Fd lock(::openat(directory.value,
                      ".lock",
                      (readOnly ? O_RDONLY : (O_RDWR | O_CREAT)) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
@@ -93,6 +103,11 @@ Result<std::unique_ptr<EcTreeRepairJournal>> EcTreeRepairJournal::open(const std
     if (initial) {
       journal->record_ = std::move(*initial);
       RETURN_ON_ERROR(journal->writeNew("record.data", *encoded));
+      // writeNew has synced the file and its directory. Keep the lock across
+      // the rename and never replace a competing creator, even an empty directory.
+      if (::renameat2(parent.value, staging.c_str(), parent.value, name.c_str(), RENAME_NOREPLACE))
+        return makeError(io("publish repair run exclusively").error());
+      if (::fsync(parent.value)) return makeError(io("persist repair run name").error());
       return journal;
     }
     CHECK_RESULT(recordText, journal->read("record.data"));
