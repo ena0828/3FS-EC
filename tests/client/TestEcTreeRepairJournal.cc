@@ -139,6 +139,66 @@ TEST(TestEcTreeRepairJournal, NeverReplacesAnExistingDirectoryOrAnUnlockedRecord
   EXPECT_EQ(serde::serialize((*reopened)->record()), serde::serialize(*first));
 }
 
+TEST(TestEcTreeRepairJournal, UnpublishedDirectoryCannotBecomeAnExplicitRun) {
+  auto run = initialRun();
+  ASSERT_OK(run);
+  folly::test::TemporaryDirectory temp;
+  const auto parent = std::filesystem::path(temp.path().string());
+  // Reproduce the directory contents after record sync but before the exclusive rename.
+  const auto chosen = parent / "chosen";
+  auto made = EcTreeRepairJournal::create(chosen, *run);
+  ASSERT_OK(made);
+  made->reset();
+  const auto pending = parent / fmt::format(".pending-repair-{}", Uuid::random().toHexString());
+  std::filesystem::rename(chosen, pending);
+  ASSERT_ERROR(EcTreeRepairJournal::resume(pending), StatusCode::kInvalidArg);
+  ASSERT_ERROR(EcTreeRepairJournal::inspectExisting(pending), StatusCode::kInvalidArg);
+  ASSERT_ERROR(EcTreeRepairJournal::resume(pending.native() + '\0' + "extra"), StatusCode::kInvalidArg);
+  ASSERT_TRUE(std::filesystem::remove(pending / ".lock"));
+  ASSERT_ERROR(EcTreeRepairJournal::resume(pending), StatusCode::kInvalidArg);
+  ASSERT_FALSE(std::filesystem::exists(pending / ".lock"));
+
+  auto retry = initialRun();
+  ASSERT_OK(retry);
+  auto published = EcTreeRepairJournal::create(chosen, *retry);
+  ASSERT_OK(published);
+  published->reset();
+  auto resumed = EcTreeRepairJournal::resume(chosen);
+  ASSERT_OK(resumed);
+  EXPECT_EQ(serde::serialize((*resumed)->record()), serde::serialize(*retry));
+  EXPECT_TRUE(std::filesystem::is_regular_file(pending / "record.data"));
+}
+
+TEST(TestEcTreeRepairJournal, OnlyCanonicalRandomUuidStagingNamesAreReserved) {
+  auto run = initialRun();
+  ASSERT_OK(run);
+  folly::test::TemporaryDirectory temp;
+  const auto parent = std::filesystem::path(temp.path().string());
+  for (char variant : std::string_view("89ab")) {
+    const auto path = parent / fmt::format(".pending-repair-12345678-1234-4abc-{}def-123456789abc", variant);
+    ASSERT_ERROR(EcTreeRepairJournal::create(path, *run), StatusCode::kInvalidArg);
+  }
+  ASSERT_TRUE(std::filesystem::is_empty(parent));
+  for (const auto *name : {".pending-repair-debug",
+                           ".pending-repair-12345678-1234-4ABC-8def-123456789abc",
+                           ".pending-repair-12345678-1234-3abc-8def-123456789abc",
+                           ".pending-repair-12345678-1234-4abc-7def-123456789abc",
+                           ".pending-repair-12345678-1234-4abc-cdef-123456789abc",
+                           ".pending-repair-1234567812344abc8def123456789abc",
+                           ".pending-repair-12345678-1234-4abc-8def-123456789abc.old",
+                           "other\\.pending-repair-12345678-1234-4abc-8def-123456789abc"}) {
+    SCOPED_TRACE(name);
+    const auto path = parent / name;
+    auto made = EcTreeRepairJournal::create(path, *run);
+    ASSERT_OK(made);
+    made->reset();
+    ASSERT_OK(EcTreeRepairJournal::inspectExisting(path));
+    auto resumed = EcTreeRepairJournal::resume(path);
+    ASSERT_OK(resumed);
+    EXPECT_EQ(serde::serialize((*resumed)->record()), serde::serialize(*run));
+  }
+}
+
 TEST(TestEcTreeRepairJournal, LegacyIntentRecordAndJournalBytesRemainCompatible) {
   meta::EcFileSessionRecord session;
   session.intent.object = {meta::InodeId(713), Uuid::random()};

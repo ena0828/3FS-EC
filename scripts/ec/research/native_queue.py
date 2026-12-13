@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from uuid import UUID
+from uuid import RFC_4122, UUID
 
 if __package__:
     from .adaptive_stripes import AdaptiveStripePlanner, WeightedStripePlanner
@@ -33,6 +33,24 @@ def is_stripe_policy(cfg):
 
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _validate_run_dir(value):
+    # Check the raw POSIX basename. Path would silently strip a trailing slash or "/.".
+    if (not isinstance(value, str) or "\0" in value or not os.path.isabs(value)
+            or ".." in Path(value).parts or os.path.basename(value) in ("", ".")):
+        raise ValueError("expected an explicit absolute repair journal directory")
+    name = os.path.basename(value)
+    prefix = ".pending-repair-"
+    if name.startswith(prefix):
+        suffix = name[len(prefix):]
+        try:
+            token = UUID(suffix)
+        except ValueError:
+            return
+        # Match EcTreeRepairJournal::validatePath before reserving a job or replaying it.
+        if token.variant == RFC_4122 and token.version == 4 and str(token) == suffix:
+            raise ValueError("repair run name is reserved for unpublished journals")
 
 
 def _new_planner(cfg):
@@ -75,9 +93,9 @@ def open_queue(database, config, *, create=True, cleanup_only=False):
     if (not stripe_policy and len(jobs) != 4) or {str(i) for i in normalized["reference"]} != set(jobs):
         raise ValueError("registered candidate identifiers do not match the policy")
     for job in jobs.values():
+        _validate_run_dir(job["run_dir"])
         expected = job["expect"]
-        if (not Path(job["run_dir"]).is_absolute() or ".." in Path(job["run_dir"]).parts
-                or not isinstance(expected, dict) or set(expected) - {"repair_layout"} != set(_OBJECT + _GEOMETRY)
+        if (not isinstance(expected, dict) or set(expected) - {"repair_layout"} != set(_OBJECT + _GEOMETRY)
                 or expected.get("repair_layout", "full") not in ("full", "shared")):
             raise ValueError("incomplete journal or native binding")
         if "repair_layout" in expected:

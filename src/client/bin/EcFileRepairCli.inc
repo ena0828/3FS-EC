@@ -135,8 +135,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
                          "repair_client_read_order requires repair/resume and must be plan, staggered or block-first"), 2);
     if (transfers && (cfg.repair_copy_window() == 0 || cfg.repair_copy_window() > 4))
       return fail(Status(StatusCode::kInvalidArg, "repair_copy_window must be 1..4"), 2);
-    if (cfg.run_dir().empty() || !std::filesystem::path(cfg.run_dir()).is_absolute())
-      return fail(Status(StatusCode::kInvalidArg, "repair requires an explicit absolute run_dir"), 2);
+    auto runPath = EcTreeRepairJournal::validatePath(cfg.run_dir());
+    if (!runPath) return fail(std::move(runPath.error()), 2);
     if (!cfg.inode_decimal().empty() || !cfg.incarnation().empty() || !cfg.birth().empty() ||
         !cfg.file_path().empty() || !cfg.offset_decimal().empty() || !cfg.length_decimal().empty() ||
         !cfg.input_file().empty() || !cfg.output_file().empty())

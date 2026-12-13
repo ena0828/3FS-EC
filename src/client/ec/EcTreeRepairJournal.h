@@ -54,6 +54,7 @@ Result<std::string> encodeEcTreeRepairState(const EcTreeRepairState &);
 Result<EcTreeRepairState> decodeEcTreeRepairState(std::string_view);
 class EcTreeRepairJournal {
  public:
+  static Result<Void> validatePath(const std::filesystem::path &);
   static Result<std::unique_ptr<EcTreeRepairJournal>> create(const std::filesystem::path &, EcTreeRepairRun);
   static Result<std::unique_ptr<EcTreeRepairJournal>> resume(const std::filesystem::path &);
   // Existing lock only; no journal writes or durability reconfirmation.

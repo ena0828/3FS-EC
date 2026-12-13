@@ -339,6 +339,53 @@ class StripeDispatchTest(unittest.TestCase):
         record.update(changes)
         return record
 
+    def test_unpublished_run_names_cannot_register_or_replay(self):
+        args = self._dispatcher()
+        args.initialize = True
+        job = self.cfg["jobs"]["7"]
+        names = [f".pending-repair-12345678-1234-4abc-{variant}def-123456789abc" for variant in "89ab"]
+        for index, name in enumerate(names + ["run/", "run/.", "run\0extra"]):
+            with self.subTest(name=name), patch.object(dispatch, "native") as cli:
+                args.database = self.path.parent / f"staging-{index}.db"
+                job["run_dir"] = str(self.path.parent) + "/" + name
+                args.registration.write_text(encode(self.cfg))
+                with self.assertRaises(ValueError):
+                    dispatch.step(args)
+                cli.assert_not_called()
+                self.assertFalse(args.database.exists())
+
+        # Recreate a prior registration with the same name on disk and in the input.
+        job["run_dir"] = str(self.path.parent / names[0])
+        args.registration.write_text(encode(self.cfg))
+        args.database, args.initialize = self.path, False
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE settings SET value=? WHERE id=1", (encode(self.cfg),))
+        db.close()
+        with patch.object(dispatch, "native") as cli, self.assertRaisesRegex(ValueError, "unpublished"):
+            dispatch.step(args)
+        cli.assert_not_called()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM actions").fetchone(), (0,))
+        db.close()
+
+    def test_non_staging_run_names_remain_usable(self):
+        args = self._dispatcher()
+        names = (".pending-repair-debug",
+                 ".pending-repair-12345678-1234-4ABC-8def-123456789abc",
+                 ".pending-repair-12345678-1234-3abc-8def-123456789abc",
+                 ".pending-repair-12345678-1234-4abc-7def-123456789abc",
+                 ".pending-repair-12345678-1234-4abc-cdef-123456789abc",
+                 ".pending-repair-1234567812344abc8def123456789abc",
+                 ".pending-repair-12345678-1234-4abc-8def-123456789abc.old",
+                 r"other\.pending-repair-12345678-1234-4abc-8def-123456789abc")
+        for i, name in enumerate(names):
+            self.cfg["jobs"][str(i)]["run_dir"] = str(self.path.parent / name)
+        args.registration.write_text(encode(self.cfg))
+        args.database, args.initialize = self.path.parent / "similar.db", True
+        self.assertEqual(dispatch.step(args), ("registered", None))
+        with open_queue(args.database, self.cfg, create=False) as q:
+            self.assertEqual(q.next_action(), ("unbound", 7))
+
     def test_command_rejects_invalid_geometry_before_creating_a_database(self):
         args = self._dispatcher()
         args.initialize = True
