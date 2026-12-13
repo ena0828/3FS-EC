@@ -1699,6 +1699,72 @@ class TestEcNativeRepairService : public TestEcStageService {
 #include "EcHelperTransportNativeTests.inc"
 #include "EcHelperStampNativeTests.inc"
 
+TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen) {
+  using namespace hf3fs::client::ec;
+  auto value = prepare({0, 11}, 8 * kEcIntegrityBlockBytes, 4);
+  ASSERT_OK(value);
+  auto wire = directRequest(*value);
+  ASSERT_OK(wire);
+  auto transport = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+                                                     nullptr, wire->delegation);
+  ASSERT_OK(transport);
+  ASSERT_TRUE((*transport)->usesHelperClockHandshake());
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  const auto first = control();
+  ASSERT_OK(blockingWait((*transport)->helperDirectBlock(value->plan, 0, {first.deadline, first.cancellation})));
+  ASSERT_EQ(directTrace().appends.size(), 2u);
+
+  // Hold the real data permits after a durable prefix. The clock probe and
+  // first hop can still run, but the local read cannot enter the worker.
+  const auto calls = clockDirects_.load();
+  {
+    auto &budget = StorageEcStageAuthorizationTestAccess::fragmentBudget(components_->storageOperator);
+    ASSERT_EQ(budget.getUsableTokens(), 2u);
+    ASSERT_TRUE(budget.try_wait());
+    SCOPE_EXIT { budget.signal(); };
+    ASSERT_TRUE(budget.try_wait());
+    SCOPE_EXIT { budget.signal(); };
+    const auto next = control();
+    ASSERT_ERROR(blockingWait((*transport)->helperDirectBlock(value->plan, 1, {next.deadline, next.cancellation})),
+                 StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_EQ(clockDirects_.load(), calls + 1);
+    ASSERT_EQ(directTrace().appendAttempts.size(), 2u);
+  }
+  CancellationSource canceled;
+  canceled.requestCancellation();
+  for (uint8_t i = 0; i < 2; ++i) {
+    ASSERT_ERROR(blockingWait((*transport)->begin(value->plan, i, {control().deadline, canceled.getToken()})),
+                 StorageCode::kEcSealOutcomeUnknown);
+  }
+  // Restore data capacity before recreating the server. Do not issue a new
+  // plan, a new target identity or a new reservation after the refusal.
+  config_.storage().set_max_concurrent_ec_requests(8);
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  for (const auto &fixed : value->bindings.targets) {
+    auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+    ASSERT_OK(state);
+    ASSERT_OK(validateEcStageStateV2(*state, fixed.request, fixed.grant.claims));
+    ASSERT_EQ(state->state, 1);
+    ASSERT_EQ(state->prefixBytes, kEcIntegrityBlockBytes);
+    ASSERT_FALSE(state->pendingBlock);
+  }
+  auto resumed = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+                                                   nullptr, wire->delegation);
+  ASSERT_OK(resumed);
+  folly::CPUThreadPoolExecutor executor(2);
+  const auto retry = control();
+  auto sealed = blockingWait(EcRepairPipeline::run(value->plan, *resumed, EcRepairMode::HelperChain,
+      {retry.deadline, retry.cancellation}, executor, nullptr, EcRepairDelivery::HelperDirect));
+  ASSERT_OK(sealed);
+  ASSERT_EQ(sealed->planDigest, value->plan->digest());
+  ASSERT_EQ(sealed->targetCount, 2u);
+  for (uint8_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(serde::equals(sealed->receipts[i], repair_test::receipt(value->plan->input().targets[i])));
+  }
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
 TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);

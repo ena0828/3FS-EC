@@ -243,6 +243,7 @@ SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.ActivationDelayRoundsUpAndUnknownFormatsKeepTheFullTick",
     "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
+    "TestEcDefaultRepairClock.DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",

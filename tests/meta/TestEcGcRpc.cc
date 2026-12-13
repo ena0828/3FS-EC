@@ -23,13 +23,9 @@
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
-// Same existing test-access seam as TestEcStageService; no production hook.
-class StorageEcStageAuthorizationTestAccess {
- public:
-  static void clock(StorageOperator &op, std::function<uint64_t()> now) { op.ecAuthorizationNow_ = std::move(now); }
-};
 namespace {
 using namespace meta::server;
 using Codec = ec_gc_control_detail::Codec;
