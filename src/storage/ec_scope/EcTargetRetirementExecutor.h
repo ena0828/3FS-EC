@@ -27,6 +27,7 @@ class EcTargetRetirementExecutor final {
                                                    EcTargetRetirementRequest request,
                                                    std::shared_ptr<StorageTarget> target);
   Result<Void> validateRequest(EcTargetRetirementAction action, const EcTargetRetirementRequest &request) const;
+  CoTryTask<Void> awaitValidRequest(EcTargetRetirementAction action, const EcTargetRetirementRequest &request);
   void stopAndJoin();
 
  private:

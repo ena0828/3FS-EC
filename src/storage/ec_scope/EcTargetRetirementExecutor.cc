@@ -4,6 +4,7 @@
 #include <folly/experimental/coro/Baton.h>
 
 #include "storage/store/StorageTarget.h"
+#include "storage/update/EcDiscoveryActivation.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -68,6 +69,13 @@ Result<Void> EcTargetRetirementExecutor::validateRequest(EcTargetRetirementActio
                                                          const EcTargetRetirementRequest &request) const {
   return verifyEcTargetRetirement(*key_, request, authority_, node_, action, clock_());
 }
+CoTryTask<Void> EcTargetRetirementExecutor::awaitValidRequest(EcTargetRetirementAction action,
+                                                              const EcTargetRetirementRequest &request) {
+  auto verify = [this, action, &request](uint64_t sampled) {
+    return verifyEcTargetRetirement(*key_, request, authority_, node_, action, sampled);
+  };
+  return awaitEcControlActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
+}
 void EcTargetRetirementExecutor::stopAndJoin() {
   if (stopped_.test_and_set()) return;
   // The calling coordinator thread must leave coroutine executors runnable.
@@ -91,7 +99,7 @@ CoTryTask<EcTargetRetirementObservation> EcTargetRetirementExecutor::executeImpl
   if (!session) co_return makeError(session.error());
   if (!budget_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy, "EC control admission limit reached");
   auto releaseBudget = folly::makeGuard([this] { budget_.signal(); });
-  auto verified = verifyEcTargetRetirement(*key_, request, authority_, node_, action, clock_());
+  auto verified = validateRequest(action, request);
   if (!verified) co_return makeError(verified.error());
   if (!target || !target->usesEcStagingEngine()) {
     co_return makeError(StorageCode::kTargetStateInvalid,

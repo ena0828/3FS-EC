@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/storage/service/EcAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -94,6 +96,7 @@ class RetirementReplyDropService : public StorageService {
 class TestEcTargetRetirementService : public ::testing::Test {
  protected:
   virtual bool retirementEnabled() const { return true; }
+  virtual void configureReceiverClock(StorageOperator &) {}
   void SetUp() override {
     struct statfs fs {};
     ASSERT_EQ(::statfs(directory.path().c_str(), &fs), 0);
@@ -144,6 +147,7 @@ class TestEcTargetRetirementService : public ::testing::Test {
     components = std::make_unique<Components>(config);
     components->appInfo.nodeId = nodeId;
     ASSERT_OK(components->storageTargets.load(loader));
+    configureReceiverClock(components->storageOperator);
     ASSERT_OK(components->storageOperator.init(1));
     initialized = true;
     CreateTargetReq create;
@@ -372,6 +376,94 @@ TEST_F(TestEcTargetRetirementService, ChangedAuthorityIdentityAndTamperedRequest
   auto query = signEcTargetRetirement(*key, intent, intent.issuedAtSeconds);
   ASSERT_OK(query);
   ASSERT_FALSE(blockingWait(storageClient->queryEcTargetRetirement(*query, key, requestControl())));
+}
+
+class TestEcTargetRetirementClock : public TestEcTargetRetirementService {
+ protected:
+  void configureReceiverClock(StorageOperator &op) override {
+    StorageEcAuthorizationTestAccess::clock(op, [this] {
+      std::lock_guard lock(mutex_);
+      return samples_[std::min(reads_++, samples_.size() - 1)];
+    });
+  }
+
+  // Service entry, timer completion, admission, worker, persistent observation.
+  void setTimes(uint64_t first, uint64_t second, uint64_t remaining) {
+    std::lock_guard lock(mutex_);
+    samples_ = {first, second, remaining};
+    reads_ = 0;
+  }
+  size_t reads() {
+    std::lock_guard lock(mutex_);
+    return reads_;
+  }
+
+ private:
+  std::mutex mutex_;
+  size_t reads_ = 0;
+  std::array<uint64_t, 3> samples_{};
+};
+
+TEST_F(TestEcTargetRetirementClock, AdjacentPrepareAndQueryResolveOneLostReply) {
+  auto intent = claims();
+  const auto issued = intent.issuedAtSeconds;
+  auto request = signEcTargetRetirement(*key, intent, issued);
+  ASSERT_OK(request);
+  ASSERT_OK(scope->prepare(binding()));
+  setTimes(issued - 1, issued, issued);
+  replyDrop.arm();
+  ASSERT_ERROR(blockingWait(storageClient->prepareEcTargetRetirement(*request, key, requestControl())),
+               StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_EQ(reads(), 5u);
+  auto lost = replyDrop.snapshot();
+  ASSERT_TRUE(lost.dropped);
+  ASSERT_OK(verifyEcTargetRetirementObservation(*key, *lost.dropped, *request));
+  ASSERT_ERROR(scope->tryAdmit(binding()), StatusCode::kTokenStale);
+
+  intent.action = EcTargetRetirementAction::Query;
+  intent.nonce = Uuid::random();
+  auto query = signEcTargetRetirement(*key, intent, issued);
+  ASSERT_OK(query);
+  setTimes(issued - 1, issued, issued);
+  auto result = blockingWait(storageClient->queryEcTargetRetirement(*query, key, requestControl()));
+  ASSERT_OK(result);
+  EXPECT_EQ(reads(), 5u);
+  ASSERT_OK(verifyEcTargetRetirementObservation(*key, *result, *query));
+  EXPECT_EQ(result->claims.retirementDigest, lost.dropped->claims.retirementDigest);
+  EXPECT_EQ(result->claims.state, EcTargetRetirementState::LocalDataDrained);
+  EXPECT_EQ(replyDrop.snapshot().prepareCalls, 1u);
+}
+
+TEST_F(TestEcTargetRetirementClock, RechecksBeforeLookupAndAgainBeforeExecution) {
+  auto intent = claims();
+  const auto issued = intent.issuedAtSeconds;
+  ASSERT_OK(scope->prepare(binding()));
+  for (const auto &scenario : std::array<std::array<uint64_t, 4>, 4>{{
+           {issued - 2, issued, issued, 1},
+           {issued - 1, issued - 1, issued, 2},
+           {issued - 1, intent.expiresAtSeconds, issued, 2},
+           {issued - 1, issued, issued - 1, 3},
+       }}) {
+    const auto [first, second, remaining, expected] = scenario;
+    intent.nonce = Uuid::random();
+    auto request = signEcTargetRetirement(*key, intent, issued);
+    ASSERT_OK(request);
+    setTimes(first, second, remaining);
+    auto response = rawPrepare(*request);
+    ASSERT_OK(response);
+    ASSERT_ERROR(response->result, StatusCode::kAuthenticationFail);
+    EXPECT_EQ(reads(), expected);
+    ASSERT_OK(scope->tryAdmit(binding()));
+  }
+  auto changed = signEcTargetRetirement(*key, intent, issued);
+  ASSERT_OK(changed);
+  changed->claims.nonce.data[0] ^= 1;
+  setTimes(issued - 1, issued, issued);
+  auto response = rawPrepare(*changed);
+  ASSERT_OK(response);
+  EXPECT_FALSE(response->result);
+  EXPECT_EQ(reads(), 1u);
+  ASSERT_OK(scope->tryAdmit(binding()));
 }
 
 class TestEcTargetRetirementDisabledService : public TestEcTargetRetirementService {

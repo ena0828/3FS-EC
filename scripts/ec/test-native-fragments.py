@@ -26,6 +26,7 @@ STORAGE_FILTER += ":TestEcTargetRetirementControl.*:TestEcTargetRetirementExecut
 STORAGE_FILTER += ":TestEcHelperDirectAuthorization.*"
 STORAGE_FILTER += ":TestEcGcAbsentExecutor.*"
 SERVICE_FILTER += ":TestEcTargetRetirementService.*:TestEcTargetRetirementDisabledService.*"
+SERVICE_FILTER += ":TestEcTargetRetirementClock.*"
 SERVICE_FILTER += ":TestEcNativeRepairFullWindow.*"
 SERVICE_FILTER += ":TestEcRetiredWrite.*"
 SERVICE_FILTER += ":TestEcHelperClockSamples.*:TestEcHelperDeadline.*:TestEcDefaultRepairClock.*"

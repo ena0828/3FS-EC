@@ -9,7 +9,7 @@ CoTryTask<EcTargetRetirementRsp> StorageOperator::controlEcTargetRetirement(
     response.result = makeError(StatusCode::kAuthenticationFail, "target retirement is disabled");
     co_return response;
   }
-  auto valid = ecTargetRetirement_->validateRequest(action, request);
+  auto valid = co_await ecTargetRetirement_->awaitValidRequest(action, request);
   if (!valid) {
     response.result = makeError(valid.error());
     co_return response;

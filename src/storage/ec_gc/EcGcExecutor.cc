@@ -90,7 +90,7 @@ CoTryTask<Void> EcGcExecutor::awaitDiscoveryRequest(const EcGcDiscoveryRequest &
       return makeError(StorageClientCode::kResourceBusy, "GC executor is closing");
     return verifyEcGcDiscovery(*key_, request, authority_, node_, sampled);
   };
-  return awaitEcDiscoveryActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
+  return awaitEcControlActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
 }
 
 Result<Void> EcGcExecutor::validateDiscoveryRequest(const EcGcDiscoveryRequest &request) const {

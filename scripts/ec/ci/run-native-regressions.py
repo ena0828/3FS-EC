@@ -312,6 +312,8 @@ TARGET_RETIREMENT_REQUIRED = {
     "service": {
         "TestEcTargetRetirementService.RealClientPrepareQueryAndReplayBindExactObservation",
         "TestEcTargetRetirementService.ChangedAuthorityIdentityAndTamperedRequestHaveNoEffect",
+        "TestEcTargetRetirementClock.AdjacentPrepareAndQueryResolveOneLostReply",
+        "TestEcTargetRetirementClock.RechecksBeforeLookupAndAgainBeforeExecution",
         "TestEcTargetRetirementDisabledService.DisabledRequestsHaveNoPersistentEffects",
     },
 }

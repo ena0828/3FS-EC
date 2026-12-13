@@ -59,7 +59,7 @@ CoTryTask<Void> EcTargetDiscoveryExecutor::awaitValidRequest(const EcTargetDisco
   auto verify = [this, &request](uint64_t sampled) {
     return verifyEcTargetDiscovery(*key_, request, authority_, node_, sampled);
   };
-  return awaitEcDiscoveryActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
+  return awaitEcControlActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
 }
 void EcTargetDiscoveryExecutor::stopAndJoin() {
   if (stopped_.test_and_set()) return;

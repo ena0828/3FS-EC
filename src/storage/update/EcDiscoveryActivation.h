@@ -31,14 +31,14 @@ inline CoTryTask<Void> waitForEcActivationTick(uint64_t now) {
   co_return Void{};
 }
 
-// Read-only discovery only. No target lookup or observation may run until
-// the request has passed a fresh check using the receiver's own clock.
+// Before target lookup only. A successful wait confers no authority to
+// mutate a target. Writers must still recheck on admission and in the worker.
 template <typename Clock, typename Verify>
-CoTryTask<Void> awaitEcDiscoveryActivation(uint64_t issued,
-                                           const Clock &clock,
-                                           Verify verify,
-                                           EcWorkerSessions &sessions,
-                                           Semaphore &budget) {
+CoTryTask<Void> awaitEcControlActivation(uint64_t issued,
+                                        const Clock &clock,
+                                        Verify verify,
+                                        EcWorkerSessions &sessions,
+                                        Semaphore &budget) {
   const auto now = clock();
   auto valid = verify(now);
   if (valid || !ecIssuedNextSecond(issued, now)) co_return valid;
