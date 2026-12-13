@@ -94,6 +94,8 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(ec_publication_slots, uint32_t{1});
   // Enable only when every replacement target supports storage method 56.
   CONFIG_ITEM(ec_shared_repair_local_readback, false);
+  // Requires Wait support on each eligible tail worker.
+  CONFIG_ITEM(ec_truncate_completion_wait, false);
   CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
   CONFIG_ITEM(ec_gc_key_file, Path{});
   CONFIG_ITEM(ec_gc_key_id, std::string{});

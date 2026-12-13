@@ -331,10 +331,34 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
       submit.action = storage::EcRmwActionRequest::Submit;
       auto status = co_await ecRmwTransport_->action(*address, std::move(submit), control);
       CO_RETURN_ON_ERROR(status);
-      if (status->planId != i.plan || status->planDigest != issued->observed.plan->digest() || status->state < 1 ||
-          status->state > 4)
-        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      const auto samePlan = [&](const storage::EcRmwStatus &reply) {
+        return reply.planId == i.plan && reply.planDigest == issued->observed.plan->digest() &&
+               reply.state >= 1 && reply.state <= 4;
+      };
+      if (!samePlan(*status)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
       if (status->executionError) co_return makeError(Status(status->executionError));
+      // One read-only observation per advance. The caller still owns the
+      // original journal, deadline and retry budget, including on Busy.
+      constexpr auto margin = storage::kEcRmwObservationWindow + std::chrono::milliseconds(20);
+      const auto now = std::chrono::steady_clock::now();
+      if (config_.ec_truncate_completion_wait() && (status->state == 2 || status->state == 3) &&
+          !control.cancellation.canBeCancelled() && now < std::chrono::steady_clock::time_point::max() - margin &&
+          now + margin < control.deadline) {
+        storage::EcRmwActionReq wait;
+        wait.planId = i.plan;
+        wait.grant = issued->client;
+        wait.action = storage::EcRmwActionRequest::Wait;
+        auto observed = co_await ecRmwTransport_->action(*address, std::move(wait), control);
+        if (!observed) {
+          if (observed.error().code() != StorageClientCode::kResourceBusy)
+            co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        } else {
+          if (!samePlan(*observed) || observed->state < status->state)
+            co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+          if (observed->executionError) co_return makeError(Status(observed->executionError));
+          status = std::move(observed);
+        }
+      }
       completed = status->state == 4;
     }
     if (completed) {

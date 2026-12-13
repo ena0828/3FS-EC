@@ -652,6 +652,8 @@ struct RmwActionTrace {
   enum class Mode { Observe, BusyOnce, LoseCompletion, WrongCompletion };
   Mode mode = Mode::Observe;
   size_t submitted = 0, queried = 0, waited = 0, completed = 0, injected = 0;
+  bool delaySubmitReply = false;
+  size_t delayed = 0;
 };
 struct ControlFailure {
   std::optional<RmwActionTrace> rmwActions;
@@ -821,9 +823,11 @@ class ControlFailureStorageService : public storage::StorageService {
   CoTryTask<storage::EcRmwStatusRsp> actionEcRmw(serde::CallContext &ctx, const storage::EcRmwActionReq &req) {
     using Action = storage::EcRmwActionRequest;
     using Mode = RmwActionTrace::Mode;
+    bool delaySubmitReply = false;
     {
       std::lock_guard lock(fault_.mutex);
       if (auto &record = fault_.rmwActions) {
+        delaySubmitReply = record->delaySubmitReply && req.action == Action::Submit;
         record->submitted += req.action == Action::Submit;
         record->queried += req.action == Action::Query;
         record->waited += req.action == Action::Wait;
@@ -834,6 +838,26 @@ class ControlFailureStorageService : public storage::StorageService {
       }
     }
     auto response = co_await storage::StorageService::actionEcRmw(ctx, req);
+    // Hold the real Queued reply until the worker has finished. Otherwise
+    // a Wait can expire and a subsequent Submit can return Complete before
+    // the targeted Wait fault is ever reached. Never synthesize a status.
+    if (delaySubmitReply && response && response->result && response->result->state == 2) {
+      auto observer = req;
+      observer.action = Action::Wait;
+      for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        auto seen = co_await storage::StorageService::actionEcRmw(ctx, observer);
+        CO_RETURN_ON_ERROR(seen);
+        CO_RETURN_ON_ERROR(seen->result);
+        const auto &status = *seen->result;
+        if (status.planId != req.planId || status.planDigest != response->result->planDigest || status.executionError)
+          co_return makeError(StatusCode::kDataCorruption);
+        if (status.state != 4) continue;
+        std::lock_guard lock(fault_.mutex);
+        if (fault_.rmwActions) ++fault_.rmwActions->delayed;
+        co_return response;
+      }
+      co_return makeError(StorageClientCode::kTimeout);
+    }
     if (req.action == Action::Wait && response && response->result && response->result->state == 4) {
       std::lock_guard lock(fault_.mutex);
       if (auto &record = fault_.rmwActions) {
