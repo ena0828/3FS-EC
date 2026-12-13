@@ -143,6 +143,15 @@ class SystemEntrypoints(unittest.TestCase):
             self.assertEqual(report["status"], "incomplete")
             self.assertNotIn("passed", report)
             self.assertEqual(report["native_build_sha256"], regression.digest(receipt))
+            for kind, required in (("storage", regression.MANDATORY), ("service", regression.SERVICE_MANDATORY),
+                                   ("client", regression.CLIENT_MANDATORY)):
+                self.assertEqual(report[f"required_{kind}_cases"], sorted(required))
+            for path in ("storage/store/TestEcGcExecutor.cc", "storage/store/EcGcAbsentExecutorTests.inc",
+                         "storage/store/TestEcEmptyGroupTrim.inc", "storage/store/TestEcHelperDirectAuthorization.cc",
+                         "storage/service/TestEcGcDiscoveryService.cc", "client/TestEcTreeRepairJournal.cc",
+                         "client/TestEcTreeReadClient.cc"):
+                fixture = source / "tests" / path
+                self.assertEqual(report["inputs_sha256"][str(fixture)], regression.digest(fixture))
 
     def test_regression_generation_is_fresh_canonical_and_bound_to_build_parent(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -189,6 +198,22 @@ class SystemEntrypoints(unittest.TestCase):
         driver = regression.module(root / "scripts/ec/test-native-fragments.py", "inventory_native_driver")
         # Filtered --gtest_list_tests alone cannot detect a missing fixture.
         declaration = re.compile(r"^\s*TEST(?:_F)?\(\s*(TestEc[A-Z]\w*|EcHealthyCopy)\s*,\s*(\w+)\s*\)", re.M)
+        # Count the declarations independently of the receipt's required names.
+        # The range and padding checks include both previously selected controls.
+        required = {
+            "client": (regression.CLIENT_MANDATORY, 20, (
+                "TestEcBlockRead.Verified", "TestEcTreeReadClient.VerifiedPadding",
+                "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
+                "TestEcTreeRepairJournal.FailedInitialWrite", "TestEcTreeRepairJournal.NeverReplaces",
+                "TestEcTreeRepairJournal.UnpublishedDirectory", "TestEcTreeRepairJournal.OnlyCanonical")),
+            "storage/store": (regression.MANDATORY, 5, (
+                "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
+                "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
+            "storage/service": (regression.SERVICE_MANDATORY, 5, (
+                "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",
+                "TestEcGcAbsentDiscoveryService.AdjacentSeconds", "TestEcNativeRepairService.DirectSameBlock",
+                "TestEcHelperClockSamples.ActivationDelay")),
+        }
         for folder, selection in (("client", driver.CLIENT_FILTER),
                                   ("storage/store", driver.STORAGE_FILTER),
                                   ("storage/service", driver.SERVICE_FILTER)):
@@ -204,6 +229,10 @@ class SystemEntrypoints(unittest.TestCase):
             missed = sorted(name for name in cases if not any(
                 fnmatch.fnmatchcase(name, part) for part in selection.split(":")))
             self.assertEqual(missed, [], folder)
+            mandatory, count, prefixes = required[folder]
+            selected = {name for name in cases if name.startswith(prefixes)}
+            self.assertEqual(len(selected), count, folder)
+            self.assertLessEqual(selected, mandatory, folder)
 
     def test_other_green_cases_do_not_satisfy_target_retirement_acceptance(self):
         required = {"storage": {"Retirement.DurableAndHeldTicket"},
@@ -305,10 +334,13 @@ class SystemEntrypoints(unittest.TestCase):
                            "listing": {"exitcode": 0}, "execution": {"exitcode": 0}})
         original = {"status": "passed", "exitcode": 0, "failures": [], "suites": suites}
         regression.check_suites(original, build, built)
-        # Remove each required transport case from both listing and XML so
+        # Remove each required case from both listing and XML so
         # a consistent but incomplete green receipt cannot pass the gate.
-        for index, kind in enumerate(("storage", "service", "client")):
-            for name in regression.TRANSPORT_REQUIRED[kind]:
+        for index, expected in enumerate(suites):
+            kind = expected["suite"]
+            listed = {row["name"] for row in expected["listed_tests"]}
+            self.assertLessEqual(regression.TRANSPORT_REQUIRED[kind], listed)
+            for name in sorted(listed):
                 for failure in ("missing", "skipped", "failed", "unexecuted", "duplicate"):
                     value = copy.deepcopy(original)
                     suite = value["suites"][index]

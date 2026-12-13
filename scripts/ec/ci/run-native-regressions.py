@@ -34,6 +34,7 @@ MANDATORY = {
         "ExactPlanRightsPatchAndSparseTail",
         "DataRecoveryUsesParityAndKeepsReadOomDistinctFromMutationUnknown",
         "ShortSubmitAndStopJoinTheActualOwnedTask",
+        "CompletionNotificationNeverSubstitutesForAValidatedObservation",
     )
 } | {"TestChunkEngine.ReadWrite", "TestStorageTarget.ReadWrite", "TestStorageTarget.Uncommitted"}
 
@@ -86,7 +87,14 @@ MANDATORY |= {
     )
 }
 MANDATORY |= {
+    "TestEcGcExecutor." + name for name in (
+        "AdjacentSecondCollectAndQueryUseOriginalLedger",
+        "AdjacentSecondCollectRejectsInvalidOrStaleAdmission",
+        "ClosingDuringAdjacentSecondRejectsPendingCollect",
+    )
+} | {
     'TestEcGcAbsentExecutor.' + name for name in (
+        'AdjacentSecondAbsenceWaitsBeforeConfirmAndQuery',
         'MissingRequiresOriginalDurableCloseAndQueryNeverCreatesLedger',
         'OriginalInFlightTicketBlocksAbsenceUntilItsOwnedRelease',
         'ExistingStageAndCollectedLedgerCannotBecomeAbsentAndReadOnlyBlocksConfirm',
@@ -162,6 +170,9 @@ CLIENT_MANDATORY |= {
 }
 
 SERVICE_MANDATORY = {
+    "TestEcGcDiscoveryService.AdjacentSecondsRequireRealTimeAtBothEnds",
+    "TestEcGcDiscoveryService.NeitherFrozenNorDistantTimeCanAuthorizeObservation",
+    "TestEcGcAbsentDiscoveryService.AdjacentSecondsRevalidateTheOriginalAbsenceQuery",
     "TestEcAuthorizedService.LegacyFragmentDeadlinesIncludeBothAdmissionQueues",
     "TestEcAuthorizedService.AdjacentGrantRetriesCreationReadAndReconciliationBeforeAdmissionOnly",
     "TestEcAuthorizedService.ClockRegressionAfterAdmissionNeverStartsAnotherLegacyCreate",
@@ -184,6 +195,7 @@ SERVICE_MANDATORY |= {
         "HelperDirectReverseArrivalWaitsForDurablePrefixAcrossWindows",
         "DirectRetriesProbeTheLaggingTargetAndRecheckBothBeforeAppend",
         "ClockedDirectStopsWhenAnEarlierHelperGrantExpiresWhileWaitingForPrefix",
+        "DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask",
         "PartialPredecessorDoesNotReleaseTheOtherTarget",
         "MissingPrefixStopsOnTheWireDeadlineBeforePollExhaustion",
         "HelperDirectLostSecondAppendReplyReconcilesOriginalAllocations",
@@ -200,10 +212,35 @@ CLIENT_MANDATORY |= {
     "EcHealthyCopy.JoinsAdmittedSiblingOnFailure",
     "TestEcReadSpool.ReopensNamespaceWithMaximumEscapedCluster",
     "TestEcFilePwritePoll.WaitRequiresAnOptedInRunningJobAndTimeForTheReply",
-    "TestEcTreeReadClient.RangeQuorumVerifiesUnrequestedDecodedShardBeforeDelivery",
-    "TestEcTreeReadClient.VerifiedPaddingSelectsOnlyIndependentRowsForEveryLossUpToThree",
+    "TestEcBlockRead.VerifiedPaddingHedgesTwoStalledRowsAndKeepsTheExistingLease",
+    "TestEcBlockRead.VerifiedZeroColumnHasNoSyntheticReceiptsAndCannotSkipAdmission",
+} | {
+    "TestEcTreeReadClient." + name for name in (
+        "VerifiedPaddingSelectsOnlyIndependentRowsForEveryLossUpToThree",
+        "VerifiedPaddingUsesDifferentRanksAtTheSameFileOffset",
+        "VerifiedPaddingCannotSubstituteAnExplicitZeroOrAnyParity",
+        "VerifiedPaddingChecksTheEntireBindingAndEveryZeroCommitment",
+        "VerifiedPaddingSkipsColumnsBeyondLogicalEofButChecksRealResponses",
+        "RangeQuorumRecoversBothEndsOfPartialWidthAcrossTwoMissingShards",
+        "RangeQuorumReusesCallerDeadlineForAllSingleAndDoubleErasures",
+        "RangeQuorumHandlesLastColumnAndTrailingLogicalHole",
+        "RangeQuorumVerifiesUnrequestedDecodedShardBeforeDelivery",
+        "RangeQuorumDoesNotMaskCorruptionOrBypassWholeDigest",
+        "RangeQuorumRejectsStaleCancelledAndInsufficientSources",
+        "RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded",
+        "LargeRangeFallbackFitsReservationAndPreservesOffset",
+        "LargeRangeFallbackRejectsIncorrectWholeDigest",
+    )
+} | {
+    "TestEcTreeRepairJournal." + name for name in (
+        "FailedInitialWriteDoesNotOccupyTheReservedPath",
+        "NeverReplacesAnExistingDirectoryOrAnUnlockedRecord",
+        "UnpublishedDirectoryCannotBecomeAnExplicitRun",
+        "OnlyCanonicalRandomUuidStagingNamesAreReserved",
+    )
 }
 SERVICE_MANDATORY |= {
+    "TestEcHelperClockSamples.ActivationDelayRoundsUpAndUnknownFormatsKeepTheFullTick",
     "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
@@ -357,11 +394,11 @@ def check_suites(record, build, built):
                     ("timed_out", "interrupted", "launch_error", "termination")),
                     "regression command was incomplete or required forced cleanup")
     names = {case["name"] for case in suites[0]["xml_results"]["cases"]}
-    require(MANDATORY <= names, "codec/RMW/legacy storage coverage is incomplete")
+    require(MANDATORY <= names, "required storage coverage is incomplete")
     client_names = {case["name"] for case in suites[2]["xml_results"]["cases"]}
     require(CLIENT_MANDATORY <= client_names, "required client coverage is incomplete")
     service_names = {case["name"] for case in suites[1]["xml_results"]["cases"]}
-    require(SERVICE_MANDATORY <= service_names, "native repair unknown-outcome coverage is incomplete")
+    require(SERVICE_MANDATORY <= service_names, "required service coverage is incomplete")
     check_rpc_frames(record)
 
 
@@ -439,6 +476,10 @@ def main():
     inputs = {str(path): digest(path) for path in (
         Path(__file__), source / "scripts/ec/test-native-fragments.py", record_path,
         source / "tests/storage/store/TestEcCodec.cc", source / "tests/storage/store/TestEcRmw.cc",
+        source / "tests/storage/store/TestEcGcExecutor.cc",
+        source / "tests/storage/store/EcGcAbsentExecutorTests.inc",
+        source / "tests/storage/store/TestEcEmptyGroupTrim.inc",
+        source / "tests/storage/store/TestEcHelperDirectAuthorization.cc",
         source / "tests/client/TestEcTargetRetirementCommands.cc",
         source / "tests/client/TestEcExternalFenceCommands.cc",
         source / "src/client/cli/admin/EcExternalFenceCommands.cc",
@@ -446,6 +487,8 @@ def main():
         source / "tests/client/TestEcRpcFrameSizes.cc", source / "tests/client/TestEcRepairPipeline.cc",
         source / "tests/client/TestEcHealthyCopy.cc", source / "tests/client/TestEcReadSpool.cc",
         source / "tests/client/TestEcBlockRead.cc", source / "tests/client/TestEcFilePwriteClient.cc",
+        source / "tests/client/TestEcTreeRepairJournal.cc",
+        source / "tests/storage/service/TestEcGcDiscoveryService.cc",
         source / "tests/storage/service/TestEcHelperClockSamples.cc",
         source / "tests/storage/service/TestEcHelperDeadline.cc",
         source / "tests/storage/service/TestEcStageService.cc",
@@ -471,6 +514,7 @@ def main():
               "backend": args.backend, "status": "incomplete",
               "native_build_sha256": digest(record_path), "inputs_sha256": inputs,
               "target_retirement_required": args.require_target_retirement,
+              "required_storage_cases": sorted(MANDATORY),
               "required_client_cases": sorted(CLIENT_MANDATORY),
               "required_rpc_frame_cases": list(RPC_FRAME_CASES),
               "required_rpc_observer_cases": list(RPC_OBSERVER_CASES),
