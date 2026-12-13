@@ -266,9 +266,9 @@ class RunnerTest(unittest.TestCase):
         with self.assertRaises(mod.CheckError):
             r.matrix("six")
 
-    def metrics_case(self, label='metrics'):
+    def metrics_case(self, label='metrics', delivery='direct'):
         runner = self.runner()
-        runner.case(label, 'kv112', 'helper', 2, 'direct')
+        runner.case(label, 'kv112', 'helper', 2, delivery)
         entry = runner.commands[1]
         record, _ = mod.journal(Path(entry['run_dir']))
         output = Path(entry['repair_metrics_log']).read_bytes()
@@ -337,12 +337,86 @@ class RunnerTest(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(mod.CheckError):
                 mod.flat_repair_metrics(json.dumps(bad).encode(), record, 'new-repair')
         # A missing timestamp is valid censored evidence, not a zero-latency success.
-        self.assertEqual(mod.flat_repair_metrics(json.dumps(row).encode(), record, 'new-repair')['first_hop_frames_decimal'], '1')
+        self.assertEqual(mod.flat_repair_metrics(json.dumps(row).encode(), record, 'new-repair')['first_hop_frames_decimal'], '3')
         # A cancellation/deadline observed after publication is not a failed business result.
         row['metrics'].update(cancellation_requested=True, deadline_expired=True)
         summary = mod.flat_repair_metrics(json.dumps(row).encode(), record, 'new-repair')
         self.assertTrue(summary['cancellation_requested'])
         self.assertTrue(summary['deadline_expired'])
+
+    def test_flat_metrics_bind_clock_prepares_to_the_selected_helper(self):
+        name = 'helper_clock_prepare'
+        for delivery in ('return', 'direct'):
+            _, entry, record, row = self.metrics_case('clock-' + delivery, delivery)
+            self.assertEqual(entry['repair_metrics']['first_hop_frames_decimal'], '3')
+            rpc = row['metrics']['storage_rpc']
+            selected = rpc['by_phase']['selected_repair']['methods']
+            copied = rpc['by_phase']['healthy_copy']['methods']
+            self.assertNotIn(name, copied)
+            self.assertIsNone(selected[name]['limiters'])
+            self.assertEqual(rpc['methods'][name], selected[name])
+
+            # The legacy eight-method receipt counts Begin and Execute.
+            for methods in (rpc['methods'], selected):
+                del methods[name]
+            legacy = mod.flat_repair_metrics(json.dumps(row).encode(), record, 'new-repair')
+            self.assertEqual(legacy['first_hop_frames_decimal'], '2')
+            # Keep coverage and timestamp counts consistent even in the
+            # negative cases so that only the allowed attempt range differs.
+            for attempts in (0, 1, 2, 3):
+                for methods in (rpc['methods'], selected):
+                    sample = copy.deepcopy(methods['helper_direct' if delivery == 'direct' else 'helper'])
+                    for counters in (sample, sample['client'], sample['server']):
+                        for key, count in counters.items():
+                            if key.endswith('_decimal'):
+                                counters[key] = str(int(count) * attempts)
+                    methods[name] = sample
+                with self.subTest(delivery=delivery, attempts=attempts):
+                    encoded = json.dumps(row).encode()
+                    if attempts in (1, 2):
+                        summary = mod.flat_repair_metrics(encoded, record, 'new-repair')
+                        self.assertEqual(summary['first_hop_frames_decimal'], str(2 + attempts))
+                    else:
+                        with self.assertRaisesRegex(mod.CheckError, 'prepare count'):
+                            mod.flat_repair_metrics(encoded, record, 'new-repair')
+
+    def test_flat_metrics_reject_misattributed_clock_prepares(self):
+        _, _, record, row = self.metrics_case()
+        name = 'helper_clock_prepare'
+        for fault in ('missing-total', 'missing-selected', 'copied', 'limiter', 'bytes', 'timestamp',
+                      'unknown', 'wrong-direction', 'pipeline', 'replay'):
+            bad = copy.deepcopy(row)
+            fixed = dict(record)
+            rpc = bad['metrics']['storage_rpc']
+            total = rpc['methods']
+            selected = rpc['by_phase']['selected_repair']['methods']
+            if fault == 'missing-total':
+                del total[name]
+            elif fault == 'missing-selected':
+                del selected[name]
+            elif fault == 'copied':
+                rpc['by_phase']['healthy_copy']['methods'][name] = total[name]
+            elif fault == 'limiter':
+                for methods in (total, selected):
+                    methods[name]['limiters'] = methods['begin_stage']['limiters']
+            elif fault == 'bytes':
+                selected[name]['request_frame_bytes_decimal'] = '17'
+            elif fault == 'timestamp':
+                selected[name]['server']['processed_to_serialized_ns_decimal'] = '1'
+            elif fault == 'unknown':
+                for methods in (total, selected):
+                    methods['helper_prepare_unknown'] = methods.pop(name)
+            elif fault == 'wrong-direction':
+                for methods in (total, selected):
+                    methods['helper'], methods['helper_direct'] = methods['helper_direct'], methods['helper']
+            elif fault == 'pipeline':
+                fixed.update(version=1, strategy='pipeline')
+                del fixed['delivery']
+                bad.update(strategy='pipeline', delivery='return')
+            elif fault == 'replay':
+                bad.update(command='resume', data_phase_entered=False)
+            with self.subTest(fault=fault), self.assertRaises(mod.CheckError):
+                mod.flat_repair_metrics(json.dumps(bad).encode(), fixed, bad['command'])
 
     def test_flat_metrics_do_not_mask_business_failure_or_accept_success_without_sample(self):
         failed = self.runner('metrics-business-failure')

@@ -81,6 +81,11 @@ def metrics_fixture(record, command):
         for limiter in row['limiters'].values():
             for key in ('entered', 'acquired', 'finished', 'peak_active_scopes'):
                 limiter[key + '_decimal'] = '1'
+        if record['strategy'] == 'helper':
+            execution = 'helper_direct' if record.get('delivery') == 'direct' else 'helper'
+            for key in (execution, 'helper_clock_prepare'):
+                methods[key] = copy.deepcopy(row)
+                methods[key]['limiters'] = None
     rpc = {'schema': 1, 'coverage': 'controlled_client_to_storage_first_hop', 'encoded_frame_header_bytes': 8,
            'overflow': False, 'clock_anomaly': False, 'methods': methods,
            'by_phase': {'schema': 1, 'selected_repair': {'overflow': False, 'clock_anomaly': False,

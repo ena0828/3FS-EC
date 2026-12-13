@@ -35,6 +35,7 @@ METRIC_POINTS = tuple(('query_rpc begin_rpc prepare_rpc selected_repair healthy_
                        'block_actor ordered_append_wait central_codec_recover client_block_advance').split())
 METRIC_METHODS = ('read_block', 'begin_stage', 'append_stage', 'query_stage',
                   'reconcile_stage', 'seal_stage', 'helper', 'helper_direct')
+CLOCK_PREPARE = 'helper_clock_prepare'
 POINT_DECIMALS = tuple(('entered finished succeeded span_ns active peak_active api_invocations '
                         'submitted_payload_bytes validated_returned_payload_bytes').split())
 RPC_DECIMALS = tuple(('frame_entered frame_finished frame_active outer_ok outer_error without_outer_result '
@@ -215,7 +216,10 @@ def flat_repair_metrics(output, record, command):
         require(type(group) is dict and group.get('overflow') is False and group.get('clock_anomaly') is False,
                 'RPC telemetry overflow or missing flags')
         methods = group.get('methods')
-        require(type(methods) is dict and set(methods) == set(METRIC_METHODS), 'Incomplete RPC method inventory')
+        # Schema 1 keeps all eight original methods. The CLI emits Prepare
+        # independently in each scope, only when the clock handshake ran.
+        require(type(methods) is dict and methods.keys() - {CLOCK_PREPARE} == set(METRIC_METHODS),
+                'Incomplete RPC method inventory')
         parsed = {}
         for name, method in methods.items():
             counts = metric_counters(method, RPC_DECIMALS)
@@ -235,7 +239,7 @@ def flat_repair_metrics(output, record, command):
                 names = ('valid_samples', 'missing_or_nonpositive_samples', 'reversed_samples', 'out_of_range_samples')
                 clock = metric_counters(method.get(host), (*names, *spans))
                 require(sum(clock[k] for k in names) == finished, 'RPC timestamp coverage differs')
-            if name in ('helper', 'helper_direct'):
+            if name in ('helper', 'helper_direct', CLOCK_PREPARE):
                 require('limiters' in method and method['limiters'] is None, 'Helper limiter is not measured')
             else:
                 limiters = method.get('limiters')
@@ -252,6 +256,23 @@ def flat_repair_metrics(output, record, command):
         for key in RPC_DECIMALS:
             require(totals[0][name][key] == totals[1][name][key] + totals[2][name][key], 'RPC phase totals differ')
         require(totals[2][name]['frame_entered'] == 0, 'Flat repair cannot claim healthy-copy RPCs')
+    total, selected, copied = totals
+    require(CLOCK_PREPARE not in copied and total.keys() == selected.keys(), 'Clock prepare phase differs')
+    if CLOCK_PREPARE in total:
+        # Flat repair has no copy traffic. The two observations of this
+        # first hop must agree, including the per-host clock samples.
+        require(value['data_phase_entered'] and record['strategy'] == 'helper'
+                and rpc['methods'][CLOCK_PREPARE] == phases['selected_repair']['methods'][CLOCK_PREPARE],
+                'Inconsistent helper clock prepare sample')
+        direct = value['delivery'] == 'direct'
+        executed = total['helper_direct' if direct else 'helper']['frame_entered']
+        other = total['helper' if direct else 'helper_direct']['frame_entered']
+        prepare = total[CLOCK_PREPARE]
+        # Only a pre-execution refusal or a late proposal may cause a
+        # second Prepare. Neither dispatches a second helper execution.
+        require(other == 0 and 0 < executed <= prepare['frame_entered'] <= 2 * executed
+                and prepare['frame_entered'] == prepare['messenger_invocations'] == prepare['outer_ok'],
+                'Helper clock prepare count differs from execution')
     frames = sum(row['frame_entered'] for row in totals[0].values())
     require(not value['data_phase_entered'] or frames > 0, 'Entered repair data phase without measured first hop')
     return {'schema': 1, 'kind': value['kind'], 'operation': value['operation'], 'plan': value['plan'],
