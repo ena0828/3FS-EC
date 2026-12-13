@@ -723,6 +723,88 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual(q.pending_cleanup(), [])
             self.assertEqual(q.next_action(), ("aborted", f))
 
+    def _reject_close(self, args, record, action):
+        with patch.object(controller, "native", return_value=record) as cli, \
+                patch.object(controller.RequestStream, "receipt_time") as clock, \
+                patch.object(controller.RequestStream, "arrivals") as arrivals:
+            with self.assertRaisesRegex(ValueError, "cleanup"):
+                controller.recover(args)
+            cli.assert_called_once_with(args, self.cfg["jobs"]["7"]["run_dir"], "mode4-query-repair")
+            clock.assert_not_called()
+            arrivals.assert_not_called()
+        with open_queue(self.path, self.cfg, create=False) as q:
+            self.assertEqual(q.next_action(), (action, 7))
+            self.assertEqual(q.restore().boundary, 0)
+            self.assertEqual(q.pending_cleanup(), [])
+
+    def test_waiting_observations_cannot_start_cleanup(self):
+        args = self._dispatcher()
+        args.file, args.original, args.current = 7, None, self.path.parent / "current"
+        args.current.write_text(encode(self.accepted_snapshots(7)[1]))
+        with open_queue(self.path, self.cfg, create=False) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+        for invalid in (self._query("Published", output_drained=False),
+                        self._query("Planned", output_drained=True), self.accepted_query(7, "Planned", True)):
+            with self.subTest(receipt=invalid):
+                self._reject_close(args, invalid, "query")
+        # A published repair may have outstanding source debt. Verify the result after a lost close reply.
+        final = self._query("Published", source_released=True, all_cleanup_complete=True)
+        with patch.object(controller, "native", side_effect=[self._query("Published"), None, final]) as cli:
+            self.assertEqual(controller.recover(args), "Published")
+            self.assertEqual([c.args[2] for c in cli.call_args_list],
+                             ["mode4-query-repair", "mode4-close-repair-debt", "mode4-query-repair"])
+
+    def test_durable_close_rechecks_the_phase_before_reissuing_cleanup(self):
+        args = self._dispatcher()
+        args.file = 7
+        planned = self._query("Planned", output_closing=True, output_drained=True, journal_data_complete=True)
+        with open_queue(self.path, self.cfg, create=False) as q:
+            q.next_action(self.prepared)
+            self.assertEqual(q.begin_accepted_close(lambda _: planned, lambda *_: self.accepted_snapshots(7)),
+                             "close-debt")
+        for invalid in (self._query("Published", output_drained=False), dict(planned, output_closing=False),
+                        dict(planned, output_drained=False), self._query("Aborted"),
+                        self._query("Published", journal_data_complete=False)):
+            with self.subTest(receipt=invalid):
+                self._reject_close(args, invalid, "query-close")
+        final = self._query("Aborted", output_drained=True, source_released=True, all_cleanup_complete=True,
+                            journal_data_complete=True)
+        with patch.object(controller, "native", side_effect=[planned, None, final]) as cli:
+            self.assertEqual(controller.recover(args), "Superseded")
+            self.assertEqual(cli.call_count, 3)
+
+    def test_replay_rejects_unreachable_planned_close_witness(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            planned = dict(self.accepted_query(i, "Planned", True), output_closing=True)
+            self.assertEqual(q.begin_accepted_close(lambda _: planned, lambda *_: self.accepted_snapshots(i)),
+                             "close-debt")
+            raw, = q.db.execute("SELECT witness FROM accepted_closures WHERE file=?", (i,)).fetchone()
+            witness = json.loads(raw)
+            witness[0]["output_closing"] = False
+            with q.db:
+                q.db.execute("UPDATE accepted_closures SET witness=? WHERE file=?", (encode(witness), i))
+        with self.assertRaisesRegex(ValueError, "cleanup"), open_queue(self.path, self.cfg, create=False):
+            self.fail("an unreachable close witness was replayed")
+
+    def test_close_progress_is_monotone_across_queries_and_terminal_replay(self):
+        with open_queue(self.path, self.cfg) as q:
+            _, i = q.next_action(self.prepared)
+            planned = dict(self.accepted_query(i), output_closing=True, journal_data_complete=True)
+            q.begin_accepted_close(lambda _: planned, lambda *_: self.accepted_snapshots(i))
+            with self.assertRaisesRegex(ValueError, "regressed"):
+                q.reconcile(lambda _: dict(planned, output_closing=False), lambda: 1, lambda *_: [])
+            final = dict(self.accepted_query(i, "Published", True, True), output_closing=False)
+            # Old replies lacking journal_data_complete can still certify a legal publication.
+            self.assertEqual(q.reconcile(lambda _: final, lambda: 2, lambda *_: []), "Published")
+        with open_queue(self.path, self.cfg, create=False) as q:
+            self.assertEqual(q.pending_cleanup(), [])
+            with q.db:
+                q.db.execute("UPDATE accepted_closures SET terminal=? WHERE file=?",
+                             (encode(dict(final, journal_data_complete=False)), i))
+        with self.assertRaisesRegex(ValueError, "regressed"), open_queue(self.path, self.cfg, create=False):
+            self.fail("a regressed transfer receipt was replayed")
+
     def test_contradictory_terminal_flags_cannot_charge_time_or_consume_requests(self):
         with open_queue(self.path, self.cfg) as q:
             _, f = q.next_action(self.prepared)

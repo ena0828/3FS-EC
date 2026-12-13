@@ -324,6 +324,27 @@ def _observed_repair(job, binding, result):
     return state
 
 
+def _cleanup_observation(job, binding, result, *, planned=None):
+    """Require a reachable phase before authorizing, replaying or settling a close."""
+    state = _observed_repair(job, binding, result)
+    drained = result["output_drained"]
+    closing = result.get("output_closing", False)
+    # Old observations may leave the dispatcher waiting for a better query.
+    # Neither case can authorize a close. A drained candidate stays Closing
+    # until its publication or abort is committed.
+    if ((state == "Published" and not drained)
+            or (state == "Planned" and drained and not closing)):
+        raise ValueError("unreachable native repair phase for cleanup")
+    # The durable authorization is an earlier Planned query of this same
+    # operation. A terminal output can clear Closing while retaining Drained.
+    if planned is not None and (
+            (planned["output_drained"] and not drained)
+            or (planned.get("output_closing") and not (closing or drained))
+            or (planned.get("journal_data_complete") and result.get("journal_data_complete") is False)):
+        raise ValueError("native cleanup progress regressed since the close decision")
+    return state
+
+
 def _uuid(value):
     if type(value) is not str or str(UUID(value)) != value or not UUID(value).int:
         raise ValueError("expected a nonzero canonical UUID")
@@ -381,7 +402,7 @@ def _allocations(job, source, table):
 
 def _source_replaced(job, binding, witness):
     planned, original, current = witness
-    if _observed_repair(job, binding, planned) != "Planned":
+    if _cleanup_observation(job, binding, planned) != "Planned":
         raise ValueError("cleanup requires an accepted, unfinished repair")
     return _revision_changed(job, binding, original, current)
 
@@ -473,7 +494,7 @@ class NativeQueue:
                 if settled:
                     terminal = json.loads(settled[0])
                     if (closure or proof or saved is None or outcome not in ("Published", "Aborted")
-                            or _observed_repair(self.config["jobs"][str(file)], saved, terminal) != outcome
+                            or _cleanup_observation(self.config["jobs"][str(file)], saved, terminal) != outcome
                             or not terminal["all_cleanup_complete"]):
                         raise ValueError("invalid durable stripe settlement")
                 if closure:
@@ -485,7 +506,7 @@ class NativeQueue:
                         raise ValueError("invalid durable close intent or terminal observation")
                     if closure[1] is not None:
                         terminal = json.loads(closure[1])
-                        state = _observed_repair(job, saved, terminal)
+                        state = _cleanup_observation(job, saved, terminal, planned=witness[0])
                         if (not terminal["all_cleanup_complete"] or
                                 (state, outcome) not in (("Aborted", "Superseded"), ("Published", "Published"))):
                             raise ValueError("durable decision differs from the terminal repair query")
@@ -629,8 +650,7 @@ class NativeQueue:
             result = query(job["run_dir"])
             if result is None or result.get("failure") is not None or result.get("revalidated") is not True:
                 return "unknown"
-            if (_observed_repair(job, binding, result) != row[0]
-                    or (row[0] == "Published" and not result["output_drained"])):
+            if _cleanup_observation(job, binding, result) != row[0]:
                 raise ValueError("native query contradicts the recorded terminal state")
             if result["all_cleanup_complete"]:
                 with self.db:
@@ -686,7 +706,7 @@ class NativeQueue:
         if (result.get("state") == "Missing" and result.get("observed") is False
                 and result.get("published") is False and _binding(job, result) == binding):
             return "unknown"
-        if _observed_repair(job, binding, result) != "Planned":
+        if _cleanup_observation(job, binding, result) != "Planned":
             raise ValueError("repair already terminal; reconcile the original query")
         pair = snapshots(file, json.loads(encode(job)))
         if pair is None:
@@ -849,7 +869,8 @@ class NativeQueue:
         if state not in ("Published","Aborted","Planned") or result.get("published") is not (state == "Published"):
             raise ValueError("inconsistent native repair state")
         if closing:
-            _observed_repair(job, saved_binding, result)
+            witness, = self.db.execute("SELECT witness FROM accepted_closures WHERE file=?", (file,)).fetchone()
+            _cleanup_observation(job, saved_binding, result, planned=json.loads(witness)[0])
             if state == "Planned" or not result["all_cleanup_complete"]:
                 return "close-debt"
         elif stripes:
@@ -884,6 +905,6 @@ class NativeQueue:
             if closing:
                 self.db.execute("UPDATE accepted_closures SET terminal=? WHERE file=?", (encode(result), file))
             elif stripes and outcome is not None and result.get("all_cleanup_complete") is True:
-                _observed_repair(job, saved_binding, result)
+                _cleanup_observation(job, saved_binding, result)
                 self.db.execute("INSERT INTO stripe_settlements VALUES (?,?)", (file, encode(result)))
         return outcome or state

@@ -8,9 +8,9 @@ import sys
 import time
 
 if __package__:
-    from .native_queue import _observed_repair, encode, is_stripe_policy, open_queue
+    from .native_queue import _cleanup_observation, encode, is_stripe_policy, open_queue
 else:
-    from native_queue import _observed_repair, encode, is_stripe_policy, open_queue
+    from native_queue import _cleanup_observation, encode, is_stripe_policy, open_queue
 
 
 def _unique(items):
@@ -104,14 +104,15 @@ def recover(args):
             if current is None:
                 return "unknown"
             if current.get("state") in ("Published", "Aborted"):
-                state = _observed_repair(cfg["jobs"][str(args.file)], queue._saved_binding(args.file), current)
+                job = cfg["jobs"][str(args.file)]
+                binding = queue._saved_binding(args.file)
+                state = _cleanup_observation(job, binding, current)
                 if not current["all_cleanup_complete"]:
                     native(args, run_dir, "mode4-close-repair-debt")
                     current = query(run_dir)
                     if current is None:
                         return "unknown"
-                    if (_observed_repair(cfg["jobs"][str(args.file)], queue._saved_binding(args.file), current)
-                            != state or not current["all_cleanup_complete"]):
+                    if _cleanup_observation(job, binding, current) != state or not current["all_cleanup_complete"]:
                         return "unknown"
                 return queue.reconcile(lambda _: current, stream.receipt_time, stream.arrivals)
             if not args.current:
