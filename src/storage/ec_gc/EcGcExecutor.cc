@@ -168,9 +168,25 @@ CoTryTask<EcGcAck> EcGcExecutor::execute(EcGcAction action,
   if (!target) co_return makeError(StorageCode::kTargetStateInvalid, "GC requires an actual loaded target");
   auto local = target->gcLocalTarget(node_);
   if (!local) co_return makeError(local.error());
-  auto admitted = ec_gc_control_detail::Codec::verifyRequest(*key_, request, authority_, action, *local, clock_());
-  if (!admitted) co_return makeError(admitted.error());
+  auto verify = [&](uint64_t sampled) {
+    return ec_gc_control_detail::Codec::verifyRequest(*key_, request, authority_, action, *local, sampled);
+  };
+  auto now = clock_();
+  const auto issued = request.claims.issuedAtSeconds;
+  const bool deferred = ecIssuedNextSecond(issued, now);
+  if (deferred) {
+    // Meta signs this operation separately from discovery. Only a valid
+    // prospective request may use this slot to wait, never to dispatch.
+    CO_RETURN_ON_ERROR(verify(issued));
+    CO_RETURN_ON_ERROR(co_await waitForEcActivationTick(now));
+    local = target->gcLocalTarget(node_);
+    CO_RETURN_ON_ERROR(local);
+    now = clock_();
+  }
+  CO_RETURN_ON_ERROR(verify(now));
   if (action == EcGcAction::Collect && readOnly_()) co_return makeError(StatusCode::kReadOnlyMode);
+  if (deferred && !acceptingObservations_.load(std::memory_order_acquire))
+    co_return makeError(StorageClientCode::kResourceBusy, "GC executor is closing");
   Job job{action, std::move(request), std::move(target)};
   // Capacity admission uses try_wait and enqueue uses try_enqueue: no
   // cancellable queue semaphore can strand a submitted stack-borrowing job.

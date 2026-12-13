@@ -72,6 +72,56 @@ class TestEcGcAbsentExecutor : public TestEcGcExecutor {
   bool readOnly=false;
 };
 
+TEST_F(TestEcGcAbsentExecutor, AdjacentSecondAbsenceWaitsBeforeConfirmAndQuery) {
+  const auto before = used();
+  auto scope = target->ecScopeState();
+  ASSERT_OK(scope);
+  ASSERT_OK(scope->first->revoke(closure()));
+  ASSERT_OK(absent->stopAndJoin());
+  std::atomic<unsigned> samples{0};
+  std::atomic<uint64_t> later{999};
+  auto started = EcGcAbsentExecutor::create(key, authority, controlAuthority, node, [&] {
+    return samples++ == 0 ? uint64_t{999} : later.load();
+  });
+  ASSERT_OK(started);
+  absent = std::move(*started);
+  const auto confirm = token(EcGcAbsentAction::ConfirmAbsent);
+  auto wrong = confirm.claims;
+  wrong.closure.scopeRequest->claims.clusterAuthority = Uuid::from(811, 812);
+  ASSERT_ERROR(folly::coro::blockingWait(absent->execute(EcGcAbsentAction::ConfirmAbsent, remac(wrong), target)),
+               StatusCode::kTokenMismatch);
+  EXPECT_EQ(samples.load(), 1u);
+  for (auto after : {999u, 1100u}) {
+    SCOPED_TRACE(after);
+    samples = 0;
+    later = after;
+    ASSERT_ERROR(folly::coro::blockingWait(absent->execute(EcGcAbsentAction::ConfirmAbsent, confirm, target)),
+                 StatusCode::kAuthenticationFail);
+    EXPECT_EQ(samples.load(), 2u);
+    EXPECT_EQ(absent->activeRequests(), 0u);
+  }
+  later = 1000;
+  samples = 0;
+  ASSERT_ERROR(exchange(EcGcAbsentAction::QueryAbsent), StorageCode::kChunkMetadataNotFound);
+  EXPECT_EQ(samples.load(), 3u);  // Arrival, fresh admission, one lookup without a receipt.
+  samples = 0;
+  auto first = folly::coro::blockingWait(absent->execute(EcGcAbsentAction::ConfirmAbsent, confirm, target));
+  ASSERT_OK(first);
+  ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *first, confirm));
+  EXPECT_EQ(samples.load(), 4u);
+  EXPECT_EQ(first->claims.recordRevision, 1u);
+  samples = 0;
+  const auto query = token(EcGcAbsentAction::QueryAbsent);
+  auto observed = folly::coro::blockingWait(absent->execute(EcGcAbsentAction::QueryAbsent, query, target));
+  ASSERT_OK(observed);
+  ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *observed, query));
+  EXPECT_EQ(samples.load(), 4u);
+  EXPECT_EQ(observed->claims.ledgerSha256, first->claims.ledgerSha256);
+  EXPECT_EQ(observed->claims.recordRevision, first->claims.recordRevision);
+  EXPECT_EQ(used(), before);
+  EXPECT_EQ(absent->activeRequests(), 0u);
+}
+
 TEST_F(TestEcGcAbsentExecutor, MissingRequiresOriginalDurableCloseAndQueryNeverCreatesLedger) {
   const auto before=used();
   EXPECT_FALSE(exchange(EcGcAbsentAction::ConfirmAbsent));

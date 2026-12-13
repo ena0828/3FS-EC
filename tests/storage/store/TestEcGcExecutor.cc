@@ -242,6 +242,109 @@ class TestEcGcExecutor : public ::testing::Test {
 
 #include "EcGcAbsentExecutorTests.inc"
 
+TEST_F(TestEcGcExecutor, AdjacentSecondCollectAndQueryUseOriginalLedger) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  ASSERT_GT(used(), 0u);
+  std::atomic<unsigned> samples{0};
+  ASSERT_NO_FATAL_FAILURE(start([&] { return samples++ == 0 ? 999u : 1000u; }));
+  const auto collect = sign(claims(EcGcAction::Collect));
+  auto first = run(EcGcAction::Collect, collect);
+  ASSERT_OK(first);
+  ASSERT_OK(Codec::verifyAck(*key, *first, collect));
+  EXPECT_EQ(samples.load(), 4u);  // Arrival, fresh admission, worker, receipt.
+  EXPECT_EQ(used(), 0u);
+
+  samples = 0;
+  const auto query = sign(claims(EcGcAction::Query));
+  auto observed = run(EcGcAction::Query, query);
+  ASSERT_OK(observed);
+  ASSERT_OK(Codec::verifyAck(*key, *observed, query));
+  EXPECT_EQ(samples.load(), 4u);
+  EXPECT_EQ(observed->claims.ledgerSha256, first->claims.ledgerSha256);
+  EXPECT_EQ(observed->claims.terminalRevision, first->claims.terminalRevision);
+  EXPECT_EQ(executor->activeRequests(), 0u);
+}
+
+TEST_F(TestEcGcExecutor, AdjacentSecondCollectRejectsInvalidOrStaleAdmission) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  const auto before = used();
+  const auto collect = sign(claims(EcGcAction::Collect));
+  std::atomic<unsigned> samples{0};
+  ASSERT_NO_FATAL_FAILURE(start([&] { return samples++ == 0 ? 998u : 1000u; }));
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(samples.load(), 1u);
+
+  for (auto second : {999u, 1100u}) {
+    SCOPED_TRACE(second);
+    samples = 0;
+    ASSERT_NO_FATAL_FAILURE(start([&, second] { return samples++ == 0 ? 999u : second; }));
+    auto invalid = collect;
+    invalid.claims.nonce.data[0] ^= 1;
+    ASSERT_ERROR(run(EcGcAction::Collect, invalid), StatusCode::kAuthenticationFail);
+    EXPECT_EQ(samples.load(), 1u);
+    samples = 0;
+    ASSERT_ERROR(run(EcGcAction::Collect, collect), StatusCode::kAuthenticationFail);
+    EXPECT_EQ(samples.load(), 2u);
+    EXPECT_EQ(executor->activeRequests(), 0u);
+    EXPECT_EQ(used(), before);
+  }
+  samples = 0;
+  ASSERT_NO_FATAL_FAILURE(start([&] { return samples++ == 0 ? 999u : 1000u; }, [&] { return samples.load() >= 2; }));
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StatusCode::kReadOnlyMode);
+  EXPECT_EQ(samples.load(), 2u);
+  EXPECT_EQ(used(), before);
+  expectOk(target->executeEcStage(op(EcStageOperation::ReadBlock)));
+
+  // Release synchronously after the first target snapshot. Admission must
+  // reacquire the actual target before taking the second clock sample.
+  samples = 0;
+  ASSERT_NO_FATAL_FAILURE(start([&] {
+    if (samples++ != 0) return 1000u;
+    expectOk(target->release());
+    return 999u;
+  }));
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StorageCode::kTargetStateInvalid);
+  EXPECT_EQ(samples.load(), 1u);
+  EXPECT_EQ(executor->activeRequests(), 0u);
+  EXPECT_EQ(used(), before);
+}
+
+TEST_F(TestEcGcExecutor, ClosingDuringAdjacentSecondRejectsPendingCollect) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  const auto before = used();
+  const auto collect = sign(claims(EcGcAction::Collect));
+  ClockBarrier barrier;
+  std::atomic<unsigned> samples{0};
+  ASSERT_NO_FATAL_FAILURE(start([&] {
+    const auto sample = samples++;
+    if (sample == 0) return 999u;
+    if (sample == 1) {
+      barrier.entered.set_value();
+      barrier.resumed.wait();
+    }
+    return 1000u;
+  }));
+  auto pending = std::async(std::launch::async, [&] { return run(EcGcAction::Collect, collect); });
+  std::future<Result<Void>> stopping;
+  auto release = folly::makeGuard([&] { barrier.release(); });
+  ASSERT_EQ(barrier.entered.get_future().wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(executor->activeRequests(), 1u);
+  stopping = std::async(std::launch::async, [&] { return executor->stopAndJoin(); });
+  // Confirm that stop closed admission before releasing the clock sample.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  for (;;) {
+    auto check = executor->validateDiscoveryRequest(EcGcDiscoveryRequest{});
+    if (!check && check.error().code() == StorageClientCode::kResourceBusy) break;
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    std::this_thread::yield();
+  }
+  barrier.release();
+  ASSERT_ERROR(pending.get(), StorageClientCode::kResourceBusy);
+  ASSERT_OK(stopping.get());
+  EXPECT_EQ(executor->activeRequests(), 0u);
+  EXPECT_EQ(used(), before);
+}
+
 TEST_F(TestEcGcExecutor, CollectAndQueryUseSameHandleAndSurviveCleanReopen) {
   ASSERT_NO_FATAL_FAILURE(seal());
   ASSERT_GT(used(), 0);
