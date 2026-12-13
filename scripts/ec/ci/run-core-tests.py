@@ -103,6 +103,7 @@ TARGET_META_CASES = (
     "TestEcTargetRetirementNative.AcceptedButUnsentIntentQueryCannotPrepareAndRootAuthenticationIsMandatory",
     "TestEcTargetRetirementNative.FlatReadAndFencedAbortUseOneRetirementButNeverPublish",
     "TestEcFileTree.DrainEvidenceVersionsPreserveV1BytesAndRejectPublication",
+    "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
     "TestEcFileTree.RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBudget",
     "TestEcFileTree.RealFdbRepairTwentyTwoRetirementsFencePublicationAndRevalidateGc",
 )
@@ -157,7 +158,7 @@ def parser():
     result.add_argument("--profile", choices=("core", "repair", "target-meta", "external-host-fence", "auth-user", "service-contracts"), default="core",
                         help=f"core: {len(META_CASES)} Meta + {len(FUSE_CASES)} FUSE; "
                              "repair: file and flat repair, Direct delivery and recovery fixtures; "
-                             "target-meta: 9 retirement catalogue, RPC and evidence cases; "
+                             f"target-meta: {len(TARGET_META_CASES)} retirement catalogue, RPC and evidence cases; "
                              "external-host-fence: 2 independent-proof and mixed terminal evidence cases; "
                              "auth-user: default and explicit primary GID with MemKV and FDB; "
                              "service-contracts: auth-user plus all Meta dispatch IDs")

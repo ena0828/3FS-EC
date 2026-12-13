@@ -71,10 +71,10 @@ class TestCoreAcceptanceContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             RUNNER.check_meta_receipt(sample, binary, output, combined, combined_filter)
 
-    def test_target_meta_profile_requires_all_nine_cases_and_exact_commands(self):
+    def test_target_meta_profile_requires_all_ten_cases_and_exact_commands(self):
         cases, test_filter, fuse = RUNNER.selection("target-meta")
-        self.assertEqual(len(cases), 9)
-        self.assertEqual(len(set(cases)), 9)
+        self.assertEqual(len(cases), 10)
+        self.assertEqual(len(set(cases)), 10)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
         binary, output = Path("/build/tests/test_meta"), Path("/work/meta")
@@ -85,8 +85,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             if mutation == "missing":
                 value["selected"].pop()
                 value["test_results"]["cases"].pop()
-                value["test_results"]["declared_tests"] = "8"
-                value["passed_tests"] = 8
+                value["test_results"]["declared_tests"] = str(len(cases) - 1)
+                value["passed_tests"] = len(cases) - 1
             elif mutation == "skip":
                 value["test_results"]["cases"][-1]["skipped"] = True
             elif mutation == "wrong_filter":
