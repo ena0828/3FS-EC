@@ -1102,6 +1102,56 @@ TEST_F(TestEcTreeReadClient, RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded) 
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
+TEST_F(TestEcTreeReadClient, LargeRangeFallbackFitsReservationAndPreservesOffset) {
+  constexpr uint32_t width = 1u << 20, offset = width / 2 + 17, length = 9 * width;
+  const auto input = rangeInput(10 * width);
+  create(offset, length, input.size(), width);
+  installData(input);
+  // Every column of row 1 is missing. Both modes need a full decode after
+  // the 9 MiB direct attempt, using the default two-block read window.
+  storage_->missingMask = 1u << 1;
+  for (const bool recoverBlocks : {false, true}) {
+    SCOPED_TRACE(recoverBlocks);
+    storage_->columns = 0;
+    auto options = control();
+    options.recoverReadBlocks = recoverBlocks;
+    auto read = blockingWait(client_->readTree(journal_, options));
+    ASSERT_OK(read);
+    ASSERT_EQ(read->data.size(), length);
+    const std::string_view actual(reinterpret_cast<const char *>(read->data.bytes().data()), length);
+    EXPECT_EQ(actual.compare(std::string_view(input).substr(offset, length)), 0);
+    EXPECT_EQ(read->fallbackStripes, 1u);
+    EXPECT_EQ(read->wholeStripesVerified, 1u);
+    EXPECT_EQ(read->rangeQuorumColumns, 0u);
+    EXPECT_EQ(storage_->columns.load(), (1u << storage::kEcIntegrityMaxBlocks) - 1);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, LargeRangeFallbackRejectsIncorrectWholeDigest) {
+  constexpr uint32_t width = 1u << 20;
+  create(0, 9 * width, 10 * width, width);
+  installData(rangeInput(10 * width));
+  storage_->missingMask = 1;
+  auto &digest = calls_->record.stripes[0].slot.contentSha256;
+  digest[0] ^= 1;
+  calls_->data->contentSha256 = digest;
+  for (const bool recoverBlocks : {false, true}) {
+    SCOPED_TRACE(recoverBlocks);
+    storage_->columns = 0;
+    auto options = control();
+    options.recoverReadBlocks = recoverBlocks;
+    ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+    EXPECT_EQ(storage_->columns.load(), (1u << storage::kEcIntegrityMaxBlocks) - 1);
+    EXPECT_FALSE(journal_->latest()->dataReady);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
 TEST_F(TestEcTreeReadClient, StaleReadOrInvalidUntouchedGrantReturnsNoBytes) {
   create(9, 3, 19);
   installData();

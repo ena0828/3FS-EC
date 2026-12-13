@@ -370,6 +370,11 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
     if (direct->count() < blocks) {
       required = *direct;
       state->range->rangeQuorumColumns = required.count();
+    } else {
+      // The direct reads have joined. A full decode replaces every byte, so
+      // release the partial allocation first. Growing a 9 MiB range to a
+      // 10 MiB stripe in place can otherwise retain an 18 MiB capacity.
+      std::string{}.swap(output.logicalData);
     }
   }
   reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds);
@@ -449,7 +454,13 @@ CoTask<void> EcStripeClientCore::readOwned(std::shared_ptr<EcStripeClientCore> c
   std::optional<Result<EcStripeReadOutput>> ready;
   try {
     ready.emplace(co_await folly::coro::co_withCancellation(CancellationToken{}, readReady(core, state, reader)));
-    if (*ready) (*ready)->reservation_ = state->reservation->split((*ready)->logicalData.capacity());
+    if (*ready) {
+      const auto capacity = (*ready)->logicalData.capacity();
+      if (capacity > state->reservation->bytes)
+        ready.emplace(makeError(StorageClientCode::kResourceBusy, "EC read output exceeds reservation"));
+      else
+        (*ready)->reservation_ = state->reservation->split(capacity);
+    }
   } catch (const std::bad_alloc &) {
     ready.emplace(makeError(StatusCode::kNotEnoughMemory));
   } catch (...) {
