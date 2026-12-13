@@ -11,6 +11,7 @@
 #include "meta/store/EcV2DrainCatalog.h"
 
 namespace hf3fs::meta::server {
+class EcDrainRound;
 class EcV2Coordinator {
  public:
   EcV2Coordinator(const Config &,
@@ -52,7 +53,8 @@ class EcV2Coordinator {
   CoTryTask<std::optional<EcVerifiedDrainAck>> observeDrain(const EcV2DrainRecord &,
                                                             size_t index,
                                                             storage::EcScopeControlAction,
-                                                            std::chrono::steady_clock::time_point deadline);
+                                                            std::chrono::steady_clock::time_point deadline,
+                                                            EcDrainRound *round = nullptr);
 
  private:
   Result<storage::EcCapabilityV2> issueGrant(const EcV2AllocationBinding &,

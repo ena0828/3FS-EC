@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <folly/experimental/coro/Sleep.h>
 
+#include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaOperator.h"
 #include "meta/store/Operation.h"
 #include "meta/store/ops/EcV2Operations.h"
@@ -151,23 +152,19 @@ CoTryTask<EcV2MutationRsp> MetaOperator::getEcOperationV2(GetEcOperationV2Req re
 CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &request, EcV2DrainRecord record) {
   if (record.state != EcV2DrainState::Closing) co_return record;
   const auto deadline = SteadyClock::now() + config_.ec_v2_drain_timeout();
-  std::array<bool, 24> revokeSent{};
+  auto action = storage::EcScopeControlAction::Revoke;
   auto req = request;
   while (true) {
     bool complete = true;
+    EcDrainRound round;
     for (size_t i = 0; i != record.identity.endpoints.count; ++i) {
       if (ecTerminalAt(record, i)) continue;
       complete = false;
       if (SteadyClock::now() >= deadline)
         co_return makeError(MetaCode::kOperationTimeout, "V2 drain remains Closing; no pin was released");
       CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
-      auto observed = co_await ecV2Coordinator_->observeDrain(
-          record,
-          i,
-          revokeSent[i] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke,
-          deadline);
+      auto observed = co_await ecV2Coordinator_->observeDrain(record, i, action, deadline, &round);
       CO_RETURN_ON_ERROR(observed);
-      revokeSent[i] = true;
       if (!*observed) continue;
       CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
       auto context = phaseRequest(req, EcV2Phase::RecordAck, ecV2Coordinator_.get());
@@ -191,6 +188,8 @@ CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &
     // retains its finite Waiter until completion; timeout is never remote drain.
     if (SteadyClock::now() >= deadline)
       co_return makeError(MetaCode::kOperationTimeout, "V2 drain remains Closing; retry the same scope");
+    // Only a complete pass can switch its remaining endpoints to Query.
+    action = storage::EcScopeControlAction::Query;
     co_await folly::coro::sleep(config_.ec_v2_drain_poll_interval());
   }
 }

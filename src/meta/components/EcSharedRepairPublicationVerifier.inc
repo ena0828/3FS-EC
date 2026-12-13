@@ -156,10 +156,11 @@ class EcSharedRepairPublicationVerifier {
       if (current->state == EcSharedRepairState::Closing) {
         const auto &drain = *current->drain;
         bool probeSourceAccounts = true;
+        EcDrainRound round;
         for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
           if (drain.observations[n]) continue;
           CO_RETURN_ON_ERROR(ready(control));
-          auto observation = co_await exchangeEcDrain(*s->storage, drain, n, *s->controlKey, s->config.now, control);
+          auto observation = co_await round.revoke(*s->storage, drain, n, *s->controlKey, s->config.now, control);
           CO_RETURN_ON_ERROR(observation);
           if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
             co_return makeError(StorageClientCode::kResourceBusy);

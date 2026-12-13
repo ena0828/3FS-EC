@@ -3,6 +3,7 @@
 #include <folly/experimental/coro/Sleep.h>
 #include <new>
 
+#include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaOperator.h"
 #include "meta/store/EcFileTreeReadCatalog.h"
 #include "meta/store/detail/EcSourceEvidenceTxn.h"
@@ -107,7 +108,7 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         [intent = req.intent, stripe](Catalog::Tx &txn) { return Catalog::closingSource(txn, intent, stripe); },
         false);
     CO_RETURN_ON_ERROR(current);
-    std::array<bool, 24> revokeSent{};
+    auto action = storage::EcScopeControlAction::Revoke;
     ec_tree_detail::SourceEvidenceTransaction receipts(*kvEngine_, Catalog::transactionProfile());
     while (!ecAllTerminal(*current)) {
       auto retired = co_await receipts.record(
@@ -117,18 +118,14 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
           });
       CO_RETURN_ON_ERROR(retired);
       current = std::move(retired);
+      EcDrainRound round;
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
         if (ecTerminalAt(*current, endpoint)) continue;
         if (SteadyClock::now() >= deadline)
           co_return makeError(MetaCode::kOperationTimeout, "tree range remains Closing; retry its original identities");
         CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
-        auto observed = co_await ecV2Coordinator_->observeDrain(
-            *current,
-            endpoint,
-            revokeSent[endpoint] ? storage::EcScopeControlAction::Query : storage::EcScopeControlAction::Revoke,
-            deadline);
+        auto observed = co_await ecV2Coordinator_->observeDrain(*current, endpoint, action, deadline, &round);
         CO_RETURN_ON_ERROR(observed);
-        revokeSent[endpoint] = true;
         if (!*observed) continue;
         CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
         const auto key = ecV2Coordinator_->sharedControlKey();
@@ -145,6 +142,9 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         break;
       if (SteadyClock::now() >= deadline)
         co_return makeError(MetaCode::kOperationTimeout, "tree source has pending storage readers");
+      // Every remaining endpoint returned a verified response. Any error
+      // above returns to the caller, whose next invocation starts at Revoke.
+      action = storage::EcScopeControlAction::Query;
       co_await folly::coro::sleep(config_.ec_v2_drain_poll_interval());
     }
   }

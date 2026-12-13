@@ -234,10 +234,11 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
               : record.identity.endpoints.count != 12)
         co_return makeError(StatusCode::kDataCorruption);
       bool probeSpans = true;
+      EcDrainRound round;
       for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
         if (record.observations[i]) continue;
         RMW_TRY(ready(control));
-        auto observation = co_await exchangeEcDrain(*s->storage, record, i, *s->controlKey, s->config.now, control);
+        auto observation = co_await round.revoke(*s->storage, record, i, *s->controlKey, s->config.now, control);
         RMW_TRY(observation);
         if (observation->ack.claims.state != EcScopeControlState::Drained)
           co_return makeError(StorageClientCode::kResourceBusy);

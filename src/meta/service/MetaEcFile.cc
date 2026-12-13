@@ -185,6 +185,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
   CO_RETURN_ON_ERROR(candidate);
   if (*candidate && (**candidate).state == EcV2DrainState::Closing) {
     const auto frozen = **candidate;
+    EcDrainRound round;
     for (size_t i = 0; i < frozen.identity.endpoints.count; ++i) {
       if (ecTerminalAt(frozen, i)) continue;
       auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &txn) {
@@ -193,7 +194,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
       CO_RETURN_ON_ERROR(retired);
       if (ecTerminalAt(*retired, i)) continue;
       CO_RETURN_ON_ERROR(ready(control));
-      auto observation = co_await exchangeEcDrain(storage, frozen, i, coordinator.controlKey(), wallSeconds, control);
+      auto observation = co_await round.revoke(storage, *retired, i, coordinator.controlKey(), wallSeconds, control);
       CO_RETURN_ON_ERROR(observation);
       if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy,

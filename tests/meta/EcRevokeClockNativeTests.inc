@@ -45,6 +45,36 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     return blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(),
                                         detail::EcRmwClockFault::wall, budget, action));
   }
+  void checkPreparedControlBounds(const EcV2DrainRecord &record) {
+    using Action = storage::EcScopeControlAction;
+    EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+    const auto &key = coordinator.controlKey();
+    ASSERT_GE(record.identity.endpoints.count, 4u);
+    uint64_t now = detail::EcRmwClockFault::wall();
+    auto clock = [&] { return now; };
+    EcDrainRound round;
+    auto first = round.take(record, 0, key, Action::Revoke, clock);
+    ASSERT_OK(first);
+    ASSERT_ERROR(round.take(record, 0, key, Action::Revoke, clock), StatusCode::kTokenStale);
+    auto changed = record;
+    ++changed.identity.objectEpoch;
+    ASSERT_ERROR(round.take(changed, 1, key, Action::Revoke, clock), StatusCode::kTokenMismatch);
+    ++now;
+    ASSERT_OK(round.take(record, 1, key, Action::Revoke, clock));
+    --now;
+    ASSERT_ERROR(round.take(record, 2, key, Action::Revoke, clock), StatusCode::kAuthenticationFail);
+    now = first->claims.expiresAtSeconds;
+    ASSERT_ERROR(round.take(record, 3, key, Action::Revoke, clock), StatusCode::kAuthenticationFail);
+
+    EcDrainRound next;
+    auto query = next.take(record, 0, key, Action::Query, clock);
+    ASSERT_OK(query);
+    EXPECT_EQ(query->claims.issuedAtSeconds, now);
+    EXPECT_NE(query->claims.nonce, first->claims.nonce);
+    ASSERT_ERROR(next.take(record, 1, key, Action::Revoke, clock), StatusCode::kTokenMismatch);
+    --now;
+    ASSERT_ERROR(next.take(record, 2, key, Action::Query, clock), StatusCode::kAuthenticationFail);
+  }
   void resumeReadDrainAcrossOneTick() {
     auto create = request<CreateEcFileV2Req>();
     create.path = PathAt(parent_, "read-drain-round");
@@ -181,6 +211,7 @@ TEST_F(TestEcRevokeGrantClock, CatchUpReturnsDurableAckForTheOriginalRequest) {
 TEST_F(TestEcRevokeGrantClock, FrozenDistantAndShortBudgetCannotProduceADeny) {
   EcV2DrainRecord record;
   ASSERT_NO_FATAL_FAILURE(closing(record));
+  ASSERT_NO_FATAL_FAILURE(checkPreparedControlBounds(record));
   arm(record, Mode::Normal);
   CancellationSource canceled;
   canceled.requestCancellation();

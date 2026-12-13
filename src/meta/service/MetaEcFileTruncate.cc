@@ -175,6 +175,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   CO_RETURN_ON_ERROR(candidate);
   if (*candidate) {
     const auto frozen = **candidate;
+    EcDrainRound round;
     for (size_t n = 0; n < frozen.identity.endpoints.count; ++n) {
       if (ecTerminalAt(frozen, n)) continue;
       auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
@@ -183,7 +184,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
       CO_RETURN_ON_ERROR(retired);
       if (ecTerminalAt(*retired, n)) continue;
       CO_RETURN_ON_ERROR(ready(control));
-      auto observation = co_await exchangeEcDrain(storage, frozen, n, coordinator.controlKey(), wallSeconds, control);
+      auto observation = co_await round.revoke(storage, *retired, n, coordinator.controlKey(), wallSeconds, control);
       CO_RETURN_ON_ERROR(observation);
       if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
         co_return makeError(StorageClientCode::kResourceBusy);

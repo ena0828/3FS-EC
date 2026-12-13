@@ -31,11 +31,12 @@ inline CoTryTask<Void> drainMutationSource(kv::IKVEngine &db,
     CO_RETURN_ON_ERROR(retired);
     source = std::move(*retired);
   }
+  EcDrainRound round;
   for (size_t n = 0; n < source.identity.endpoints.count; ++n) {
     if (ecTerminalAt(source, n)) continue;
     if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
-    auto observation = co_await exchangeEcDrain(client, source, n, key, clock, control);
+    auto observation = co_await round.revoke(client, source, n, key, clock, control);
     CO_RETURN_ON_ERROR(observation);
     if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
       co_return makeError(StorageClientCode::kResourceBusy, "source drain pending; retain the original revocations");
