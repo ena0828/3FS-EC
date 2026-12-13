@@ -1833,11 +1833,13 @@ TEST_F(TestEcNativeRepairService, VerifiedPaddingCountsOnlyRemoteSourceReadsAndR
   constexpr uint32_t width = 2 * kEcIntegrityBlockBytes;
   folly::CPUThreadPoolExecutor executor(2);
   for (auto mode : {EcRepairMode::CentralSerial, EcRepairMode::ClientPipeline}) {
+    SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<unsigned>(mode));
     auto value = prepare({0, 11}, width, 2, width + kEcIntegrityBlockBytes / 2);
     ASSERT_OK(value);
     auto bindings = value->bindings;
     const auto pin = Uuid::random();
     const auto &input = value->plan->input();
+    ASSERT_EQ(input.targetCount, 2u);
     ASSERT_EQ(input.sources.front().identity.shard, 10u);
     ASSERT_EQ(input.sources.back().identity.shard, 1u);
     for (size_t i = 0; i < input.sources.size(); ++i) {
@@ -1896,7 +1898,52 @@ TEST_F(TestEcNativeRepairService, VerifiedPaddingCountsOnlyRemoteSourceReadsAndR
     EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Read).entered, 3u);
     EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Append).entered, 4u);
     EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Seal).entered, 2u);
+
+    ASSERT_EQ(sealed->targetCount, input.targetCount);
+    std::array<uint64_t, 2> revisions{};
+    const auto checkSealed = [&](bool needsReconcile) {
+      for (size_t i = 0; i < input.targetCount; ++i) {
+        SCOPED_TRACE(::testing::Message() << "target=" << i << " needsReconcile=" << needsReconcile);
+        const auto &fixed = bindings.targets[i];
+        auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+        ASSERT_OK(state);
+        ASSERT_OK(validateEcStageStateV2(*state, fixed.request, fixed.grant.claims));
+        ASSERT_EQ(state->state, 2);
+        EXPECT_EQ(state->prefixBytes, width);
+        EXPECT_FALSE(state->pendingBlock);
+        EXPECT_EQ(state->needsReconcile, needsReconcile);
+        EXPECT_TRUE(serde::equals(state->receipt, sealed->receipts[i]));
+        if (!revisions[i]) revisions[i] = state->revision;
+        EXPECT_EQ(state->revision, revisions[i]);
+        auto used = committedBytes(input.targets[i]);
+        ASSERT_OK(used);
+        EXPECT_EQ(*used, before[i] + std::bit_ceil(width));
+      }
+    };
+    ASSERT_NO_FATAL_FAILURE(checkSealed(false));
     ASSERT_NO_FATAL_FAILURE(reopenStorage());
+    // The engine reloads a sealed record without its in-memory confirmation.
+    // Query must leave it unconfirmed for the new transport to reconcile.
+    ASSERT_NO_FATAL_FAILURE(checkSealed(true));
+    EcRepairObservation recovery;
+    auto fresh = make(value->plan, bindings, &recovery);
+    ASSERT_OK(fresh);
+    auto replay = blockingWait(EcRepairPipeline::run(value->plan, *fresh, mode, {control().deadline, {}},
+                                                     executor, &recovery));
+    ASSERT_OK(replay);
+    ASSERT_EQ(replay->targetCount, sealed->targetCount);
+    EXPECT_EQ(replay->planDigest, sealed->planDigest);
+    for (size_t i = 0; i < input.targetCount; ++i) {
+      EXPECT_TRUE(serde::equals(replay->receipts[i], sealed->receipts[i]));
+    }
+    const auto replayRpc = recovery.snapshot().storageRpc;
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Begin).entered, 2u);
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Query).entered, 2u);
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Reconcile).entered, 2u);
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Read).entered, 3u);
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Append).entered, 0u);
+    EXPECT_EQ(replayRpc.at(client::EcRpcMethod::Seal).entered, 2u);
+    ASSERT_NO_FATAL_FAILURE(checkSealed(false));
     ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before, width));
   }
 }
