@@ -213,6 +213,50 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 self.assertIs(RUNNER.sys.argv, original_argv)
                 self.assertIs(common.listed_tests, listing)
 
+    def test_recovery_profile_matches_the_native_fixtures_and_requires_all_results(self):
+        import re
+        meta = Path(__file__).resolve().parents[3] / "tests" / "meta"
+        included = (meta / "TestEcV2NativeLifecycle.cc").read_text(encoding="utf-8")
+        helpers = (meta / "EcFileSharedRepairNativeTests.inc").read_text(encoding="utf-8")
+        expected = []
+        for fixture in (
+                "EcRmwClockNativeTests.inc",
+                "EcRmwWaitNativeTests.inc",
+                "EcPublicationAdmissionNativeTests.inc",
+                "EcFileSharedRepairNativeTests.inc",
+                "EcFileSharedHelperScopeTests.inc",
+                "EcCompetingPublicationNativeTests.inc",
+        ):
+            owner = helpers if fixture == "EcFileSharedHelperScopeTests.inc" else included
+            self.assertIn(f'#include "{fixture}"', owner)
+            code = (meta / fixture).read_text(encoding="utf-8")
+            expected.extend(suite + "." + case for suite, case in re.findall(
+                r"^\s*TEST_F\(\s*(\w+)\s*,\s*(\w+)\s*\)", code, re.M))
+        expected.extend((
+            "TestEcRmwMaximumTtl.ExactExpirySurvivesAdjacentSecondAndFencesReplay",
+            "TestEcMountedOpenRecovery.DefaultReadWindowRetainsExclusiveDebtUntilFlush",
+            "TestEcMountedOpenRecovery.ReadWindowReclaimsOnlyAfterReleaseAndExcludesMutation",
+            "TestEcMountedOpenRecovery.RestartDrainsOlderReadsBeforeFencingTenthUnobservedAcquire",
+            "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
+            "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
+            "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
+        ))
+        cases, test_filter, fuse = RUNNER.selection("recovery")
+        self.assertEqual(len(cases), 51)
+        RUNNER.exact_names(cases, expected)
+        self.assertEqual(test_filter, ":".join(cases))
+        self.assertEqual(fuse, ())
+        binary, output = Path("/build/tests/test_meta"), Path("/work/meta")
+        result = receipt(binary, output, cases, test_filter)
+        RUNNER.check_meta_receipt(result, binary, output, cases, test_filter)
+        with self.assertRaises(ValueError):
+            RUNNER.check_meta_receipt(result, binary, output)
+        for case in result["test_results"]["cases"]:
+            with self.subTest(name=case["name"]), self.assertRaises(ValueError):
+                case["skipped"] = True
+                RUNNER.check_meta_receipt(result, binary, output, cases, test_filter)
+            case["skipped"] = False
+
     def test_repair_profile_is_fixed_and_cannot_replace_core_evidence(self):
         base = ["--source", "/source", "--build", "/build",
                 "--fdb-bin-dir", "/fdb", "--work", "/private/new"]

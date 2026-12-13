@@ -90,6 +90,61 @@ REPAIR_CASES = (
     "TestEcV2NativeHelperPlan.StripeManagerRunsAllExplicitRepairStrategiesThroughMetaIssuedPlan",
     "TestEcV2NativeHelperPlan.CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant",
 )
+# Keep shared repair, publication and crash recovery runnable without a mount.
+# This profile has its own receipt and never substitutes for the core gate.
+RECOVERY_CASES = (
+    "TestEcRmwGrantClock.ShortInstallObservesActualTickAndKeepsTheOriginalDeadline",
+    "TestEcRmwGrantClock.StopAndJoinDrainsFrozenShortInstallWithoutAdmission",
+    "TestEcRmwGrantClock.ZeroThenDataActivateAtInstallAndAtOutputBind",
+    "TestEcRmwGrantClock.FrozenBindingLeavesBoundRecordTwelveAbsentStagesAndZeroPrefix",
+    "TestEcRmwGrantClock.InstallRefusesFrozenDistantInvalidAndShortBudgetAndRechecksDurableRevocation",
+    "TestEcRmwGrantClock.ConcurrentCleanupDuringOutputActivationStopsAllCandidateWrites",
+    "TestEcRmwGrantClock.StopAndJoinTracksInstallerBeforeItsJobLease",
+    "TestEcRmwShortBinding.OutputGrantActivatesWithinTheRemainingInstallBudget",
+    "TestEcRmwShortBinding.FrozenOutputGrantExhaustsBudgetBeforeAnyBegin",
+    "TestEcRmwCompletion.BusyObserverFallsBackToReadOnlyQuery",
+    "TestEcRmwCompletion.LostCompletionCannotPublishData",
+    "TestEcRmwCompletion.DifferentPlanCannotPublishData",
+    "TestEcFourPublicationSlots.FourFilesOverlapAndFifthKeepsIdentity",
+    "TestEcPublicationAdmission.OneFileAtATimeByDefault",
+    "TestEcTwoPublicationSlots.DifferentFilesOverlapWithBoundedAdmission",
+    "TestEcFileNativeRepair.AdminRediscoversOnlyIssuedTargetsAfterSharedPrepareResponseIsLost",
+    "TestEcSharedRevokeClock.SharedPublicationAndAbortPersistExactReplacementAcks",
+    "TestEcSharedReadWindow.JoinsFailedBlockWindowBeforeSealAndRetriesSameRepair",
+    "TestEcSharedReadWindow.DirectJoinsFailedBlockWindowBeforeSealAndRetriesSameRepair",
+    "TestEcSharedReadWindow.DirectMaximumBlocksJoinsFailedWindowAndReopens",
+    "TestEcSharedReadWindow.ShortPairStopsAtBadBlockAndReopens",
+    "TestEcSharedReadWindow.BelowThresholdPairStopsAtBadBlockAndReopens",
+    "TestEcSharedReadWindow.OneBlockWindowStopsAtBadBlockAndReopens",
+    "TestEcSharedReadWindow.SingleReplacementStopsAtBadBlockAndReopens",
+    "TestEcFileNativeRepair.SharedFileClientPublishesOnlyOneOrTwoNewAllocations",
+    "TestEcFileNativeRepair.SharedHelperReturnPublishesOneReplacement",
+    "TestEcFileNativeRepair.SharedHelperReturnPublishesTwoReplacements",
+    "TestEcFileNativeRepair.SharedHelperDirectPublishesOneReplacement",
+    "TestEcFileNativeRepair.SharedHelperDirectPublishesTwoReplacements",
+    "TestEcReplacementReadback.CentralReadsSingleShortBlock",
+    "TestEcReplacementReadback.BothReplacementsWithOneSlot",
+    "TestEcReplacementReadback.PipelineRejectsWrongAllocationAndReopens",
+    "TestEcReplacementReadback.HelperRejectsNoncanonicalTailAndReopens",
+    "TestEcReplacementReadback.DirectRejectsLastDigestBeforeEitherSeal",
+    "TestEcReplacementReadback.DirectLosesFinalReadbackAndReopens",
+    "TestEcReplacementReadback.PipelineRechecksBothReplacementsAfterAmbiguousSeal",
+    "TestEcFileNativeRepair.SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndRetirements",
+    "TestEcFileNativeRepair.SharedPublicationNeedsRealReplacementAndCurrentSource",
+    "TestEcReplacementReadback.MissingTargetCannotSupplyAnExpectedDigest",
+    "TestEcSharedHelperScope.SourceAdmissionBlocksCloseUntilTicketLeaves",
+    "TestEcSharedHelperScope.ReplacementAdmissionBlocksCloseUntilTicketLeaves",
+    "TestEcSharedHelperScope.AdminRediscoversTheOriginalOneOrTwoPublishedReplacements",
+    "TestEcCompetingPublication.SharedRepairFencesStagedPwrite",
+    "TestEcCompetingPublication.PwriteFencesSealedRepairAfterJournalReopen",
+    "TestEcRmwMaximumTtl.ExactExpirySurvivesAdjacentSecondAndFencesReplay",
+    "TestEcMountedOpenRecovery.DefaultReadWindowRetainsExclusiveDebtUntilFlush",
+    "TestEcMountedOpenRecovery.ReadWindowReclaimsOnlyAfterReleaseAndExcludesMutation",
+    "TestEcMountedOpenRecovery.RestartDrainsOlderReadsBeforeFencingTenthUnobservedAcquire",
+    "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
+    "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
+    "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
+)
 AUTH_USER_CASES = tuple(f"TestAuth/{backend}.{case}" for backend in (0, 1)
                         for case in ("Basic", "ExplicitPrimaryGroup"))
 SERVICE_CONTRACT_CASES = AUTH_USER_CASES + (
@@ -155,9 +210,10 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "build", "fdb-bin-dir", "work"):
         result.add_argument("--" + name, required=True, type=Path)
-    result.add_argument("--profile", choices=("core", "repair", "target-meta", "external-host-fence", "auth-user", "service-contracts"), default="core",
+    result.add_argument("--profile", choices=("core", "repair", "recovery", "target-meta", "external-host-fence", "auth-user", "service-contracts"), default="core",
                         help=f"core: {len(META_CASES)} Meta + {len(FUSE_CASES)} FUSE; "
                              "repair: file and flat repair, Direct delivery and recovery fixtures; "
+                             f"recovery: {len(RECOVERY_CASES)} activation, publication and recovery cases; "
                              f"target-meta: {len(TARGET_META_CASES)} retirement catalogue, RPC and evidence cases; "
                              "external-host-fence: 2 independent-proof and mixed terminal evidence cases; "
                              "auth-user: default and explicit primary GID with MemKV and FDB; "
@@ -170,6 +226,8 @@ def selection(profile):
         return META_CASES, META_FILTER, FUSE_CASES
     if profile == "repair":
         return REPAIR_CASES, ":".join(REPAIR_CASES), ()
+    if profile == "recovery":
+        return RECOVERY_CASES, ":".join(RECOVERY_CASES), ()
     if profile == "target-meta":
         return TARGET_META_CASES, ":".join(TARGET_META_CASES), ()
     if profile == "external-host-fence":
