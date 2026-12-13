@@ -313,6 +313,20 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordRetirement(Tx &txn,
   co_return co_await EcTreeSourcePinCatalog::recordRetirement(txn, sourceIntent(*r, stripeIndex), endpointIndex, key);
 }
 
+CoTryTask<EcV2DrainRecord> ec_tree_detail::recordRangeRetirements(EcFileTreeTxnBudget &txn,
+                                                                  const EcTreeReadIntent &intent,
+                                                                  size_t stripe,
+                                                                  const EcV2DrainIdentity &expected,
+                                                                  const storage::EcScopeControlKey &key) {
+  auto range = co_await retainedRange(txn, intent);
+  CO_RETURN_ON_ERROR(range);
+  CO_RETURN_ON_ERROR(dataIndex(*range, stripe));
+  if (range->state == State::Active) co_return makeError(StatusCode::kTokenStale, "range T0 has not committed");
+  if (range->closeAuthority != expected.clusterAuthority || range->revocations[stripe] != expected.revocationId)
+    co_return makeError(StatusCode::kTokenMismatch);
+  co_return co_await recordSourceRetirements(txn, sourceIntent(*range, stripe), expected, key);
+}
+
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::finishRelease(Tx &txn,
                                                                  const EcTreeReadIntent &intent,
                                                                  const storage::EcScopeControlKey &key) {

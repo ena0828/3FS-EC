@@ -6,6 +6,7 @@
 #include "meta/service/MetaOperator.h"
 #include "meta/store/EcFileTreeReadCatalog.h"
 #include "meta/store/detail/EcSourceEvidenceTxn.h"
+#include "meta/store/detail/EcTreeSourceAck.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -108,15 +109,15 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
     CO_RETURN_ON_ERROR(current);
     std::array<bool, 24> revokeSent{};
     ec_tree_detail::SourceEvidenceTransaction receipts(*kvEngine_, Catalog::transactionProfile());
-    while (true) {
+    while (!ecAllTerminal(*current)) {
+      auto retired = co_await receipts.record(
+          [intent = req.intent, stripe, expected = current->identity, key = ecV2Coordinator_->sharedControlKey()](
+              Catalog::Tx &txn) {
+            return ec_tree_detail::recordRangeRetirements(txn, intent, stripe, expected, *key);
+          });
+      CO_RETURN_ON_ERROR(retired);
+      current = std::move(retired);
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
-        if (ecTerminalAt(*current, endpoint)) continue;
-        auto retired = co_await receipts.record(
-            [intent = req.intent, stripe, endpoint, key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) {
-              return Catalog::recordRetirement(txn, intent, stripe, endpoint, *key);
-            });
-        CO_RETURN_ON_ERROR(retired);
-        current = std::move(retired);
         if (ecTerminalAt(*current, endpoint)) continue;
         if (SteadyClock::now() >= deadline)
           co_return makeError(MetaCode::kOperationTimeout, "tree range remains Closing; retry its original identities");

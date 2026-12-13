@@ -33,6 +33,7 @@
 #include "meta/store/Inode.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 #include "meta/store/detail/EcManifestReferences.h"
+#include "meta/store/detail/EcTreeSourceAck.h"
 #include "storage/ec_codec/EcCodec.h"
 #include "storage/ec_scope/EcScopeControlExecutor.h"
 #include "storage/store/StorageTargets.h"

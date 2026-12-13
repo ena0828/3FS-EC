@@ -12,6 +12,7 @@
 #include "meta/store/EcSharedRepairCatalog.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
 #include "meta/store/detail/EcSourceEvidenceTxn.h"
+#include "meta/store/detail/EcTreeSourceAck.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -225,13 +226,15 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   });
   CO_RETURN_ON_ERROR(source);
   ec_tree_detail::SourceEvidenceTransaction receipts(db, Tx::Profile::Repair);
-  for (size_t n = 0; n < source->identity.endpoints.count; ++n) {
-    if (ecTerminalAt(*source, n)) continue;
+  if (!ecAllTerminal(*source)) {
     auto retired = co_await receipts.record([&](Tx &tx) {
-      return EcTreeSourcePinCatalog::recordRetirement(tx, pin, n, coordinator.controlKey());
+      return ec_tree_detail::recordSourceRetirements(tx, pin, source->identity, coordinator.controlKey());
     });
     CO_RETURN_ON_ERROR(retired);
-    if (ecTerminalAt(*retired, n)) continue;
+    source = std::move(retired);
+  }
+  for (size_t n = 0; n < source->identity.endpoints.count; ++n) {
+    if (ecTerminalAt(*source, n)) continue;
     CO_RETURN_ON_ERROR(ready(control));
     auto observation = co_await exchangeEcDrain(storage, *source, n, coordinator.controlKey(), wallSeconds, control);
     CO_RETURN_ON_ERROR(observation);

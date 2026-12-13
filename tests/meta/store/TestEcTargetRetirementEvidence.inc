@@ -125,6 +125,115 @@ TEST_F(TestEcFileTree, DrainEvidenceVersionsPreserveV1BytesAndRejectPublication)
   }
 }
 
+TEST_F(TestEcFileTree, RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  SourcePinTargetFixture target;
+  ASSERT_NO_FATAL_FAILURE(target.initialize(*metadata));
+  auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
+  ASSERT_OK(slot);
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto edit = f.edit(*root);
+  edit.replacement = *slot;
+  edit.visibleLength = 641;
+  ASSERT_OK(f.apply(edit, true));
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  auto intent = treeReadIntent(f, *opening, 0, 641);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }));
+  std::array<Uuid, 8> revocations{};
+  revocations[0] = Uuid::random();
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
+  auto current = [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); };
+  auto before = runTreeRead(f, current);
+  ASSERT_OK(before);
+  auto identity = before->identity;
+  auto sweep = [&](Tx &t) { return ec_tree_detail::recordRangeRetirements(t, intent, 0, identity, *target.key); };
+  auto empty = runTreeRead(f, sweep);
+  ASSERT_OK(empty);
+  EXPECT_EQ(serde::serialize(*empty), serde::serialize(*before));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ++identity.revision;
+  ASSERT_ERROR(runTreeRead(f, sweep), StatusCode::kTokenMismatch);
+  identity = before->identity;
+  identity.revocationId = Uuid::random();
+  ASSERT_ERROR(runTreeRead(f, sweep), StatusCode::kTokenMismatch);
+  identity = before->identity;
+
+  auto endpoint = [&](size_t n) { return metadata->allocations[n].endpoint(); };
+  ASSERT_OK(retireTestTarget(f, target, endpoint(0)));
+  auto retired = retireTestTarget(f, target, endpoint(8));
+  ASSERT_OK(retired);
+  ASSERT_TRUE(retired->completion);
+  auto prepared = retired->intent;
+  prepared.endpoint = endpoint(6);
+  prepared.retirementId = Uuid::random();
+  prepared.requestId = Uuid::random();
+  auto incomplete = f.run([&](Tx &t) { return Retirements::prepare(t, prepared); });
+  ASSERT_OK(incomplete);
+  ASSERT_FALSE(incomplete->completion);
+  const auto key = retirementRecordKey(endpoint(8));
+  auto bad = *retired;
+  bad.completion->digest[0] ^= 1;
+  ASSERT_OK(f.run([&](Tx &t) { return store(t, key, bad); }));
+  ASSERT_ERROR(runTreeRead(f, sweep), StatusCode::kDataCorruption);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto unchanged = runTreeRead(f, current);
+  ASSERT_OK(unchanged);
+  EXPECT_EQ(serde::serialize(*unchanged), serde::serialize(*before));
+  ASSERT_OK(f.run([&](Tx &t) { return store(t, key, *retired); }));
+
+  // The last lookup returned no retirement. Its exact conflict must still
+  // invalidate the tentative references to targets 0 and 8.
+  auto raw = f.engine->createReadWriteTransaction();
+  Tx pending(*raw, TreeReads::transactionProfile());
+  auto partial = blockingWait(sweep(pending));
+  ASSERT_OK(partial);
+  ASSERT_TRUE(partial->retirements[0] && partial->retirements[8] && !partial->retirements[11]);
+  ASSERT_OK(retireTestTarget(f, target, endpoint(11)));
+  ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+  unchanged = runTreeRead(f, current);
+  ASSERT_OK(unchanged);
+  EXPECT_EQ(serde::serialize(*unchanged), serde::serialize(*before));
+  auto observed = runTreeRead(f, sweep);
+  ASSERT_OK(observed);
+  for (size_t i = 0; i < 12; ++i) {
+    EXPECT_EQ(bool(observed->retirements[i]), i == 0 || i == 8 || i == 11);
+    EXPECT_FALSE(observed->observations[i]);
+  }
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }),
+               StatusCode::kTokenStale);
+
+  for (size_t i = 0; i < 12; ++i) {
+    if (observed->retirements[i]) continue;
+    auto request =
+        EcV2DrainCatalog::makeRequest(*observed, i, storage::EcScopeControlAction::Revoke, *target.key, 1700000000);
+    ASSERT_OK(request);
+    auto ack =
+        blockingWait(target.control->execute(storage::EcScopeControlAction::Revoke, *request, target.physical[i]));
+    ASSERT_OK(ack);
+    auto evidence = EcVerifiedDrainAck::verify(*target.key, *observed, i, *request, *ack);
+    ASSERT_OK(evidence);
+    ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, 0, *target.key, *evidence); }));
+    auto replay = runTreeRead(f, sweep);
+    ASSERT_OK(replay);
+    EXPECT_TRUE(replay->observations[i]);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  }
+  auto released = runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); });
+  ASSERT_OK(released);
+  EXPECT_EQ(released->state, EcTreeReadState::Released);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }));
+  auto manifest = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
+  ASSERT_OK(manifest);
+  EXPECT_EQ(manifest->pins, 0u);
+}
+
 TEST_F(TestEcFileTree, RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBudget) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;

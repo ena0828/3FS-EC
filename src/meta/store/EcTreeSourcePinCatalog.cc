@@ -413,6 +413,28 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::recordRetirement(Tx &txn,
   co_return *r->drain;
 }
 
+CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceRetirements(EcFileTreeTxnBudget &txn,
+                                                                   const EcTreeSourcePinIntent &intent,
+                                                                   const EcV2DrainIdentity &expected,
+                                                                   const storage::EcScopeControlKey &key) {
+  auto source = co_await EcTreeSourcePinCatalog::query(txn, intent);
+  CO_RETURN_ON_ERROR(source);
+  if (!source->drain || source->state == State::Active)
+    co_return makeError(StatusCode::kTokenStale, "source requires committed T0 before retirement evidence");
+  auto &drain = *source->drain;
+  if (!same(drain.identity, expected)) co_return makeError(StatusCode::kTokenMismatch);
+  bool changed = false;
+  for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
+    if (ecTerminalAt(drain, n)) continue;
+    auto attached = co_await attachEcCompletedRetirement(txn, drain, n, EcV2DrainUse::ReadRelease, key);
+    CO_RETURN_ON_ERROR(attached);
+    changed |= *attached;
+  }
+  // Do not write a partial set if verification of a later target fails.
+  if (changed) CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *source));
+  co_return std::move(drain);
+}
+
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::finishRelease(Tx &txn,
                                                                        const EcTreeSourcePinIntent &intent,
                                                                        const storage::EcScopeControlKey &key) {
