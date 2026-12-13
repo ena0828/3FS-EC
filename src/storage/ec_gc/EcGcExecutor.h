@@ -46,6 +46,7 @@ class EcGcExecutor final {
   Result<EcGcDiscoveryObservation> observeCapabilities(const EcGcDiscoveryRequest &,
                                                        std::shared_ptr<StorageTarget>,
                                                        const std::function<Result<Void>()> &validateLoadedTarget);
+  CoTryTask<Void> awaitDiscoveryRequest(const EcGcDiscoveryRequest &);
   Result<Void> validateDiscoveryRequest(const EcGcDiscoveryRequest &) const;
   Result<Void> stopAndJoin();
   uint32_t activeRequests() const { return active_.load(); }

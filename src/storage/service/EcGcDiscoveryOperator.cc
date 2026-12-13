@@ -9,7 +9,7 @@ CoTryTask<EcGcDiscoveryRsp> StorageOperator::getEcGcCapability(const EcGcDiscove
         makeError(StatusCode::kAuthenticationFail, "GC capability discovery requires initialized G authority");
     co_return response;
   }
-  auto valid = ecGc_->validateDiscoveryRequest(request);
+  auto valid = co_await ecGc_->awaitDiscoveryRequest(request);
   if (!valid) {
     response.result = makeError(std::move(valid.error()));
     co_return response;
@@ -37,7 +37,7 @@ CoTryTask<EcGcAbsentDiscoveryRsp> StorageOperator::getEcGcAbsentCapability(const
         makeError(StatusCode::kAuthenticationFail, "GC capability discovery requires initialized G authority");
     co_return response;
   }
-  auto valid = ecGcAbsent_->validateDiscoveryRequest(request);
+  auto valid = co_await ecGcAbsent_->awaitDiscoveryRequest(request);
   if (!valid) {
     response.result = makeError(std::move(valid.error()));
     co_return response;

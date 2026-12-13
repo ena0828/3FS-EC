@@ -47,6 +47,7 @@ class EcGcAbsentExecutor final {
   Result<EcGcAbsentDiscoveryObservation> observeCapabilities(const EcGcAbsentDiscoveryRequest &,
                                                        std::shared_ptr<StorageTarget>,
                                                        const std::function<Result<Void>()> &validateLoadedTarget);
+  CoTryTask<Void> awaitDiscoveryRequest(const EcGcAbsentDiscoveryRequest &);
   Result<Void> validateDiscoveryRequest(const EcGcAbsentDiscoveryRequest &) const;
   Result<Void> stopAndJoin();
   uint32_t activeRequests() const { return active_.load(); }

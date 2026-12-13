@@ -10,6 +10,7 @@
 #include <memory>
 #include <random>
 
+#include "EcGrantActivation.h"
 #include "EcHelperClockExchange.h"
 #include "EcRpcObservation.h"
 #include "TargetSelection.h"
@@ -36,6 +37,26 @@ using EcTransportPolicy = EcRequestControl::TransportPolicy;
 Semaphore &grantActivationWaiters() {
   static Semaphore waiters{32, 32};
   return waiters;
+}
+
+// A Storage observation can cross the next wall-clock second before the
+// caller does. Check the complete binding before occupying a timer and
+// again against real time before handing the result to the caller.
+template <typename Verify>
+CoTryTask<Void> verifyDiscoveryAtReceipt(const EcRequestControl &control,
+                                         uint64_t issued,
+                                         uint64_t observed,
+                                         Verify verify) {
+  using namespace std::chrono;
+  const auto received = system_clock::now();
+  const auto second = floor<seconds>(received);
+  const uint64_t sampled = second.time_since_epoch().count();
+  auto valid = verify(sampled);
+  if (valid || sampled < issued || !nextGrantTick(observed, sampled)) co_return valid;
+  CO_RETURN_ON_ERROR(verify(observed));
+  const auto delay = ceil<milliseconds>(seconds(1) - (received - second));
+  CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control, delay));
+  co_return verify(floor<seconds>(system_clock::now()).time_since_epoch().count());
 }
 
 void logGcTransportFailure(const char *protocol, const char *phase, const EcGcCertificate &certificate,
@@ -3614,7 +3635,10 @@ CoTryTask<EcGcAbsentDiscoveryObservation> StorageClientImpl::getEcGcAbsentCapabi
   }
   CO_RETURN_ON_ERROR(response->result);
   CO_RETURN_ON_ERROR(check());
-  CO_RETURN_ON_ERROR(verifyEcGcAbsentDiscoveryObservation(*key, *response->result, request, wall()));
+  auto verify = [&](uint64_t now) { return verifyEcGcAbsentDiscoveryObservation(*key, *response->result, request, now); };
+  CO_RETURN_ON_ERROR(co_await verifyDiscoveryAtReceipt(
+      control, request.claims.issuedAtSeconds, response->result->claims.observedAtSeconds, verify));
+  CO_RETURN_ON_ERROR(check());
   co_return std::move(*response->result);
 }
 
@@ -3835,25 +3859,9 @@ CoTryTask<EcTargetDiscoveryObservation> StorageClientImpl::getEcTargetIdentityCo
   }
   CO_RETURN_ON_ERROR(response->result);
   CO_RETURN_ON_ERROR(check());
-  const auto received = std::chrono::system_clock::now();
-  const auto second = std::chrono::floor<std::chrono::seconds>(received);
-  const uint64_t sampled = second.time_since_epoch().count();
-  const auto observed = response->result->claims.observedAtSeconds;
-  auto valid = verifyEcTargetDiscoveryObservation(*key, *response->result, request, sampled);
-  if (!valid && sampled >= request.claims.issuedAtSeconds && observed > sampled && observed - sampled == 1) {
-    // Authenticate the complete observation before waiting. Returning it still
-    // requires strict verification with a fresh local clock sample.
-    CO_RETURN_ON_ERROR(verifyEcTargetDiscoveryObservation(*key, *response->result, request, observed));
-    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(second + std::chrono::seconds(1) - received);
-    if (control.deadline - std::chrono::steady_clock::now() <= delay)
-      co_return makeError(StorageClientCode::kTimeout);
-    const auto slept = co_await folly::coro::co_awaitTry(
-        folly::coro::co_withCancellation(control.cancellation, folly::coro::sleep(delay)));
-    CO_RETURN_ON_ERROR(check());
-    if (slept.hasException()) co_return makeError(StatusCode::kIOError, "EC discovery timer failed");
-    valid = verifyEcTargetDiscoveryObservation(*key, *response->result, request, wall());
-  }
-  CO_RETURN_ON_ERROR(valid);
+  auto verify = [&](uint64_t now) { return verifyEcTargetDiscoveryObservation(*key, *response->result, request, now); };
+  CO_RETURN_ON_ERROR(co_await verifyDiscoveryAtReceipt(
+      control, request.claims.issuedAtSeconds, response->result->claims.observedAtSeconds, verify));
   CO_RETURN_ON_ERROR(check());
   co_return std::move(*response->result);
 }
@@ -3905,7 +3913,10 @@ CoTryTask<EcGcDiscoveryObservation> StorageClientImpl::getEcGcCapabilityControll
   }
   CO_RETURN_ON_ERROR(response->result);
   CO_RETURN_ON_ERROR(check());
-  CO_RETURN_ON_ERROR(verifyEcGcDiscoveryObservation(*key, *response->result, request, wall()));
+  auto verify = [&](uint64_t now) { return verifyEcGcDiscoveryObservation(*key, *response->result, request, now); };
+  CO_RETURN_ON_ERROR(co_await verifyDiscoveryAtReceipt(
+      control, request.claims.issuedAtSeconds, response->result->claims.observedAtSeconds, verify));
+  CO_RETURN_ON_ERROR(check());
   co_return std::move(*response->result);
 }
 

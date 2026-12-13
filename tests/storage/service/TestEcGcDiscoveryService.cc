@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include "storage/service/StorageService.h"
 #include "tests/GtestHelpers.h"
 #include "tests/lib/UnitTestFabric.h"
+#include "tests/storage/service/EcAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -39,6 +41,9 @@ Uuid fromBytes(const std::array<uint8_t, 16> &bytes) {
 class TestEcGcDiscoveryService : public ::testing::Test {
  protected:
   virtual bool enableGc() const { return true; }
+  virtual bool enableAbsence() const { return false; }
+  std::atomic<int> offset{0};
+  std::atomic<uint64_t> frozen{0};
   void SetUp() override {
     struct statfs fs {};
     ASSERT_EQ(::statfs(directory.path().c_str(), &fs), 0);
@@ -73,6 +78,18 @@ class TestEcGcDiscoveryService : public ::testing::Test {
     config.storage().set_enable_ec_fragments(true);
     config.storage().set_allow_unsafe_ec_fragment_rpc_for_testing(false);
     config.storage().set_ec_capability_key_file(dataPath);
+    if (enableAbsence()) {
+      const auto file = keys.path() / "scope.key";
+      std::ofstream controlFile(file.string(), std::ios::binary | std::ios::trunc);
+      const std::string controlBytes(32, 'C');
+      controlFile.write(controlBytes.data(), controlBytes.size());
+      controlFile.close();
+      ASSERT_TRUE(controlFile.good());
+      ASSERT_EQ(::chmod(file.c_str(), 0600), 0);
+      config.storage().set_enable_ec_scope_control(true);
+      config.storage().set_ec_scope_control_key_file(file);
+      config.storage().set_ec_scope_control_authority(fmt::to_string(Uuid::from(205, 206)));
+    }
     config.storage().set_enable_ec_gc(enableGc());
     config.storage().set_ec_gc_key_file(path);
     config.storage().set_ec_gc_key_id(fmt::to_string(keyId));
@@ -96,6 +113,10 @@ class TestEcGcDiscoveryService : public ::testing::Test {
     smallDiscoveryClient(config.client());
     smallDiscoveryClient(config.forward_client());
     components = std::make_unique<Components>(config);
+    StorageEcAuthorizationTestAccess::clock(components->storageOperator, [this] {
+      const auto fixed = frozen.load();
+      return fixed ? fixed : static_cast<uint64_t>(static_cast<int64_t>(now()) + offset.load());
+    });
     components->appInfo.nodeId = nodeId;
     ASSERT_OK(components->storageTargets.load(loader));
     ASSERT_OK(components->storageOperator.init(1));
@@ -290,6 +311,65 @@ TEST_F(TestEcGcDiscoveryService, ServerRejectsTamperMissingTargetAndExpiredReque
   ASSERT_OK(rejected);
   ASSERT_ERROR(rejected->result, StatusCode::kAuthenticationFail);
 }
+TEST_F(TestEcGcDiscoveryService, AdjacentSecondsRequireRealTimeAtBothEnds) {
+  for (const int delta : {-1, 1}) {
+    SCOPED_TRACE(delta);
+    offset = delta;
+    auto intent = claims();
+    auto request = signEcGcDiscovery(*key, intent, intent.issuedAtSeconds);
+    ASSERT_OK(request);
+    auto observed = blockingWait(storageClient->getEcGcCapabilityControlled(*request, key, control()));
+    ASSERT_OK(observed);
+    ASSERT_OK(verifyEcGcDiscoveryObservation(*key, *observed, *request, now()));
+    EXPECT_GE(observed->claims.observedAtSeconds, intent.issuedAtSeconds);
+    EXPECT_LE(observed->claims.observedAtSeconds, now());
+    EXPECT_EQ(observed->claims.endpoint.engineUuid, fromBytes(identity.engine));
+  }
+}
+
+TEST_F(TestEcGcDiscoveryService, NeitherFrozenNorDistantTimeCanAuthorizeObservation) {
+  auto intent = claims();
+  auto request = signEcGcDiscovery(*key, intent, intent.issuedAtSeconds);
+  ASSERT_OK(request);
+  for (const auto fixed : {intent.issuedAtSeconds - 1, intent.issuedAtSeconds - 2, intent.issuedAtSeconds + 12}) {
+    frozen = fixed;
+    ASSERT_ERROR(blockingWait(storageClient->getEcGcCapabilityControlled(*request, key, control())),
+                 StatusCode::kAuthenticationFail);
+  }
+}
+
+class TestEcGcAbsentDiscoveryService : public TestEcGcDiscoveryService {
+ protected:
+  bool enableAbsence() const override { return true; }
+};
+
+TEST_F(TestEcGcAbsentDiscoveryService, AdjacentSecondsRevalidateTheOriginalAbsenceQuery) {
+  for (const int delta : {-1, 1}) {
+    SCOPED_TRACE(delta);
+    offset = delta;
+    EcGcAbsentDiscoveryClaims intent;
+    intent.keyId = keyId;
+    intent.authority = authority;
+    intent.nodeId = nodeId;
+    intent.chainId = chainId;
+    intent.targetId = targetId;
+    intent.nonce = Uuid::random();
+    intent.issuedAtSeconds = now();
+    intent.expiresAtSeconds = intent.issuedAtSeconds + 30;
+    auto request = signEcGcAbsentDiscovery(*key, intent, intent.issuedAtSeconds);
+    ASSERT_OK(request);
+    auto observed = blockingWait(storageClient->getEcGcAbsentCapabilityControlled(*request, key, control()));
+    ASSERT_OK(observed);
+    ASSERT_OK(verifyEcGcAbsentDiscoveryObservation(*key, *observed, *request, now()));
+    EXPECT_EQ(observed->claims.endpoint.engineUuid, fromBytes(identity.engine));
+    EXPECT_LE(observed->claims.observedAtSeconds, now());
+    frozen = intent.issuedAtSeconds - 1;
+    ASSERT_ERROR(blockingWait(storageClient->getEcGcAbsentCapabilityControlled(*request, key, control())),
+                 StatusCode::kAuthenticationFail);
+    frozen = 0;
+  }
+}
+
 TEST_F(TestEcGcDiscoveryService, StoppedRuntimeDoesNotAdvertiseViaNonNullOwner) {
   auto request = signEcGcDiscovery(*key, claims(), now());
   ASSERT_OK(request);

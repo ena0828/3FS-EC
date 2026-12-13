@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Baton.h>
-#include <folly/experimental/coro/Sleep.h>
 #include <new>
 
 #include "storage/store/StorageTarget.h"
+#include "storage/update/EcDiscoveryActivation.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -56,21 +56,10 @@ Result<Void> EcTargetDiscoveryExecutor::validateRequest(const EcTargetDiscoveryR
   return verifyEcTargetDiscovery(*key_, request, authority_, node_, clock_());
 }
 CoTryTask<Void> EcTargetDiscoveryExecutor::awaitValidRequest(const EcTargetDiscoveryRequest &request) {
-  const auto now = clock_();
-  const auto issued = request.claims.issuedAtSeconds;
-  auto valid = verifyEcTargetDiscovery(*key_, request, authority_, node_, now);
-  if (valid || issued <= now || issued - now != 1) co_return valid;
-  // Only an authentic request for this node can occupy a waiting slot.
-  // No target lookup takes place until the real clock reaches its signed interval.
-  CO_RETURN_ON_ERROR(verifyEcTargetDiscovery(*key_, request, authority_, node_, issued));
-  auto session = sessions_->acquire();
-  CO_RETURN_ON_ERROR(session);
-  if (!budget_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
-  auto release = folly::makeGuard([this] { budget_.signal(); });
-  auto slept = co_await folly::coro::co_awaitTry(folly::coro::sleep(std::chrono::seconds(1)));
-  if (slept.hasException<folly::OperationCancelled>()) co_return makeError(StorageClientCode::kRequestCanceled);
-  if (slept.hasException()) co_return makeError(StatusCode::kIOError, "EC discovery timer failed");
-  co_return validateRequest(request);
+  auto verify = [this, &request](uint64_t sampled) {
+    return verifyEcTargetDiscovery(*key_, request, authority_, node_, sampled);
+  };
+  return awaitEcDiscoveryActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
 }
 void EcTargetDiscoveryExecutor::stopAndJoin() {
   if (stopped_.test_and_set()) return;

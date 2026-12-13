@@ -5,6 +5,7 @@
 #include <folly/experimental/coro/WithCancellation.h>
 
 #include "storage/store/StorageTarget.h"
+#include "storage/update/EcDiscoveryActivation.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -84,6 +85,15 @@ Result<Void> EcGcAbsentExecutor::stopAndJoin() {
   worker_.join();
   stopped_ = true;
   return Void{};
+}
+
+CoTryTask<Void> EcGcAbsentExecutor::awaitDiscoveryRequest(const EcGcAbsentDiscoveryRequest &request) {
+  auto verify = [this, &request](uint64_t sampled) -> Result<Void> {
+    if (!acceptingObservations_.load(std::memory_order_acquire))
+      return makeError(StorageClientCode::kResourceBusy, "GC executor is closing");
+    return verifyEcGcAbsentDiscovery(*key_, request, authority_, node_, sampled);
+  };
+  return awaitEcDiscoveryActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
 }
 
 Result<Void> EcGcAbsentExecutor::validateDiscoveryRequest(const EcGcAbsentDiscoveryRequest &request) const {
