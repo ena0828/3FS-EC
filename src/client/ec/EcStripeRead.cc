@@ -55,6 +55,7 @@ struct LegacyPolicy {
   std::shared_ptr<EcReadTransport> transport;
   bool available() const { return bool(transport); }
   Result<Void> validateInput(const Input &input) const { return ec::validateInput(input); }
+  size_t required(const Input &) const { return 10; }
   size_t payloadLength(const Input &input) const { return input.manifest.fragments[0].integrity.wholeLength; }
   CoTryTask<Response> read(const Input &input,
                            uint16_t index,

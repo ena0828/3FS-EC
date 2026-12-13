@@ -88,6 +88,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(read_quorum_first, false);
   CONFIG_ITEM(verify_whole_stripe, false);
   CONFIG_ITEM(recover_read_blocks, false);
+  CONFIG_ITEM(verified_padding, false);
   CONFIG_ITEM(rmw_completion_wait, false);
   CONFIG_OBJ(ib_devices, net::IBDevice::Config);
   CONFIG_ITEM(deadline_seconds, uint32_t{300});
@@ -137,7 +138,7 @@ Result<std::string> tokenFile(const std::string &path) {
 EcStripeControl control(const Config &c) {
   return {std::chrono::steady_clock::now() + std::chrono::seconds(c.deadline_seconds()),
           {}, *parseEcStorageTransport(c.storage_transport()), c.read_quorum_first(), c.verify_whole_stripe(),
-          c.rmw_completion_wait(), c.recover_read_blocks()};
+          c.rmw_completion_wait(), c.recover_read_blocks(), c.verified_padding()};
 }
 void printProgress(const EcFileRunJournal &j) {
   if (j.latest()) {
@@ -153,7 +154,8 @@ int execute(int argc, char **argv) {
     std::cout << "ec_file_cli --cfg=FILE [--config.FIELD=VALUE] COMMAND\n"
                  "Client Storage EC: --config.storage_transport=tcp|rdma (default tcp; no fallback).\n"
                  "Select it per invocation, including resume; Meta-owned data configuration is independent.\n"
-                 "Foreground EC reads: --config.read_quorum_first=false starts eleven (default), true starts ten.\n"
+                 "Foreground EC reads: --config.read_quorum_first=true defers both spare reads (default false).\n"
+                 "Mode4 reads or shared central/pipeline repair: verified_padding=true verifies zero rows locally.\n"
                  "Tree range reads: --config.recover_read_blocks=true limits recovery to unavailable columns.\n"
                  "Use --config.verify_whole_stripe=true to always check complete logical digests.\n"
                  "Mode4 writes: --config.rmw_completion_wait=true requires worker Wait support (default false).\n"
@@ -216,6 +218,11 @@ int execute(int argc, char **argv) {
   // This outer guard outlives every command's manager, worker and network.
   // Arm it before start so a partial IB initialization is also cleaned up.
   const std::string command = argv[1];
+  if (cfg.verified_padding() && command != "mode4-read" && command != "mode4-resume-read" &&
+      command != "mode4-repair" && command != "mode4-resume-repair") {
+    std::cerr << "verified_padding applies only to mode4 read or shared client repair, including resume\n";
+    return 2;
+  }
   if (!cfg.repair_client_read_order().empty() && !isMode4RepairCommand(command)) {
     std::cerr << "repair_client_read_order applies only to pipeline repair or resume\n";
     return 2;

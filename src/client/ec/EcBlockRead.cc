@@ -1,6 +1,7 @@
 #include "EcBlockRead.h"
 
 #include "detail/EcQuorumRead.h"
+#include "detail/EcVerifiedPadding.h"
 #include "fbs/storage/EcStageValidationV2.h"
 
 namespace hf3fs::client::ec {
@@ -44,6 +45,14 @@ EcBlockBinding bindingAt(const meta::EcV2PinnedRead &input, size_t index) {
           fragment.integrity};
 }
 
+size_t requiredResponses(const EcBlockReadInput &input) {
+  const auto &manifest = input.pinned.manifest;
+  return input.verifiedPadding
+             ? detail::ecRequiredDataRows(manifest.logicalLength, manifest.fragments[0].integrity.wholeLength,
+                                          input.blockIndex)
+             : 10;
+}
+
 Result<Void> validateInput(const EcBlockReadInput &input) {
   const auto &manifest = input.pinned.manifest;
   const auto &snapshot = input.pinned.snapshot;
@@ -80,6 +89,10 @@ Result<Void> validateInput(const EcBlockReadInput &input) {
   }
   CHECK_RESULT(digest, storage::computeEcScopeEndpointDigest(endpoints));
   if (digest != snapshot.endpointSetDigest) return makeError(StatusCode::kInvalidArg, "V2 pin endpoint set mismatch");
+  for (size_t i = requiredResponses(input); i < 10; ++i) {
+    const auto &f = manifest.fragments[i];
+    RETURN_ON_ERROR(detail::ecVerifiedPadding(f.identity, f.integrity, input.blockIndex));
+  }
   return Void{};
 }
 
@@ -90,6 +103,7 @@ struct BlockPolicy {
   std::shared_ptr<EcBlockReadTransport> transport;
   bool available() const { return bool(transport); }
   Result<Void> validateInput(const Input &input) const { return ec::validateInput(input); }
+  size_t required(const Input &input) const { return requiredResponses(input); }
   size_t payloadLength(const Input &input) const {
     return input.pinned.manifest.fragments[0].integrity.blocks[input.blockIndex].validLength;
   }
@@ -153,7 +167,8 @@ struct EcBlockReadState {
     EcBlockSelection output;
     output.pinned = state->pinned;
     output.blockIndex = state->blockIndex;
-    for (size_t index = 0; index != 10; ++index) {
+    output.responseCount = selected->responseCount;
+    for (size_t index = 0; index != output.responseCount; ++index) {
       output.shards[index] = {selected->shards[index].index, std::move(selected->shards[index].result)};
     }
     output.attempted = selected->attempted;
@@ -177,6 +192,7 @@ EcBlockSelection &EcBlockSelection::operator=(EcBlockSelection &&other) noexcept
     payloadReservation = std::move(other.payloadReservation);
     pinned = std::move(other.pinned);
     blockIndex = other.blockIndex;
+    responseCount = other.responseCount;
     attempted = other.attempted;
     rejected = other.rejected;
     quorumElapsed = other.quorumElapsed;

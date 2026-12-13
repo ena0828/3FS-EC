@@ -1762,6 +1762,79 @@ TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) 
   }
 }
 
+TEST_F(TestEcNativeRepairService, VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets) {
+  using namespace hf3fs::client::ec;
+  constexpr uint32_t width = 2 * kEcIntegrityBlockBytes;
+  folly::CPUThreadPoolExecutor executor(2);
+  for (auto mode : {EcRepairMode::CentralSerial, EcRepairMode::ClientPipeline}) {
+    auto value = prepare({0, 11}, width, 2, width + kEcIntegrityBlockBytes / 2);
+    ASSERT_OK(value);
+    auto bindings = value->bindings;
+    const auto pin = Uuid::random();
+    const auto &input = value->plan->input();
+    ASSERT_EQ(input.sources.front().identity.shard, 10u);
+    ASSERT_EQ(input.sources.back().identity.shard, 1u);
+    for (size_t i = 0; i < input.sources.size(); ++i) {
+      auto read = token(input.sources[i], input, uint16_t(EcGrantRightV2::ReadBlock), pin, EcGrantScope::ReadPin);
+      ASSERT_OK(read);
+      bindings.sources[i].grant = std::move(*read);
+    }
+    std::array<uint64_t, 2> before{};
+    for (size_t i = 0; i < input.targetCount; ++i) {
+      auto write = token(input.targets[i], input, kEcSharedRepairTargetRights, input.operationId);
+      ASSERT_OK(write);
+      bindings.targets[i].grant = std::move(*write);
+      auto bytes = committedBytes(input.targets[i]);
+      ASSERT_OK(bytes);
+      before[i] = *bytes;
+    }
+    auto make = [&](const auto &plan, const auto &fixed, EcRepairObservation *metrics) {
+      return NativeEcRepairTransport::createPinned(plan, client_, fixed, pin, metrics, EcStorageTransportPolicy::TcpOnly,
+                                                   true);
+    };
+    auto crossed = bindings;
+    crossed.sources[1].grant.claims.scopeId = Uuid::random();
+    ASSERT_ERROR(make(value->plan, crossed, nullptr), StatusCode::kInvalidArg);
+    EcRepairObservation observation;
+    auto transport = make(value->plan, bindings, &observation);
+    ASSERT_OK(transport);
+    const EcRepairControl ctl{control().deadline, {}};
+    auto shorter = input;
+    shorter.logicalLength = width;
+    auto conflict = EcRepairPlan::create(shorter);
+    ASSERT_OK(conflict);
+    ASSERT_ERROR(blockingWait((*transport)->read(*conflict, 9, 1, ctl)), StatusCode::kInvalidArg);
+    folly::CancellationSource stop;
+    stop.requestCancellation();
+    ASSERT_ERROR(blockingWait((*transport)->read(value->plan, 9, 1, {ctl.deadline, stop.getToken()})),
+                 StorageClientCode::kRequestCanceled);
+    ASSERT_ERROR(blockingWait((*transport)->read(value->plan, 9, 1, {{}, {}})), StorageClientCode::kTimeout);
+    auto inconsistent = make(*conflict, bindings, nullptr);
+    ASSERT_OK(inconsistent);
+    ASSERT_ERROR(blockingWait((*inconsistent)->read(*conflict, 9, 0, ctl)), StatusCode::kDataCorruption);
+    auto invalid = bindings;
+    auto bytes = serde::serialize(invalid.sources[9].grant);
+    bytes.back() ^= 1;
+    ASSERT_OK(serde::deserialize(invalid.sources[9].grant, bytes));
+    auto unauthenticated = make(value->plan, invalid, nullptr);
+    ASSERT_OK(unauthenticated);
+    ASSERT_ERROR(blockingWait((*unauthenticated)->read(value->plan, 9, 0, ctl)), StatusCode::kAuthenticationFail);
+    EXPECT_EQ(observation.snapshot().at(EcRepairPoint::NativeRead).apiInvocations, 0u);
+    auto sealed = blockingWait(EcRepairPipeline::run(value->plan, *transport, mode, ctl, executor, &observation));
+    ASSERT_OK(sealed);
+    const auto metrics = observation.snapshot();
+    const auto &sources = metrics.at(EcRepairPoint::NativeRead);
+    EXPECT_EQ(sources.succeeded, 20u);
+    EXPECT_EQ(sources.apiInvocations, 3u);
+    EXPECT_EQ(sources.validatedReturnedPayloadBytes, 3u * kEcIntegrityBlockBytes);
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Read).entered, 3u);
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Append).entered, 4u);
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Seal).entered, 2u);
+    ASSERT_NO_FATAL_FAILURE(reopenStorage());
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before, width));
+  }
+}
+
 class TestEcNativeRepairFullWindow : public TestEcNativeRepairService {
  protected:
   // Twelve targets share a single server. Four source reads and one ordered

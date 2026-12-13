@@ -93,6 +93,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["requested_healthy_copy_window"] = cfg.repair_copy_window();
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.mode == meta::EcFileRepairMode::ClientPipeline)
       out["requested_client_read_order"] = readOrderOption.empty() ? "plan" : readOrderOption;
+    if (transfers && cfg.verified_padding()) out["requested_verified_padding"] = true;
     const auto business = folly::toJson(out);
     if (!cfg.repair_metrics()) {
       std::cout << business << '\n';
@@ -173,6 +174,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       }
       if (!cfg.repair_layout().empty() && cfg.repair_layout() != "full" && cfg.repair_layout() != "shared")
         return fail(Status(StatusCode::kInvalidArg, "repair_layout must be full or shared"), 2);
+      if (cfg.verified_padding() && (cfg.repair_layout() != "shared" || cfg.repair_mode() == "helper"))
+        return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
       if (!readOrderOption.empty() && mode != meta::EcFileRepairMode::ClientPipeline)
         return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       auto order = repairSources(cfg.repair_source_order(), mask);
@@ -198,6 +201,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto old = EcTreeRepairJournal::resume(cfg.run_dir());
       if (!old) return fail(std::move(old.error()));
       journal = std::move(*old);
+      if (cfg.verified_padding() && journal->record().intent.version != meta::kEcSharedFileRepairVersion)
+        return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
       if (!readOrderOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)
         return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       if (journal->latest()) result.progress = journal->latest()->progress;

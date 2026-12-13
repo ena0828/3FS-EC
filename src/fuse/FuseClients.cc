@@ -240,7 +240,8 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
                                       ecReadQuorumFirst,
                                       fuseConfig.ec_rmw_completion_wait(),
                                       fuseConfig.ec_recover_read_blocks(),
-                                      fuseConfig.ec_file_read_window());
+                                      fuseConfig.ec_file_read_window(),
+                                      fuseConfig.ec_verified_padding());
     RETURN_ON_ERROR(mounted);
     ecFiles = std::move(*mounted);
     // Store the owner before recovery: all failure/exception exits reach the

@@ -6,6 +6,7 @@
 #include "NativeEcBlockTransport.h"
 #include "detail/EcStripeClientCore.h"
 #include "detail/EcStripeReadAssembly.h"
+#include "detail/EcVerifiedPadding.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "storage/ec_codec/EcCodec.h"
 
@@ -169,6 +170,7 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   if (work->session->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   auto input = makeEcBlockReadInput(work->pinned, work->grants, work->routes, block);
   CO_RETURN_ON_ERROR(input);
+  input->verifiedPadding = work->session->control.verifiedPadding;
   auto handle = work->reader.start(std::move(*input), work->options);
   CO_RETURN_ON_ERROR(handle);
   folly::CancellationCallback cancelled(work->session->stop.getToken(), [&handle] { handle->cancel(); });
@@ -180,7 +182,10 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   const uint32_t offset = block * storage::kEcIntegrityBlockBytes;
   const uint32_t length = work->pinned.manifest.fragments[0].integrity.blocks[block].validLength;
   std::array<storage::EcCodecShardView, 10> views;
-  for (size_t i = 0; i != 10; ++i) views[i] = {selected->shards[i].index, selected->shards[i].result.payload.data};
+  for (size_t i = 0; i < selected->responseCount; ++i)
+    views[i] = {selected->shards[i].index, selected->shards[i].result.payload.data};
+  for (size_t i = selected->responseCount; i < views.size(); ++i)
+    views[i] = {static_cast<uint16_t>(i), ecZeroBlock(length)};
   // Each actor writes disjoint ranges into a pre-sized logical buffer. No
   // resize, allocation or publication can occur while other actors write it.
   const auto &range = work->session->range;

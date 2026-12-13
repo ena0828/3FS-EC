@@ -5,6 +5,7 @@
 
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
+#include "client/ec/detail/EcVerifiedPadding.h"
 #include "client/storage/EcRequestControl.h"
 #include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcSharedRepairRights.h"
@@ -87,16 +88,16 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
     std::optional<EcHelperDirectDelegation> direct,
     EcStorageTransportPolicy transport) {
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
-                       std::move(direct), transport, std::nullopt);
+                       std::move(direct), transport, std::nullopt, false);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createPinned(
     Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
-    Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport) {
+    Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport, bool verifiedPadding) {
   if (sourcePin.is_nil() || !plan || sourcePin == plan->input().operationId)
     return makeError(StatusCode::kInvalidArg, "shared repair requires a distinct fixed source pin");
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::nullopt, observation,
-                       std::nullopt, transport, sourcePin);
+                       std::nullopt, transport, sourcePin, verifiedPadding);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createSharedHelper(
@@ -146,7 +147,8 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createChecked(
     Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
     std::optional<std::array<EcHelperCapability, 10>> helpers, EcRepairObservation *observation,
-    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport, std::optional<Uuid> sourcePin) {
+    std::optional<EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport, std::optional<Uuid> sourcePin,
+    bool verifiedPadding) {
   RETURN_ON_ERROR(validateEcStorageTransport(transport));
   if (!plan || !client) return makeError(StatusCode::kInvalidArg, "native repair requires plan and StorageClient");
   for (size_t i = 0; i != 10; ++i) {
@@ -177,7 +179,8 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   }
   return std::shared_ptr<NativeEcRepairTransport>(
       new NativeEcRepairTransport(
-          std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation, std::move(direct), transport));
+          std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation, std::move(direct),
+          transport, verifiedPadding));
 }
 
 Result<Void> NativeEcRepairTransport::check(const Plan &plan, const EcRepairControl &control) const {
@@ -280,6 +283,16 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
                              bindings_.sources[source].request.vChainId,
                              block);
   CO_RETURN_ON_ERROR(request);
+  if (verifiedPadding_ && expected.identity.shard < 10 &&
+      expected.identity.shard >= detail::ecRequiredDataRows(plan_->input().logicalLength,
+                                                            expected.integrity.wholeLength, block)) {
+    auto zeros = detail::ecVerifiedPadding(expected.identity, expected.integrity, block);
+    CO_RETURN_ON_ERROR(zeros);
+    CO_RETURN_ON_ERROR(check(plan, control));
+    // No storage API invocation or returned payload can be attributed to this row.
+    metric.success();
+    co_return std::string(*zeros);
+  }
   NativeEcBlockTransport transport(client_, observation_ ? &observation_->selectedRepairRpc() : nullptr, transport_);
   metric.noteInvocation();
   auto result = co_await transport.read(std::move(*request), {control.deadline, control.cancellation});

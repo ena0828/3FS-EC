@@ -74,6 +74,7 @@ struct EcQuorumSelection {
     Response result;
   };
   std::array<Shard, 10> shards;
+  size_t responseCount = 0;
   size_t attempted = 0, rejected = 0;
   std::chrono::steady_clock::duration quorumElapsed{};
   EcQuorumSelection() = default;
@@ -84,6 +85,7 @@ struct EcQuorumSelection {
     if (this != &other) {
       shards = std::move(other.shards);
       reservation = std::move(other.reservation);
+      responseCount = other.responseCount;
       attempted = other.attempted;
       rejected = other.rejected;
       quorumElapsed = other.quorumElapsed;
@@ -294,7 +296,18 @@ class EcQuorumRead {
     const auto &options = state->options;
     const auto interval =
         std::min(options.hedgeAfter, std::chrono::duration_cast<std::chrono::milliseconds>(limits_.maxOperationTime));
-    size_t launched = 0, inflight = 0, wanted = options.quorumFirst ? 10 : 11, accepted = 0, rejected = 0;
+    // The policy has already verified rows [required, 10) locally. Preserve
+    // the relative order of every other candidate, including both parities.
+    const size_t required = policy_->required(state->input);
+    auto order = options.order;
+    size_t candidates = order.size();
+    if (required < 10) {
+      auto end = std::remove_if(order.begin(), order.end(), [required](uint16_t i) {
+        return i >= required && i < 10;
+      });
+      candidates = end - order.begin();
+    }
+    size_t launched = 0, inflight = 0, wanted = required + !options.quorumFirst, accepted = 0, rejected = 0;
     std::array<typename Selection::Shard, 10> selected;
     auto progress = Clock::now();
     while (true) {
@@ -307,15 +320,16 @@ class EcQuorumRead {
         publish(state, makeError(StorageClientCode::kTimeout));
         co_return;
       }
-      while (inflight < wanted && launched < 12) {
-        launch(state, state->options.order[launched++]);
+      if (accepted == required) break;
+      while (inflight < wanted && launched < candidates) {
+        launch(state, order[launched++]);
         ++inflight;
       }
-      if (accepted + inflight + 12 - launched < 10) {
-        publish(state, makeError(StorageClientCode::kChecksumMismatch, "fewer than ten valid EC sources remain"));
+      if (accepted + inflight + candidates - launched < required) {
+        publish(state, makeError(StorageClientCode::kChecksumMismatch, "insufficient valid EC sources for recovery"));
         co_return;
       }
-      const bool canHedge = launched < 12 && inflight < 12;
+      const bool canHedge = launched < candidates;
       auto hedgeAt = progress + interval;
       if (options.quorumFirst) hedgeAt = std::min(hedgeAt, options.deadline - interval);
       // Several reads can finish together. Drain completed responses before
@@ -323,7 +337,7 @@ class EcQuorumRead {
       auto index = state->completed.try_dequeue();
       if (!index && canHedge && now >= hedgeAt) {
         // Leave the final interval for both remaining spares to return.
-        wanted = inflight + (options.quorumFirst && now >= options.deadline - interval ? 12 - launched : 1);
+        wanted = inflight + (options.quorumFirst && now >= options.deadline - interval ? candidates - launched : 1);
         progress = now;
         continue;
       }
@@ -350,20 +364,18 @@ class EcQuorumRead {
       // In quorum-first mode a stream of fast replies must not postpone a
       // spare for a different stalled shard. The timer advances on hedges.
       if (!options.quorumFirst) progress = Clock::now();
-      if (accepted == 10) {
-        Selection output;
-        output.shards = std::move(selected);
-        output.attempted = launched;
-        output.rejected = rejected;
-        output.quorumElapsed = Clock::now() - state->started;
-        if constexpr (Policy::splitOutputReservation)
-          output.reservation = state->reservation->split(state->shardBytes * 10);
-        else
-          output.reservation = state->reservation;  // Preserve legacy full-shard metric behavior.
-        publish(state, std::move(output));
-        co_return;
-      }
     }
+    Selection output;
+    output.shards = std::move(selected);
+    output.responseCount = accepted;
+    output.attempted = launched;
+    output.rejected = rejected;
+    output.quorumElapsed = Clock::now() - state->started;
+    if constexpr (Policy::splitOutputReservation)
+      output.reservation = state->reservation->split(state->shardBytes * 10);
+    else
+      output.reservation = state->reservation;  // Preserve legacy full-shard metric behavior.
+    publish(state, std::move(output));
   }
   CoTask<void> run(std::shared_ptr<State> state) {
     try {

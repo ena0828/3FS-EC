@@ -20,6 +20,9 @@ struct EcStripeControl {
   // Tree reads only. Verify and reconstruct just the unavailable block columns.
   // An explicit whole-stripe digest check always takes precedence.
   bool recoverReadBlocks = false;
+  // Ordinary reads and pinned client repairs only. Admit deterministic
+  // padding after checking the original per-block content commitment.
+  bool verifiedPadding = false;
 };
 
 // All IDs are supplied and persisted by the caller. Request UUIDs are separate

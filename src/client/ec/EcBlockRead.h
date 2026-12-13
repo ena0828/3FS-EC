@@ -33,6 +33,7 @@ struct EcBlockReadInput {
   meta::EcV2PinnedRead pinned;
   uint32_t blockIndex = 0;
   std::array<storage::EcReadBlockV2Req, 12> requests;
+  bool verifiedPadding = false;
 };
 Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
                                               const std::array<storage::EcCapabilityV2, 12> &grants,
@@ -61,6 +62,9 @@ class EcBlockSelection {
   meta::EcV2PinnedRead pinned;
   uint32_t blockIndex = 0;
   std::array<EcSelectedBlock, 10> shards;
+  // Only [0, responseCount) contains actual responses. When explicitly
+  // enabled, data rows [responseCount, 10) have verified zero contents.
+  size_t responseCount = 0;
   size_t attempted = 0, rejected = 0;
   std::chrono::steady_clock::duration quorumElapsed{};
 };

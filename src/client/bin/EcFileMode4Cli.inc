@@ -412,6 +412,7 @@ int executeMode4(const Config &cfg, const std::string &command) {
             "all_cleanup_complete",
             false)("range", tree->record().intent.range.toHexString())("error_code", 0);
     if (cfg.recover_read_blocks()) o["range_quorum_columns"] = data->rangeQuorumColumns;
+    if (cfg.verified_padding()) o["verified_padding"] = true;
     std::cout << folly::toJson(o) << '\n';
     // Explicit separate release command: output failure never discards pin IDs.
     return 0;

@@ -76,7 +76,7 @@ class BlockTransport final : public EcBlockReadTransport {
   }
 };
 
-EcBlockReadInput input(uint32_t length = 128, uint32_t block = 0) {
+EcBlockReadInput input(uint32_t length = 128, uint32_t block = 0, uint16_t firstZero = 10) {
   meta::EcV2PinnedRead pinned;
   auto &manifest = pinned.manifest;
   manifest.object.inode = meta::InodeId(12345);
@@ -84,7 +84,7 @@ EcBlockReadInput input(uint32_t length = 128, uint32_t block = 0) {
   manifest.stripe = 3;
   manifest.generation = 7;
   manifest.revision = 9;
-  manifest.logicalLength = uint64_t(length) * 10;
+  manifest.logicalLength = firstZero ? uint64_t(length) * firstZero : 1;
   auto &snapshot = pinned.snapshot;
   snapshot.object = manifest.object;
   snapshot.pin = Uuid::random();
@@ -104,7 +104,8 @@ EcBlockReadInput input(uint32_t length = 128, uint32_t block = 0) {
     fragment.identity.allocation = Uuid::random();
     fragment.operation = Uuid::random();
     fragment.placement = {storage::ChainId(100 + i), storage::TargetId(200 + i), flat::NodeId(300 + i)};
-    auto descriptor = storage::computeEcIntegrity(fragment.identity, BlockTransport::bytes(uint16_t(i), length));
+    const auto data = i >= firstZero && i < 10 ? std::string(length, '\0') : BlockTransport::bytes(uint16_t(i), length);
+    auto descriptor = storage::computeEcIntegrity(fragment.identity, data);
     EXPECT_TRUE(descriptor);
     fragment.integrity = *descriptor;
     auto &mapping = snapshot.endpoints[i];
@@ -199,6 +200,77 @@ TEST(TestEcBlockRead, QuorumFirstHedgesTwoStalledSourcesAndJoinsThem) {
     blockingWait(started->waitLocalCleanup());
     EXPECT_EQ(reader.snapshot().activeRequests, 0u);
   }
+}
+
+TEST(TestEcBlockRead, VerifiedPaddingHedgesTwoStalledRowsAndKeepsTheExistingLease) {
+  folly::CPUThreadPoolExecutor executor(2);
+  auto transport = std::make_shared<BlockTransport>();
+  transport->blocked = 3;
+  transport->releaseAfterStarts = 2;
+  EcBlockRead::Limits limits;
+  limits.maxPayloadBytes = 12 * 128;
+  EcBlockRead reader(transport, executor, limits);
+  SCOPE_EXIT {
+    transport->blocked = 0;
+    blockingWait(reader.close());
+  };
+  auto policy = options(5s);
+  policy.quorumFirst = true;
+  policy.hedgeAfter = 25ms;
+  policy.order = {9, 0, 6, 5, 1, 4, 3, 2, 8, 7, 11, 10};
+  auto fixed = input(128, 0, 2);
+  fixed.verifiedPadding = true;
+  auto handle = reader.start(fixed, policy);
+  ASSERT_TRUE(handle);
+  {
+    auto ready = blockingWait(handle->takeReady());
+    ASSERT_TRUE(ready);
+    EcBlockSelection data;
+    data = std::move(*ready);
+    ASSERT_EQ(data.responseCount, 2u);
+    EXPECT_EQ(data.attempted, 4u);
+    EXPECT_EQ(data.rejected, 0u);
+    EXPECT_EQ((1u << data.shards[0].index) | (1u << data.shards[1].index), 3u << 10);
+    EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 12 * 128);
+    EXPECT_EQ(reader.snapshot().activeRequests, 2u);
+    auto busy = reader.start(fixed, options());
+    ASSERT_FALSE(busy);
+    EXPECT_EQ(busy.error().code(), StorageClientCode::kResourceBusy);
+    transport->blocked = 0;
+    blockingWait(handle->waitLocalCleanup());
+    EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 10 * 128);
+    EXPECT_EQ(reader.snapshot().activeRequests, 0u);
+  }
+  EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0u);
+  EXPECT_EQ(transport->started.load(), 4u);
+}
+
+TEST(TestEcBlockRead, VerifiedZeroColumnHasNoSyntheticReceiptsAndCannotSkipAdmission) {
+  folly::CPUThreadPoolExecutor executor(2);
+  auto transport = std::make_shared<BlockTransport>();
+  EcBlockRead reader(transport, executor, {});
+  SCOPE_EXIT { blockingWait(reader.close()); };
+  auto fixed = input(65543, 1, 0);
+  fixed.verifiedPadding = true;
+  auto invalid = options();
+  invalid.order[11] = 1;
+  EXPECT_FALSE(reader.start(fixed, invalid));
+  EXPECT_FALSE(reader.start(fixed, options(0ms)));
+  auto handle = reader.start(fixed, options());
+  ASSERT_TRUE(handle);
+  {
+    auto ready = blockingWait(handle->takeReady());
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(ready->responseCount, 0u);
+    EXPECT_EQ(ready->attempted, 0u);
+    EXPECT_EQ(ready->rejected, 0u);
+    EXPECT_EQ(transport->started.load(), 0u);
+    blockingWait(handle->waitLocalCleanup());
+    EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 70u);
+  }
+  EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0u);
+  blockingWait(reader.close());
+  EXPECT_FALSE(reader.start(fixed, options()));
 }
 
 TEST(TestEcBlockRead, OutputAndLateCleanupOwnSeparateContinuousCharges) {

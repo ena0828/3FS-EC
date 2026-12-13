@@ -32,16 +32,21 @@ TEST(TestEcFuseTransportConfig, ExplicitPolicyCannotChangeDuringAMount) {
 TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
   FuseConfig config;
   EXPECT_FALSE(config.ec_recover_read_blocks());
+  EXPECT_FALSE(config.ec_verified_padding());
   EXPECT_FALSE(config.ec_rmw_completion_wait());
   EXPECT_EQ(config.ec_file_read_window(), 1u);
   EXPECT_EQ(config.ec_usrbio_read_batch(), 1u);
   auto set = [&](std::string_view text, bool hot = false) { return config.atomicallyUpdate(text, hot); };
   ASSERT_OK(set("ec_recover_read_blocks = true"));
+  ASSERT_OK(set("ec_verified_padding = true"));
+  EXPECT_TRUE(config.ec_verified_padding());
   EXPECT_TRUE(config.ec_recover_read_blocks());
   EXPECT_FALSE(config.ec_read_quorum_first());
   EXPECT_FALSE(config.ec_rmw_completion_wait());
   EXPECT_EQ(config.ec_file_read_window(), 1u);
   EXPECT_FALSE(set("ec_recover_read_blocks = false", true));
+  EXPECT_FALSE(set("ec_verified_padding = false", true));
+  EXPECT_TRUE(config.ec_verified_padding());
   EXPECT_TRUE(config.ec_recover_read_blocks());
   ASSERT_OK(set("ec_rmw_completion_wait = true"));
   EXPECT_FALSE(set("ec_rmw_completion_wait = false", true));

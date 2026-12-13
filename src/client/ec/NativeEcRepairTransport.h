@@ -34,7 +34,7 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly);
   static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
-      Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport);
+      Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport, bool verifiedPadding = false);
   // Shared Helper sources join the child operation with ReadBlock only. The
   // physical targets are the one or two replacement allocations in the plan.
   static Result<std::shared_ptr<NativeEcRepairTransport>> createSharedHelper(
@@ -55,21 +55,24 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   static Result<std::shared_ptr<NativeEcRepairTransport>> createChecked(
       Plan, std::shared_ptr<storage::client::StorageClient>, EcRepairNativeBindings,
       std::optional<std::array<storage::EcHelperCapability, 10>>, EcRepairObservation *,
-      std::optional<storage::EcHelperDirectDelegation>, EcStorageTransportPolicy, std::optional<Uuid> sourcePin);
+      std::optional<storage::EcHelperDirectDelegation>, EcStorageTransportPolicy, std::optional<Uuid> sourcePin,
+      bool verifiedPadding);
   NativeEcRepairTransport(Plan plan,
                           std::shared_ptr<storage::client::StorageClient> client,
                           EcRepairNativeBindings bindings,
                           std::optional<std::array<storage::EcHelperCapability, 10>> helpers,
                           EcRepairObservation *observation,
                           std::optional<storage::EcHelperDirectDelegation> direct,
-                          EcStorageTransportPolicy transport)
+                          EcStorageTransportPolicy transport,
+                          bool verifiedPadding)
       : observation_(observation),
         plan_(std::move(plan)),
         client_(std::move(client)),
         bindings_(std::move(bindings)),
         helpers_(std::move(helpers)),
         direct_(std::move(direct)),
-        transport_(transport) {}
+        transport_(transport),
+        verifiedPadding_(verifiedPadding) {}
   Result<Void> check(const Plan &, const EcRepairControl &) const;
   Status preserveOutcome(uint8_t target, Status error);
   // Borrowed only until the enclosing owned pipeline and every call join.
@@ -80,6 +83,7 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   std::optional<std::array<storage::EcHelperCapability, 10>> helpers_;
   std::optional<storage::EcHelperDirectDelegation> direct_;
   const EcStorageTransportPolicy transport_;
+  const bool verifiedPadding_;
   std::array<std::atomic<bool>, 2> alreadySealed_{};
   // A failed observer or pre-admission check cannot resolve a previously
   // dispatched mutation. Only a verified Reconcile/Seal clears this state.

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -777,6 +778,145 @@ std::string rangeInput(size_t bytes) {
   std::string data(bytes, '\0');
   for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>((i * 17 + i / 97 + i / 65537) % 251);
   return data;
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingSelectsOnlyIndependentRowsForEveryLossUpToThree) {
+  constexpr uint32_t width = 65;
+  const auto input = rangeInput(width + 1);
+  create(0, input.size(), input.size(), width);
+  installData(input);
+  constexpr unsigned relevant = 3u | (3u << 10);
+  storage_->missingMask = 7;
+  ASSERT_FALSE(blockingWait(client_->readTree(journal_, control())));
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  storage_->mask = 0;
+  unsigned sufficient = 0, insufficient = 0;
+  for (unsigned mask = 0; mask < (1u << 12); ++mask) {
+    if (std::popcount(mask) > 3) continue;
+    SCOPED_TRACE(mask);
+    storage_->missingMask = mask;
+    auto options = control();
+    options.verifiedPadding = true;
+    options.readQuorumFirst = (mask & 1u) != 0;
+    auto read = blockingWait(client_->readTree(journal_, options));
+    EXPECT_EQ(storage_->active.load(), 0u);
+    if (std::popcount(mask & relevant) > 2) {
+      ++insufficient;
+      ASSERT_ERROR(read, StorageClientCode::kChecksumMismatch);
+      continue;
+    }
+    ++sufficient;
+    ASSERT_OK(read);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), input);
+    EXPECT_EQ(read->wholeStripesVerified, 1u);
+    EXPECT_GE(read->verifiedPayloadBytes, 2u * width);
+    EXPECT_LE(read->verifiedPayloadBytes, 4u * width);
+  }
+  EXPECT_EQ(sufficient, 1u + 78u + 216u);
+  EXPECT_EQ(insufficient, 4u);
+  EXPECT_EQ(storage_->mask.load(), relevant);
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingUsesDifferentRanksAtTheSameFileOffset) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = 2 * block;
+  const auto input = rangeInput(width + block / 2);
+  create(block + 3, 4096, input.size(), width);
+  installData(input);
+  storage_->missingMask = 3u | (1u << 10);
+  auto options = control();
+  options.verifiedPadding = true;
+  options.recoverReadBlocks = true;
+  options.verifyWholeStripe = true;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StorageClientCode::kChecksumMismatch);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  options.verifyWholeStripe = false;
+  storage_->mask = 0;
+  storage_->columns = 0;
+  auto read = blockingWait(client_->readTree(journal_, options));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            std::string_view(input).substr(block + 3, 4096));
+  EXPECT_EQ(read->rangeQuorumColumns, 1u);
+  EXPECT_EQ(read->wholeStripesVerified, 0u);
+  EXPECT_EQ(read->verifiedPayloadBytes, block);
+  EXPECT_EQ(storage_->mask.load(), 1u | (3u << 10));
+  EXPECT_EQ(storage_->columns.load(), 2u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingCannotSubstituteAnExplicitZeroOrAnyParity) {
+  constexpr uint32_t width = 31;
+  const std::string input(9 * width + 1, '\0');
+  create(0, input.size(), input.size(), width);
+  installData(input);
+  auto options = control();
+  options.verifiedPadding = true;
+  storage_->missingMask = 7u << 9;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StorageClientCode::kChecksumMismatch);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  storage_->missingMask = 3u << 10;
+  auto read = blockingWait(client_->readTree(journal_, options));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), input);
+  EXPECT_EQ(read->verifiedPayloadBytes, 10u * width);
+  EXPECT_EQ(read->contiguousDataBytes, input.size());
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingChecksTheEntireBindingAndEveryZeroCommitment) {
+  constexpr uint32_t width = 121;
+  const auto input = rangeInput(width);
+  create(0, width, width, width);
+  installData(input);
+  auto &data = *calls_->data;
+  auto &claims = data.readGrants[9]->claims;
+  const auto original = claims;
+  auto options = control();
+  options.verifiedPadding = true;
+  claims.scopeId = Uuid::random();
+  ASSERT_FALSE(blockingWait(client_->readTree(journal_, options)));
+  claims = original;
+  auto &fragment = data.manifest.fragments[9];
+  auto bad = storage_->shards[9];
+  bad.back() = 1;
+  auto integrity = storage::computeEcIntegrity(fragment.identity, bad);
+  ASSERT_OK(integrity);
+  fragment.integrity = *integrity;
+  auto digest = storage::digestEcIntegrityV2(fragment.identity, fragment.integrity);
+  ASSERT_OK(digest);
+  claims.expectedCrc32c = integrity->wholeCrc32c;
+  claims.integrityDigest = *digest;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingSkipsColumnsBeyondLogicalEofButChecksRealResponses) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = block * 3 + 7;
+  const auto input = rangeInput(block);
+  create(0, input.size(), input.size(), width);
+  installData(input);
+  auto options = control();
+  options.verifiedPadding = true;
+  storage_->missingMask = 3u << 10;
+  storage_->corruptMask = 1;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StorageClientCode::kChecksumMismatch);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  storage_->missingMask = 1u << 10;
+  auto read = blockingWait(client_->readTree(journal_, options));
+  ASSERT_OK(read);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), input);
+  EXPECT_EQ(read->verifiedPayloadBytes, block);
+  EXPECT_EQ(read->wholeStripesVerified, 1u);
+  EXPECT_EQ(storage_->columns.load(), 1u);
+  EXPECT_EQ(storage_->mask.load(), 1u | (3u << 10));
+  EXPECT_EQ(storage_->active.load(), 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
 TEST_F(TestEcTreeReadClient, RangeQuorumRecoversBothEndsOfPartialWidthAcrossTwoMissingShards) {

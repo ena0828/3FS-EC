@@ -73,7 +73,8 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
                                                     bool readQuorumFirst = false,
                                                     bool waitRmwCompletion = false,
                                                     bool recoverReadBlocks = false,
-                                                    unsigned readWindow = 1);
+                                                    unsigned readWindow = 1,
+                                                    bool verifiedPadding = false);
   ~EcFileMount();
   // Only synchronous FUSE callbacks may wait here. Ring coroutines must
   // never block the executor that delivers the outstanding result.
@@ -207,7 +208,8 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
               bool readQuorumFirst = false,
               bool waitRmwCompletion = false,
               bool recoverReadBlocks = false,
-              unsigned readWindow = 1)
+              unsigned readWindow = 1,
+              bool verifiedPadding = false)
       : state_(std::move(s)),
         deps_(std::move(d)),
         time_(t),
@@ -216,6 +218,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
         waitRmwCompletion_(waitRmwCompletion),
         recoverReadBlocks_(recoverReadBlocks),
         readWindow_(readWindow),
+        verifiedPadding_(verifiedPadding),
         executor_(std::make_unique<folly::CPUThreadPoolExecutor>(2)) {}
   client::ec::EcStripeControl control() const;
   bool readonly(const flat::UserInfo &u) const { return deps_.readonly && deps_.readonly(u); }
@@ -251,6 +254,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   const bool waitRmwCompletion_;
   const bool recoverReadBlocks_;
   const unsigned readWindow_;
+  const bool verifiedPadding_;
   // Written/read only by the owned worker after accepted jobs have completed.
   std::optional<std::chrono::steady_clock::time_point> shutdownDeadline_;
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
