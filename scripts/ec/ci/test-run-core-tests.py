@@ -243,7 +243,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 57)
+        self.assertEqual(len(cases), 59)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())

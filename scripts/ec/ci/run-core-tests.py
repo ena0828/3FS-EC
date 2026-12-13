@@ -142,6 +142,8 @@ RECOVERY_CASES = (
     "TestEcSharedHelperScope.AdminRediscoversTheOriginalOneOrTwoPublishedReplacements",
     "TestEcCompetingPublication.SharedRepairFencesStagedPwrite",
     "TestEcCompetingPublication.PwriteFencesSealedRepairAfterJournalReopen",
+    "TestEcCompetingPublication.RepairCommitsBeforeWrite",
+    "TestEcCompetingPublication.WriteCommitsBeforeRepair",
     "TestEcRmwMaximumTtl.ExactExpirySurvivesAdjacentSecondAndFencesReplay",
     "TestEcMountedOpenRecovery.DefaultReadWindowRetainsExclusiveDebtUntilFlush",
     "TestEcMountedOpenRecovery.ReadWindowReclaimsOnlyAfterReleaseAndExcludesMutation",

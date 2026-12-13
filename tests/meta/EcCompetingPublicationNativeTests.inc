@@ -36,7 +36,99 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
     }
   }
 
-  void race(bool repairFirst) {
+  using Order = detail::EcRootCommitOrder;
+  enum class Pause { Verification, Commit };
+
+  // The loser has drained its writers but still owns a live execution hold.
+  // Only newly staged allocations belong to it, never the ten inherited shards.
+  void checkUnpublished(const UserInfo &admin, const EcObjectRef &object, const Uuid &child,
+                        bool write, std::vector<CollectEcFragmentV2Req> &outputs) {
+    const EcOwner owner{user_.uid, metaClientId_.uuid};
+    {
+      auto raw = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(raw);
+      using Tx = EcFileTreeTxnBudget;
+      Tx tx(*raw, write ? Tx::Profile::Rmw : Tx::Profile::Repair);
+      EcManifest manifest;
+      if (write) {
+        auto execution = blockingWait(EcFileExecutionCatalog::get(tx, owner, object, child));
+        ASSERT_OK(execution);
+        ASSERT_EQ(execution->record.state, EcFileExecutionState::Drained);
+        ASSERT_TRUE(execution->record.drain && execution->record.drain->verifiedManifest);
+        manifest = *execution->record.drain->verifiedManifest;
+      } else {
+        auto execution = blockingWait(EcSharedRepairCatalog::get(tx, owner, object, child));
+        ASSERT_OK(execution);
+        ASSERT_EQ(execution->state, EcSharedRepairState::Drained);
+        ASSERT_TRUE(execution->drain && execution->drain->verifiedManifest);
+        manifest = *execution->drain->verifiedManifest;
+      }
+      for (size_t i = 0; i < manifest.fragments.size(); ++i) {
+        const auto &fragment = manifest.fragments[i];
+        ASSERT_EQ(fragment.operation == child, write || i == 0 || i == 11);
+        if (fragment.operation != child) continue;
+        auto gc = request<CollectEcFragmentV2Req>();
+        gc.user = admin;
+        gc.object = object;
+        gc.identity = fragment.identity;
+        gc.claimId = Uuid::random();
+        outputs.push_back(std::move(gc));
+      }
+    }
+    ASSERT_EQ(outputs.size(), write ? 12u : 2u);
+    for (auto &gc : outputs) {
+      SCOPED_TRACE(gc.identity.shard);
+      ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(gc)), StatusCode::kTokenStale);
+      gc.uuid = Uuid::random();
+    }
+  }
+
+  void checkCommittedKeys(const EcTreeRoot &old,
+                          std::array<Uuid, 2> children,
+                          std::array<Uuid, 2> roots,
+                          size_t winner) {
+    using kv::KeyPrefix;
+    const auto [count, results] = txnObservation_->rootOrder.results();
+    ASSERT_EQ(count, 2u);
+    ASSERT_NE(results[0].rawId, results[1].rawId);
+    ASSERT_NE(results[0].revision, results[1].revision);
+    auto tx = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(tx);
+    auto root = blockingWait(ec_tree_detail::require<EcTreeRoot>(
+        *tx, ec_tree_detail::objectKey(KeyPrefix::EcTreeRoot, old.object)));
+    ASSERT_OK(root);
+    ASSERT_EQ(root->root, roots[winner]);
+    ASSERT_EQ(root->sequence, old.sequence + 1);
+    for (size_t i = 0; i < 2; ++i) {
+      SCOPED_TRACE(i);
+      const auto &r = results[i];
+      RecordProperty("raw_" + std::to_string(i), std::to_string(r.rawId));
+      RecordProperty("writes_" + std::to_string(i), std::to_string(r.families));
+      RecordProperty("status_" + std::to_string(i), std::to_string(r.status));
+      ASSERT_TRUE(r.matched);
+      ASSERT_TRUE(r.finished);
+      // EcManifest, EcTreeEdit and EcTreeRoot are bits 1, 2 and 3.
+      ASSERT_EQ(r.families & 14u, 14u);
+      ASSERT_EQ(r.status, i == winner ? StatusCode::kOK : TransactionCode::kConflict);
+      ASSERT_NE(r.revision, 0u);
+      auto edit = blockingWait(ec_tree_detail::load<EcTreeEditResult>(
+          *tx, ec_tree_detail::idKey(KeyPrefix::EcTreeEdit, old.object, children[i])));
+      ASSERT_OK(edit);
+      ASSERT_EQ(edit->has_value(), i == winner);
+      if (*edit) {
+        EXPECT_TRUE(ec_tree_detail::same((**edit).root, *root));
+        EXPECT_EQ((**edit).intent.replacement.revision, r.revision);
+      }
+      for (auto prefix : {KeyPrefix::EcManifest, KeyPrefix::EcTreeManifest}) {
+        auto key = ec_tree_detail::manifestKey(prefix, old.object, 0, r.revision);
+        auto value = blockingWait(tx->get(key));
+        ASSERT_OK(value);
+        EXPECT_EQ(value->has_value(), i == winner);
+      }
+    }
+  }
+
+  void race(bool repairFirst, Pause point = Pause::Verification) {
     using namespace hf3fs::client::ec;
     auto create = request<OpenEcFileSessionReq>();
     create.createNew = true;
@@ -112,17 +204,19 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
     collect.object = open.object;
     collect.identity = previous.fragments[0].identity;
     collect.claimId = Uuid::random();
+    std::vector<CollectEcFragmentV2Req> unpublished;
     auto protectedByReader = [&] {
       ASSERT_ERROR(blockingWait(metaClient_->retireEcRevisionV2(retire)), StatusCode::kTokenStale);
       ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(collect)), StatusCode::kTokenStale);
     };
     auto gate = std::make_shared<PublicationReadGate>();
-    gate->child = repairFirst ? run->intent.child : write.child;
+    const bool holdRepair = point == Pause::Verification && repairFirst;
+    gate->child = holdRepair ? run->intent.child : write.child;
     {
       std::lock_guard lock(controlFault_.mutex);
       controlFault_.publicationGates[0] = gate;
     }
-    if (repairFirst) {
+    if (holdRepair) {
       auto pending = std::async(std::launch::async, repair);
       auto release = folly::makeGuard([&] { gate->release.post(); });
       ASSERT_TRUE(gate->waitForRead());
@@ -136,23 +230,72 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
       ASSERT_EQ(result.progress.record->state, EcFileRepairState::Published);
       ASSERT_ERROR(advanceWrite(), StatusCode::kTokenStale);
     } else {
+      ASSERT_TRUE(txnObservation_);
+      auto &order = txnObservation_->rootOrder;
       auto pending = std::async(std::launch::async, advanceWrite);
+      std::future<decltype(repair())> competing;
+      // Unblock both services before either future joins on an assertion failure.
       auto release = folly::makeGuard([&] { gate->release.post(); });
+      auto resume = folly::makeGuard([&] { order.stop(); });
       ASSERT_TRUE(gate->waitForRead());
+      // begin() increments EcObject.nextRevision. If it runs after the
+      // pwrite's final read, that write already conflicts before either
+      // publication commits. Stage repair while the verifier is held.
       auto busy = repair();
       ASSERT_TRUE(busy.failure);
       ASSERT_EQ(busy.failure->code(), StorageClientCode::kResourceBusy);
       ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
       ASSERT_NO_FATAL_FAILURE(protectedByReader());
+      const std::array children{write.child, run->intent.child};
+      const std::array roots{write.intent.nodeIds.back(), run->intent.nodeIds.back()};
+      if (point == Pause::Commit) {
+        ASSERT_NE(children[0], children[1]);
+        ASSERT_NE(roots[0], roots[1]);
+        order.arm(repairer->root, children, roots);
+      }
       gate->release.post();
       release.dismiss();
-      ASSERT_OK(pending.get());
-      journal->reset();
-      journal = EcTreeRepairJournal::resume(path);
-      ASSERT_OK(journal);
-      auto stale = repair();
-      ASSERT_TRUE(stale.failure);
-      ASSERT_EQ(stale.failure->code(), StatusCode::kTokenStale);
+      if (point == Pause::Commit) {
+        ASSERT_TRUE(order.wait(Order::kWrite));
+        ASSERT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        competing = std::async(std::launch::async, repair);
+        ASSERT_TRUE(order.wait(Order::kRepair));
+        ASSERT_EQ(competing.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        const size_t winner = repairFirst ? Order::kRepair : Order::kWrite;
+        order.release[winner].post();
+        ASSERT_TRUE(order.wait(winner, true));
+        order.release[1 - winner].post();
+        auto written = pending.get();
+        auto repaired = competing.get();
+        order.stop();
+        resume.dismiss();
+        ASSERT_NO_FATAL_FAILURE(checkCommittedKeys(repairer->root, children, roots, winner));
+        ASSERT_NO_FATAL_FAILURE(
+            checkUnpublished(admin->user, open.object, children[1 - winner], winner == Order::kRepair, unpublished));
+        ASSERT_NO_FATAL_FAILURE(protectedByReader());
+        if (repairFirst) {
+          ASSERT_FALSE(repaired.failure) << (repaired.failure ? repaired.failure->describe() : "");
+          ASSERT_TRUE(repaired.progress.record);
+          ASSERT_EQ(repaired.progress.record->state, EcFileRepairState::Published);
+          ASSERT_ERROR(written, TransactionCode::kConflict);
+          ASSERT_ERROR(advanceWrite(), StatusCode::kTokenStale);
+        } else {
+          ASSERT_OK(written);
+          ASSERT_TRUE(repaired.failure);
+          ASSERT_EQ(repaired.failure->code(), TransactionCode::kConflict);
+          ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
+        }
+      } else {
+        ASSERT_OK(pending.get());
+      }
+      if (!repairFirst) {
+        journal->reset();
+        journal = EcTreeRepairJournal::resume(path);
+        ASSERT_OK(journal);
+        auto stale = repair();
+        ASSERT_TRUE(stale.failure);
+        ASSERT_EQ(stale.failure->code(), StatusCode::kTokenStale);
+      }
     }
 
     write.action = EcFileAdvanceAction::CleanupChild;
@@ -171,6 +314,16 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
       ASSERT_TRUE(closed.progress.record);
       EXPECT_EQ(closed.progress.record->state, repairFirst ? EcFileRepairState::Published : EcFileRepairState::Aborted);
       EXPECT_TRUE(closed.progress.outputDrained && closed.progress.sourceReleased);
+    }
+
+    std::vector<EcGcAdminRsp> receipts;
+    for (const auto &gc : unpublished) {
+      SCOPED_TRACE(gc.identity.shard);
+      auto receipt = blockingWait(metaClient_->collectEcFragmentV2(gc));
+      ASSERT_OK(receipt);
+      EXPECT_TRUE(serde::equals(receipt->identity, gc.identity));
+      EXPECT_EQ(receipt->claimId, gc.claimId);
+      receipts.push_back(*receipt);
     }
 
     auto current = blockingWait(metaClient_->openEcFileSession(open));
@@ -247,6 +400,17 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
     auto replay = blockingWait(metaClient_->queryEcFragmentGcV2(query));
     ASSERT_OK(replay);
     EXPECT_EQ(replay->ledgerSha256, removed->ledgerSha256);
+    for (const auto &receipt : receipts) {
+      SCOPED_TRACE(receipt.identity.shard);
+      query.uuid = Uuid::random();
+      query.identity = receipt.identity;
+      query.claimId = receipt.claimId;
+      auto confirmed = blockingWait(metaClient_->queryEcFragmentGcV2(query));
+      ASSERT_OK(confirmed);
+      EXPECT_EQ(confirmed->ledgerSha256, receipt.ledgerSha256);
+      EXPECT_EQ(confirmed->terminalRevision, receipt.terminalRevision);
+      EXPECT_EQ(confirmed->claimDigest, receipt.claimDigest);
+    }
     ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(retained)), StatusCode::kTokenStale);
 
     // A still-live shared allocation cannot revive the old reader's grant.
@@ -273,3 +437,5 @@ class TestEcCompetingPublication : public TestEcFileNativeRepair {
 
 TEST_F(TestEcCompetingPublication, SharedRepairFencesStagedPwrite) { race(true); }
 TEST_F(TestEcCompetingPublication, PwriteFencesSealedRepairAfterJournalReopen) { race(false); }
+TEST_F(TestEcCompetingPublication, RepairCommitsBeforeWrite) { race(true, Pause::Commit); }
+TEST_F(TestEcCompetingPublication, WriteCommitsBeforeRepair) { race(false, Pause::Commit); }

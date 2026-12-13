@@ -18,12 +18,14 @@
 #include "tests/GtestHelpers.h"
 #include "tests/meta/EcMountedTruncateFault.h"
 #include "tests/meta/EcRmwBindConflictFault.h"
+#include "tests/meta/EcRootCommitOrder.h"
 
 namespace hf3fs::meta::server::detail {
-// Test-owned, fixed-capacity observation. No keys, values, credentials, callback
-// registry or RPC fields. Only report after all Meta/Storage work has joined.
+// Test-owned, fixed-capacity observation. Event reports contain no keys, values,
+// credentials or RPC fields. Report only after all Meta/Storage work has joined.
 class EcNativeTxnObservation {
  public:
+  EcRootCommitOrder rootOrder;
   using Budget = EcFileTreeTxnBudget;
   enum class Work { Rmw, Session, SessionRead, SessionReadWrite };
   static constexpr uint32_t kSessionBit = uint32_t{1} << 4;
@@ -197,7 +199,10 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   }
   void setReadVersion(int64_t v) override { inner_->setReadVersion(v); }
   CoTryTask<std::optional<String>> snapshotGet(std::string_view k) override { return inner_->snapshotGet(k); }
-  CoTryTask<std::optional<String>> get(std::string_view k) override { return inner_->get(k); }
+  CoTryTask<std::optional<String>> get(std::string_view k) override {
+    observation_->rootOrder.get(rootCandidate_, k);
+    return inner_->get(k);
+  }
   CoTryTask<GetRangeResult> snapshotGetRange(const KeySelector &a, const KeySelector &b, int32_t n) override {
     return inner_->snapshotGetRange(a, b, n);
   }
@@ -209,6 +214,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
     inner_->reset();
     const auto id = event_.rawId, nextAttempt = event_.rawAttempt + 1;
     event_ = {};
+    rootCandidate_ = {};
     event_.rawId = id;
     event_.rawAttempt = nextAttempt;
     started_ = Clock::now();
@@ -222,6 +228,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   }
   CoTryTask<void> set(std::string_view k, std::string_view v) override {
     recordFamily(k);
+    observation_->rootOrder.set(rootCandidate_, k, v);
     if (bindFault_) {
       if (k.starts_with(kv::toStr(kv::KeyPrefix::EcV2Allocation))) wroteAllocation_ = true;
       try {
@@ -309,6 +316,9 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
     }
     event_.approximateMicros = micros(Clock::now() - measuring);
     event_.rawCommit = EcNativeTxnObservation::RawCommit::Unconfirmed;
+    auto &order = observation_->rootOrder;
+    const auto turn = order.arrive(rootCandidate_, event_.rawId, event_.writtenFamilies);
+    if (turn != EcRootCommitOrder::kNone) co_await order.release[turn];
     const auto committing = Clock::now();
     try {
       auto result = co_await inner_->commit();
@@ -316,6 +326,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
       event_.rawCommit =
           result ? EcNativeTxnObservation::RawCommit::Succeeded : EcNativeTxnObservation::RawCommit::Failed;
       if (!result) event_.rawError = result.error().code();
+      if (turn != EcRootCommitOrder::kNone) order.finish(turn, result ? StatusCode::kOK : result.error().code());
       if (fault_) fault_->originalCommitted(injected, result ? StatusCode::kOK : result.error().code());
       if (bindAttempt) {
         const bool lost = bindFault_->finish(*bindAttempt, result ? StatusCode::kOK : result.error().code(), bindPrepared);
@@ -357,6 +368,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   uint64_t faultToken_ = 0;
   uint64_t bindFaultToken_ = 0;
   bool wroteAllocation_ = false;
+  EcRootCommitOrder::Candidate rootCandidate_;
   EcNativeTxnObservation::Event event_;
   Clock::time_point started_ = Clock::now();
 };
