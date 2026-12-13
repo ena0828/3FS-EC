@@ -546,3 +546,60 @@ TEST_F(TestEcNativeRepairService, ClockedHelperRejectsPredecessorsFromTheOtherPr
   roundTrip(EcClockedHelperReq{*sample->result, strict, *mac});
   roundTrip(EcClockedHelperDirectReq{*sample->result, *direct, *mac});
 }
+
+TEST_F(TestEcDefaultRepairClock, DirectSeedCompressionUsesExistingFramesAndExcludesShortTails) {
+  ASSERT_FALSE(clientConfig_.ec_helper_compress_seed());
+  ASSERT_EQ(clientConfig_.net_client().default_compression_level(), 0u);
+  for (const auto &missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{1, 11}}) {
+    auto value = prepare(missing, kEcIntegrityBlockBytes + 7, 1);
+    ASSERT_OK(value);
+    ASSERT_OK(beginDirect(*value));
+    clientConfig_.set_ec_helper_compress_seed(true);
+    for (uint32_t block = 0; block < 2; ++block) {
+      auto wire = directRequest(*value, block);
+      ASSERT_OK(wire);
+      wire->version = kEcHelperClockedDirectVersion;
+      wire->deadlineUnixMillis = 0;
+      client::EcRpcObservation observation;
+      auto ctl = control();
+      ctl.observation = &observation;
+      bool sent = false;
+      auto stored = blockingWait(client_->executeClockedEcHelperDirect(*wire, ctl, sent));
+      ASSERT_OK(stored);
+      ASSERT_TRUE(sent);
+      ASSERT_OK(validateEcHelperDirectResult(*value->plan, *wire, *stored));
+      auto counts = observation.snapshot();
+      const auto &first = counts.at(client::EcRpcMethod::HelperDirect);
+      EXPECT_EQ(first.observedEncodedRequestFrames, 1u);
+      EXPECT_EQ(first.compressedRequestFrames, block == 0 ? 1u : 0u);
+      EXPECT_LT(first.requestFrameBytes, kEcIntegrityBlockBytes);
+      EXPECT_EQ(counts.at(client::EcRpcMethod::HelperClockPrepare).compressedRequestFrames, 0u);
+    }
+    ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+  }
+}
+
+TEST_F(TestEcDefaultRepairClock, DirectSeedHonorsAnExistingNetworkThreshold) {
+  clientConfig_.net_client().set_default_compression_threshold(1_MB);
+  clientConfig_.net_client().set_default_compression_level(2);
+  clientConfig_.set_ec_helper_compress_seed(true);
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes, 1);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  auto wire = directRequest(*value);
+  ASSERT_OK(wire);
+  wire->version = kEcHelperClockedDirectVersion;
+  wire->deadlineUnixMillis = 0;
+  auto ctl = control();
+  client::EcRpcObservation observation;
+  ctl.observation = &observation;
+  bool sent = false;
+  auto stored = blockingWait(client_->executeClockedEcHelperDirect(*wire, ctl, sent));
+  ASSERT_OK(stored);
+  ASSERT_TRUE(sent);
+  const auto first = observation.snapshot().at(client::EcRpcMethod::HelperDirect);
+  EXPECT_EQ(first.observedEncodedRequestFrames, 1u);
+  EXPECT_EQ(first.compressedRequestFrames, 0u);
+  EXPECT_GT(first.requestFrameBytes, 2u * kEcIntegrityBlockBytes);
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}

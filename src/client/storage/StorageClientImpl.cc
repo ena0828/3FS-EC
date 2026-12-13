@@ -1009,6 +1009,14 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
   options.timeout = requestCtx.requestTimeout;
   options.sendRetryTimes = sendRetryTimes;
   options.requireRdma = rdmaOnly;
+  if constexpr (std::is_same_v<Req, EcClockedHelperDirectReq>) {
+    // Only the client sends the all-zero initial accumulator. Keep the
+    // configured network policy when compression is already enabled.
+    if (tcpOnly && request.request.packet.nextHelper == 0 && config_.ec_helper_compress_seed() &&
+        !config_.net_client().default_compression_level()) {
+      options.compression = net::CompressionOptions{1u, 64_KB};
+    }
+  }
 
   if (auto reqInfo = RequestInfo::get(); reqInfo && reqInfo->canceled()) {
     XLOGF(WARN, "Request {} {} canceled", reqInfo->describe(), fmt::ptr(&request));

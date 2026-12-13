@@ -460,6 +460,8 @@ class StorageClient : public folly::MoveOnly {
     // Carry one origin budget through every helper. A legacy peer needs an
     // explicit compatibility setting on both sides, never a timeout fallback.
     CONFIG_ITEM(ec_helper_clock_handshake, true);
+    // Use request-local Zstd on sufficiently large TCP direct seeds only.
+    CONFIG_ITEM(ec_helper_compress_seed, false);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_read_buffers, true);
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_write_buffers, false);
     CONFIG_HOT_UPDATED_ITEM(max_inline_read_bytes, Size{0});
