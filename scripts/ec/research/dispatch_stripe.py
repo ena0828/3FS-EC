@@ -5,10 +5,10 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .native_queue import is_stripe_policy, open_queue
+    from .native_queue import is_stripe_policy, open_queue, validate_dispatch_geometry, validate_dispatch_source
     from .recover_accepted_repair import RequestStream, native, read_json
 else:
-    from native_queue import is_stripe_policy, open_queue
+    from native_queue import is_stripe_policy, open_queue, validate_dispatch_geometry, validate_dispatch_source
     from recover_accepted_repair import RequestStream, native, read_json
 
 
@@ -29,8 +29,10 @@ def step(args):
             path = Path(job[key])
             if not path.is_absolute() or path.resolve() != path:
                 raise ValueError("expected a canonical absolute path for " + key)
-        if args.initialize and _exists(Path(job["run_dir"])):
-            raise ValueError("a new registration requires unused SDK journals")
+        if args.initialize:
+            validate_dispatch_geometry(job)
+            if _exists(Path(job["run_dir"])):
+                raise ValueError("a new registration requires unused SDK journals")
 
     cleanup = args.list_cleanup or args.settle is not None
     with open_queue(args.database, cfg, create=args.initialize, cleanup_only=cleanup) as queue:
@@ -63,8 +65,8 @@ def step(args):
         def prepare(_, job, recovering=False):
             run = job["run_dir"]
             table = read_json(Path(job["source_export"]))
-            if table.get("metadata_observation_only") is not True or table.get("gc_authorized") is not False:
-                raise ValueError("expected a native read allocation export")
+            validate_dispatch_geometry(job)
+            validate_dispatch_source(job, table)
             if _exists(Path(run)):
                 if not recovering:
                     raise ValueError("refusing to replace an existing native journal")

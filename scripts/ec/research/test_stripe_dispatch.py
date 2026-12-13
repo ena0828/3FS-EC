@@ -308,6 +308,56 @@ class StripeDispatchTest(unittest.TestCase):
         record.update(changes)
         return record
 
+    def test_command_rejects_invalid_geometry_before_creating_a_database(self):
+        args = self._dispatcher()
+        args.initialize = True
+        args.database = self.path.parent / "next.db"
+        for key, invalid in (("replacement_mask_decimal", "02049"), ("replacement_mask_decimal", "7"),
+                             ("replacement_mask_decimal", "4096"), ("replacement_mask_decimal", "0"),
+                             ("source_order", list(range(10))), ("source_order", [1] * 10),
+                             ("source_order", [True] + list(range(2, 11))), ("source_order", list(range(1, 10))),
+                             ("window", True), ("window", 0), ("window", 5), ("delivery", "direct")):
+            cfg = deepcopy(self.cfg)
+            cfg["jobs"]["0"]["expect"][key] = invalid
+            args.registration.write_text(encode(cfg))
+            with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
+                dispatch.step(args)
+            self.assertFalse(args.database.exists())
+        args.registration.write_text(encode(self.cfg))
+        self.assertEqual(dispatch.step(args), ("registered", None))
+
+    def test_malformed_export_never_creates_an_orphan_preparation(self):
+        args = self._dispatcher()
+        path = Path(self.cfg["jobs"]["7"]["source_export"])
+        table = json.loads(path.read_bytes())
+        incomplete = deepcopy(table)
+        incomplete["revisions"][0]["allocations"].pop()
+        for invalid in (None, dict(table, network_io_performed=True), dict(table, range=str(UUID(int=0))),
+                        dict(table, session=str(UUID(int=200))), incomplete):
+            path.write_text(encode(invalid))
+            with patch.object(dispatch, "native") as cli, self.assertRaises(ValueError):
+                dispatch.step(args)
+            cli.assert_not_called()
+            with open_queue(self.path, self.cfg) as q:
+                self.assertEqual(q.next_action(), ("unbound", 7))
+        path.write_text(encode(table))
+        with patch.object(dispatch, "native", return_value=None) as cli:
+            self.assertEqual(dispatch.step(args), ("unbound", 7))
+            self.assertEqual([c.args[2] for c in cli.call_args_list], ["mode4-prepare-repair"])
+
+    def test_ambiguous_json_does_not_register_or_revalidate(self):
+        args = self._dispatcher()
+        args.initialize = True
+        args.database = self.path.parent / "other.db"
+        args.registration.write_text('{"jobs":{},' + args.registration.read_text()[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate field"):
+            dispatch.step(args)
+        self.assertFalse(args.database.exists())
+        output = b'{"command":"unused","command":"mode4-query-repair"}\n'
+        with patch.object(controller.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=output)), \
+                self.assertRaisesRegex(ValueError, "duplicate field"):
+            controller.native(args, "/unused", "mode4-query-repair")
+
     def _unbound_inspection(self):
         args = self._dispatcher(helper=True)
         with patch.object(dispatch, "native", return_value=None):

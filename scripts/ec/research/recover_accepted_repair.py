@@ -13,8 +13,15 @@ else:
     from native_queue import _observed_repair, encode, is_stripe_policy, open_queue
 
 
+def _unique(items):
+    values = dict(items)
+    if len(values) != len(items):
+        raise ValueError("duplicate field in repair evidence")
+    return values
+
+
 def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
 
 
 def native(args, run_dir, command, **options):
@@ -26,7 +33,7 @@ def native(args, run_dir, command, **options):
     lines = [line for line in proc.stdout.splitlines() if line.lstrip().startswith(b"{")]
     if len(lines) != 1:
         raise ValueError("expected one JSON receipt from " + command)
-    result = json.loads(lines[0])
+    result = json.loads(lines[0], object_pairs_hook=_unique)
     if result.get("command") != command:
         raise ValueError("receipt belongs to a different native command")
     return result

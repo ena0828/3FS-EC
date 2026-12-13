@@ -192,6 +192,35 @@ def _validate_source(source):
             raise ValueError("expected a SHA-256 digest from the native allocation export")
 
 
+def validate_dispatch_geometry(job):
+    """Reject invalid command inputs before replaying Open or creating an SDK journal.
+
+    A remote controller can register the geometry without a local allocation
+    file. The dispatching process must also check that file before preparation.
+    """
+    expected = job["expect"]
+    raw = expected["replacement_mask_decimal"]
+    _uint64(raw)
+    mask = int(raw)
+    order = expected["source_order"]
+    strategy, delivery = expected["strategy"], expected["delivery"]
+    if (not 0 < mask < 1 << 12 or mask.bit_count() > 2
+            or not isinstance(order, list) or len(order) != 10
+            or any(type(i) is not int or i not in range(12) or mask & (1 << i) for i in order)
+            or len(set(order)) != 10 or type(expected["window"]) is not int or expected["window"] not in range(1, 5)
+            or strategy not in ("central", "pipeline", "helper")
+            or delivery not in (("return", "direct") if strategy == "helper" else ("return",))):
+        raise ValueError("invalid native dispatch geometry")
+
+
+def validate_dispatch_source(job, table):
+    if (not isinstance(table, dict) or table.get("metadata_observation_only") is not True
+            or table.get("gc_authorized") is not False or table.get("network_io_performed", False) is not False):
+        raise ValueError("expected a native read allocation export")
+    _verify_source(job, _export_root(table), table)
+    _allocations(job, job["source"], table)
+
+
 def _snapshot_source(job, binding, manifest):
     """Join the pinned allocation export to the SDK journal at the same immutable tree root."""
     expected = job["expect"]
