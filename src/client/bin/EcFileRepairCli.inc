@@ -88,6 +88,10 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["window"] = unsigned(i.selection.maxBlocksInFlight);
       out["source_order"] = folly::dynamic::array();
       for (auto index : i.selection.sourceOrder) out["source_order"].push_back(unsigned(index));
+      // A persisted transfer can be resumed during output drain without
+      // sending the data again. Only Meta can confirm publication.
+      if (command == "mode4-query-repair" && result.revalidated && !result.failure && journal->latest())
+        out["journal_data_complete"] = journal->latest()->dataComplete;
     }
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.version == 1)
       out["requested_healthy_copy_window"] = cfg.repair_copy_window();

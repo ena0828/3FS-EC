@@ -510,17 +510,23 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual([c.args[2] for c in cli.call_args_list],
                              ["mode4-query-repair", "mode4-resume-repair", "mode4-query-repair"])
 
-    def test_driver_waits_for_drains_and_never_resumes_a_closing_or_substituted_journal(self):
+    def test_driver_waits_without_local_transfer_evidence_and_never_resumes_a_substituted_journal(self):
         args = self._dispatcher()
         with open_queue(self.path, self.cfg) as q:
             q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
         for rec, status in ((None, "unknown"), (self._query("Planned", revalidated=False), "unknown"),
                             (self._query("Planned", output_closing=True), "Planned"),
+                            (self._query("Planned", output_closing=True, output_drained=True), "Planned"),
+                            (self._query("Planned", output_closing=True, journal_data_complete=False), "Planned"),
+                            (self._query("Planned", output_drained=True, journal_data_complete=True), "Planned"),
                             (self._query("Published", output_drained=False), "awaiting-output")):
             with patch.object(dispatch, "native", return_value=rec) as cli:
                 self.assertEqual(dispatch.step(args), (status, 7))
                 self.assertEqual(cli.call_count, 1)
         for bad in (self._query("Missing", output_drained=True), self._query("Missing", output_closing=None),
+                    self._query("Missing", journal_data_complete=True),
+                    self._query("Planned", output_closing=True, journal_data_complete=1),
+                    self._query("Planned", output_closing=True, journal_data_complete=True, captured_epoch_decimal="2"),
                     self._query("Missing", captured_sequence_decimal="33"),
                     self._query("Planned", source_released=True), self._query("Published", all_cleanup_complete=True)):
             with patch.object(dispatch, "native", return_value=bad) as cli:
@@ -529,6 +535,33 @@ class StripeDispatchTest(unittest.TestCase):
                 self.assertEqual(cli.call_count, 1)
         with open_queue(self.path, self.cfg) as q:
             self.assertEqual(q.begin_accepted_close(lambda _: self.accepted_query(7),
+                             lambda *_: (None, self.accepted_snapshots(7)[1])), "close-debt")
+        with patch.object(dispatch, "native") as cli:
+            self.assertEqual(dispatch.step(args), ("query-close", 7))
+            cli.assert_not_called()
+
+    def test_durable_transfer_survives_both_prepublication_drain_points_and_lost_replies(self):
+        args = self._dispatcher(helper=True)
+        with open_queue(self.path, self.cfg) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+        run = self.cfg["jobs"]["7"]["run_dir"]
+        for drained in (False, True):
+            before = self._query("Planned", output_closing=True, output_drained=drained, journal_data_complete=True)
+            replies = [before, None, self._query("Published") if drained else None]
+            with patch.object(dispatch, "native", side_effect=replies) as cli:
+                self.assertEqual(dispatch.step(args), ("Published" if drained else "unknown", 7))
+                self.assertEqual([(c.args[1], c.args[2]) for c in cli.call_args_list],
+                                 [(run, "mode4-query-repair"), (run, "mode4-resume-repair"), (run, "mode4-query-repair")])
+            with open_queue(self.path, self.cfg, create=False) as q:
+                self.assertEqual(q.restore().completed, [7] if drained else [])
+                self.assertEqual(q.pending_cleanup(), [7] if drained else [])
+
+    def test_persisted_close_preempts_a_completed_transfer_before_publication(self):
+        args = self._dispatcher()
+        with open_queue(self.path, self.cfg) as q:
+            q.next_action(lambda i, job: (self.record(i, job), self.accepted_snapshots(i)[0]))
+            evidence = self._query("Planned", output_closing=True, output_drained=True, journal_data_complete=True)
+            self.assertEqual(q.begin_accepted_close(lambda _: evidence,
                              lambda *_: (None, self.accepted_snapshots(7)[1])), "close-debt")
         with patch.object(dispatch, "native") as cli:
             self.assertEqual(dispatch.step(args), ("query-close", 7))

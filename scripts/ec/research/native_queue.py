@@ -548,9 +548,12 @@ class NativeQueue:
                 closing = record.get("output_closing")
                 if type(closing) is not bool:
                     raise ValueError("missing native output closure state")
+                transferred = record.get("journal_data_complete", False)
+                if type(transferred) is not bool:
+                    raise ValueError("invalid local transfer evidence")
                 if record.get("state") == "Missing":
                     flags = ("observed", "published", "output_drained", "source_released", "all_cleanup_complete")
-                    if closing or any(record.get(k) is not False for k in flags):
+                    if closing or transferred or any(record.get(k) is not False for k in flags):
                         raise ValueError("inconsistent unused native journal")
                 else:
                     _observed_repair(job, binding, record)
@@ -558,8 +561,16 @@ class NativeQueue:
             return state, record
 
         state, evidence = observe()
-        if state == "Missing" or (state == "Planned" and not evidence["output_closing"]
-                                   and not evidence["output_drained"]):
+        # Closing and Drained can both precede publication. With the original
+        # SDK transfer durable, resume rechecks Meta and skips data transfer.
+        # An accepted cancellation takes precedence, even during this window.
+        retry = state == "Missing"
+        if state == "Planned":
+            if evidence["output_closing"]:
+                retry = evidence.get("journal_data_complete") is True
+            else:
+                retry = not evidence["output_drained"]
+        if retry:
             if self._closing(file) or self._saved_binding(file) != binding:
                 raise ValueError("repair decision changed during dispatch")
             # Never use the command's exit status or its reply as publication evidence.
