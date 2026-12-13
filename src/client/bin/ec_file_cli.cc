@@ -176,6 +176,8 @@ int execute(int argc, char **argv) {
                  "Resolve all prior write/truncate runs before sync; sync never executes prepared input journals.\n"
                  "Mode4 repair: mode4-repair, mode4-prepare-repair, mode4-resume-repair, mode4-query-repair,\n"
                  "mode4-close-repair-debt.\n"
+                 "Use an absolute repair run_dir with a final directory name. The SDK reserves\n"
+                 ".pending-repair-<lowercase canonical UUIDv4> for unpublished journals.\n"
                  "mode4-prepare-repair captures the current root and creates the local repair journal.\n"
                  "mode4-query-repair checks its remote state; mode4-resume-repair executes the stored intent.\n"
                  "journal_data_complete reports local progress only. Confirm publication by querying Meta.\n"
