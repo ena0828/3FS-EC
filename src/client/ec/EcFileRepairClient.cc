@@ -1,5 +1,6 @@
 #include "EcFileRepairClient.h"
 
+#include <array>
 #include <bit>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <set>
@@ -183,10 +184,11 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
   CO_RETURN_ON_ERROR(sr);
   auto tr = route(*mgmtd_, t.fragment.placement);
   CO_RETURN_ON_ERROR(tr);
-  // Each admitted slot verifies one bounded fragment before staging its copy.
-  std::string data;
-  data.reserve(s.fragment.integrity.wholeLength);
-  for (uint32_t b = 0; b < s.fragment.integrity.blockCount; ++b) {
+  // validate() bound both allocations to the same content identity and
+  // descriptor. Keep the verified payloads in block order until Begin.
+  const auto &descriptor = t.fragment.integrity;
+  std::array<EcSlicePayloadV2, kEcIntegrityMaxBlocks> blocks;
+  for (uint32_t b = 0; b < descriptor.blockCount; ++b) {
     CO_RETURN_ON_ERROR(active(c));
     auto q = makeEcReadBlockRequest(
         {s.fragment.identity, s.fragment.operation, s.endpoint().controlEndpoint(), s.fragment.integrity},
@@ -202,11 +204,12 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     readMetric.validated(value->payload.data.size());
     readMetric.success();
     readMetric.finish();
-    data.append(value->payload.data);
+    blocks[b] = std::move(value->payload);
   }
-  auto descriptor = computeEcIntegrity(t.fragment.identity, data);
-  CO_RETURN_ON_ERROR(descriptor);
-  if (*descriptor != t.fragment.integrity) co_return makeError(StatusCode::kDataCorruption);
+  // Every block has passed its length, CRC and SHA checks. Also verify the
+  // target root and the whole CRC, which need not agree with the block CRCs
+  // even when the root is valid. No target RPC precedes this check.
+  CO_RETURN_ON_ERROR(validateEcReadbackDescriptorV2(t.fragment.identity, descriptor));
   EcBeginStageV2Req begin;
   begin.request = access(t, *tr);
   begin.grant = write;
@@ -261,20 +264,20 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     // Rejecting pendingBlock here would make an interrupted healthy copy
     // impossible to resume, even after every durability barrier succeeded.
     if (state->state == 1)
-      for (uint32_t b = progress.nextBlock(); b < descriptor->blockCount; ++b) {
+      for (uint32_t b = progress.nextBlock(); b < descriptor.blockCount; ++b) {
         CO_RETURN_ON_ERROR(active(c));
         EcAppendStageV2Req q;
         q.request = begin.request;
         q.grant = write;
         q.blockIndex = b;
-        q.payload.data = data.substr(size_t(b) * kEcIntegrityBlockBytes, descriptor->blocks[b].validLength);
+        q.payload = std::move(blocks[b]);
         EcRepairObservation::Scope appendMetric(observation, EcRepairPoint::CopyAppend);
         appendMetric.noteInvocation(q.payload.data.size());
         auto added = co_await storage_->appendEcStageV2Controlled(std::move(q), options(c, observation));
         CO_RETURN_ON_ERROR(added);
         CO_RETURN_ON_ERROR(validateEcStageStateV2(*added, begin.request, write.claims));
         if (added->needsReconcile || added->pendingBlock || added->state != 1 || !progress.observe(*added) ||
-            added->prefixBytes < (b * kEcIntegrityBlockBytes + descriptor->blocks[b].validLength))
+            added->prefixBytes < (b * kEcIntegrityBlockBytes + descriptor.blocks[b].validLength))
           co_return makeError(StorageCode::kEcSealOutcomeUnknown);
         appendMetric.success();
       }
