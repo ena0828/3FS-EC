@@ -345,6 +345,16 @@ TEST_F(TestEcNativeRepairService, HelperDirectW1W2W4WriteOriginalTargetsWithSmal
 }
 
 TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuccessor) {
+  using namespace std::chrono_literals;
+  for (uint32_t round = 0; round < 63; ++round) {
+    const auto backoff = std::chrono::milliseconds(std::min(50u, 5 * (round + 1)));
+    EXPECT_EQ(ecHelperPrefixDelay(round, 1s, std::nullopt), backoff);
+    EXPECT_EQ(ecHelperPrefixDelay(round, 1s, UINT64_MAX), backoff);
+    EXPECT_EQ(ecHelperPrefixDelay(round, 1s, 1750), 1750us);
+    EXPECT_EQ(ecHelperPrefixDelay(round, 980us, 1750), 980us);
+    EXPECT_EQ(ecHelperPrefixDelay(round, 1s, 0), 0us);
+    EXPECT_EQ(ecHelperPrefixDelay(round, -1ms, 1750), 0us);
+  }
   auto made = EcHelperRuntime::create(config_.forward_client(), std::move(helperKey_));
   ASSERT_OK(made);
   auto &runtime = **made;
