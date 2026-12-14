@@ -33,7 +33,7 @@ class TestTransport final : public EcRepairTransport {
   enum class FaultKind { BadAlloc, Standard, Status, NonStandard };
   repair_test::Data data;
   std::atomic<size_t> begun{0}, reads{0}, helperCalls{0}, seals{0}, active{0}, appends{0}, faults{0};
-  std::atomic<size_t> directCalls{0}, directWrites{0};
+  std::atomic<size_t> appendCalls{0}, directCalls{0}, directWrites{0};
   bool allowDirect = false;
   bool holdDirectAcrossException = false;
   folly::coro::Baton secondDirectEntered, releaseSecondDirect;
@@ -62,7 +62,8 @@ class TestTransport final : public EcRepairTransport {
   std::atomic<bool> holdSecondRead{false}, corruptFirstAfterSecondStarts{false};
   std::atomic<bool> failAppend{false};
   bool allowHelper = true;
-  bool readFailureBeforeUnknownAppend = false;
+  enum class ConcurrentReadFailure { None, Timeout, ThrowAfterYield };
+  ConcurrentReadFailure readFailureDuringAppend = ConcurrentReadFailure::None;
   std::function<CoTryTask<void>(uint8_t, uint32_t)> beforeRead;
   folly::coro::Baton appendWaiting, readFailureReturning;
   std::mutex mutex;
@@ -89,8 +90,13 @@ class TestTransport final : public EcRepairTransport {
     }
     inject(FaultAt::Read);
     startedBlocks.fetch_or(uint32_t{1} << block);
-    if (readFailureBeforeUnknownAppend && block == 1 && source == 0) {
+    if (readFailureDuringAppend != ConcurrentReadFailure::None && block == 1 && source == 0) {
       co_await appendWaiting;
+      if (readFailureDuringAppend == ConcurrentReadFailure::ThrowAfterYield) {
+        co_await folly::coro::co_reschedule_on_current_executor;
+        readFailureReturning.post();
+        throw std::bad_alloc();
+      }
       readFailureReturning.post();
       co_return makeError(StorageClientCode::kTimeout, "read failed before append settled");
     }
@@ -113,23 +119,23 @@ class TestTransport final : public EcRepairTransport {
                          uint32_t block,
                          std::string bytes,
                          EcRepairControl control) override {
+    ++appendCalls;
     ++active;
     SCOPE_EXIT { --active; };
     if (block == 0 && target == 0) firstAppendEntered = true;
     if (holdReadAcrossAppendException && block == 0 && target == 0) co_await secondReadEntered;
-    if (readFailureBeforeUnknownAppend && block == 0 && target == 0) {
+    if (readFailureDuringAppend != ConcurrentReadFailure::None && block == 0 && target == 0) {
       appendWaiting.post();
       co_await readFailureReturning;
-      // The single-thread executor processes the read's synchronous return and
-      // error aggregation before this suspended append can complete.
+      // Let the single executor thread unwind the read and record its error
+      // before the submitted append returns, fails or throws.
       co_await folly::coro::co_reschedule_on_current_executor;
-      co_return makeError(StorageCode::kEcSealOutcomeUnknown, "append completion was not acknowledged");
     }
     while (block == 0 && target == 0 && holdFirstAppend) {
       if (Clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
       co_await folly::coro::sleep(1ms);
     }
-    if (failAppend) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+    if (failAppend) co_return makeError(StorageCode::kEcSealOutcomeUnknown, "append completion was not acknowledged");
     const auto &fragment = plan->input().targets[target];
     CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(fragment.identity, fragment.integrity, block, bytes));
     std::lock_guard lock(mutex);
@@ -568,7 +574,10 @@ TEST(TestEcRepairPipeline, BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends
   for (int mode = 0; mode < 4; ++mode) {
     SCOPED_TRACE(mode);
     auto transport = std::make_shared<TestTransport>(data);
-    if (mode == 0) transport->readFailureBeforeUnknownAppend = true;
+    if (mode == 0) {
+      transport->readFailureDuringAppend = TestTransport::ConcurrentReadFailure::Timeout;
+      transport->failAppend = true;
+    }
     if (mode == 1) transport->corruptFirstAfterSecondStarts = true;
     if (mode == 2) transport->faultAt = TestTransport::FaultAt::Read;
     CancellationSource cancel;
@@ -977,7 +986,9 @@ TEST(TestEcRepairPipeline, LaterUnknownAppendOutranksEarlierReadFailure) {
   auto plan = EcRepairPlan::create(data.input);
   ASSERT_OK(plan);
   auto transport = std::make_shared<TestTransport>(data);
-  transport->readFailureBeforeUnknownAppend = true;
+  using ReadFailure = TestTransport::ConcurrentReadFailure;
+  transport->readFailureDuringAppend = ReadFailure::Timeout;
+  transport->failAppend = true;
   auto result = folly::coro::blockingWait(
       EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor));
   ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
@@ -985,6 +996,48 @@ TEST(TestEcRepairPipeline, LaterUnknownAppendOutranksEarlierReadFailure) {
   EXPECT_EQ(transport->startedBlocks.load(), 3);
   EXPECT_EQ(transport->seals.load(), 0);
   EXPECT_EQ(transport->active.load(), 0);
+
+  // A known first-target success must preserve the sibling's error without
+  // issuing a second mutation. An uncertain first write still takes priority.
+  const auto pair = repair_test::makeData(kEcIntegrityBlockBytes + 7, {0, 11}, 2);
+  auto twoTargets = EcRepairPlan::create(pair.input);
+  ASSERT_OK(twoTargets);
+  enum class Reply { Confirmed, Unknown, ThrowAfterWrite };
+  for (auto order : {EcClientSourceOrder::Plan, EcClientSourceOrder::BlockFirst}) {
+    for (auto failure : {ReadFailure::Timeout, ReadFailure::ThrowAfterYield}) {
+      for (auto reply : {Reply::Confirmed, Reply::Unknown, Reply::ThrowAfterWrite}) {
+        SCOPED_TRACE(::testing::Message() << int(order) << "/" << int(failure) << "/" << int(reply));
+        auto peer = std::make_shared<TestTransport>(pair);
+        peer->readFailureDuringAppend = failure;
+        peer->failAppend = reply == Reply::Unknown;
+        if (reply == Reply::ThrowAfterWrite) peer->faultAt = TestTransport::FaultAt::Append;
+        EcRepairObservation observation;
+        auto stopped = folly::coro::blockingWait(
+            EcRepairPipeline::run(*twoTargets, peer, EcRepairMode::ClientPipeline, control(), executor,
+                                  &observation, EcRepairDelivery::ClientAppend, order));
+        if (reply == Reply::Confirmed) {
+          ASSERT_ERROR(stopped, failure == ReadFailure::Timeout ? StorageClientCode::kTimeout
+                                                               : StatusCode::kNotEnoughMemory);
+        } else {
+          ASSERT_ERROR(stopped, StorageCode::kEcSealOutcomeUnknown);
+        }
+        EXPECT_TRUE(peer->firstAppendEntered.load());
+        EXPECT_EQ(peer->startedBlocks.load(), 3u);
+        EXPECT_EQ(peer->appendCalls.load(), 1u);
+        EXPECT_EQ(peer->appends.load(), reply == Reply::Unknown ? 0u : 1u);
+        EXPECT_EQ(peer->written[0], pair.shards[0].substr(0, reply == Reply::Unknown ? 0 : kEcIntegrityBlockBytes));
+        EXPECT_TRUE(peer->written[1].empty());
+        EXPECT_EQ(peer->seals.load(), 0u);
+        EXPECT_EQ(peer->active.load(), 0u);
+        const auto sample = observation.snapshot();
+        EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 0u);
+        for (const auto &point : sample.points) {
+          EXPECT_EQ(point.active, 0u);
+          EXPECT_EQ(point.entered, point.finished);
+        }
+      }
+    }
+  }
 }
 
 TEST(TestEcRepairPipeline, UnknownAppendOutcomeDoesNotSealOrDeleteAnyAllocation) {

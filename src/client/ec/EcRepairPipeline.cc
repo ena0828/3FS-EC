@@ -109,10 +109,11 @@ CoTryTask<void> appendBlock(std::shared_ptr<Window> state,
     co_await state->writeTurn[block.blockIndex];
     waiting.success();
   }
-  if (state->stopped())
-    co_return makeError(StorageClientCode::kRequestCanceled, "EC repair stopped before ordered append");
-  CO_RETURN_ON_ERROR(active(state->control));
   for (uint8_t target = 0; target != block.targetCount; ++target) {
+    // A sibling can fail while the previous target's append is in flight.
+    // Join that mutation, but admit each subsequent target separately.
+    if (state->stopped())
+      co_return makeError(StorageClientCode::kRequestCanceled, "EC repair stopped before ordered append");
     CO_RETURN_ON_ERROR(active(state->control));
     auto appended = co_await mutationCall<void>([&] {
       return state->transport->append(state->plan,
