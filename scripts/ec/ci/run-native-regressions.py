@@ -124,6 +124,8 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.BatchedReadExceptionJoinsBothActorsAndPreservesSourceErrorOrder",
     "TestEcRepairPipeline.BatchedReadCancellationJoinsSubmittedReadsWithoutRefill",
     "TestEcRepairPipeline.BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWindowBounded",
+    "TestEcRepairPipeline.BlockFirstRefillsReadersBehindCompletedBlocks",
+    "TestEcRepairPipeline.BlockFirstJoinsParkedBlocksOnFailureAndCancellation",
     "TestEcRepairPipeline.BlockFirstAllErasureSetsAndWindowsMatchIndependentCodewords",
     "TestEcRepairPipeline.BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding",
     "TestEcRepairPipeline.LocalCompletionOrderCannotWeakenHelperPrefixChecks",

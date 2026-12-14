@@ -38,6 +38,7 @@ class TestTransport final : public EcRepairTransport {
   bool holdDirectAcrossException = false;
   folly::coro::Baton secondDirectEntered, releaseSecondDirect;
   FaultAt faultAt = FaultAt::None;
+  std::optional<uint32_t> faultAppendBlock;
   FaultKind faultKind = FaultKind::BadAlloc;
   bool holdReadAcrossAppendException = false;
   folly::coro::Baton secondReadEntered, releaseSecondRead, exceptionEntered;
@@ -135,7 +136,7 @@ class TestTransport final : public EcRepairTransport {
     if (written[target].size() != size_t(block) * kEcIntegrityBlockBytes) co_return makeError(StatusCode::kInvalidArg);
     written[target] += bytes;
     ++appends;  // Mutate the scheduler substitute before throwing its completion.
-    inject(FaultAt::Append);
+    if (!faultAppendBlock || *faultAppendBlock == block) inject(FaultAt::Append);
     co_return Void{};
   }
   CoTryTask<EcFragmentReceiptV2> seal(Plan plan, uint8_t target, EcRepairControl) override {
@@ -376,6 +377,108 @@ TEST(TestEcRepairPipeline, BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWi
   EXPECT_EQ(transport->written[1], data.shards[11]);
   for (auto &block : seen)
     for (auto &count : block) EXPECT_EQ(count.load(), 1u);
+}
+
+TEST(TestEcRepairPipeline, BlockFirstRefillsReadersBehindCompletedBlocks) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 17, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto transport = std::make_shared<TestTransport>(data);
+  BatchReadGate gate{{1, 0, 3}};
+  transport->beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+    if (block < gate.quota.size()) co_await gate.wait(source, block);
+    co_return Void{};
+  };
+  EcRepairObservation observation;
+  std::optional<Result<EcRepairSealed>> result;
+  std::thread runner([&] {
+    result = folly::coro::blockingWait(
+        EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, &observation,
+                              EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+  });
+  SCOPE_EXIT {
+    gate.releaseAll();
+    if (runner.joinable()) runner.join();
+  };
+  // One read of block zero is still pending. Block one is complete. If its
+  // final reader waits for append, only two readers can reach block two.
+  ASSERT_TRUE(waitFor([&] { return gate.full(); }));
+  EXPECT_EQ(gate.inFlight.load(), 4u);
+  EXPECT_EQ(transport->reads.load(), 23u);
+  EXPECT_EQ(observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active, 1u);
+  for (unsigned i = 0; i < 3; ++i) gate.release[2][i].post();
+  ASSERT_TRUE(waitFor([&] { return observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active == 3; }));
+  EXPECT_EQ(transport->reads.load(), 40u);
+  EXPECT_EQ(transport->appends.load(), 0u);
+  EXPECT_EQ(transport->startedBlocks.load(), 15u);
+  gate.release[0][0].post();
+  runner.join();
+  ASSERT_OK(*result);
+  const auto sample = observation.snapshot();
+  EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).peakActive, 4u);
+  EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).entered, 6u);
+  EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).succeeded, 6u);
+  EXPECT_EQ(transport->reads.load(), 60u);
+  EXPECT_EQ(transport->appends.load(), 12u);
+  EXPECT_EQ(transport->seals.load(), 2u);
+  EXPECT_EQ(transport->written[0], data.shards[0]);
+  EXPECT_EQ(transport->written[1], data.shards[11]);
+}
+
+TEST(TestEcRepairPipeline, BlockFirstJoinsParkedBlocksOnFailureAndCancellation) {
+  folly::CPUThreadPoolExecutor executor(4);
+  auto data = repair_test::makeData(4 * kEcIntegrityBlockBytes + 17, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  enum class Fault { Read, Cancel, Append };
+  for (auto fault : {Fault::Read, Fault::Cancel, Fault::Append}) {
+    SCOPED_TRACE(int(fault));
+    auto transport = std::make_shared<TestTransport>(data);
+    folly::coro::Baton release;
+    transport->beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+      if (source == 0 && block == 0) {
+        co_await release;
+        if (fault == Fault::Read) co_return makeError(StorageClientCode::kTimeout);
+      }
+      co_return Void{};
+    };
+    if (fault == Fault::Append) {
+      transport->faultAt = TestTransport::FaultAt::Append;
+      transport->faultAppendBlock = 1;  // First mutation of a handed-off block.
+    }
+    CancellationSource cancel;
+    EcRepairObservation observation;
+    std::optional<Result<EcRepairSealed>> result;
+    std::thread runner([&] {
+      result = folly::coro::blockingWait(EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline,
+                                                              {Clock::now() + 5s, cancel.getToken()}, executor,
+                                                              &observation, EcRepairDelivery::ClientAppend,
+                                                              EcClientSourceOrder::BlockFirst));
+    });
+    SCOPE_EXIT {
+      release.post();
+      if (runner.joinable()) runner.join();
+    };
+    ASSERT_TRUE(waitFor([&] { return observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active == 3; }));
+    if (fault == Fault::Cancel) cancel.requestCancellation();
+    release.post();
+    runner.join();
+    ASSERT_FALSE(*result);
+    const auto sample = observation.snapshot();
+    if (fault == Fault::Append) {
+      ASSERT_ERROR(*result, StorageCode::kEcSealOutcomeUnknown);
+      EXPECT_EQ(transport->appends.load(), 3u);
+      EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 1u);
+    } else {
+      ASSERT_ERROR(*result, fault == Fault::Read ? StorageClientCode::kTimeout : StorageClientCode::kRequestCanceled);
+      EXPECT_EQ(transport->appends.load(), 0u);
+      EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 0u);
+    }
+    EXPECT_EQ(transport->seals.load(), 0u);
+    EXPECT_EQ(transport->active.load(), 0u);
+    for (const auto &point : sample.points) EXPECT_EQ(point.entered, point.finished);
+  }
 }
 
 TEST(TestEcRepairPipeline, BlockFirstAllErasureSetsAndWindowsMatchIndependentCodewords) {

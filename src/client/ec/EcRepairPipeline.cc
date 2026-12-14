@@ -100,10 +100,12 @@ struct Window {
 
 CoTryTask<void> appendBlock(std::shared_ptr<Window> state,
                              EcRepairBlock block,
-                             EcRepairObservation::Scope *actor = nullptr) {
+                             EcRepairObservation::Scope *readyActor = nullptr) {
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*state->plan, block));
   {
-    EcRepairObservation::Scope waiting(state->observation, EcRepairPoint::OrderedAppendWait);
+    // BlockFirst already timed the wait in its slot. Retain the same write
+    // barrier for every strategy, even when it is already posted.
+    EcRepairObservation::Scope waiting(readyActor ? nullptr : state->observation, EcRepairPoint::OrderedAppendWait);
     co_await state->writeTurn[block.blockIndex];
     waiting.success();
   }
@@ -121,9 +123,9 @@ CoTryTask<void> appendBlock(std::shared_ptr<Window> state,
     });
     if (!appended) co_return makeError(std::move(appended.error()));
   }
-  if (actor) {
-    actor->success();
-    actor->finish();
+  if (readyActor) {
+    readyActor->success();
+    readyActor->finish();
   }
   state->writeTurn[block.blockIndex + 1].post();
   co_return Void{};
@@ -139,13 +141,14 @@ CoTryTask<std::string> readBatchSource(Window &state, uint8_t source, uint32_t b
 
 // At most W workers own one source buffer each. Claim (block, source)
 // in block-major order and refill just the worker whose read completed.
-// A worker waiting to append owns a complete block. All earlier sources
-// have already been claimed, so none can depend on a later worker waking.
+// A completed block stays in its slot until its predecessor commits. No
+// additional worker or source buffer is reserved for an out-of-order finish.
 struct SourceQueue {
   struct Slot {
     std::mutex mutex;
-    std::optional<EcRepairObservation::Scope> actor;
+    std::optional<EcRepairObservation::Scope> actor, waiting;
     Result<EcRepairBlock> block = makeError(StorageClientCode::kNotInitialized);
+    std::atomic<bool> firstArrival{false};
   };
   std::array<Slot, kEcIntegrityMaxBlocks> slots;
   std::atomic<uint32_t> next{0};
@@ -173,14 +176,14 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
       }
       if (!slot.block) co_return makeError(slot.block.error());
     }
-    std::optional<EcRepairBlock> complete;
+    bool complete;
     {
       auto bytes = co_await readBatchSource(*state, source, index);
       CO_RETURN_ON_ERROR(bytes);
       if (state->stopped()) break;
       CO_RETURN_ON_ERROR(active(state->control));
       // No lock spans an RPC or a suspension. Each plan position contributes
-      // at most once. The final contributor takes both outputs for append.
+      // at most once. Only the final contributor can publish this block.
       std::lock_guard lock(slot.mutex);
       if (!slot.block) co_return makeError(slot.block.error());
       EcRepairObservation::Scope compute(state->observation, EcRepairPoint::ClientBlockAdvance);
@@ -189,10 +192,21 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
       compute.success();
       if (slot.block->nextHelper == 1 && state->observation)
         state->observation->noteClientFirstValidatedSource(source);
-      if (slot.block->nextHelper == sources) complete.emplace(std::move(*slot.block));
+      complete = slot.block->nextHelper == sources;
     }
-    if (complete) {
-      CO_RETURN_ON_ERROR(co_await appendBlock(state, std::move(*complete), &*slot.actor));
+    if (!complete) continue;
+    slot.waiting.emplace(state->observation, EcRepairPoint::OrderedAppendWait);
+    // Two events arrive once each at b > 0: the last validated contribution
+    // for b and the successful append of b-1. The first publishes its work
+    // and resumes reading. Only the second can append b and signal b+1.
+    // A failed append never signals its successor, even when fail() wakes
+    // all admission waiters. Block zero has no predecessor to wait for.
+    for (uint32_t b = index; b < state->plan->blockCount(); ++b) {
+      auto &next = queue.slots[b];
+      if (b && !next.firstArrival.exchange(true, std::memory_order_acq_rel)) break;
+      next.waiting->success();
+      next.waiting->finish();
+      CO_RETURN_ON_ERROR(co_await appendBlock(state, std::move(*next.block), &*next.actor));
     }
   }
   co_return Void{};
