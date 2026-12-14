@@ -258,6 +258,12 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
         admitted = active(control);
         if (!admitted) co_return failure(admitted.error());
         auto bound = co_await storage->beginEcStageV2Controlled(*fixed, transportControl(control));
+        if (!bound && bound.error().code() == StorageClientCode::kResourceBusy) {
+          // Admission refused the recheck. Never spend an extra retry or
+          // forget the barrier's lower bound when restarting this attempt.
+          confirmed = progress;
+          continue;
+        }
         if (!bound) co_return failure(bound.error());
         valid = validateEcStageStateV2(*bound, fixed->request, capability.claims);
         if (!valid) co_return invalidDurableReply(valid.error());

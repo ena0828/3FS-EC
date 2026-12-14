@@ -617,6 +617,36 @@ TEST_F(TestEcStripeFragmentRecovery, UnknownBeginRequiresSameWriterAndProgress) 
   ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
   EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile"}));
 
+  // A busy recheck may use the remaining recovery attempt. It must still
+  // respect the confirmed prefix and obtain a new barrier before Seal.
+  for (bool rollback : {false, true}) {
+    SCOPED_TRACE(rollback);
+    storage_->calls.clear();
+    const auto completed = [&](const auto &req) -> Result<ScriptedStageClient::State> {
+      return state(req, static_cast<uint32_t>(bytes_.size()));
+    };
+    storage_->onQuery = completed;
+    storage_->onReconcile = completed;
+    storage_->onBegin = [&, busy = true](const auto &req) mutable -> Result<ScriptedStageClient::State> {
+      if (busy) {
+        busy = false;
+        return makeError(StorageClientCode::kResourceBusy);
+      }
+      if (rollback) return state(req);
+      return completed(req);
+    };
+    loseFirstBegin();
+    auto result = run();
+    std::vector<std::string> calls{"begin", "query", "reconcile", "begin", "begin"};
+    if (rollback) {
+      ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+    } else {
+      ASSERT_OK(result);
+      calls.insert(calls.end(), {"query", "reconcile", "seal"});
+    }
+    EXPECT_EQ(storage_->calls, calls);
+  }
+  storage_->onReconcile = [this](const auto &req) -> Result<ScriptedStageClient::State> { return state(req); };
   // The writer remains unconfirmed when cancellation prevents the recheck.
   storage_->calls.clear();
   storage_->onQuery = storage_->onReconcile;
