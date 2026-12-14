@@ -32,6 +32,21 @@ namespace hf3fs::storage::client {
 
 namespace {
 using EcTransportPolicy = EcRequestControl::TransportPolicy;
+
+// The origin's BOOTTIME limit also runs during suspend. Recompute the
+// intersection at admission boundaries, never extend it from a saved duration.
+std::chrono::steady_clock::duration ecTimeLeft(const EcRequestControl &control) {
+  using namespace std::chrono;
+  const auto now = steady_clock::now();
+  if (control.deadline <= now) return steady_clock::duration::zero();
+  const auto left = control.deadline - now;
+  if (!control.helperBootDeadlineMicros) return left;
+  const auto boot = ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros);
+  // Bound the unsigned value before converting to the clock's signed ticks.
+  if (boot > static_cast<uint64_t>(duration_cast<microseconds>(left).count())) return left;
+  return duration_cast<steady_clock::duration>(microseconds(boot));
+}
+
 // One sleeping Append retains at most one 64 KiB integrity block. Share the
 // 2 MiB payload bound across methods and clients without taking I/O permits.
 Semaphore &grantActivationWaiters() {
@@ -222,6 +237,8 @@ class ClientRequestContext {
   uint32_t retryCount;
   DebugFlags debugFlags;
   Duration requestTimeout;
+  // Owned by the enclosing EC call until the messenger has joined.
+  const EcRequestControl *ecControl = nullptr;
   std::unordered_map<TargetOnChain, uint32_t> numFailures;
   size_t userCallBytes = 0;
 
@@ -1034,6 +1051,13 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
 
   const auto &address = *selectedAddress;
   serde::Timestamp timestamp;
+  if (const auto *control = requestCtx.ecControl) {
+    const auto left = ecTimeLeft(*control);
+    if (left <= left.zero()) co_return makeError(StorageClientCode::kTimeout);
+    if (control->cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    requestCtx.requestTimeout = Duration(left);
+    options.timeout = requestCtx.requestTimeout;
+  }
   // Once invoked, a communication failure cannot prove that the server did
   // not commit. Return this attempt directly; do not try another address.
   if (dispatched) *dispatched = true;
@@ -3087,20 +3111,14 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     CO_RETURN_ON_ERROR(validateEcReadbackRequestV2(wire));
   }
   const auto checkControl = [&control]() -> Result<Void> {
-    if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
     if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
     return Void{};
   };
   CO_RETURN_ON_ERROR(checkControl());
   const DebugOptions debug;
-  ClientRequestContext context(
-      methodType,
-      req.userInfo,
-      debug,
-      config_,
-      1,
-      0,
-      Duration(control.deadline - std::chrono::steady_clock::now()));
+  ClientRequestContext context(methodType, req.userInfo, debug, config_, 1, 0, Duration(ecTimeLeft(control)));
+  context.ecControl = &control;
   auto node = getEcNodeInfo(getCurrentRoutingInfo(), req.vChainId, req.targetId);
   CO_RETURN_ON_ERROR(node);
   const auto nodeId = node->app.nodeId;
@@ -3128,12 +3146,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   WireReq request = wire;
   request.request.tag = MessageTag(clientId_, RequestId(nextRequestId_.fetch_add(1)));
   context.logWaitingTime();
-  {
-    const auto remaining = control.deadline - std::chrono::steady_clock::now();
-    if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
-    CO_RETURN_ON_ERROR(checkControl());
-    context.requestTimeout = Duration(remaining);
-  }
+  CO_RETURN_ON_ERROR(checkControl());
   auto *dispatched = &attempt.dispatched;
   auto response = co_await callMessengerMethod<WireReq, Response, Method>(
       durable ? getStorageMessengerForUpdates() : messenger_, context, *node, request, 0, dispatched, true,
@@ -3197,6 +3210,8 @@ CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &requ
   if (supplied && !isExplicitEcTransportPolicy(control.transport)) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 data calls require an explicit TCP-only or RDMA-only policy");
   }
+  const auto budget = ecTimeLeft(control);
+  if (budget <= budget.zero()) co_return makeError(StorageClientCode::kTimeout);
   EcStageAttempt attempt;
   const auto interrupted = [&](status_code_t code) -> Status {
     Status status(code);
@@ -3207,7 +3222,7 @@ CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &requ
     if (!attempt.activationDelay) co_return first;
     if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     const auto tick = *attempt.activationDelay;
-    if (control.deadline - std::chrono::steady_clock::now() <= tick) co_return makeError(StorageClientCode::kTimeout);
+    if (ecTimeLeft(control) <= tick) co_return makeError(StorageClientCode::kTimeout);
     // Per-server and global request permits were released when the first call
     // finished. The second attempt uses the same signed operation and deadline.
     {
@@ -3223,12 +3238,11 @@ CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &requ
     // owned request alive until an actual reply or finite network timer.
     co_return co_await folly::coro::co_withCancellation(
         control.cancellation,
-        folly::coro::timeout(execute(),
-                             std::chrono::ceil<std::chrono::microseconds>(control.deadline - now)));
+        folly::coro::timeout(execute(), std::chrono::ceil<std::chrono::microseconds>(budget)));
   } catch (const folly::FutureTimeout &) {
     co_return makeError(interrupted(StorageClientCode::kTimeout));
   } catch (const OperationCancelled &) {
-    co_return makeError(interrupted(std::chrono::steady_clock::now() >= control.deadline
+    co_return makeError(interrupted(ecTimeLeft(control) <= budget.zero()
                                         ? StorageClientCode::kTimeout
                                         : StorageClientCode::kRequestCanceled));
   }
@@ -4142,11 +4156,12 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
   const auto limit = std::min<uint64_t>(duration, kEcHelperClockMaxMicros);
   if (!limit || *boot > std::numeric_limits<uint64_t>::max() - limit) co_return makeError(StorageClientCode::kTimeout);
   const auto bootDeadline = std::min(*boot + limit, control.helperBootDeadlineMicros.value_or(*boot + limit));
+  control.helperBootDeadlineMicros = bootDeadline;
   const auto timeLeft = [&]() -> Result<Duration> {
     if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
-    const auto remaining = ecHelperClockRemainingMicros(bootDeadline);
-    if (!remaining || std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
-    return Duration(std::chrono::microseconds(remaining));
+    const auto remaining = ecTimeLeft(control);
+    if (remaining <= remaining.zero()) return makeError(StorageClientCode::kTimeout);
+    return Duration(remaining);
   };
   CO_RETURN_ON_ERROR(timeLeft());
   auto &request = wire.request;
@@ -4170,6 +4185,7 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
     auto remaining = timeLeft();
     CO_RETURN_ON_ERROR(remaining);
     ClientRequestContext context(MethodType::prepareEcHelperClock, flat::UserInfo(), debug, config_, 1, 0, *remaining);
+    context.ecControl = &control;
     co_return co_await folly::coro::co_withCancellation(control.cancellation,
         callMessengerMethod<EcHelperClockPrepareReq, EcHelperClockPrepareRsp, &StorageMessenger::prepareEcHelperClock>(
             messenger_, context, *node, proposal, 0, nullptr, true, tcp, control.observation, rdma));
@@ -4187,6 +4203,7 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
   CO_RETURN_ON_ERROR(remaining);
   constexpr auto method = direct ? MethodType::executeClockedEcHelperDirect : MethodType::executeClockedEcHelper;
   ClientRequestContext context(method, flat::UserInfo(), debug, config_, 1, 0, *remaining);
+  context.ecControl = &control;
   auto result = co_await folly::coro::co_withCancellation(control.cancellation,
       callMessengerMethod<Wire, Rsp, Method>(messenger_, context, *node, wire, 0, &dispatched, true, tcp,
                                              control.observation, rdma));

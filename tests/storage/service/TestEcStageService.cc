@@ -10,6 +10,7 @@
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
+#include <folly/experimental/coro/Timeout.h>
 #include <future>
 #include <linux/magic.h>
 #include <mutex>
@@ -23,10 +24,12 @@
 
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/NativeEcRepairTransport.h"
-#include "client/storage/StorageClient.h"
+#include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/EcRpcObservation.h"
+#include "client/storage/StorageClient.h"
 #include "client/storage/StorageMessenger.h"
 #include "common/net/Server.h"
+#include "fbs/storage/EcBootClock.h"
 #include "fbs/storage/EcGrantDelay.h"
 #include "fbs/storage/EcSharedRepairRights.h"
 #include "fbs/storage/EcStageResultV2.h"
@@ -1267,6 +1270,41 @@ TEST_F(TestEcStageService, ControlledBlockReadUsesRealTcpAndFiniteDeadline) {
   EXPECT_GT(sizes.responseFrameBytes, 8);
   control.deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
   ASSERT_ERROR(blockingWait(client_->readEcBlockV2Controlled(read, control)), StorageClientCode::kTimeout);
+  {
+    // Model a suspend that exhausted BOOTTIME with steady time to spare.
+    // Even a duplicate of a completed operation must stop before dispatch.
+    client::EcRpcObservation rejected;
+    auto expired = control;
+    expired.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    expired.helperBootDeadlineMicros = 0;
+    expired.observation = &rejected;
+    EcAppendStageV2Req append{request, 0, EcSlicePayloadV2{original}, token};
+    auto claims = grant(request, uint16_t(EcGrantRightV2::ReadBlock)).claims;
+    claims.scopeId = request.operationId;
+    auto readback = signEcGrantV2(*signingKey_, claims, 1000);
+    ASSERT_OK(readback);
+    ASSERT_ERROR(blockingWait(client_->readEcBlockV2Controlled(read, expired)), StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->readbackEcReplacementV2Controlled({request, *readback}, expired)),
+                 StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->beginEcStageV2Controlled({request, token}, expired)),
+                 StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->appendEcStageV2Controlled(append, expired)), StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->queryEcStageV2Controlled({request, token}, expired)),
+                 StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->reconcileEcStageV2Controlled({request, token}, expired)),
+                 StorageClientCode::kTimeout);
+    ASSERT_ERROR(blockingWait(client_->sealEcStageV2Controlled({request, token}, expired)), StorageClientCode::kTimeout);
+    // Neither clock may extend the other, including a nonzero expired limit.
+    expired.helperBootDeadlineMicros = ecHelperBootMicros();
+    ASSERT_TRUE(expired.helperBootDeadlineMicros);
+    ASSERT_GT(*expired.helperBootDeadlineMicros, 0u);
+    ASSERT_ERROR(blockingWait(client_->readEcBlockV2Controlled(read, expired)), StorageClientCode::kTimeout);
+    expired.helperBootDeadlineMicros = client::ecHelperOriginBootDeadline(expired.deadline);
+    ASSERT_GT(*expired.helperBootDeadlineMicros, 0u);
+    expired.deadline = control.deadline;
+    ASSERT_ERROR(blockingWait(client_->readEcBlockV2Controlled(read, expired)), StorageClientCode::kTimeout);
+    for (const auto &method : rejected.snapshot().methods) EXPECT_EQ(method.entered, 0u);
+  }
   control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   CancellationSource cancel;
   cancel.requestCancellation();
@@ -1290,6 +1328,25 @@ TEST_F(TestEcStageService, ControlledBlockReadUsesRealTcpAndFiniteDeadline) {
   control.cancellation = {};
   control.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   ASSERT_ERROR(blockingWait(queued->readEcBlockV2Controlled(read, control)), StorageClientCode::kTimeout);
+  {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    client::EcRpcObservation admission;
+    auto limited = control;
+    limited.observation = &admission;
+    limited.deadline = Clock::now() + 10s;
+    limited.helperBootDeadlineMicros = client::ecHelperOriginBootDeadline(Clock::now() + 300ms);
+    ASSERT_GT(*limited.helperBootDeadlineMicros, 0u);
+    // The global queue never grants a permit. Its waiter must finish on the
+    // shorter budget, well before the independent watchdog or steady deadline.
+    ASSERT_ERROR(blockingWait(folly::coro::timeout(queued->readEcBlockV2Controlled(read, limited), 3s)),
+                 StorageClientCode::kTimeout);
+    EXPECT_LE(client::ecHelperClockRemainingMicros(*limited.helperBootDeadlineMicros), 10000u);
+    const auto rpc = admission.snapshot().at(client::EcRpcMethod::Read);
+    EXPECT_EQ(rpc.messengerInvocations, 0u);
+    EXPECT_EQ(rpc.limiters[size_t(client::EcRpcLimiter::Global)].withoutPermit, 1u);
+    for (const auto &limiter : rpc.limiters) EXPECT_EQ(limiter.active, 0u);
+  }
 
   auto delay = std::make_shared<StageReplyDropState::ReadDelay>();
   auto entered = delay->entered.get_future();
@@ -2865,6 +2922,69 @@ TEST_F(TestEcStageService, ControlledWriteQuotaTimeoutAndPostCommitCancellationK
   ASSERT_OK(query);
   EXPECT_EQ(query->state, 1);
   EXPECT_FALSE(query->needsReconcile);
+
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const auto token = grant(c);
+  {
+    // The fixture clock is fixed at 1000. The receiver can authenticate
+    // this future grant but must refuse it before creating the stage. Its
+    // one-second retry delay fits the steady deadline only.
+    auto claims = grant(c).claims;
+    claims.issuedAtSeconds = 1001;
+    auto future = signEcGrantV2(*signingKey_, claims, 1001);
+    ASSERT_OK(future);
+    client::EcRpcObservation observation;
+    client::EcRequestControl limited{Clock::now() + 10s, {}, client::EcRequestControl::TransportPolicy::TcpOnly,
+                                     &observation, client::ecHelperOriginBootDeadline(Clock::now() + 600ms)};
+    ASSERT_GT(*limited.helperBootDeadlineMicros, 0u);
+    ASSERT_ERROR(blockingWait(client_->beginEcStageV2Controlled({c, *future}, limited)), StorageClientCode::kTimeout);
+    const auto rpc = observation.snapshot().at(client::EcRpcMethod::Begin);
+    EXPECT_EQ(rpc.messengerInvocations, 1u);
+    EXPECT_EQ(rpc.observedEncodedResponseFrames, 1u);
+    ASSERT_ERROR(blockingWait(client_->queryEcStageV2({c, token})), StorageCode::kChunkMetadataNotFound);
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 3u);
+  }
+
+  // Repeat with an active grant. Hold only the reply, after the real
+  // Engine has committed Begin. The joined RPC must finish as uncertain
+  // while that reply is still held and the steady deadline is still live.
+  auto committed = std::make_shared<StageReplyDropState::ReadDelay>();
+  auto entered = committed->entered.get_future();
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.delayedBegins.push_back(committed);
+  }
+  client::EcRpcObservation observation;
+  client::EcRequestControl limited{Clock::now() + 15s, {}, client::EcRequestControl::TransportPolicy::TcpOnly,
+                                   &observation, client::ecHelperOriginBootDeadline(Clock::now() + 2s)};
+  ASSERT_GT(*limited.helperBootDeadlineMicros, 0u);
+  auto pending = std::async(std::launch::async, [&] {
+    return blockingWait(client_->beginEcStageV2Controlled({c, token}, limited));
+  });
+  SCOPE_EXIT {
+    committed->unblock();
+    if (pending.valid()) pending.wait();
+  };
+  ASSERT_EQ(entered.wait_for(3s), std::future_status::ready);
+  ASSERT_EQ(pending.wait_for(4s), std::future_status::ready);
+  ASSERT_ERROR(pending.get(), StorageCode::kEcSealOutcomeUnknown);
+  // The native Waiter rounds its timeout and start tick to milliseconds.
+  EXPECT_LE(client::ecHelperClockRemainingMicros(*limited.helperBootDeadlineMicros), 10000u);
+  const auto rpc = observation.snapshot().at(client::EcRpcMethod::Begin);
+  EXPECT_EQ(rpc.active, 0u);
+  EXPECT_EQ(rpc.messengerInvocations, 1u);
+  EXPECT_EQ(rpc.missingEncodedResponseFrames, 1u);
+  committed->unblock();
+  auto confirmed = blockingWait(client_->reconcileEcStageV2({c, token}));
+  ASSERT_OK(confirmed);
+  EXPECT_EQ(confirmed->state, 1);
+  EXPECT_EQ(confirmed->prefixBytes, 0u);
+  EXPECT_FALSE(confirmed->needsReconcile);
+  EXPECT_TRUE(serde::equals(confirmed->receipt.identity, c.identity));
+  std::lock_guard lock(replyDrop_.mutex);
+  EXPECT_EQ(replyDrop_.beginCalls, 4u);
 }
 
 // Twelve distinct logical allocations on one local target/Engine. This is a

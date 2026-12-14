@@ -276,9 +276,20 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
       ASSERT_OK(transport);
       ASSERT_EQ((*transport)->usesHelperClockHandshake(), clocked);
       sdk->calls.clear();
+      const auto &shard = data.shards[data.input.targets[0].identity.shard];
+      // An explicit zero is an exhausted budget, even with a live steady
+      // deadline. No first attempt can leave this fresh adapter uncertain.
+      auto expired = request;
+      expired.helperBootDeadlineMicros = 0;
+      ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, expired)), StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait((*transport)->read(*plan, 0, 0, expired)), StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait((*transport)->append(*plan, 0, 0, shard, expired)), StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait((*transport)->seal(*plan, 0, expired)), StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait((*transport)->helperBlock(*plan, 0, expired)), StorageClientCode::kTimeout);
+      ASSERT_ERROR(blockingWait((*transport)->helperDirectBlock(*plan, 0, expired)), StorageClientCode::kTimeout);
+      ASSERT_TRUE(sdk->calls.empty());
       ASSERT_ERROR(blockingWait((*transport)->begin(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
       EXPECT_FALSE(blockingWait((*transport)->read(*plan, 0, 0, request)));
-      const auto &shard = data.shards[data.input.targets[0].identity.shard];
       EXPECT_FALSE(blockingWait((*transport)->append(*plan, 0, 0, shard, request)));
       EXPECT_FALSE(blockingWait((*transport)->seal(*plan, 0, request)));
       ASSERT_ERROR(blockingWait((*transport)->helperBlock(*plan, 0, request)), StatusCode::kNotImplemented);
@@ -291,7 +302,7 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
         EXPECT_EQ(sdk->calls[i].method, expected[i]);
         EXPECT_EQ(sdk->calls[i].transport, policy);
         EXPECT_EQ(sdk->calls[i].deadline, request.deadline);
-        if (i >= 6) EXPECT_EQ(sdk->calls[i].helperBootDeadlineMicros, request.helperBootDeadlineMicros);
+        EXPECT_EQ(sdk->calls[i].helperBootDeadlineMicros, request.helperBootDeadlineMicros);
       }
       if (!clocked) continue;
 
@@ -306,6 +317,9 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
       ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
       sdk->dispatchClockedDirect = false;
       ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, request)), StorageCode::kEcSealOutcomeUnknown);
+      // Expiry cannot resolve the earlier dispatched write or send a new one.
+      ASSERT_ERROR(blockingWait((*fresh)->helperDirectBlock(*plan, 0, expired)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_ERROR(blockingWait((*fresh)->seal(*plan, 0, expired)), StorageCode::kEcSealOutcomeUnknown);
       ASSERT_EQ(sdk->calls.size(), 3u);
       for (const auto &call : sdk->calls) {
         EXPECT_EQ(call.method, "clocked-direct");

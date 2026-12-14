@@ -14,8 +14,8 @@ namespace hf3fs::client::ec {
 // Local, opt-in observations, never serialized into an operation journal.
 // Spans overlap and include scheduling/await time; their sum is NOT wall time.
 // Invocations count entry into client/adapter methods, not dispatch, retry
-// attempts or network packets. NativeRead enters NativeEcBlockTransport::read;
-// it may reject locally before invoking StorageClient.
+// attempts or network packets. NativeRead counts the controlled StorageClient
+// call. A verified padding row does not need such a call.
 enum class EcRepairPoint : size_t {
   Query, Begin, Prepare, SelectedRepair, HealthyCopy, Publish, CloseDebt, Journal,
   NativeBegin, NativeRead, NativeAppend, NativeSeal, NativeHelper,

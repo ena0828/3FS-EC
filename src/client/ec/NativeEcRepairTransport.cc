@@ -4,7 +4,6 @@
 #include <span>
 
 #include "client/ec/EcBlockRead.h"
-#include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/detail/EcVerifiedPadding.h"
 #include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/EcRequestControl.h"
@@ -192,7 +191,10 @@ Result<Void> NativeEcRepairTransport::check(const Plan &plan, const EcRepairCont
   if (!plan || plan->digest() != plan_->digest())
     return makeError(StatusCode::kInvalidArg, "native repair plan changed");
   if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
-  if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+  if (std::chrono::steady_clock::now() >= control.deadline ||
+      (control.helperBootDeadlineMicros &&
+       !storage::client::ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros)))
+    return makeError(StorageClientCode::kTimeout);
   return Void{};
 }
 
@@ -331,14 +333,15 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
     metric.success();
     co_return std::string(*zeros);
   }
-  NativeEcBlockTransport transport(client_, observation_ ? &observation_->selectedRepairRpc() : nullptr, transport_);
+  // Use the same repair controls as Begin and Append. A foreground read's
+  // control would discard the fixed BOOTTIME limit on the way to Storage.
   metric.noteInvocation();
-  auto result = co_await transport.read(std::move(*request), {control.deadline, control.cancellation});
+  auto result = co_await client_->readEcBlockV2Controlled(*request, options(control, observation_, transport_));
   CO_RETURN_ON_ERROR(result);
+  // The request above binds the plan's allocation, exact route and block.
+  CO_RETURN_ON_ERROR(validateEcReadBlockV2(*result, *request));
   CO_RETURN_ON_ERROR(check(plan, control));
   CO_RETURN_ON_ERROR(receipt(expected, result->receipt));
-  if (result->blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
-  CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(expected.identity, expected.integrity, block, result->payload.data));
   metric.validated(result->payload.data.size());
   metric.success();
   co_return std::move(result->payload.data);
@@ -499,9 +502,7 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (!activeMask) {
       // No target needs this block. The pipeline still performs a real Seal
       // with trusted-descriptor readback for every original allocation.
-      if (control.helperBootDeadlineMicros &&
-          !storage::client::ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros))
-        co_return makeError(StorageClientCode::kTimeout);
+      CO_RETURN_ON_ERROR(check(plan, control));
       metric.success();
       co_return Void{};
     }
