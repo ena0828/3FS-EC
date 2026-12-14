@@ -115,6 +115,8 @@ RPC_OBSERVER_CASES = (
 CLIENT_MANDATORY |= set(RPC_FRAME_CASES) | set(RPC_OBSERVER_CASES)
 CLIENT_MANDATORY.add("TestEcPackedFrame.HeadersAndTimestampsRoundTripAtEveryByteOffset")
 CLIENT_MANDATORY |= {
+    "TestEcStripeFragmentRecovery.ExplicitConflictsNeverAuthorizeAWrite",
+    "TestEcStripeFragmentRecovery.UnknownBeginRequiresSameWriterAndProgress",
     "TestEcBlockRead.QuorumFirstReadsTenHealthySourcesAndReplacesCorruption",
     "TestEcBlockRead.QuorumFirstHedgesTwoStalledSourcesAndJoinsThem",
     "TestEcStripeClient.ForegroundReadPreservesPinnedIndicesAndPrioritizesRoutableData",

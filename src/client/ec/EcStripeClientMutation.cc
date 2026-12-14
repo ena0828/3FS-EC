@@ -6,6 +6,7 @@
 #include "client/storage/EcRequestControl.h"
 #include "detail/EcStripeClientCore.h"
 #include "fbs/meta/EcRequestDigest.h"
+#include "fbs/storage/EcStageProgress.h"
 #include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::client::ec::detail {
@@ -22,6 +23,12 @@ Status unconfirmedStageException(status_code_t cause, std::string_view message) 
 }
 storage::client::EcRequestControl transportControl(EcStripeControl control) {
   return {control.deadline, control.cancellation, control.transport};
+}
+bool stageConflict(status_code_t code) {
+  return code == StatusCode::kTokenMismatch || code == StatusCode::kTokenStale ||
+         code == StatusCode::kAuthenticationFail || code == StatusCode::kInvalidArg ||
+         code == StatusCode::kDataCorruption || code == StorageClientCode::kProtocolMismatch ||
+         code == StorageClientCode::kChecksumMismatch || code == StorageCode::kChecksumMismatch;
 }
 EcStripeMutationOutcome failure(EcStripeMutationOutcome value,
                                 Status error,
@@ -180,6 +187,7 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
                     fmt::format("unconfirmed durable stage reply: {}", error.describe())));
     return failure(error);
   };
+  storage::EcStageProgress confirmed;
   for (unsigned retry = 0; retry != limits.recoveryAttempts; ++retry) {
     auto admitted = active(control);
     if (!admitted) co_return failure(admitted.error());
@@ -188,20 +196,40 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
     auto currentRoute = route(allocation.endpoint().controlEndpoint());
     if (!currentRoute) co_return failure(currentRoute.error());
     fixed->request.vChainId = *currentRoute;
+    // A failed barrier must not turn a Query observation into a durable
+    // lower bound. Keep confirmed progress across attempts on this allocation.
+    auto progress = confirmed;
+    const auto observe = [&](const storage::EcStageStateV2 &next) -> Result<Void> {
+      RETURN_ON_ERROR(validateEcStageStateV2(next, fixed->request, capability.claims));
+      if (!progress.observe(next))
+        return makeError(StorageClientCode::kProtocolMismatch, "inconsistent fixed stage progress");
+      return Void{};
+    };
     auto state = co_await storage->beginEcStageV2Controlled(*fixed, transportControl(control));
-    bool reconciled = false;
-    if (!state) remember(state.error());
-    if (state && (state->needsReconcile || state->pendingBlock))
-      remember(Status(StorageCode::kEcSealOutcomeUnknown, "existing stage requires reconciliation"));
-    if (!state || unconfirmed) {
+    const bool confirmWriter = !state;
+    if (!state) {
+      if (stageConflict(state.error().code())) co_return failure(state.error());
+      remember(state.error());
+      // A refusal before dispatch can retry Begin, never substitute Query.
+      if (state.error().code() != StorageCode::kEcSealOutcomeUnknown) continue;
+    } else {
+      auto valid = observe(*state);
+      if (!valid) co_return invalidDurableReply(valid.error());
+      if (state->needsReconcile || state->pendingBlock)
+        remember(Status(StorageCode::kEcSealOutcomeUnknown, "existing stage requires reconciliation"));
+    }
+    if (unconfirmed) {
+      admitted = active(control);
+      if (!admitted) co_return failure(admitted.error());
       EcQueryStageV2Req query;
       query.request = fixed->request;
       query.grant = capability;
       auto observed = co_await storage->queryEcStageV2Controlled(std::move(query), transportControl(control));
       if (!observed) {
+        if (stageConflict(observed.error().code())) co_return failure(observed.error());
         remember(observed.error());
       } else {
-        auto valid = validateEcStageStateV2(*observed, fixed->request, capability.claims);
+        auto valid = observe(*observed);
         if (!valid) co_return failure(valid.error());
       }
       // Even a query showing Sealed is not a durability re-confirmation.
@@ -216,24 +244,32 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
       reconcile.request = fixed->request;
       reconcile.grant = capability;
       state = co_await storage->reconcileEcStageV2Controlled(std::move(reconcile), transportControl(control));
-      reconciled = bool(state);
-    }
-    if (!state) {
-      remember(state.error());
-      continue;
-    }
-    auto valid = validateEcStageStateV2(*state, fixed->request, capability.claims);
-    if (!valid) co_return invalidDurableReply(valid.error());
-    if (state->needsReconcile || (state->pendingBlock && !reconciled)) {
-      remember(Status(StorageCode::kEcSealOutcomeUnknown, "stage reconciliation remains pending"));
-      continue;
-    }
-    if (reconciled) {
+      if (!state) {
+        if (stageConflict(state.error().code())) co_return failure(state.error());
+        remember(state.error());
+        continue;
+      }
+      auto valid = observe(*state);
+      if (!valid) co_return invalidDurableReply(valid.error());
+      if (state->needsReconcile) continue;
+      if (confirmWriter) {
+        // Reconcile verifies the allocation and bytes. Only Begin compares
+        // the complete writer spec. Bind it to the same confirmed revision.
+        admitted = active(control);
+        if (!admitted) co_return failure(admitted.error());
+        auto bound = co_await storage->beginEcStageV2Controlled(*fixed, transportControl(control));
+        if (!bound) co_return failure(bound.error());
+        valid = observe(*bound);
+        if (!valid) co_return invalidDurableReply(valid.error());
+        if (bound->needsReconcile || bound->revision != state->revision)
+          co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
+      }
       // Active+pendingBlock is a confirmed intent at prefixBytes, not confirmed
       // new progress. Rust requires its same bound bytes to be resent below.
       unconfirmed.reset();
       last.reset();
     }
+    confirmed = progress;
     if (state->state == 3) co_return failure(Status(StatusCode::kInvalidArg, "fixed stage is durably aborted"));
     bool appendFailed = false;
     if (state->state == 1) {
@@ -252,17 +288,19 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
         append.payload.data.assign(bytes.substr(offset, length));
         state = co_await storage->appendEcStageV2Controlled(std::move(append), transportControl(control));
         if (!state) {
+          if (stageConflict(state.error().code())) co_return failure(state.error());
           remember(state.error());
           appendFailed = true;
           break;
         }
-        valid = validateEcStageStateV2(*state, fixed->request, capability.claims);
+        auto valid = observe(*state);
         if (!valid) co_return invalidDurableReply(valid.error());
-        if (state->needsReconcile || state->pendingBlock || state->prefixBytes < offset + length) {
+        if (state->needsReconcile || state->pendingBlock || state->state != 1 || state->prefixBytes < offset + length) {
           remember(Status(StorageCode::kEcSealOutcomeUnknown, "append progress requires reconciliation"));
           appendFailed = true;
           break;
         }
+        confirmed = progress;
       }
     }
     if (appendFailed) continue;
@@ -273,10 +311,11 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
     seal.grant = capability;
     auto receipt = co_await storage->sealEcStageV2Controlled(std::move(seal), transportControl(control));
     if (!receipt) {
+      if (stageConflict(receipt.error().code())) co_return failure(receipt.error());
       remember(receipt.error());
       continue;
     }
-    valid = validateEcReceiptV2(*receipt, fixed->request, capability.claims);
+    auto valid = validateEcReceiptV2(*receipt, fixed->request, capability.claims);
     if (!valid) co_return invalidDurableReply(valid.error());
     if (!active(control)) co_return makeError(StorageCode::kEcSealOutcomeUnknown, "Seal completed after local stop");
     state->receipt = std::move(*receipt);

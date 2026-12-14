@@ -490,8 +490,21 @@ class TestEcStripeFragmentRecovery : public ::testing::Test {
     result.prefixBytes = prefix;
     result.pendingBlock = pending;
     result.needsReconcile = unknown;
-    result.revision = 1;
+    // Rust persists the reservation, then one intent and one completion per
+    // block. A pending intent or a terminal transition consumes one more revision.
+    const auto completed = (prefix + storage::kEcIntegrityBlockBytes - 1) / storage::kEcIntegrityBlockBytes;
+    result.revision = 1 + 2 * completed + pending + (phase != 1);
     return result;
+  }
+  void loseFirstBegin() {
+    storage_->onBegin = [first = true, next = storage_->onBegin](const auto &req) mutable
+        -> Result<ScriptedStageClient::State> {
+      if (first) {
+        first = false;
+        return makeError(StorageCode::kEcSealOutcomeUnknown, "reservation log was not confirmed");
+      }
+      return next(req);
+    };
   }
   Result<storage::EcStageStateV2> run() {
     return blockingWait(
@@ -524,9 +537,7 @@ TEST_F(TestEcStripeFragmentRecovery, BeginUnknownSurvivesQueryTimeoutAndRetryExh
 }
 
 TEST_F(TestEcStripeFragmentRecovery, MissingQueryStillReconcilesTheSameHeldReservation) {
-  storage_->onBegin = [](const auto &) -> Result<ScriptedStageClient::State> {
-    return makeError(StorageCode::kEcSealOutcomeUnknown, "reservation log was not confirmed");
-  };
+  loseFirstBegin();
   storage_->onQuery = [](const auto &) -> Result<ScriptedStageClient::State> {
     return makeError(StorageClientCode::kChunkNotFound);
   };
@@ -539,7 +550,84 @@ TEST_F(TestEcStripeFragmentRecovery, MissingQueryStillReconcilesTheSameHeldReser
   auto result = run();
   ASSERT_OK(result);
   EXPECT_EQ(result->state, 2);
-  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile", "append", "seal"}));
+  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile", "begin", "append", "seal"}));
+}
+
+TEST_F(TestEcStripeFragmentRecovery, ExplicitConflictsNeverAuthorizeAWrite) {
+  const auto normal = storage_->onBegin;
+  for (auto code : {StatusCode::kTokenMismatch, StorageClientCode::kProtocolMismatch, StorageCode::kChecksumMismatch}) {
+    SCOPED_TRACE(code);
+    auto refuse = [code](const auto &) -> Result<ScriptedStageClient::State> { return makeError(code); };
+    // The narrower operations would succeed. They cannot override a refusal
+    // from the only operation that compares the complete writer identity.
+    storage_->calls.clear();
+    storage_->onBegin = refuse;
+    storage_->onQuery = normal;
+    storage_->onReconcile = normal;
+    ASSERT_ERROR(run(), code);
+    EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin"}));
+
+    storage_->calls.clear();
+    storage_->onBegin = normal;
+    loseFirstBegin();
+    storage_->onQuery = refuse;
+    ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query"}));
+
+    storage_->calls.clear();
+    storage_->onBegin = normal;
+    loseFirstBegin();
+    storage_->onQuery = normal;
+    storage_->onReconcile = refuse;
+    ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile"}));
+  }
+}
+
+TEST_F(TestEcStripeFragmentRecovery, UnknownBeginRequiresSameWriterAndProgress) {
+  enum class Fault { Conflict, LostAgain, ChangedAllocation, Unconfirmed, Advanced, ChangedPending };
+  for (auto fault : {Fault::Conflict, Fault::LostAgain, Fault::ChangedAllocation,
+                     Fault::Unconfirmed, Fault::Advanced, Fault::ChangedPending}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    storage_->calls.clear();
+    storage_->onBegin = [this, fault](const auto &req) -> Result<ScriptedStageClient::State> {
+      auto reply = state(req);
+      switch (fault) {
+        case Fault::Conflict: return makeError(StatusCode::kTokenMismatch);
+        case Fault::LostAgain: return makeError(StorageCode::kEcSealOutcomeUnknown);
+        case Fault::ChangedAllocation: reply.receipt.identity.allocation = Uuid::random(); break;
+        case Fault::Unconfirmed: reply.needsReconcile = true; break;
+        case Fault::Advanced: return state(req, 0, true);
+        case Fault::ChangedPending: reply.pendingBlock = true; break;
+      }
+      return reply;
+    };
+    loseFirstBegin();
+    ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile", "begin"}));
+  }
+  // Reject a barrier behind the observed prefix, even if the next Begin
+  // would agree with that older state.
+  storage_->calls.clear();
+  storage_->onBegin = storage_->onReconcile;
+  loseFirstBegin();
+  storage_->onQuery = [&](const auto &req) -> Result<ScriptedStageClient::State> {
+    return state(req, static_cast<uint32_t>(bytes_.size()));
+  };
+  ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile"}));
+
+  // The writer remains unconfirmed when cancellation prevents the recheck.
+  storage_->calls.clear();
+  storage_->onQuery = storage_->onReconcile;
+  storage_->onBegin = storage_->onReconcile;
+  loseFirstBegin();
+  storage_->onReconcile = [&](const auto &req) -> Result<ScriptedStageClient::State> {
+    cancelled_.requestCancellation();
+    return state(req);
+  };
+  ASSERT_ERROR(run(), StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile"}));
 }
 
 TEST_F(TestEcStripeFragmentRecovery, AppendUnknownSurvivesCancellationBeforeNextAttempt) {
@@ -591,9 +679,7 @@ TEST_F(TestEcStripeFragmentRecovery, ConfirmedPendingIntentResendsBoundBytesThen
 }
 
 TEST_F(TestEcStripeFragmentRecovery, ValidatedReconcileClearsPriorUnknownBeforeANewCancellation) {
-  storage_->onBegin = [](const auto &) -> Result<ScriptedStageClient::State> {
-    return makeError(StorageCode::kEcSealOutcomeUnknown, "unknown Begin");
-  };
+  loseFirstBegin();
   storage_->onAppend = [&](const auto &) -> Result<ScriptedStageClient::State> {
     // The explicit Reconcile has already returned its confirmed prefix. This
     // new Append is rejected before dispatch after a later cancellation.
@@ -601,7 +687,7 @@ TEST_F(TestEcStripeFragmentRecovery, ValidatedReconcileClearsPriorUnknownBeforeA
     return makeError(StorageClientCode::kRequestCanceled);
   };
   ASSERT_ERROR(run(), StorageClientCode::kRequestCanceled);
-  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile", "append"}));
+  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "query", "reconcile", "begin", "append"}));
 }
 
 TEST_F(TestEcStripeFragmentRecovery, UnknownSurvivesRoutingLossBeforeNextAttempt) {
