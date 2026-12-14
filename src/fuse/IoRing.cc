@@ -170,7 +170,8 @@ CoTask<void> IoRing::process(
             res[i] = -static_cast<ssize_t>(StatusCode::kNotImplemented);
             continue;
           }
-          EcRingReadBatch group(clients.config->ec_usrbio_merge_overlaps());
+          EcRingReadBatch group(clients.config->ec_usrbio_merge_overlaps(),
+                                clients.config->ec_usrbio_merge_block_gaps());
           const auto limit = clients.config->ec_usrbio_read_batch();
           if (forRead_ && limit > 1 && !(flags_ & HF3FS_IOR_FORBID_READ_HOLES)) {
             const auto *layout = inodes[i]->inode.asFile().layout.ecLayout();

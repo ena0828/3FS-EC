@@ -203,6 +203,7 @@ FUSE_CASES = (
     "TestEcRingIo.InteriorHoleReturnsNoDataWithoutTouchingDestinationOrLosingClose",
     "TestEcRingIo.TrailingHoleCopiesOnlyTheDataPrefixAndAllHoleCopiesNothing",
     "TestEcRingIo.BatchStopsAtGapsOverflowLimitsAndStripeBoundaries",
+    "TestEcRingIo.BatchGapsStayWithinOneIntegrityBlock",
     "TestEcRingIo.BatchScattersShortReadsInOrderAndLeavesEveryTailIntact",
     "TestEcRingIo.BatchSharesOneSnapshotButReauthorizesTheNextGroup",
     "TestEcRingIo.BatchRejectsUnverifiedRangesBeforeAnyCopy",

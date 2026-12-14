@@ -10,6 +10,7 @@
 #include <sys/types.h>
 
 #include "EcFileMount.h"
+#include "fbs/storage/EcIntegrity.h"
 
 namespace hf3fs::fuse {
 inline ssize_t ecRingExceptionResult() noexcept {
@@ -33,7 +34,8 @@ class EcRingReadBatch {
   static constexpr size_t kMaxItems = 16;
   static constexpr size_t kMaxBytes = 1u << 20;
 
-  explicit EcRingReadBatch(bool mergeOverlaps = false) : mergeOverlaps_(mergeOverlaps) {}
+  explicit EcRingReadBatch(bool mergeOverlaps = false, bool mergeBlockGaps = false)
+      : mergeOverlaps_(mergeOverlaps), mergeBlockGaps_(mergeBlockGaps) {}
 
   bool append(uint64_t pos, std::span<uint8_t> out, uint32_t shard) {
     // Bound the total scatter work even when every request reads the same page.
@@ -41,14 +43,24 @@ class EcRingReadBatch {
         pos > UINT64_MAX - out.size())
       return false;
     const uint64_t end = pos + out.size();
-    if (count_) {
-      if (shard != shard_ || end < start_ || pos > end_) return false;
-      if (!mergeOverlaps_ && pos != end_) return false;
-    }
+    if (count_ && (shard != shard_ || (!mergeOverlaps_ && pos < end_))) return false;
     const uint64_t stripe = uint64_t(shard) * 10;
     const auto start = count_ ? std::min(start_, pos) : pos;
     const auto stop = std::max(end_, end);
-    if (start / stripe != (stop - 1) / stripe) return false;
+    if (start / stripe != (stop - 1) / stripe || stop - start > kMaxBytes) return false;
+
+    // Once we bridge a gap, keep the entire batch in one integrity block,
+    // even if a later SQE fills the gap. Block numbering restarts per shard.
+    // A range starting at the stripe origin may cover all logical data after
+    // clipping, switching the pinned reader to full-stripe verification.
+    const bool gaps = hasGaps_ || (count_ && (end < start_ || pos > end_));
+    if (gaps) {
+      constexpr auto block = storage::kEcIntegrityBlockBytes;
+      if (!mergeBlockGaps_ || start % stripe == 0 || start / shard != (stop - 1) / shard ||
+          (start % shard) / block != ((stop - 1) % shard) / block)
+        return false;
+    }
+    hasGaps_ = gaps;
     start_ = start;
     end_ = stop;
     shard_ = shard;
@@ -96,6 +108,8 @@ class EcRingReadBatch {
   uint64_t start_ = 0, end_ = 0;
   uint32_t shard_ = 0;
   bool mergeOverlaps_;
+  bool mergeBlockGaps_;
+  bool hasGaps_ = false;
 };
 
 // The default independently opens each SQE. A read batch explicitly shares

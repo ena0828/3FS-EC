@@ -145,6 +145,81 @@ TEST(TestEcRingIo, BatchStopsAtGapsOverflowLimitsAndStripeBoundaries) {
   EXPECT_EQ(duplicate.count(), 2u);
 }
 
+TEST(TestEcRingIo, BatchGapsStayWithinOneIntegrityBlock) {
+  RingJob job;
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t shard = block + block / 2;
+  const auto one = std::span(job.buffer).first(1);
+  EcRingReadBatch forward(false, true);
+  ASSERT_TRUE(forward.append(shard, one, shard));
+  EXPECT_FALSE(forward.append(shard, one, shard));  // Overlap is a separate policy.
+  ASSERT_TRUE(forward.append(shard + block - 1, one, shard));
+  EXPECT_FALSE(forward.append(shard + 5, one, shard));
+  EXPECT_FALSE(forward.append(shard + block, one, shard));  // Even an adjacent extension.
+  EXPECT_EQ(forward.count(), 2u);
+  EXPECT_EQ(forward.bytes(), block);
+
+  EcRingReadBatch boundaries(true, true);
+  ASSERT_TRUE(boundaries.append(shard + block - 2, one, shard));
+  EXPECT_FALSE(boundaries.append(shard + block, one, shard));  // Same file-relative block, different shard block.
+  EXPECT_FALSE(boundaries.append(shard, one, shard + 1));
+  EXPECT_FALSE(boundaries.append(UINT64_MAX, one, shard));
+  ASSERT_TRUE(boundaries.append(shard, one, shard));
+  EcRingReadBatch small(true, true);
+  ASSERT_TRUE(small.append(4094, one, 4096));
+  EXPECT_FALSE(small.append(4097, one, 4096));  // Both shards have just block zero.
+  EXPECT_FALSE(small.append(0, one, 4096));
+  EcRingReadBatch head(true, true);
+  ASSERT_TRUE(head.append(shard * 10, one, shard));
+  EXPECT_FALSE(head.append(shard * 10 + 2, one, shard));
+
+  // Compare the final aliased destinations to independent byte-wise SQE
+  // execution, including EOF inside either gap and before the first SQE.
+  job.mount.sequence = true;
+  job.mount.shard = shard;
+  EcRingReadBatch gaps(true, true);
+  constexpr std::array<size_t, 3> offsets{37, 5, 18}, lengths{3, 4, 4}, destinations{0, 1, 4};
+  for (size_t i = 0; i < offsets.size(); ++i)
+    ASSERT_TRUE(gaps.append(offsets[i], std::span(job.buffer).subspan(destinations[i], lengths[i]), shard));
+  ASSERT_EQ(gaps.offset(), 5u);
+  ASSERT_EQ(gaps.bytes(), 35u);
+  EXPECT_EQ(job.batch(gaps, true), std::vector<ssize_t>(3, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.batch(gaps, false, false), std::vector<ssize_t>(3, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.mount.opens, 0u);
+  for (size_t eof = 4; eof <= 41; ++eof) {
+    job.buffer.fill(88);
+    auto expected = job.buffer;
+    std::vector<ssize_t> completions(offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      for (size_t j = 0; j < lengths[i] && offsets[i] + j < eof; ++j) {
+        expected[destinations[i] + j] = uint8_t(offsets[i] + j);
+        ++completions[i];
+      }
+    }
+    job.mount.fileLength = eof;
+    job.mount.returnedBytes = std::clamp<size_t>(eof, 5, 40) - 5;
+    EXPECT_EQ(job.batch(gaps), completions) << eof;
+    EXPECT_EQ(job.buffer, expected) << eof;
+    EXPECT_EQ(job.length, eof);
+    EXPECT_TRUE(job.mount.closedAfterPayload);
+  }
+  EXPECT_EQ(job.mount.opens, 38u);
+  EXPECT_EQ(job.mount.reads, 38u);
+  EXPECT_EQ(job.mount.releases, 38u);
+  job.buffer.fill(77);
+  const auto before = job.buffer;
+  job.mount.returnedBytes = 12;  // Truncation inside an unrequested gap, before the recorded EOF.
+  EXPECT_EQ(job.batch(gaps), std::vector<ssize_t>(3, -ssize_t(StatusCode::kDataCorruption)));
+  job.mount.dataFault = RingMount::ReadCorrupt;
+  EXPECT_EQ(job.batch(gaps), std::vector<ssize_t>(3, -ssize_t(StatusCode::kDataCorruption)));
+  job.mount.shard = shard + 1;
+  EXPECT_EQ(job.batch(gaps), std::vector<ssize_t>(3, -ssize_t(StatusCode::kTokenMismatch)));
+  EXPECT_EQ(job.buffer, before);
+  EXPECT_EQ(job.observed, 38u);
+  EXPECT_EQ(job.mount.reads, 40u);
+  EXPECT_EQ(job.mount.releases, 41u);
+}
+
 TEST(TestEcRingIo, BatchScattersShortReadsInOrderAndLeavesEveryTailIntact) {
   RingJob job;
   job.mount.sequence = true;

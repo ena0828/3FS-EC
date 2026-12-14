@@ -49,6 +49,9 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_ITEM(ec_usrbio_read_batch, 1u, [](auto n) { return n >= 1 && n <= 16; });
   // Within an enabled batch, allow overlapping and backward-adjacent ranges.
   CONFIG_ITEM(ec_usrbio_merge_overlaps, false);
+  // Bridge disjoint reads within one integrity block. Backward reads still
+  // require merge_overlaps. The batch shares one snapshot and failure result.
+  CONFIG_ITEM(ec_usrbio_merge_block_gaps, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
     CONFIG_ITEM(state_directory, "");
