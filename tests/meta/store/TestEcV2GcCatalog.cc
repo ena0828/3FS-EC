@@ -62,6 +62,8 @@ struct CatalogFixture {
   storage::EcSha256 content{};
   const std::string logical = std::string(613, 'd');
 
+  // fn may return a lazy task borrowing its arguments. Keep each ID alive
+  // across blockingWait, including on paths that should return an error.
   auto run(auto fn) {
     auto txn = engine->createReadWriteTransaction();
     auto result = blockingWait(fn(*txn));
@@ -231,8 +233,9 @@ TYPED_TEST(TestEcV2GcCatalog, ReservationProtectsEveryCandidateOnceBeforeBinding
     EXPECT_EQ(value->active, 1);
     EXPECT_EQ(value->registered, 1);
     EXPECT_EQ(value->released, 0);
+    const auto claimId = Uuid::random();
     ASSERT_ERROR(f.run([&](auto &txn) {
-      return EcV2GcCatalog::claim(txn, f.object, fragment.identity, Uuid::random(), *this->key);
+      return EcV2GcCatalog::claim(txn, f.object, fragment.identity, claimId, *this->key);
     }),
                  StatusCode::kTokenStale);
   }
@@ -287,8 +290,8 @@ TYPED_TEST(TestEcV2GcCatalog, RepairProtectsEntireBaseAndCandidatesAndReadAddsSe
   ASSERT_OK(request);
   auto repair = f.begin(*request);
   ASSERT_OK(repair);
-  auto read =
-      f.run([&](auto &txn) { return EcV2BindingCatalog::acquireRead(txn, f.object, 0, Uuid::random(), f.owner); });
+  const auto pin = Uuid::random();
+  auto read = f.run([&](auto &txn) { return EcV2BindingCatalog::acquireRead(txn, f.object, 0, pin, f.owner); });
   ASSERT_OK(read);
   for (const auto &fragment : published->candidate.fragments) {
     auto value = f.run([&](auto &txn) { return EcV2GcCatalog::getAllocation(txn, f.object, fragment.identity); });
@@ -314,8 +317,9 @@ TYPED_TEST(TestEcV2GcCatalog, IssuanceClosingConflictCannotEscapeTrackedProtecti
   auto issuer = f.engine->createReadWriteTransaction();
   ASSERT_OK(
       blockingWait(Reserve::checkIssuanceOpen(*issuer, f.object, Kind::WriteOperation, request->operation, f.owner)));
+  const auto revocation = Uuid::random();
   ASSERT_OK(f.run([&](auto &txn) {
-    return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, Uuid::random());
+    return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, revocation);
   }));
   ASSERT_ERROR(blockingWait(issuer->commit()), TransactionCode::kConflict);
   auto value =
@@ -425,8 +429,9 @@ TEST_F(TestEcGcDrainPersistence, ExactClaimRequiresAllAckT2AndSurvivesUnknownCom
     ASSERT_OK(descriptors);
     ASSERT_OK(
         f.run([&](auto &txn) { return Reserve::bind(txn, f.object, request->operation, f.owner, *descriptors); }));
+    const auto revocation = Uuid::random();
     auto closing = f.run([&](auto &txn) {
-      return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, Uuid::random());
+      return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, revocation);
     });
     ASSERT_OK(closing);
     for (size_t i = 0; i != 11; ++i) ASSERT_OK(record(f, *closing, i, storage::EcScopeControlAction::Revoke));
@@ -514,8 +519,9 @@ TEST_F(TestEcGcDrainPersistence, UnboundCanceledAllocationCannotBecomeADeletionC
     ASSERT_OK(request);
     auto reserved = f.begin(*request);
     ASSERT_OK(reserved);
+    const auto revocation = Uuid::random();
     auto closing = f.run([&](auto &txn) {
-      return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, Uuid::random());
+      return Drain::startCancel(txn, f.object, request->operation, f.owner, f.authority, revocation);
     });
     ASSERT_OK(closing);
     for (size_t i = 0; i != 12; ++i) ASSERT_OK(record(f, *closing, i, storage::EcScopeControlAction::Revoke));
@@ -524,7 +530,8 @@ TEST_F(TestEcGcDrainPersistence, UnboundCanceledAllocationCannotBecomeADeletionC
     auto status = f.run([&](auto &txn) { return EcV2GcCatalog::getAllocation(txn, f.object, identity); });
     ASSERT_OK(status);
     EXPECT_EQ(status->active, 0);
-    ASSERT_ERROR(f.run([&](auto &txn) { return EcV2GcCatalog::claim(txn, f.object, identity, Uuid::random(), *key); }),
+    const auto claimId = Uuid::random();
+    ASSERT_ERROR(f.run([&](auto &txn) { return EcV2GcCatalog::claim(txn, f.object, identity, claimId, *key); }),
                  StatusCode::kNotImplemented);
     auto absent = f.run([&](auto &txn) { return EcV2GcCatalog::getClaim(txn, f.object, identity); });
     ASSERT_OK(absent);

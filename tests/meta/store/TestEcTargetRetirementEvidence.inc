@@ -565,8 +565,9 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   });
   ASSERT_OK(queried);
   EXPECT_FALSE(*queried);
+  const auto unrelatedClaim = Uuid::random();
   ASSERT_ERROR(f.runProfile([&](Tx &t) {
-    return EcGcCompletionCatalog::retained(t, intent.object, identity, Uuid::random(), targets.authority, true);
+    return EcGcCompletionCatalog::retained(t, intent.object, identity, unrelatedClaim, targets.authority, true);
   }), StatusCode::kTokenMismatch);
   RecordProperty("retirement_repair_22_max_bytes", std::to_string(maximumBytes));
   RecordProperty("retirement_repair_22_max_operations", std::to_string(maximumKeys));

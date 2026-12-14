@@ -39,7 +39,8 @@ TEST_F(TestEcFileMutation, AppendEofGateConflictsAndAbortDoesNotReserveHole) {
   ASSERT_ERROR(
       f.run([&](Tx &t) { return Mutations::preparePublication(t, f.birth.object, child.child, f.opening.owner); }),
       StorageClientCode::kResourceBusy);
-  ASSERT_ERROR(f.run([&](Tx &t) { return EcFileAppendCatalog::requireMutationOpen(t, f.birth.object, Uuid::zero()); }),
+  const auto noParent = Uuid::zero();
+  ASSERT_ERROR(f.run([&](Tx &t) { return EcFileAppendCatalog::requireMutationOpen(t, f.birth.object, noParent); }),
                StorageClientCode::kResourceBusy);
   auto replay = f.run([&](Tx &t) { return EcFileAppendCatalog::begin(t, a); });
   ASSERT_OK(replay);
