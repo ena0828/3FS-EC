@@ -226,12 +226,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     auto local = co_await readEcBlockV2(read);
     CO_RETURN_ON_ERROR(local);
     CO_RETURN_ON_ERROR(local->result);
-    CO_RETURN_ON_ERROR(validateEcReadBlockV2(*local->result, read));
     CO_RETURN_ON_ERROR(check());
     // Preserve the original authenticated packet for later result validation.
     // The extra bounded accumulator copy is included in the per-call footprint.
-    auto computed = EcRepairBlockCore::advance(*plan, position, repairBlock(request.packet),
-                                                local->result->payload.data);
+    auto computed = verified->advance(*plan, repairBlock(request.packet), *local->result);
     CO_RETURN_ON_ERROR(computed);
     std::string{}.swap(local->result->payload.data);
     auto packet = helperPacket(std::move(*computed));

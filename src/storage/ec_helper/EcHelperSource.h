@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "fbs/storage/EcAuthorizedV2.h"
+#include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 
 namespace hf3fs::storage {
@@ -44,13 +45,26 @@ class EcHelperSource {
     read.blockIndex = block;
     read.grant = grant;
     RETURN_ON_ERROR(verifyEcRequestV2(*dataKey, read, local, now));
-    return EcHelperSource(std::move(read), &helperKey, std::move(dataKey), local,
+    return EcHelperSource(std::move(read), plan.digest(), position, &helperKey, std::move(dataKey), local,
                           std::max(helper.claims.issuedAtSeconds, claims.issuedAtSeconds),
                           std::min(helper.claims.expiresAtSeconds, claims.expiresAtSeconds));
   }
 
   const EcReadBlockV2Req &read() const { return read_; }
   uint64_t expires() const { return expires_; }
+
+  // Bind the local receipt to this exact read. The core checks the packet
+  // position and verifies the block length, CRC and SHA against the same
+  // immutable plan before adding any bytes to either accumulator.
+  Result<EcRepairBlock> advance(const EcRepairPlan &plan,
+                                EcRepairBlock packet,
+                                const EcReadBlockResultV2 &reply) const {
+    RETURN_ON_ERROR(validateEcReceiptV2(reply.receipt, read_.request, read_.grant.claims));
+    if (plan.digest() != planDigest_ || packet.blockIndex != read_.blockIndex ||
+        reply.blockIndex != read_.blockIndex || reply.payload.data.size() > kEcIntegrityBlockBytes)
+      return makeError(StorageClientCode::kProtocolMismatch, "helper read differs from the planned block");
+    return EcRepairBlockCore::advance(plan, position_, std::move(packet), reply.payload.data);
+  }
 
   // Call only after resolving the current route and checking the live engine
   // identity. The execution ticket and the enclosing deadline remain separate.
@@ -66,13 +80,16 @@ class EcHelperSource {
   }
 
  private:
-  EcHelperSource(EcReadBlockV2Req read, const EcHelperKey *helperKey,
+  EcHelperSource(EcReadBlockV2Req read, const EcSha256 &planDigest, uint8_t position, const EcHelperKey *helperKey,
                  std::shared_ptr<const EcCapabilityKey> dataKey, EcLocalTargetV2 local,
                  uint64_t issued, uint64_t expires)
-      : read_(std::move(read)), helperKey_(helperKey), dataKey_(std::move(dataKey)), local_(local),
+      : read_(std::move(read)), planDigest_(planDigest), position_(position),
+        helperKey_(helperKey), dataKey_(std::move(dataKey)), local_(local),
         issued_(issued), expires_(expires) {}
 
   EcReadBlockV2Req read_;
+  EcSha256 planDigest_;
+  uint8_t position_;
   const EcHelperKey *helperKey_;
   std::shared_ptr<const EcCapabilityKey> dataKey_;
   EcLocalTargetV2 local_;

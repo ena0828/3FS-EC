@@ -171,6 +171,48 @@ TEST(TestEcHelperDirectAuthorization, SourceCheckRetainsOnlyTheAuthenticatedRead
   ASSERT_OK(verified);
   EXPECT_EQ(verified->expires(), 1010u);
   ASSERT_OK(verifyEcRequestV2(*dataKey, verified->read(), local, 1002));
+  auto packet = EcRepairBlockCore::begin(**plan, 0);
+  ASSERT_OK(packet);
+  for (uint8_t i = 0; i != 3; ++i) {
+    packet = EcRepairBlockCore::advance(**plan, i, std::move(*packet),
+                                        repair_test::blockBytes(data, data.input.sources[i], 0));
+    ASSERT_OK(packet);
+  }
+  EcReadBlockResultV2 reply;
+  reply.receipt = repair_test::receipt(source);
+  reply.payload.data = repair_test::blockBytes(data, source, 0);
+  const auto checked = verified->advance(**plan, *packet, reply);
+  ASSERT_OK(checked);
+  auto expected = EcRepairBlockCore::advance(**plan, 3, *packet, reply.payload.data);
+  ASSERT_OK(expected);
+  EXPECT_EQ(checked->outputs, expected->outputs);
+  EXPECT_EQ(checked->contributorMask, expected->contributorMask);
+  EXPECT_EQ(checked->nextHelper, 4);
+  auto other = data.input;
+  other.maxBlocksInFlight = 2;
+  auto changedPlan = EcRepairPlan::create(std::move(other));
+  ASSERT_OK(changedPlan);
+  ASSERT_ERROR(verified->advance(**changedPlan, *packet, reply), StorageClientCode::kProtocolMismatch);
+  auto wrong = *packet;
+  ++wrong.blockIndex;
+  ASSERT_ERROR(verified->advance(**plan, wrong, reply), StorageClientCode::kProtocolMismatch);
+  wrong = *packet;
+  ++wrong.nextHelper;
+  EXPECT_FALSE(verified->advance(**plan, wrong, reply));
+  auto bad = reply;
+  bad.receipt.vChainId.chainVer = ChainVer(2);
+  ASSERT_ERROR(verified->advance(**plan, *packet, bad), StorageClientCode::kProtocolMismatch);
+  bad = reply;
+  ++bad.blockIndex;
+  ASSERT_ERROR(verified->advance(**plan, *packet, bad), StorageClientCode::kProtocolMismatch);
+  bad = reply;
+  bad.payload.data.resize(kEcIntegrityBlockBytes + 1);
+  ASSERT_ERROR(verified->advance(**plan, *packet, bad), StorageClientCode::kProtocolMismatch);
+  bad = reply;
+  bad.payload.data.pop_back();
+  ASSERT_ERROR(verified->advance(**plan, *packet, bad), StatusCode::kInvalidArg);
+  reply.payload.data.front() ^= 1;
+  ASSERT_ERROR(verified->advance(**plan, *packet, reply), StatusCode::kDataCorruption);
   wire->reads[3] = wire->reads[4];
   EXPECT_FALSE(verify(1002));
   ASSERT_OK(verifyEcRequestV2(*dataKey, verified->read(), local, 1002));

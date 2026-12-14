@@ -196,10 +196,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     CO_RETURN_ON_ERROR(validate());
     CO_RETURN_ON_ERROR(ticket->checkExecution());
     if (readResponse->result->blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
-    auto computed = EcRepairBlockCore::advance(*plan,
-                                               position,
-                                               repairBlock(std::move(request.packet)),
-                                               readResponse->result->payload.data);
+    auto computed = verified->advance(*plan, repairBlock(std::move(request.packet)), *readResponse->result);
     CO_RETURN_ON_ERROR(computed);
     std::string{}.swap(readResponse->result->payload.data);
     const auto now = ecAuthorizationNow_();
