@@ -840,12 +840,19 @@ impl ImmutableStagingEngine {
         key: &[u8],
         spec: &ImmutableStageSpec,
     ) -> ImmutableStageResult<ImmutableStageStatus> {
+        self.begin_with_hook(key, spec, || {})
+    }
+
+    fn begin_with_hook(
+        &self,
+        key: &[u8],
+        spec: &ImmutableStageSpec,
+        before_lookup: impl FnOnce(),
+    ) -> ImmutableStageResult<ImmutableStageStatus> {
         self.check_key(key)?;
         spec.validate()?;
         let _permit = self.permit()?;
-        if self.0.engine.meta_store.stage_absent_record(key)?.is_some() {
-            return Err(ImmutableStageError::Conflict);
-        }
+        before_lookup();
         let existing = self.lookup_slot(key)?;
         let (slot, inserted) = if let Some(slot) = existing {
             (slot, false)
@@ -868,7 +875,16 @@ impl ImmutableStagingEngine {
             }
         };
         let mut slot_guard = Self::lock_slot(&slot)?;
+        let engine = &self.0.engine;
+        // A completed absence can be evicted between admission and lookup.
+        // Check its durable ledger exactly once, while owning the same slot
+        // that serializes confirmation. A new holder must roll back on error.
+        let check_ledger = || match engine.meta_store.stage_absent_record(key)? {
+            Some(_) => Err(ImmutableStageError::Conflict),
+            None => Ok(()),
+        };
         if !inserted {
+            check_ledger()?;
             let record = Self::record_for(&slot_guard, &spec.stage_id)?;
             if record.spec != *spec {
                 return Err(ImmutableStageError::Conflict);
@@ -882,8 +898,8 @@ impl ImmutableStagingEngine {
             slot_guard.reservation_unseen = false;
             return Ok(Self::status(&slot_guard));
         }
-        let engine = &self.0.engine;
         let allocation = (|| {
+            check_ledger()?;
             if engine.meta_store.get_chunk_meta(key)?.is_some()
                 || engine.meta_store.stage_record(key)?.is_some()
             {

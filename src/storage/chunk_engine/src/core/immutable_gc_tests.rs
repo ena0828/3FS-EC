@@ -641,6 +641,40 @@ fn absence_query_is_not_confirmation_and_original_close_survives_reopen() {
 }
 
 #[test]
+fn delayed_begin_cannot_replace_an_evicted_absence_receipt() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let limits = ImmutableStageLimits {
+        max_cached_records: 1,
+        max_active: 1,
+        max_concurrent_io: 2,
+    };
+    let engine = ImmutableStagingEngine::open_gc(&config, limits).unwrap();
+    let key = b"ec-late-allocation";
+    let c = absent_claim(&engine, 41);
+    let other = absent_claim(&engine, 42);
+    engine.scopes().revoke(c.scope).unwrap();
+    engine.scopes().revoke(other.scope).unwrap();
+    // Exercise the local engine independently of the service's admission
+    // checks. Even a different operation may not reuse a closed physical key.
+    let mut digest = None;
+    let result = engine.begin_with_hook(key, &spec(&data(), 43), || {
+        let first = engine.confirm_absent_after_close(key, &c, false).unwrap();
+        digest = Some(first.ledger_sha256);
+        engine.confirm_absent_after_close(b"ec-pressure", &other, false).unwrap();
+        assert!(engine.lookup_slot(key).unwrap().is_none());
+    });
+    assert_eq!(result.err(), Some(ImmutableStageError::Conflict));
+    assert_eq!(engine.lock_registry().unwrap().active, 0);
+    assert_eq!(engine.0.engine.used_size().position_count, 0);
+    assert!(engine.0.engine.meta_store.stage_record(key).unwrap().is_none());
+    assert_eq!(Some(engine.confirm_absent_after_close(key, &c, true).unwrap().ledger_sha256), digest);
+    drop(engine);
+    let reopened = open(&config);
+    assert_eq!(Some(reopened.confirm_absent_after_close(key, &c, true).unwrap().ledger_sha256), digest);
+}
+
+#[test]
 fn absence_scan_checks_entries_beyond_the_combined_row_budget() {
     // Exactly one full quantum of committed positions, then a reservation.
     check_absence_scan(65_536, 16, true);
