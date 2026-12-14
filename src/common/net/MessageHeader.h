@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <folly/hash/Checksum.h>
 #include <type_traits>
 
@@ -20,6 +21,14 @@ constexpr size_t kMessageReadBufferSize = 32_KB;
 struct MessageHeader {
   uint32_t checksum;
   uint32_t size;
+
+  // Neither a downward serialization nor the next frame in a stream has
+  // guaranteed alignment. Keep the wire format byte-packed.
+  static MessageHeader load(const uint8_t *bytes) {
+    MessageHeader header;
+    std::memcpy(&header, bytes, sizeof(header));
+    return header;
+  }
 
   bool isSerdeMessage() const { return (checksum & 0xfeu) == kSerdeMessageMagicNum; }
   bool isCompressed() const { return isCompressed(checksum); }
@@ -52,7 +61,7 @@ class MessageWrapper : folly::MoveOnly {
   bool headerComplete() const { return kMessageHeaderSize <= length(); }
 
   // get the header of current message.
-  auto &header() const { return *reinterpret_cast<const MessageHeader *>(buf_->data()); }
+  MessageHeader header() const { return MessageHeader::load(buf_->data()); }
 
   // get the length of the current message.
   size_t messageLength() const { return kMessageHeaderSize + header().size; }

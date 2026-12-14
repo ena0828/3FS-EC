@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstring>
 #include <folly/lang/Align.h>
 #include <limits>
 #include <utility>
@@ -31,8 +33,7 @@ class SerdeBuffer {
   const uint8_t *buff() const { return self() + headroom_; }
 
   // message header, include checksum and size of message content.
-  auto &header() { return *reinterpret_cast<MessageHeader *>(buff()); }
-  auto &header() const { return *reinterpret_cast<const MessageHeader *>(buff()); }
+  MessageHeader header() const { return MessageHeader::load(buff()); }
 
   // message serialized by serde.
   uint8_t *rawMsg() { return buff() + kMessageHeaderSize; }
@@ -52,7 +53,7 @@ class SerdeBuffer {
   static auto create(const T &packet, const CoreRequestOptions &options) {
     serde::Out<DownwardBytes<Allocator>> out;
     serde::serialize(packet, out);
-    MessageHeader header;
+    MessageHeader header{};
     header.size = out.bytes().size();
     out.bytes().append(&header, sizeof(header));
     out.bytes().reserve(header.size + kMessageHeaderSize + sizeof(SerdeBuffer));  // for headroom.
@@ -65,18 +66,17 @@ class SerdeBuffer {
     ptr->capacity_ = capacity;
 
     if (packet.timestamp.has_value()) {
-      auto timestamp = reinterpret_cast<hf3fs::serde::Timestamp *>(ptr->rawMsg() + ptr->header().size -
-                                                                   sizeof(hf3fs::serde::Timestamp));
-      if (packet.isRequest()) {
-        timestamp->clientSerialized = UtcClock::now().time_since_epoch().count();
-      } else {
-        timestamp->serverSerialized = UtcClock::now().time_since_epoch().count();
-      }
+      using serde::Timestamp;
+      static_assert(std::is_standard_layout_v<Timestamp> && sizeof(Timestamp) == 8 * sizeof(int64_t));
+      const auto field =
+          packet.isRequest() ? offsetof(Timestamp, clientSerialized) : offsetof(Timestamp, serverSerialized);
+      const int64_t now = UtcClock::now().time_since_epoch().count();
+      std::memcpy(ptr->rawMsg() + header.size - sizeof(Timestamp) + field, &now, sizeof(now));
     }
 
     auto compress = options.compression.enable(capacity);
     if (compress) {
-      auto originalSize = ptr->header().size;
+      auto originalSize = header.size;
       auto compressedOffset = sizeof(SerdeBuffer) + sizeof(MessageHeader);
       auto compressedBound = ZSTD_compressBound(originalSize);
       auto compressedCapacity = compressedOffset + compressedBound;
@@ -84,20 +84,18 @@ class SerdeBuffer {
           reinterpret_cast<SerdeBuffer *>(Allocator::allocate(compressedCapacity))};
       compressed->headroom_ = sizeof(SerdeBuffer);
       compressed->capacity_ = compressedCapacity;
-      int ret = ZSTD_compress(compressed->rawMsg(),
-                              compressedBound,
-                              ptr->rawMsg(),
-                              ptr->header().size,
-                              options.compression.level);
+      auto ret =
+          ZSTD_compress(compressed->rawMsg(), compressedBound, ptr->rawMsg(), originalSize, options.compression.level);
       if (LIKELY(!ZSTD_isError(ret))) {
-        compressed->header().size = ret;
+        header.size = ret;
         ptr = std::move(compressed);
       } else {
         compress = false;
       }
     }
 
-    ptr->header().checksum = Checksum::calcSerde(ptr->rawMsg(), ptr->header().size, compress);
+    header.checksum = Checksum::calcSerde(ptr->rawMsg(), header.size, compress);
+    std::memcpy(ptr->buff(), &header, sizeof(header));
     return ptr;
   }
 
