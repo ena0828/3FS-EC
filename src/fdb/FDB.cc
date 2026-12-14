@@ -8,6 +8,7 @@
 #include <folly/experimental/coro/DetachOnCancel.h>
 #include <folly/logging/xlog.h>
 
+#include "ResultArray.h"
 #include "foundationdb/fdb_c_types.h"
 
 namespace hf3fs::kv::fdb {
@@ -50,7 +51,8 @@ void Result<KeyArrayResult, std::vector<String>>::extractValue() {
   if (error_ == 0 && count) {
     value_.reserve(count);
     for (int i = 0; i < count; ++i) {
-      value_.emplace_back(VIEW(keys[i].key));
+      const auto entry = detail::loadResultElement<FDBKey>(keys, i);
+      value_.emplace_back(VIEW(entry.key));
     }
   }
 }
@@ -63,7 +65,7 @@ void Result<StringArrayResult, std::vector<String>>::extractValue() {
   if (error_ == 0 && count) {
     value_.reserve(count);
     for (int i = 0; i < count; ++i) {
-      value_.emplace_back(strings[i]);
+      value_.emplace_back(detail::loadResultElement<const char *>(strings, i));
     }
   }
 }
@@ -78,7 +80,8 @@ void Result<KeyValueArrayResult, std::pair<std::vector<KeyValue>, bool>>::extrac
     auto &vec = value_.first;
     vec.reserve(count);
     for (int i = 0; i < count; ++i) {
-      vec.emplace_back(VIEW(kv[i].key), VIEW(kv[i].value));
+      const auto entry = detail::loadResultElement<FDBKeyValue>(kv, i);
+      vec.emplace_back(VIEW(entry.key), VIEW(entry.value));
     }
     value_.second = more;
   }
@@ -92,9 +95,10 @@ void Result<KeyRangeArrayResult, std::vector<KeyRange>>::extractValue() {
   if (error_ == 0 && count) {
     value_.reserve(count);
     for (int i = 0; i < count; ++i) {
+      const auto entry = detail::loadResultElement<FDBKeyRange>(ranges, i);
       KeyRange range;
-      range.beginKey = VIEW(ranges[i].begin_key);
-      range.endKey = VIEW(ranges[i].end_key);
+      range.beginKey = VIEW(entry.begin_key);
+      range.endKey = VIEW(entry.end_key);
       value_.push_back(std::move(range));
     }
   }
