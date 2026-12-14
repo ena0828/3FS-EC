@@ -96,7 +96,12 @@ impl RocksDB {
     }
 
     pub fn new_iterator(&self) -> RocksDBIterator {
+        self.iterator_with_cache(true)
+    }
+
+    pub(super) fn iterator_with_cache(&self, fill: bool) -> RocksDBIterator {
         let mut read_options = rocksdb::ReadOptions::default();
+        read_options.fill_cache(fill);
         read_options.set_readahead_size(Size::mebibyte(4).into());
         RocksDBIterator(self.db.raw_iterator_opt(read_options))
     }

@@ -641,6 +641,75 @@ fn absence_query_is_not_confirmation_and_original_close_survives_reopen() {
 }
 
 #[test]
+fn absence_scan_checks_entries_beyond_the_combined_row_budget() {
+    // Exactly one full quantum of committed positions, then a reservation.
+    check_absence_scan(65_536, 16, true);
+}
+
+#[test]
+fn absence_scan_checks_entries_beyond_the_byte_budget() {
+    // 64,000 * (9 + 256) exceeds 16 MiB before the row limit.
+    check_absence_scan(64_000, 256, false);
+}
+
+fn check_absence_scan(rows: u64, width: usize, reservation: bool) {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    let key = b"ec-absent-large-index";
+    let c = absent_claim(&engine, 28);
+    engine.scopes().revoke(c.scope).unwrap();
+    let index = |i| MetaKey::pos_to_chunk_key(Position(i));
+    // Populate only the reverse mappings under test, in physical order.
+    // Remove these synthetic entries before opening the engine again.
+    let mut value = vec![b'x'; width];
+    value[..2].copy_from_slice(b"ec");
+    let mut batch = RocksDB::new_write_batch();
+    for i in 0..rows {
+        value[2..10].copy_from_slice(&i.to_be_bytes());
+        batch.put(index(i).as_ref(), &value);
+    }
+    let (last, owner) = if reservation {
+        (stage_position_key(Position(rows)).to_vec(), stage_key(key))
+    } else {
+        (index(rows).as_ref().to_vec(), key.to_vec())
+    };
+    let store = &engine.0.engine.meta_store;
+    batch.put(&last, &owner);
+    store.write(batch, true).unwrap();
+    let blocked = engine.confirm_absent_after_close(key, &c, false);
+    assert_eq!(blocked.err(), Some(ImmutableStageError::Conflict));
+    assert!(store.stage_absent_record(key).unwrap().is_none());
+
+    let replace_last = |bytes: &[u8]| {
+        let mut batch = RocksDB::new_write_batch();
+        batch.put(&last, bytes);
+        store.write(batch, true).unwrap();
+    };
+    let other = stage_key(b"ec-unrelated");
+    replace_last(if reservation { other.as_slice() } else { b"ec-unrelated" });
+    let receipt = engine.confirm_absent_after_close(key, &c, false).unwrap();
+    assert_eq!(receipt.record_revision, 1);
+    replace_last(&owner);
+    assert!(matches!(
+        engine.confirm_absent_after_close(key, &c, true),
+        Err(ImmutableStageError::Conflict)
+    ));
+    let mut cleanup = RocksDB::new_write_batch();
+    cleanup.delete(&last);
+    for i in 0..rows {
+        cleanup.delete(index(i).as_ref());
+    }
+    store.write(cleanup, true).unwrap();
+    drop(engine);
+    let reopened = open(&config);
+    let confirmed = reopened.confirm_absent_after_close(key, &c, true).unwrap();
+    assert_eq!(confirmed.claim_id, receipt.claim_id);
+    assert_eq!(confirmed.ledger_sha256, receipt.ledger_sha256);
+    assert_eq!(confirmed.record_revision, 1);
+}
+
+#[test]
 fn absence_rejection_preserves_cold_terminal_reads_and_exact_gc() {
     use ImmutableStageState::{Aborted, Sealed};
 

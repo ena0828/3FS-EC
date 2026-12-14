@@ -14,27 +14,55 @@ pub(crate) struct EcStageAbsentReceipt {
     pub ledger_sha256: [u8; 32],
     pub record_revision: u64,
 }
+
+// Keep the original limits for a scan quantum. Past the first one, allow
+// only one scanner per engine to retain a long-lived RocksDB view. Never
+// wait for another scan while holding a slot or a metadata cache entry.
+#[derive(Default)]
+struct IndexScan<'a> {
+    rows: usize,
+    bytes: usize,
+    extended: Option<IoPermit<'a>>,
+}
+
+impl<'a> IndexScan<'a> {
+    const ROWS: usize = 65_536;
+    const BYTES: usize = 16 * 1024 * 1024;
+
+    fn charge(&mut self, size: usize, active: &'a AtomicUsize) -> ImmutableStageResult<()> {
+        if size > Self::BYTES {
+            return Err(ImmutableStageError::Corrupt("oversized reverse index entry"));
+        }
+        if self.rows == Self::ROWS || self.bytes > Self::BYTES - size {
+            if self.extended.is_none() {
+                self.extended = Some(IoPermit::acquire(active, 1)?);
+            }
+            std::thread::yield_now();
+            self.rows = 0;
+            self.bytes = 0;
+        }
+        self.rows += 1;
+        self.bytes += size;
+        Ok(())
+    }
+}
+
 impl ImmutableStagingEngine {
-    // Two real reverse-index scans, bounded together by entries and bytes.
-    // Exceeding either budget is Busy, never an absence receipt. Other keys
-    // may change; this exact key is closed and serialized by its stage slot.
-    fn absent_indexes(engine: &Engine, key: &[u8]) -> ImmutableStageResult<()> {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
+    // One non-tailing iterator pins the same view across both seeks. Never
+    // carry a cursor across requests. Closure and the per-key locks prevent
+    // a new owner of this key between this view and the receipt write.
+    fn absent_indexes(&self, key: &[u8]) -> ImmutableStageResult<()> {
+        let mut scan = IndexScan::default();
+        let mut it = self.0.engine.meta_store.scan_iterator();
         let reservation = stage_key(key);
         for (prefix, expected) in [
-            (STAGE_POSITION_PREFIX, reservation.as_slice()),
             (MetaKey::POS_TO_CHUNK_KEY_PREFIX, key),
+            (STAGE_POSITION_PREFIX, reservation.as_slice()),
         ] {
-            let mut it = engine.meta_store.iterator();
             it.seek([prefix])?;
             while let Some(k) = it.key().filter(|k| k.first() == Some(&prefix)) {
                 let v = it.value().ok_or(ImmutableStageError::Corrupt("missing index value"))?;
-                count += 1;
-                bytes = bytes.saturating_add(k.len()).saturating_add(v.len());
-                if count > 65_536 || bytes > 16 * 1024 * 1024 {
-                    return Err(ImmutableStageError::Busy);
-                }
+                scan.charge(k.len().saturating_add(v.len()), &self.0.long_absence_scans)?;
                 if v == expected {
                     return Err(ImmutableStageError::Conflict);
                 }
@@ -179,7 +207,7 @@ impl ImmutableStagingEngine {
             Self::log_gc_rejection(&c.gc, "absent.metadata_cache", 64, 63, 0, 0);
             return Err(ImmutableStageError::Conflict);
         }
-        Self::absent_indexes(engine, key).map_err(|error| {
+        self.absent_indexes(key).map_err(|error| {
             if matches!(&error, ImmutableStageError::Conflict) {
                 Self::log_gc_rejection(&c.gc, "absent.reverse_index", 64, 63, 0, 0);
             }
@@ -207,4 +235,30 @@ impl ImmutableStagingEngine {
             record_revision: 1,
         })
     }
+}
+
+#[test]
+fn extended_scan_limit_is_shared_across_quanta_and_released_on_drop() {
+    let active = AtomicUsize::new(0);
+    let mut other = IndexScan::default();
+    other.charge(IndexScan::BYTES, &active).unwrap();
+    {
+        let mut scan = IndexScan::default();
+        for _ in 0..IndexScan::ROWS {
+            scan.charge(1, &active).unwrap();
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        scan.charge(IndexScan::BYTES, &active).unwrap();
+        scan.charge(1, &active).unwrap();
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        assert_eq!(other.charge(1, &active), Err(ImmutableStageError::Busy));
+        assert_eq!(other.bytes, IndexScan::BYTES);
+    }
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    other.charge(1, &active).unwrap();
+    assert_eq!((other.bytes, other.rows), (1, 1));
+    assert!(matches!(
+        other.charge(usize::MAX, &active),
+        Err(ImmutableStageError::Corrupt(_))
+    ));
 }

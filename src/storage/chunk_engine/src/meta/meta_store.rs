@@ -347,6 +347,11 @@ impl MetaStore {
         self.rocksdb.new_iterator()
     }
 
+    // A full reverse-index scan should not displace foreground point reads.
+    pub(crate) fn scan_iterator(&self) -> RocksDBIterator {
+        self.rocksdb.iterator_with_cache(false)
+    }
+
     fn update_used_size(
         &self,
         chunk_id: &[u8],

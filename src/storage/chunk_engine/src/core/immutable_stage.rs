@@ -167,6 +167,7 @@ struct StageInner {
     scopes: Arc<crate::ec_scope::EcScopeRegistry>,
     limits: ImmutableStageLimits,
     io_in_flight: AtomicUsize,
+    long_absence_scans: AtomicUsize,
     trim_cursor: AtomicUsize,
     #[cfg(test)]
     fault: Mutex<Option<StageFault>>,
@@ -203,6 +204,17 @@ struct StageFault {
 }
 
 struct IoPermit<'a>(&'a AtomicUsize);
+impl<'a> IoPermit<'a> {
+    fn acquire(counter: &'a AtomicUsize, limit: usize) -> ImmutableStageResult<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < limit).then_some(current + 1)
+            })
+            .map_err(|_| ImmutableStageError::Busy)?;
+        Ok(Self(counter))
+    }
+}
+
 impl Drop for IoPermit<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -431,6 +443,7 @@ impl ImmutableStagingEngine {
             scopes,
             limits,
             io_in_flight: AtomicUsize::new(0),
+            long_absence_scans: AtomicUsize::new(0),
             trim_cursor: AtomicUsize::new(0),
             #[cfg(test)]
             fault: Mutex::new(None),
@@ -570,13 +583,7 @@ impl ImmutableStagingEngine {
     }
 
     fn permit(&self) -> ImmutableStageResult<IoPermit<'_>> {
-        self.0
-            .io_in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.0.limits.max_concurrent_io).then_some(current + 1)
-            })
-            .map_err(|_| ImmutableStageError::Busy)?;
-        Ok(IoPermit(&self.0.io_in_flight))
+        IoPermit::acquire(&self.0.io_in_flight, self.0.limits.max_concurrent_io)
     }
 
     // A panic may have interrupted a durable write or changed ownership
