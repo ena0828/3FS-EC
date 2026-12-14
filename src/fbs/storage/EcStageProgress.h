@@ -16,6 +16,12 @@ struct EcStageProgress {
   uint8_t state = 0;
   bool pending = false;
 
+  // A validated prefix ends at a block boundary or at the exact fragment
+  // length. Count a completed short final block even before Seal succeeds.
+  uint32_t nextBlock() const {
+    return prefix / kEcIntegrityBlockBytes + (prefix % kEcIntegrityBlockBytes != 0);
+  }
+
   bool observe(const EcStageStateV2 &next) {
     if (next.revision < revision || next.prefixBytes < prefix) return false;
     if (next.revision == revision)

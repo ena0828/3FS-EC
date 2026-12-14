@@ -261,7 +261,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     // Rejecting pendingBlock here would make an interrupted healthy copy
     // impossible to resume, even after every durability barrier succeeded.
     if (state->state == 1)
-      for (uint32_t b = state->prefixBytes / kEcIntegrityBlockBytes; b < descriptor->blockCount; ++b) {
+      for (uint32_t b = progress.nextBlock(); b < descriptor->blockCount; ++b) {
         CO_RETURN_ON_ERROR(active(c));
         EcAppendStageV2Req q;
         q.request = begin.request;

@@ -261,8 +261,54 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
   resources = EcRmwResources::create();
   io = makeIo(*tailPlan, *tailGrant, key, data, tailBinder, resources, std::move(reads));
   ASSERT_OK(io);
+
+  // Lose the reply after the last, 31-byte block reaches disk. The
+  // allocation is complete but still Active. Replay must skip both blocks.
+  EcFragmentAccessV2 first;
+  first.identity = tail.targets[0].identity;
+  first.operationId = tail.operationId;
+  first.vChainId = {endpoints_[0].chainId, ChainVer(1)};
+  first.targetId = endpoints_[0].targetId;
+  replyDrop_.armAppend(first, 1);
+  ASSERT_ERROR(blockingWait(EcRmwExecution::run(*tailAuth, {}, *io)), StorageCode::kEcSealOutcomeUnknown);
+  const auto lost = replyDrop_.snapshot();
+  ASSERT_TRUE(lost.droppedAppend);
+  ASSERT_EQ(lost.droppedAppend->state, 1);
+  ASSERT_EQ(lost.droppedAppend->prefixBytes, tail.shardBytes);
+  ASSERT_EQ(lost.appendCalls, 2u);
+  ASSERT_EQ(lost.sealCalls, 0u);
+  {
+    // A Begin reply claiming a later revision than Query must stop
+    // recovery before any seal, even at the same complete prefix.
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = [](const auto &, auto &reply, auto &) {
+      if (reply.result) ++reply.result->revision;
+    };
+  }
+  ASSERT_ERROR(blockingWait(EcRmwExecution::run(*tailAuth, {}, *io)), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_EQ(replyDrop_.snapshot().appendCalls, 2u);
+  ASSERT_EQ(replyDrop_.snapshot().sealCalls, 0u);
+  size_t confirmations = 0;
+  SCOPE_EXIT {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = {};
+  };
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = [&](const auto &req, auto &reply, auto &) {
+      if (StageReplyDropState::sameStage(req.request, first) && reply.result && ++confirmations == 1)
+        reply.result = makeError(StorageCode::kEcSealOutcomeUnknown);
+    };
+  }
   auto shortened = blockingWait(EcRmwExecution::run(*tailAuth, {}, *io));
   ASSERT_OK(shortened);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = {};
+    ASSERT_EQ(confirmations, 2u);
+  }
+  ASSERT_EQ(replyDrop_.snapshot().appendCalls, 24u);
+  ASSERT_EQ(replyDrop_.snapshot().sealCalls, 12u);
   io->reset();
   resources->closeAndWait();
   resources.reset();
@@ -293,6 +339,71 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
   }
   ASSERT_OK(EcCodec::verify(views, tail.targetLogicalLength, tail.shardBytes));
   EXPECT_EQ(shortened->commitment.logicalSha256, *sha256(prefix));
+
+  // Seed a real stage with a different writer through the local engine.
+  // Its operation, allocation, length and CRC all match. Query and
+  // Reconcile can therefore succeed even though Begin rejects this writer.
+  auto other = input;
+  other.planId = Uuid::from(8400, 1);
+  other.operationId = Uuid::from(8401, 1);
+  for (size_t i = 0; i < 12; ++i) other.targets[i].identity.allocation = Uuid::from(8500 + i, 1);
+  auto otherPlan = EcRmwPlan::create(other);
+  ASSERT_OK(otherPlan);
+  auto otherGrant = AuthorizationTestAccess::grant(*key, **otherPlan);
+  ASSERT_OK(otherGrant);
+  auto otherAuth = EcRmwAuthorization::verify(*key, *otherGrant, *otherPlan, (*otherPlan)->worker(),
+                                               Uuid::from(91, 92), EcRmwRight::Execute, 1000);
+  ASSERT_OK(otherAuth);
+  EcStageRequest reserved;
+  reserved.operation = EcStageOperation::Begin;
+  reserved.identity = other.targets[0].identity;
+  reserved.vChainId = first.vChainId;
+  reserved.targetId = first.targetId;
+  reserved.operationId = other.operationId;
+  reserved.writerNamespace = Uuid::from(8600, 1);
+  auto descriptor = computeEcIntegrity(reserved.identity, (*expected)[0]);
+  ASSERT_OK(descriptor);
+  reserved.integrity = *descriptor;
+  auto physical = components_->targetMap.getByTargetId(reserved.targetId);
+  ASSERT_OK(physical);
+  auto target = (*physical)->storageTarget;
+  ASSERT_OK(target->executeEcStage(reserved));
+  resources = EcRmwResources::create();
+  io = makeIo(*otherPlan, *otherGrant, key, data, std::make_shared<RmwFixtureBinder>(data, key), resources);
+  ASSERT_OK(io);
+  size_t conflicts = 0, queries, reconciles;
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    queries = replyDrop_.queryCalls;
+    reconciles = replyDrop_.reconcileCalls;
+    replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+      if (!reply.result && reply.result.error().code() == StatusCode::kTokenMismatch && ++conflicts == 1)
+        reply.result = makeError(StorageCode::kEcSealOutcomeUnknown);
+    };
+  }
+  SCOPE_EXIT {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = {};
+  };
+  // Hide only the first refusal. The second Begin must detect the real
+  // mismatch. A later explicit refusal must not trigger another barrier.
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_ERROR(blockingWait(EcRmwExecution::run(*otherAuth, patch, *io)), StorageCode::kEcSealOutcomeUnknown);
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_EQ(conflicts, 2u + i);
+    ASSERT_EQ(replyDrop_.queryCalls, queries + 1);
+    ASSERT_EQ(replyDrop_.reconcileCalls, reconciles + 1);
+    ASSERT_EQ(replyDrop_.state.appendCalls, 24u);
+    ASSERT_EQ(replyDrop_.state.sealCalls, 12u);
+  }
+  auto unchanged = target->executeEcStage(reserved);
+  ASSERT_OK(unchanged);
+  ASSERT_TRUE(unchanged->state);
+  ASSERT_EQ(unchanged->state->state, 1);
+  ASSERT_EQ(unchanged->state->revision, 1u);
+  ASSERT_EQ(unchanged->state->prefix_bytes, 0u);
+  io->reset();
+  resources->closeAndWait();
 }
 
 

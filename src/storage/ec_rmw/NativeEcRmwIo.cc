@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "client/storage/EcGrantActivation.h"
+#include "fbs/storage/EcStageProgress.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_rmw/EcRmwActivation.h"
 #include "storage/store/StorageTarget.h"
@@ -224,17 +225,21 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     begin.grant = writes_[index];
     entered = true;
     auto state = co_await client_->beginEcStageV2Controlled(begin, control_);
-    uint32_t prefix = 0;
+    EcStageProgress progress;
+    const bool confirmWriter = !state;
     if (!state) {
-      auto error = preserve(index, std::move(state.error()));
-      if (error.code() != StorageCode::kEcSealOutcomeUnknown) co_return makeError(std::move(error));
+      // Classify this Begin before propagating uncertainty from older calls.
+      // A missing first reservation may still be held by the original engine.
+      const auto code = state.error().code();
+      if (code != StorageCode::kEcSealOutcomeUnknown && !(unknown_[index] && code == StorageCode::kChecksumMismatch))
+        co_return fail(std::move(state.error()));
     } else {
       auto valid = validateEcStageStateV2(*state, begin.request, begin.grant.claims);
       if (!valid) {
         unknown_[index] = true;
         co_return fail(std::move(valid.error()));
       }
-      prefix = state->prefixBytes;
+      if (!progress.observe(*state)) co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
     }
     // Always perform an explicit barrier, including after process restart when
     // the in-memory unknown bit was lost. Query alone can never confirm WAL.
@@ -244,20 +249,36 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     if (query) {
       auto valid = validateEcStageStateV2(*query, begin.request, begin.grant.claims);
       if (!valid) co_return fail(std::move(valid.error()));
-      prefix = std::max(prefix, query->prefixBytes);
+      if (!progress.observe(*query)) co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
+    } else {
+      const auto code = query.error().code();
+      if (code != StorageCode::kEcSealOutcomeUnknown && code != StorageCode::kChunkMetadataNotFound &&
+          code != StorageCode::kChecksumMismatch)
+        co_return fail(std::move(query.error()));
     }
     if (auto valid = check(); !valid) co_return fail(std::move(valid.error()));
     state = co_await client_->reconcileEcStageV2Controlled({begin.request, begin.grant}, control_);
     if (!state) co_return fail(std::move(state.error()));
     auto valid = validateEcStageStateV2(*state, begin.request, begin.grant.claims);
     if (!valid) co_return fail(std::move(valid.error()));
-    if (state->needsReconcile || state->prefixBytes < prefix)
+    if (state->needsReconcile || !progress.observe(*state))
       co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
     if (auto active = check(); !active) co_return fail(std::move(active.error()));
+    if (confirmWriter) {
+      // Reconcile binds the operation, length and checksum. Only Begin
+      // compares the full writer spec with the reserved allocation.
+      auto bound = co_await client_->beginEcStageV2Controlled(begin, control_);
+      if (!bound) co_return fail(std::move(bound.error()));
+      auto shape = validateEcStageStateV2(*bound, begin.request, begin.grant.claims);
+      if (!shape) co_return fail(std::move(shape.error()));
+      if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+        co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
+      if (auto active = check(); !active) co_return fail(std::move(active.error()));
+    }
     unknown_[index] = false;
     if (state->state == 3) co_return makeError(StatusCode::kTokenStale, "fixed RMW target was aborted");
     if (state->state == 1) {
-      for (uint32_t block = state->prefixBytes / kEcIntegrityBlockBytes; block < descriptor.blockCount; ++block) {
+      for (uint32_t block = progress.nextBlock(); block < descriptor.blockCount; ++block) {
         if (auto active = check(); !active) co_return fail(std::move(active.error()));
         EcAppendStageV2Req append;
         append.request = begin.request;
@@ -272,7 +293,8 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
           co_return fail(std::move(checked.error()));
         }
         const uint32_t end = block * kEcIntegrityBlockBytes + descriptor.blocks[block].validLength;
-        if (appended->needsReconcile || appended->pendingBlock || appended->state != 1 || appended->prefixBytes < end) {
+        if (appended->needsReconcile || appended->pendingBlock || appended->state != 1 ||
+            !progress.observe(*appended) || appended->prefixBytes < end) {
           unknown_[index] = true;
           co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
         }
