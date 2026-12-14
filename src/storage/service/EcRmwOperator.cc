@@ -170,6 +170,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
   client::EcRequestControl control;
   control.transport = policy;
   control.deadline = received + std::chrono::milliseconds(budgetMillis);
+  EcRmwActivation activation;
   std::shared_ptr<EcWorkerSession> activationSession;
   const auto sampled = ecAuthorizationNow_();
   const auto startsNext = [sampled](const auto &grant) {
@@ -192,7 +193,9 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       static Semaphore waiters{1, 1};
       SemaphoreGuard waiting(waiters);
       if (!waiting.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
-      CO_RETURN_ON_ERROR(co_await waitForRmwActivation(control, ecAuthorizationNow_, sampled));
+      auto waited = co_await waitForRmwActivation(control, ecAuthorizationNow_, sampled);
+      CO_RETURN_ON_ERROR(waited);
+      activation = *waited;
       if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
     }
   }
@@ -240,7 +243,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
   binding.client_namespace = rmwBytes(plan->input().clientNamespace);
   auto session = updateWorker_.acquireEcSession();
   CO_RETURN_ON_ERROR(session);
-  const EcScopeLoadBudget budget{config_.ec_scope_load_wait_ms(), received, control.deadline};
+  const auto budget = activation.scopeBudget(config_.ec_scope_load_wait_ms(), received, control.deadline);
   const auto expires = req.grant.claims.expiresAtSeconds;
   EcAdmissionJob admission(binding, scope->first, *session, target->storageTarget, validate, [this, budget, expires] {
     return budget.remaining(EcScopeLoadBudget::Clock::now(), expires, ecAuthorizationNow_());

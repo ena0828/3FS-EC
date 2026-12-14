@@ -12,6 +12,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "storage/ec_rmw/EcRmwActivation.h"
 #include "storage/ec_scope/EcScope.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/store/StorageTargets.h"
@@ -615,6 +616,36 @@ TEST(TestEcScopeLoadBudget, QueuedTimeConsumesOnlyExtraWaitBudget) {
   ASSERT_RESULT_EQ(150u, budget.remaining(start + 100ms, 1030, 1000));
   ASSERT_RESULT_EQ(0u, budget.remaining(start + 250ms, 1030, 1000));
   ASSERT_RESULT_EQ(0u, budget.remaining(start + 1s, 1030, 1000));
+
+  // Ten full sleeps, a late wakeup and an early wakeup. Charge 40 ms
+  // of lateness and 50 ms of queue time, but not the 350 ms asleep.
+  EcRmwActivation activation;
+  for (unsigned i = 0; i < 10; ++i) activation.recordSleep(32ms, 32ms);
+  activation.recordSleep(16ms, 56ms);
+  activation.recordSleep(32ms, 14ms);
+  const auto now = start + 440ms;
+  const auto install = activation.scopeBudget(250, start, start + 1s);
+  ASSERT_RESULT_EQ(160u, install.remaining(now, 1030, 1000));
+  ASSERT_RESULT_EQ(0u, install.remaining(now + 160ms, 1030, 1000));
+  ASSERT_ERROR(install.remaining(now, 1000, 1000), StatusCode::kAuthenticationFail);
+  const auto shortInstall = activation.scopeBudget(250, start, now + 37ms);
+  ASSERT_RESULT_EQ(37u, shortInstall.remaining(now, 1030, 1000));
+  ASSERT_ERROR(shortInstall.remaining(now + 37ms, 1030, 1000), StorageClientCode::kTimeout);
+  ASSERT_RESULT_EQ(0u, activation.scopeBudget(0, start, start + 1s).remaining(now, 1030, 1000));
+
+  // Exercise the actual timer loop. Hold the synthetic clock and the
+  // control object until the lazy coroutine has completed.
+  const auto received = EcScopeLoadBudget::Clock::now();
+  const client::EcRequestControl control{received + 5s, {}};
+  unsigned samples = 0;
+  const std::function<uint64_t()> clock = [&] { return ++samples < 14 ? 1000u : 1001u; };
+  const auto observed = folly::coro::blockingWait(waitForRmwActivation(control, clock, 1000));
+  ASSERT_OK(observed);
+  ASSERT_GT(observed->slept, 250ms);
+  ASSERT_LE(observed->slept, EcScopeLoadBudget::Clock::now() - received);
+  const auto measured = observed->scopeBudget(250, received, control.deadline);
+  ASSERT_RESULT_EQ(250u, measured.remaining(received + observed->slept, 1030, 1001));
+  ASSERT_ERROR(measured.remaining(control.deadline, 1030, 1001), StorageClientCode::kTimeout);
 }
 
 TEST(TestEcScopeLoadBudget, ZeroIsNonwaitingButDoesNotIgnoreActualDeadlineOrExpiry) {
