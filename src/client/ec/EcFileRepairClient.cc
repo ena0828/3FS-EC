@@ -6,7 +6,7 @@
 
 #include "EcBlockRead.h"
 #include "detail/EcHealthyCopy.h"
-#include "detail/EcStageProgress.h"
+#include "fbs/storage/EcStageProgress.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 
@@ -217,7 +217,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope beginMetric(observation, EcRepairPoint::CopyBegin);
     beginMetric.noteInvocation();
     auto state = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-    detail::StageProgress progress;
+    storage::EcStageProgress progress;
     const bool confirmWriter = !state;
     if (state) {
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
@@ -229,7 +229,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     // Empty, confirmed reservations have no prefix to reuse. Append checks
     // the allocation under the slot lock and verifies any racing duplicate.
     // Reopened or uncertain reservations still require the original barrier.
-    if (!state || !detail::StageProgress::confirmedEmpty(*state)) {
+    if (!state || !storage::EcStageProgress::confirmedEmpty(*state)) {
       CO_RETURN_ON_ERROR(active(c));
       EcRepairObservation::Scope reconcileMetric(observation, EcRepairPoint::CopyReconcile);
       reconcileMetric.noteInvocation();

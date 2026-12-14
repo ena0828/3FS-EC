@@ -2,11 +2,12 @@
 
 #include "fbs/storage/EcStageResultV2.h"
 
-namespace hf3fs::client::ec::detail {
+namespace hf3fs::storage {
+// Use one tracker per allocation, after validating the response identity.
 // An intent, a completed block and a terminal transition each advance the
 // durable revision. Reopening may change needsReconcile without changing it.
-struct StageProgress {
-  static bool confirmedEmpty(const storage::EcStageStateV2 &s) {
+struct EcStageProgress {
+  static bool confirmedEmpty(const EcStageStateV2 &s) {
     return s.state == 1 && s.revision == 1 && !s.prefixBytes && !s.pendingBlock && !s.needsReconcile;
   }
 
@@ -15,7 +16,7 @@ struct StageProgress {
   uint8_t state = 0;
   bool pending = false;
 
-  bool observe(const storage::EcStageStateV2 &next) {
+  bool observe(const EcStageStateV2 &next) {
     if (next.revision < revision || next.prefixBytes < prefix) return false;
     if (next.revision == revision)
       return next.prefixBytes == prefix && next.state == state && next.pendingBlock == pending;
@@ -25,4 +26,4 @@ struct StageProgress {
     return true;
   }
 };
-}  // namespace hf3fs::client::ec::detail
+}  // namespace hf3fs::storage

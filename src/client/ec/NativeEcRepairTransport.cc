@@ -5,12 +5,12 @@
 
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
-#include "client/ec/detail/EcStageProgress.h"
 #include "client/ec/detail/EcVerifiedPadding.h"
 #include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/EcRequestControl.h"
 #include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcSharedRepairRights.h"
+#include "fbs/storage/EcStageProgress.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -219,7 +219,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (direct_) unconfirmed_[target].store(true);
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
-  detail::StageProgress progress;
+  storage::EcStageProgress progress;
   const bool confirmWriter = !result;
   if (!result) {
     // Classify the actual reply before preserving uncertainty about earlier
@@ -243,7 +243,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (direct_ || unconfirmed_[target].load()) {
     // Begin supplies a verified prefix for an initial reservation. Reconcile
     // observes progress since Begin and confirms it under the allocation lock.
-    const bool initialReservation = result && detail::StageProgress::confirmedEmpty(*result);
+    const bool initialReservation = result && storage::EcStageProgress::confirmedEmpty(*result);
     if (!initialReservation) {
       if (auto active = check(plan, control); !active) co_return failure(active.error());
       EcQueryStageV2Req query{request.request, request.grant};
