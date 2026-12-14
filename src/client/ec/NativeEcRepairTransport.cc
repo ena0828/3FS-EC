@@ -5,6 +5,7 @@
 
 #include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
+#include "client/ec/detail/EcStageProgress.h"
 #include "client/ec/detail/EcVerifiedPadding.h"
 #include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/EcRequestControl.h"
@@ -73,25 +74,6 @@ Result<Void> stage(const EcRepairFragment &expected,
   }
   return Void{};
 }
-// An intent, a completed block and a terminal transition each advance the
-// durable revision. Reopening may change needsReconcile without changing it.
-struct StageProgress {
-  uint64_t revision = 0;
-  uint32_t prefix = 0;
-  uint8_t state = 0;
-  bool pending = false;
-
-  bool observe(const EcStageStateV2 &next) {
-    if (next.revision < revision || next.prefixBytes < prefix) return false;
-    if (next.revision == revision)
-      return next.prefixBytes == prefix && next.state == state && next.pendingBlock == pending;
-    if (revision && state != 1) return false;
-    if (pending && next.state == 1 && !next.pendingBlock && next.prefixBytes == prefix) return false;
-    *this = {next.revision, next.prefixBytes, next.state, next.pendingBlock};
-    return true;
-  }
-};
-
 storage::client::EcRequestControl options(EcRepairControl control, EcRepairObservation *observation,
                                          EcStorageTransportPolicy transport) {
   return {control.deadline, control.cancellation, transport,
@@ -237,7 +219,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (direct_) unconfirmed_[target].store(true);
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
-  StageProgress progress;
+  detail::StageProgress progress;
   const bool confirmWriter = !result;
   if (!result) {
     // Classify the actual reply before preserving uncertainty about earlier
@@ -261,8 +243,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (direct_ || unconfirmed_[target].load()) {
     // Begin supplies a verified prefix for an initial reservation. Reconcile
     // observes progress since Begin and confirms it under the allocation lock.
-    const bool initialReservation = result && result->state == 1 && result->revision == 1 &&
-                                    result->prefixBytes == 0 && !result->pendingBlock && !result->needsReconcile;
+    const bool initialReservation = result && detail::StageProgress::confirmedEmpty(*result);
     if (!initialReservation) {
       if (auto active = check(plan, control); !active) co_return failure(active.error());
       EcQueryStageV2Req query{request.request, request.grant};

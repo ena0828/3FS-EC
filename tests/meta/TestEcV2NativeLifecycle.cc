@@ -674,6 +674,8 @@ struct ControlFailure {
   status_code_t failureCode = StatusCode::kNotImplemented;
   size_t actualRevokes = 0;
   Uuid observedRepair = Uuid::zero();
+  Uuid obscureCopyBegin = Uuid::zero();
+  size_t confirmedCopyBegins = 0;
   std::array<size_t, 12> actualPartialReconciles{};
   Uuid interleavedRepair = Uuid::zero();
   std::function<CoTryTask<Void>(const storage::EcReconcileStageV2Req &)> beforeReconcile;
@@ -880,7 +882,13 @@ class ControlFailureStorageService : public storage::StorageService {
       if (!fault_.rmwClock->firstBegin) fault_.rmwClock->firstBegin = std::chrono::steady_clock::now();
       ++fault_.rmwClock->begins;
     }
-    co_return co_await storage::StorageService::beginEcStageV2(ctx, req);
+    auto response = co_await storage::StorageService::beginEcStageV2(ctx, req);
+    if (response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      if (req.request.identity.allocation == fault_.obscureCopyBegin && ++fault_.confirmedCopyBegins == 1)
+        response->result = makeError(StorageCode::kEcSealOutcomeUnknown, "test withheld durable Begin result");
+    }
+    co_return response;
   }
   CoTryTask<storage::EcScopeControlRsp> revokeEcScope(serde::CallContext &ctx,
                                                       const storage::EcScopeControlRequest &req) {

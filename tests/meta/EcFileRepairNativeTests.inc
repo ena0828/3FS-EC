@@ -275,7 +275,8 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
     EXPECT_FALSE(repairRpc.clockAnomaly);
     EXPECT_FALSE(copyRpc.clockAnomaly);
     // One block per fragment, two reconstructed outputs and ten copied outputs.
-    // Copy always Reconciles its original allocation; the fresh repair does not.
+    // All ten healthy copies start at a confirmed, empty reservation.
+    EXPECT_EQ(metrics.at(EcRepairPoint::CopyReconcile).entered, 0);
     const bool usesHelper = mode == EcFileRepairMode::HelperChain;
     const auto repairCalls = ExpectedRepairRpcs{.read = usesHelper ? 0ULL : 10ULL,
                                                .begin = 2,
@@ -283,7 +284,7 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
                                                .seal = 2,
                                                .helper = usesHelper ? 1ULL : 0ULL}.byMethod();
     const auto copyCalls =
-        ExpectedRepairRpcs{.read = 10, .begin = 10, .append = 10, .reconcile = 10, .seal = 10}.byMethod();
+        ExpectedRepairRpcs{.read = 10, .begin = 10, .append = 10, .reconcile = 0, .seal = 10}.byMethod();
     for (size_t i = 0; i != rpc.methods.size(); ++i) {
       const auto &method = rpc.methods[i];
       const auto &repairMethod = repairRpc.methods[i];

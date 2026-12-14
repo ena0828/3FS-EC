@@ -1,0 +1,28 @@
+#pragma once
+
+#include "fbs/storage/EcStageResultV2.h"
+
+namespace hf3fs::client::ec::detail {
+// An intent, a completed block and a terminal transition each advance the
+// durable revision. Reopening may change needsReconcile without changing it.
+struct StageProgress {
+  static bool confirmedEmpty(const storage::EcStageStateV2 &s) {
+    return s.state == 1 && s.revision == 1 && !s.prefixBytes && !s.pendingBlock && !s.needsReconcile;
+  }
+
+  uint64_t revision = 0;
+  uint32_t prefix = 0;
+  uint8_t state = 0;
+  bool pending = false;
+
+  bool observe(const storage::EcStageStateV2 &next) {
+    if (next.revision < revision || next.prefixBytes < prefix) return false;
+    if (next.revision == revision)
+      return next.prefixBytes == prefix && next.state == state && next.pendingBlock == pending;
+    if (revision && state != 1) return false;
+    if (pending && next.state == 1 && !next.pendingBlock && next.prefixBytes == prefix) return false;
+    *this = {next.revision, next.prefixBytes, next.state, next.pendingBlock};
+    return true;
+  }
+};
+}  // namespace hf3fs::client::ec::detail

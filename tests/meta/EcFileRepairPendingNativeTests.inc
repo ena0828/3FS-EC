@@ -1,5 +1,6 @@
 // Real Intent WAL write followed by a single test-executable-only data pwrite
-// refusal. No fabricated stage response, metadata edit, or production hook.
+// refusal. During recovery a different reservation loses its first Begin
+// result. No synthetic success, metadata edit, or production hook.
 TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen) {
   using namespace hf3fs::client::ec;
   namespace fault = hf3fs::test::ec_pending;
@@ -170,8 +171,20 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   client = std::move(*connected);
-  auto completed = client->repair(*journal, ctl());
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.obscureCopyBegin = fixed.targets[healthy + 1].fragment.identity.allocation;
+  }
+  auto completed = client->repair(*journal, ctl(), true);
   ASSERT_FALSE(completed.failure) << completed.failure->describe();
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.confirmedCopyBegins, 2u);
+  }
+  // One reopened pending slot, one lost Begin, and eight fresh reservations.
+  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyBegin).apiInvocations, 11u);
+  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyReconcile).succeeded, 2u);
+  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 19u);
   const auto replayed = fault::observation();
   ASSERT_EQ(replayed.captures, 1);
   ASSERT_EQ(replayed.failures, 0);

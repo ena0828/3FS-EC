@@ -6,6 +6,7 @@
 
 #include "EcBlockRead.h"
 #include "detail/EcHealthyCopy.h"
+#include "detail/EcStageProgress.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 
@@ -216,27 +217,44 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope beginMetric(observation, EcRepairPoint::CopyBegin);
     beginMetric.noteInvocation();
     auto state = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-    uint32_t prefix = 0;
+    detail::StageProgress progress;
+    const bool confirmWriter = !state;
     if (state) {
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
-      prefix = state->prefixBytes;
+      if (!progress.observe(*state)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
       beginMetric.success();
     } else if (state.error().code() != StorageCode::kEcSealOutcomeUnknown)
       co_return makeError(std::move(state.error()));
     beginMetric.finish();
-    // Always reconcile the same allocation after restart, never infer durability
-    // from a stale Query or create a replacement operation on uncertain I/O.
-    CO_RETURN_ON_ERROR(active(c));
-    EcRepairObservation::Scope reconcileMetric(observation, EcRepairPoint::CopyReconcile);
-    reconcileMetric.noteInvocation();
-    state = co_await storage_->reconcileEcStageV2Controlled({begin.request, write}, options(c, observation));
-    CO_RETURN_ON_ERROR(state);
-    CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
-    if (state->needsReconcile || state->prefixBytes < prefix)
-      co_return makeError(StorageCode::kEcSealOutcomeUnknown);
-    if (state->state == 3) co_return makeError(StatusCode::kTokenStale);
-    reconcileMetric.success();
-    reconcileMetric.finish();
+    // Empty, confirmed reservations have no prefix to reuse. Append checks
+    // the allocation under the slot lock and verifies any racing duplicate.
+    // Reopened or uncertain reservations still require the original barrier.
+    if (!state || !detail::StageProgress::confirmedEmpty(*state)) {
+      CO_RETURN_ON_ERROR(active(c));
+      EcRepairObservation::Scope reconcileMetric(observation, EcRepairPoint::CopyReconcile);
+      reconcileMetric.noteInvocation();
+      state = co_await storage_->reconcileEcStageV2Controlled({begin.request, write}, options(c, observation));
+      CO_RETURN_ON_ERROR(state);
+      CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
+      if (state->needsReconcile || !progress.observe(*state))
+        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      if (state->state == 3) co_return makeError(StatusCode::kTokenStale);
+      reconcileMetric.success();
+      reconcileMetric.finish();
+      if (confirmWriter) {
+        // Only Begin matches the full writer spec. A lost response requires
+        // the same writer and revision before reusing a reconciled prefix.
+        CO_RETURN_ON_ERROR(active(c));
+        EcRepairObservation::Scope retry(observation, EcRepairPoint::CopyBegin);
+        retry.noteInvocation();
+        auto bound = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
+        CO_RETURN_ON_ERROR(bound);
+        CO_RETURN_ON_ERROR(validateEcStageStateV2(*bound, begin.request, write.claims));
+        if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+          co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        retry.success();
+      }
+    }
     // Reconcile confirms the existing allocation but deliberately retains a
     // pending block intent. Replay from its confirmed prefix using the same
     // verified source bytes; Storage checks the original bound block proof.
@@ -255,7 +273,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
         auto added = co_await storage_->appendEcStageV2Controlled(std::move(q), options(c, observation));
         CO_RETURN_ON_ERROR(added);
         CO_RETURN_ON_ERROR(validateEcStageStateV2(*added, begin.request, write.claims));
-        if (added->needsReconcile || added->pendingBlock || added->state != 1 ||
+        if (added->needsReconcile || added->pendingBlock || added->state != 1 || !progress.observe(*added) ||
             added->prefixBytes < (b * kEcIntegrityBlockBytes + descriptor->blocks[b].validLength))
           co_return makeError(StorageCode::kEcSealOutcomeUnknown);
         appendMetric.success();
