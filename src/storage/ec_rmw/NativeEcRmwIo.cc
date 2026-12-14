@@ -229,7 +229,8 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     const bool confirmWriter = !state;
     if (!state) {
       // Classify this Begin before propagating uncertainty from older calls.
-      // A missing first reservation may still be held by the original engine.
+      // Older engines could report a checksum error for a held reservation
+      // whose initial record had not reached disk.
       const auto code = state.error().code();
       if (code != StorageCode::kEcSealOutcomeUnknown && !(unknown_[index] && code == StorageCode::kChecksumMismatch))
         co_return fail(std::move(state.error()));
@@ -271,7 +272,7 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
       if (!bound) co_return fail(std::move(bound.error()));
       auto shape = validateEcStageStateV2(*bound, begin.request, begin.grant.claims);
       if (!shape) co_return fail(std::move(shape.error()));
-      if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+      if (!progress.confirms(*bound))
         co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
       if (auto active = check(); !active) co_return fail(std::move(active.error()));
     }

@@ -22,14 +22,25 @@ struct EcStageProgress {
     return prefix / kEcIntegrityBlockBytes + (prefix % kEcIntegrityBlockBytes != 0);
   }
 
+  // A repeated Begin must attest to exactly the reconciled writer state.
+  // An intervening revision needs another barrier, even if no bytes changed.
+  bool confirms(const EcStageStateV2 &next) const {
+    return revision != 0 && !next.needsReconcile && sameProgress(next);
+  }
+
   bool observe(const EcStageStateV2 &next) {
     if (next.revision < revision || next.prefixBytes < prefix) return false;
-    if (next.revision == revision)
-      return next.prefixBytes == prefix && next.state == state && next.pendingBlock == pending;
+    if (next.revision == revision) return sameProgress(next);
     if (revision && state != 1) return false;
     if (pending && next.state == 1 && !next.pendingBlock && next.prefixBytes == prefix) return false;
     *this = {next.revision, next.prefixBytes, next.state, next.pendingBlock};
     return true;
+  }
+
+ private:
+  bool sameProgress(const EcStageStateV2 &next) const {
+    return next.revision == revision && next.prefixBytes == prefix && next.state == state &&
+           next.pendingBlock == pending;
   }
 };
 }  // namespace hf3fs::storage

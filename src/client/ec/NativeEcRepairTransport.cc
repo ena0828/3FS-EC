@@ -224,8 +224,8 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   if (!result) {
     // Classify the actual reply before preserving uncertainty about earlier
     // writes. A conflicting Begin cannot be overruled by a narrower Query.
-    // A held initial reservation missing its first durable record can report
-    // ChecksumMismatch until Reconcile reasserts that same position.
+    // Older engines reported ChecksumMismatch for a held initial reservation
+    // missing its first durable record. Reconcile must prove the same position.
     const auto code = result.error().code();
     if (code != StorageCode::kEcSealOutcomeUnknown &&
         !(code == StorageCode::kChecksumMismatch && unconfirmed_[target].load()))
@@ -283,7 +283,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
       if (!bound) co_return failure(bound.error());
       auto shape = validateEcStageStateV2(*bound, request.request, request.grant.claims);
       if (!shape) co_return failure(shape.error());
-      if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+      if (!progress.confirms(*bound))
         co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "repair writer or revision is unconfirmed"));
     }
     unconfirmed_[target].store(false);

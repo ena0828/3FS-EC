@@ -259,10 +259,9 @@ CoTryTask<storage::EcStageStateV2> EcStripeClientCore::writeFragmentImpl(const m
         if (!admitted) co_return failure(admitted.error());
         auto bound = co_await storage->beginEcStageV2Controlled(*fixed, transportControl(control));
         if (!bound) co_return failure(bound.error());
-        valid = observe(*bound);
+        valid = validateEcStageStateV2(*bound, fixed->request, capability.claims);
         if (!valid) co_return invalidDurableReply(valid.error());
-        if (bound->needsReconcile || bound->revision != state->revision)
-          co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
+        if (!progress.confirms(*bound)) co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
       }
       // Active+pendingBlock is a confirmed intent at prefixBytes, not confirmed
       // new progress. Rust requires its same bound bytes to be resent below.

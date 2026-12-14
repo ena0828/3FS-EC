@@ -250,7 +250,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
         auto bound = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
         CO_RETURN_ON_ERROR(bound);
         CO_RETURN_ON_ERROR(validateEcStageStateV2(*bound, begin.request, write.claims));
-        if (bound->needsReconcile || bound->revision != progress.revision || !progress.observe(*bound))
+        if (!progress.confirms(*bound))
           co_return makeError(StorageCode::kEcSealOutcomeUnknown);
         retry.success();
       }
