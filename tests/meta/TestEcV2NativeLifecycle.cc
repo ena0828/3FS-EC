@@ -2382,6 +2382,118 @@ TEST_F(TestEcV2NativeLifecycle, SingleAndDoubleRepairReuseDescriptorsAndPreserve
   ASSERT_ERROR(blockingWait(metaClient_->beginEcMutationV2(forgedRepair)), StatusCode::kTokenMismatch);
 }
 
+class TestEcV2NativePublishBatch : public TestEcV2NativeLifecycle {
+ protected:
+  uint32_t ecAdmissionLimit() const override { return 4; }
+  uint32_t clientReadLimit() const override { return 4; }
+};
+
+TEST_F(TestEcV2NativePublishBatch, JoinsFailedReadBatchBeforeRetryingPublication) {
+  static_assert(kShardBytes <= storage::kEcIntegrityBlockBytes);
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "flat-publish-batch");
+  create.shardBytes = kShardBytes;
+  auto created = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(created);
+  const auto object = created->object.object;
+  Mutation mutation;
+  ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 71));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+
+  // Trace only Meta verification. Hold shard 0's real response and corrupt
+  // the block index in shard 1's reply without changing any stored bytes.
+  auto gate = std::make_shared<PublicationReadGate>();
+  auto trace = std::make_shared<SharedReadTrace>();
+  trace->child = mutation.begin.operation;
+  trace->gates[0] = gate;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.sharedReads = trace;
+    controlFault_.publicationChild = trace->child;
+    controlFault_.damageReadReply = true;
+  }
+  auto checkFailedBatch = [&](size_t returning) {
+    EXPECT_EQ(trace->reads, 4u);
+    EXPECT_EQ(trace->returning, returning);
+    EXPECT_EQ(trace->blocks[0], 0x00fu);
+    EXPECT_EQ(controlFault_.completedReads, 0x00fu);
+    // Flat V2 issues a combined ReadBlock | Seal grant.
+    EXPECT_EQ(trace->workerSeals, 0u);
+    EXPECT_TRUE(trace->verifierSeals.empty());
+    EXPECT_EQ(controlFault_.completedSeals, 0u);
+  };
+  auto pending = std::async(std::launch::async, [&] {
+    return blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
+  });
+  auto unblock = folly::makeGuard([&] { gate->release.post(); });
+  ASSERT_TRUE(gate->waitForRead());
+  {
+    std::unique_lock lock(controlFault_.mutex);
+    ASSERT_TRUE(trace->changed.wait_for(lock, std::chrono::seconds(5), [&] { return trace->returning >= 3; }));
+    checkFailedBatch(3);
+  }
+  auto checkPreparing = [&] {
+    auto get = request<GetEcOperationV2Req>();
+    get.object = object;
+    get.operation = mutation.begin.operation;
+    auto observed = blockingWait(metaClient_->getEcOperationV2(get));
+    ASSERT_OK(observed);
+    EXPECT_EQ(observed->record.state, EcOperationState::Preparing);
+    EXPECT_FALSE(observed->drain);
+  };
+  ASSERT_NO_FATAL_FAILURE(checkPreparing());
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  gate->release.post();
+  unblock.dismiss();
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  ASSERT_ERROR(pending.get(), StorageClientCode::kProtocolMismatch);
+  ASSERT_NO_FATAL_FAILURE(checkPreparing());
+
+  auto retry = std::make_shared<SharedReadTrace>();
+  retry->child = trace->child;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    checkFailedBatch(4);
+    controlFault_.damageReadReply = false;
+    controlFault_.completedReads = 0;
+    controlFault_.sharedReads = retry;
+  }
+  auto published = blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
+  ASSERT_OK(published);
+  ASSERT_TRUE(published->drain);
+  EXPECT_EQ(published->drain->state, EcV2DrainState::Published);
+  EXPECT_EQ(published->drain->acknowledgedEndpoints, 12);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(retry->reads, 12u);
+    EXPECT_EQ(retry->returning, 12u);
+    EXPECT_EQ(retry->blocks[0], 0xfffu);
+    EXPECT_EQ(controlFault_.completedReads, 0xfffu);
+    EXPECT_EQ(retry->requests.size(), 12u);
+    for (size_t i = 0; i < retry->requests.size(); ++i) {
+      EXPECT_EQ(size_t(retry->requests[i].first) / 4, i / 4);
+    }
+    EXPECT_EQ(retry->workerSeals, 12u);
+    EXPECT_TRUE(retry->verifierSeals.empty());
+    EXPECT_EQ(controlFault_.completedSeals, 0xfffu);
+    controlFault_.sharedReads.reset();
+    controlFault_.publicationChild = Uuid::zero();
+  }
+  auto pinReq = readRequest(object);
+  auto pinned = blockingWait(metaClient_->acquireEcReadV2(pinReq));
+  ASSERT_OK(pinned);
+  EXPECT_EQ(pinned->contentSha256, mutation.begin.contentSha256);
+  for (size_t i = 0; i != 12; ++i) {
+    auto read = readOne(*pinned, i);
+    ASSERT_OK(read);
+    EXPECT_EQ(read->payload.data, mutation.shards[i]);
+  }
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = pinReq.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+}
+
 TEST_F(TestEcV2NativeLifecycle, BadParityCannotPublishAndUnavailableHistoricalTargetsDoNotBlockAcquire) {
   auto create = request<CreateEcFileV2Req>();
   create.path = PathAt(parent_, "degraded-v2");

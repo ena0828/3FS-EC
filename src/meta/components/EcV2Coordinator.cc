@@ -7,6 +7,7 @@
 #include <set>
 
 #include "EcDrainExchange.h"
+#include "EcPublicationWindow.h"
 #include "client/storage/EcGrantActivation.h"
 #include "common/utils/SemaphoreGuard.h"
 #include "fbs/meta/EcRequestDigest.h"
@@ -429,7 +430,9 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
   std::array<std::string, 12> bytes;
   std::array<storage::EcCodecShardView, 12> views;
   std::array<std::string_view, 10> logical;
-  for (size_t i = 0; i != 12; ++i) {
+  // Validate the complete snapshot before dispatching any reads. No partial
+  // codeword can advance to verification or the ordered seal pass.
+  for (size_t i = 0; i < bytes.size(); ++i) {
     const auto &allocation = (*snapshot.allocations)[i];
     manifest.fragments[i] = allocation.fragment;
     const auto &fragment = allocation.fragment;
@@ -437,6 +440,12 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
     if (fragment.integrity.wholeLength != snapshot.object.shardBytes ||
         fragment.integrity.wholeCrc32c != snapshot.record.intent.fragmentCrc32c[i])
       co_return makeError(StatusCode::kTokenMismatch, "V2 persisted descriptor differs from Begin");
+  }
+  // Each task writes one row, reads its blocks in order and uses only the
+  // grant issued above. The shared deadline includes waiting for earlier rows.
+  auto readShard = [&](size_t i) -> CoTryTask<Void> {
+    const auto &allocation = (*snapshot.allocations)[i];
+    const auto &fragment = allocation.fragment;
     bytes[i].reserve(fragment.integrity.wholeLength);
     for (uint32_t block = 0; block != fragment.integrity.blockCount; ++block) {
       if (SteadyClock::now() >= deadline) co_return makeError(MetaCode::kOperationTimeout);
@@ -457,7 +466,9 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
       co_return makeError(StatusCode::kDataCorruption, "V2 stored bytes differ from fixed descriptor");
     views[i] = {static_cast<uint16_t>(i), bytes[i]};
     if (i < 10) logical[i] = bytes[i];
-  }
+    co_return Void{};
+  };
+  CO_RETURN_ON_ERROR(co_await forEachPublicationItem(bytes.size(), readShard));
   const auto &format = manifest.fragments[0].integrity;
   CO_RETURN_ON_ERROR(storage::EcCodec::verify(
       views,

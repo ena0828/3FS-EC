@@ -1,11 +1,11 @@
 #include "EcRmwPublicationVerifier.h"
 
 #include "EcDrainExchange.h"
+#include "EcPublicationWindow.h"
 
 #include <array>
 #include <atomic>
 #include <folly/ScopeGuard.h>
-#include <folly/experimental/coro/Collect.h>
 #include <mutex>
 #include <optional>
 
@@ -19,33 +19,6 @@ namespace hf3fs::meta::server {
 namespace {
 using namespace storage;
 using Control = storage::client::EcRequestControl;
-
-// W1 submits one task per shard. Shared repair verifies either a whole
-// replacement on Storage or one block on Meta. Always join the current batch.
-template <typename Operation>
-CoTryTask<Void> forEachPublicationItem(size_t count, Operation operation) {
-  constexpr size_t window = 4;
-  for (size_t first = 0; first < count; first += window) {
-    std::vector<CoTryTask<Void>> batch;
-    const size_t end = std::min(first + window, count);
-    batch.reserve(end - first);
-    for (size_t i = first; i < end; ++i) batch.push_back(operation(i));
-    auto results = co_await folly::coro::co_withCancellation(
-        CancellationToken{}, folly::coro::collectAllTryRange(std::move(batch)));
-    // An ambiguous seal or a throwing RPC must survive a peer's definite failure.
-    // The enclosing verifier classifies exceptions according to the dispatch boundary.
-    for (auto &item : results) {
-      auto &result = item.value();
-      if (!result && result.error().code() == StorageCode::kEcSealOutcomeUnknown)
-        co_return makeError(std::move(result.error()));
-    }
-    for (auto &item : results) {
-      auto &result = item.value();
-      if (!result) co_return makeError(std::move(result.error()));
-    }
-  }
-  co_return Void{};
-}
 
 Result<Void> ready(const Control &c) {
   if (!storage::client::isExplicitEcTransportPolicy(c.transport) ||
