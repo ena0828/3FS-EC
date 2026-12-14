@@ -156,8 +156,8 @@ CoTryTask<EcObjectRecord> EcCatalog::createObject(Tx &txn,
                                                   const EcObjectRef &object,
                                                   uint32_t shardBytes,
                                                   bool allowColocated,
-                                                  const EcOwner &creator,
-                                                  const Uuid &createRequest) {
+                                                  EcOwner creator,
+                                                  Uuid createRequest) {
   CO_RETURN_ON_ERROR(validObject(object));
   if (!shardBytes || shardBytes > storage::kEcFragmentRpcMaxBytes) {
     co_return makeError(StatusCode::kInvalidArg, "invalid EC shard capacity");
@@ -226,7 +226,7 @@ CoTryTask<EcOperationRecord> EcCatalog::getOperation(Tx &txn, const EcObjectRef 
   co_return record;
 }
 
-CoTryTask<EcOperationRecord> EcCatalog::begin(Tx &txn, const EcMutationIntent &intent, const EcOwner &owner) {
+CoTryTask<EcOperationRecord> EcCatalog::begin(Tx &txn, const EcMutationIntent &intent, EcOwner owner) {
   CO_RETURN_ON_ERROR(validObject(intent.object));
   if (intent.version != kEcCatalogVersion || intent.operation.is_nil() || intent.placements.size() != 12 ||
       std::all_of(intent.requestDigest.begin(), intent.requestDigest.end(), [](uint8_t byte) { return byte == 0; }) ||
@@ -437,7 +437,7 @@ CoTryTask<EcManifest> EcCatalog::acquireRead(Tx &txn,
                                              const EcObjectRef &object,
                                              uint64_t stripe,
                                              const Uuid &pin,
-                                             const EcOwner &owner) {
+                                             EcOwner owner) {
   CO_RETURN_ON_ERROR(validObject(object));
   if (pin.is_nil()) co_return makeError(StatusCode::kInvalidArg, "zero EC read pin");
   auto packed = idKey(KeyPrefix::EcPin, object.incarnation, pin);

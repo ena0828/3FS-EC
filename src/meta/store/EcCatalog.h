@@ -32,19 +32,21 @@ class EcVerifiedManifest {
 class EcCatalog {
  public:
   using Transaction = kv::IReadWriteTransaction;
+  // A transaction callback can return a lazy task. Keep small default
+  // arguments in its frame even after the calling expression has ended.
   static CoTryTask<EcObjectRecord> createObject(Transaction &,
                                                 const EcObjectRef &,
                                                 uint32_t shardBytes,
                                                 bool allowColocated = false,
-                                                const EcOwner &creator = {},
-                                                const Uuid &createRequest = Uuid::zero());
+                                                EcOwner creator = {},
+                                                Uuid createRequest = Uuid::zero());
   static CoTryTask<EcObjectRecord> getObject(Transaction &, const EcObjectRef &);
   // Conflict read of an exact historical revision; does not pin or retire it.
   static CoTryTask<EcManifestRecord> getManifest(Transaction &,
                                                  const EcObjectRef &,
                                                  uint64_t stripe,
                                                  uint64_t revision);
-  static CoTryTask<EcOperationRecord> begin(Transaction &, const EcMutationIntent &, const EcOwner &owner = {});
+  static CoTryTask<EcOperationRecord> begin(Transaction &, const EcMutationIntent &, EcOwner owner = {});
   static CoTryTask<EcOperationRecord> getOperation(Transaction &, const EcObjectRef &, const Uuid &operation);
   static CoTryTask<EcOperationRecord> publish(Transaction &,
                                               const EcObjectRef &,
@@ -55,7 +57,7 @@ class EcCatalog {
                                            const EcObjectRef &,
                                            uint64_t stripe,
                                            const Uuid &pin,
-                                           const EcOwner &owner = {});
+                                           EcOwner owner = {});
   static CoTryTask<EcPinRecord> getPin(Transaction &, const EcObjectRef &, const Uuid &pin);
   // The service may release a pin only after all its admitted reads have drained.
   // There is intentionally no expiry-based or administrative forced release.
