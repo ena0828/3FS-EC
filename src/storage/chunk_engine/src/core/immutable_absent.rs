@@ -75,6 +75,14 @@ impl ImmutableStagingEngine {
     // cannot be repaired from an absence record. Reject all of those before
     // considering a very narrow recovery of an interrupted receipt write.
     fn absence_slot(&self, key: &[u8]) -> ImmutableStageResult<Arc<Mutex<StageSlot>>> {
+        // After reopen or eviction a terminal record can exist only on disk.
+        // Installing an empty slot over it would hide the record from reads
+        // and exact GC even after this absence request returns Conflict.
+        if let Some(slot) = self.lookup_slot(key)? {
+            return Ok(slot);
+        }
+        // The writer is already drained. Share a racing caller's slot and
+        // recheck durable presence under the slot lock before any receipt.
         let mut registry = self.lock_registry()?;
         if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
             return Ok(slot.clone());

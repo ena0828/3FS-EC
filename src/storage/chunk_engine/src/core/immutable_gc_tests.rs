@@ -639,6 +639,77 @@ fn absence_query_is_not_confirmation_and_original_close_survives_reopen() {
     let mut changed=c;changed.closure_digest=[7;32];
     assert!(matches!(engine.confirm_absent_after_close(key,&changed,true),Err(ImmutableStageError::Conflict)));
 }
+
+#[test]
+fn absence_rejection_preserves_cold_terminal_reads_and_exact_gc() {
+    use ImmutableStageState::{Aborted, Sealed};
+
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    // Each operation must be the first lookup of its key after reopen.
+    let cases = [(24, Sealed, true), (25, Sealed, false), (26, Aborted, true), (27, Aborted, false)]
+        .map(|(id, state, query)| {
+            let key = format!("ec-cold-terminal-{id}").into_bytes();
+            let c = absent_claim(&engine, id);
+            let stage = &c.gc.spec.stage_id;
+            engine.scopes().prepare_scope(c.scope.binding).unwrap();
+            let ticket = engine.scopes().try_admit(c.scope.binding).unwrap();
+            engine.begin(&key, &c.gc.spec).unwrap();
+            if state == Sealed {
+                engine.append(&key, stage, 0, &data()).unwrap();
+                engine.seal(&key, stage).unwrap();
+            }
+            drop(ticket);
+            engine.scopes().revoke(c.scope).unwrap();
+            if state == Aborted {
+                engine.cancel_after_fence(&key, stage).unwrap();
+            }
+            (key, c, state, query)
+        });
+    drop(engine);
+    let engine = open(&config);
+    for (key, c, state, query) in cases {
+        let before = record(&engine, &key);
+        let used = engine.committed_size(b"ec").unwrap();
+        assert!(matches!(
+            engine.confirm_absent_after_close(&key, &c, query),
+            Err(ImmutableStageError::Conflict)
+        ));
+        assert!(engine.0.engine.meta_store.stage_absent_record(&key).unwrap().is_none());
+        assert_eq!(record(&engine, &key), before);
+        assert_eq!(engine.committed_size(b"ec").unwrap(), used);
+        let stage = &c.gc.spec.stage_id;
+        let status = engine.query(&key, stage).unwrap();
+        assert_eq!(status.state, state);
+        assert_eq!(status.revision, before.revision);
+        assert!(status.needs_reconcile);
+        if state == Sealed {
+            assert_eq!(engine.read_sealed_block(&key, stage, 0).unwrap(), data());
+        } else {
+            assert_eq!(
+                engine.read_sealed_block(&key, stage, 0),
+                Err(ImmutableStageError::NotActive)
+            );
+        }
+        let receipt = engine.collect_known_stage_after_claim(&key, &c.gc).unwrap();
+        assert_eq!(engine.query_known_stage_gc(&key, &c.gc).unwrap(), receipt);
+        assert_eq!(
+            engine.collect_known_stage_after_claim(&key, &c.gc).unwrap(),
+            receipt
+        );
+        assert_eq!(receipt.terminal_revision, before.revision + 1);
+        let released = if state == Sealed {
+            before.pos.chunk_size().0
+        } else {
+            0
+        };
+        assert_eq!(engine.committed_size(b"ec").unwrap(), used - released);
+    }
+    assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+    assert_eq!(engine.0.engine.used_size().position_count, 0);
+}
+
 #[test]
 fn absence_rejects_inflight_stage_unknown_holders_and_reverse_indexes() {
     let _serial=ENGINE_TEST.lock().unwrap();
