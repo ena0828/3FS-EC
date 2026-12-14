@@ -146,6 +146,9 @@ struct StageSlot {
     record: Option<StageRecord>,
     chunk: Option<ChunkArc>,
     unknown: bool,
+    // Only a newly allocated holder can lack a record. Observing the first
+    // batch closes this exception, even if its durability is still unknown.
+    reservation_unseen: bool,
     gc_pending: Option<StageGcPending>,
     // Set only for an empty, closed key immediately before writing its terminal receipt.
     pending_absence: Option<[u8; 32]>,
@@ -695,18 +698,57 @@ impl ImmutableStagingEngine {
         }
     }
 
-    fn actual(&self, key: &[u8], slot: &StageSlot) -> ImmutableStageResult<StageRecord> {
+    fn reservation_record(
+        &self,
+        key: &[u8],
+        slot: &StageSlot,
+    ) -> ImmutableStageResult<Option<StageRecord>> {
         let expected = slot.record.as_ref().ok_or(ImmutableStageError::Missing)?;
-        let actual = self
-            .0
-            .engine
-            .meta_store
-            .stage_record(key)?
-            .ok_or(ImmutableStageError::Corrupt("stage record disappeared"))?;
-        if !actual.same_reservation(expected) || actual.revision < expected.revision {
-            return Err(ImmutableStageError::Corrupt("stage reservation changed"));
+        let store = &self.0.engine.meta_store;
+        if let Some(actual) = store.stage_record(key)? {
+            if !actual.same_reservation(expected)
+                || actual.revision < expected.revision
+                || (slot.reservation_unseen && actual != *expected)
+            {
+                return Err(ImmutableStageError::Corrupt("stage reservation changed"));
+            }
+            return Ok(Some(actual));
         }
-        Ok(actual)
+        if !slot.reservation_unseen
+            || !slot.unknown
+            || expected.state != ImmutableStageState::Active
+            || expected.revision != 1
+            || expected.completed != 0
+            || expected.pending.is_some()
+            || slot.chunk.as_ref().map(|chunk| chunk.meta().pos) != Some(expected.pos)
+        {
+            return Err(ImmutableStageError::Corrupt("stage record disappeared"));
+        }
+        // The reverse index and allocation bit are in the very same batch
+        // as the record. Even an index naming this key would be a torn state.
+        let pos = expected.pos;
+        let occupied = store
+            .stage_get_exact(MetaKey::group_bits_key(pos.group_id()).as_ref())?
+            .as_deref()
+            .map(GroupState::from)
+            .transpose()?
+            .is_some_and(|bits| bits.check(pos.index()));
+        if occupied
+            || store.get_chunk_meta(key)?.is_some()
+            || store.stage_get_exact(MetaKey::pos_to_chunk_key(pos).as_ref())?.is_some()
+            || store.stage_get_exact(&stage_position_key(pos))?.is_some()
+        {
+            return Err(ImmutableStageError::Corrupt(
+                "cannot reassert a conflicting reservation",
+            ));
+        }
+        Ok(None)
+    }
+
+    fn actual(&self, key: &[u8], slot: &StageSlot) -> ImmutableStageResult<StageRecord> {
+        self.reservation_record(key, slot)?.ok_or_else(|| {
+            ImmutableStageError::OutcomeUnknown("initial reservation needs reconciliation".into())
+        })
     }
 
     fn check_allocation(engine: &Engine, pos: Position) -> Result<()> {
@@ -830,6 +872,7 @@ impl ImmutableStagingEngine {
             if actual != *record {
                 slot_guard.unknown = true;
             }
+            slot_guard.reservation_unseen = false;
             return Ok(Self::status(&slot_guard));
         }
         let engine = &self.0.engine;
@@ -856,6 +899,7 @@ impl ImmutableStagingEngine {
         let record = StageRecord::new(key, spec.clone(), chunk.meta().pos);
         slot_guard.record = Some(record.clone());
         slot_guard.chunk = Some(chunk.clone());
+        slot_guard.reservation_unseen = true;
         // Keep the holder even on a failed/unknown reservation acknowledgment.
         // No fragment bytes have been written at this point.
         Engine::sync_immutable_data(&chunk)?;
@@ -863,6 +907,7 @@ impl ImmutableStagingEngine {
         let mut batch = RocksDB::new_write_batch();
         MetaStore::stage_reserve(key, &record, &mut batch)?;
         self.write_batch(batch, StageWritePoint::Reservation)?;
+        slot_guard.reservation_unseen = false;
         slot_guard.unknown = false;
         Ok(Self::status(&slot_guard))
     }
@@ -878,6 +923,7 @@ impl ImmutableStagingEngine {
         let mut slot = Self::lock_slot(&slot)?;
         Self::record_for(&slot, stage_id)?;
         let actual = self.actual(key, &slot)?;
+        slot.reservation_unseen = false;
         if Some(&actual) != slot.record.as_ref() {
             slot.unknown = true;
         }
@@ -1073,49 +1119,12 @@ impl ImmutableStagingEngine {
         slot: &mut StageSlot,
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         slot.unknown = true;
-        let actual = self.0.engine.meta_store.stage_record(key)?;
-        let record = if let Some(actual) = actual {
-            if !actual.same_reservation(slot.record.as_ref().unwrap())
-                || actual.revision < slot.record.as_ref().unwrap().revision
-            {
-                return Err(ImmutableStageError::Corrupt(
-                    "reconciliation identity mismatch",
-                ));
-            }
+        let record = if let Some(actual) = self.reservation_record(key, slot)? {
             actual
         } else {
-            let candidate = slot.record.as_ref().unwrap();
-            if candidate.revision != 1
-                || candidate.completed != 0
-                || candidate.pending.is_some()
-                || slot.chunk.is_none()
-            {
-                return Err(ImmutableStageError::Corrupt(
-                    "missing durable stage after progress",
-                ));
-            }
             // A failed initial reservation may not be visible. Reassert this
             // same held position; do not allocate a replacement or release it.
-            let owner = self
-                .0
-                .engine
-                .meta_store
-                .stage_get_exact(&stage_position_key(candidate.pos))?;
-            if self.0.engine.meta_store.get_chunk_meta(key)?.is_some()
-                || self
-                    .0
-                    .engine
-                    .meta_store
-                    .stage_get_exact(MetaKey::pos_to_chunk_key(candidate.pos).as_ref())?
-                    .is_some()
-                || owner
-                    .as_deref()
-                    .is_some_and(|owner| owner != stage_key(key).as_slice())
-            {
-                return Err(ImmutableStageError::Corrupt(
-                    "cannot reassert a conflicting reservation",
-                ));
-            }
+            let candidate = slot.record.as_ref().unwrap();
             let chunk = slot.chunk.as_ref().unwrap();
             Engine::sync_immutable_data(chunk)?;
             self.0.engine.sync_immutable_namespace()?;
@@ -1124,6 +1133,7 @@ impl ImmutableStagingEngine {
             self.write_batch(batch, StageWritePoint::Reservation)?;
             candidate.clone()
         };
+        slot.reservation_unseen = false;
         match record.state {
             ImmutableStageState::Active => {
                 if self.0.engine.meta_store.get_chunk_meta(key)?.is_some()

@@ -373,34 +373,81 @@ fn test_immutable_stage_reservation_unknown_never_reallocates() {
     let (_dir, config) = root();
     let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
     let bytes = data(4097, 9);
-    for (id, after_commit) in [(1, false), (2, true)] {
+    let cases = [
+        (1, false, None),
+        (2, true, None),
+        (3, false, Some(false)),
+        (4, false, Some(true)),
+    ];
+    for (id, after_commit, retry_fault) in cases {
         let key = format!("ec-unknown-reserve-{id}");
+        let key = key.as_bytes();
         let spec = spec(&bytes, id);
         inject(&engine, StageWritePoint::Reservation, after_commit);
         assert!(matches!(
-            engine.begin(key.as_bytes(), &spec),
+            engine.begin(key, &spec),
             Err(ImmutableStageError::OutcomeUnknown(_))
         ));
-        let pos = position(&engine, key.as_bytes());
-        assert!(matches!(
-            engine.append(key.as_bytes(), &spec.stage_id, 0, &bytes),
-            Err(ImmutableStageError::OutcomeUnknown(_))
-        ));
-        let status = engine.reconcile(key.as_bytes(), &spec.stage_id).unwrap();
+        let pos = position(&engine, key);
+        let retry = |visible: bool| {
+            let mut wrong = spec.clone();
+            wrong.last_client_low ^= 1;
+            assert_eq!(engine.begin(key, &wrong), Err(ImmutableStageError::Conflict));
+            for observed in [engine.begin(key, &spec), engine.query(key, &spec.stage_id)] {
+                if visible {
+                    let state = observed.unwrap();
+                    assert!(state.needs_reconcile);
+                    assert_eq!(state.revision, 1);
+                    assert_eq!(state.prefix_bytes, 0);
+                } else {
+                    assert!(matches!(
+                        observed,
+                        Err(ImmutableStageError::OutcomeUnknown(_))
+                    ));
+                }
+            }
+            assert_eq!(
+                engine.0.engine.meta_store.stage_record(key).unwrap().is_some(),
+                visible
+            );
+            assert_eq!(position(&engine, key), pos);
+            assert_eq!(engine.0.registry.lock().unwrap().active, 1);
+            assert!(matches!(
+                engine.append(key, &spec.stage_id, 0, &bytes),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            assert!(matches!(
+                engine.cancel_after_fence(key, &spec.stage_id),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+        };
+        retry(after_commit);
+        if let Some(visible) = retry_fault {
+            // A second failure can leave no record or lose the reply after
+            // the same reservation became visible. Neither permits Append.
+            inject(&engine, StageWritePoint::Reservation, visible);
+            assert!(matches!(
+                engine.reconcile(key, &spec.stage_id),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            retry(visible);
+        }
+        let status = engine.reconcile(key, &spec.stage_id).unwrap();
+        assert_eq!(engine.begin(key, &spec).unwrap(), status);
+        assert_eq!(status.revision, 1);
         assert_eq!(status.prefix_bytes, 0);
         assert!(!status.needs_reconcile);
-        assert_eq!(position(&engine, key.as_bytes()), pos);
-        assert!(engine
-            .0
-            .engine
-            .meta_store
-            .get_chunk_meta(key.as_bytes())
-            .unwrap()
-            .is_none());
-        append_all(&engine, key.as_bytes(), &spec, &bytes);
-        engine.seal(key.as_bytes(), &spec.stage_id).unwrap();
+        assert_eq!(position(&engine, key), pos);
+        assert!(engine.0.engine.meta_store.get_chunk_meta(key).unwrap().is_none());
+        append_all(&engine, key, &spec, &bytes);
+        assert_eq!(engine.seal(key, &spec.stage_id).unwrap().pos, pos);
+        assert_eq!(
+            engine.read_sealed_block(key, &spec.stage_id, 0).unwrap(),
+            bytes
+        );
     }
-    assert_eq!(engine.0.engine.used_size().position_count, 2);
+    assert_eq!(engine.0.engine.used_size().position_count, 4);
+    assert_eq!(engine.0.registry.lock().unwrap().active, 0);
 }
 
 #[test]
@@ -705,6 +752,65 @@ fn test_immutable_stage_corruption_blocks_reconcile_and_seal() {
         .unwrap()
         .is_none());
     assert_eq!(engine.0.engine.used_size().position_count, 1);
+
+    // A missing revision-one record is recoverable only before the first
+    // reservation has been observed, and only if the entire batch is absent.
+    let store = &engine.0.engine.meta_store;
+    let reject = |key: &[u8]| {
+        let held = position(&engine, key);
+        for result in [
+            engine.begin(key, &spec),
+            engine.query(key, &spec.stage_id),
+            engine.reconcile(key, &spec.stage_id),
+            engine.reconcile(key, &spec.stage_id),
+        ] {
+            assert!(matches!(result, Err(ImmutableStageError::Corrupt(_))));
+        }
+        assert_eq!(position(&engine, key), held);
+        assert!(store.stage_record(key).unwrap().is_none());
+        assert!(store.get_chunk_meta(key).unwrap().is_none());
+    };
+    for seen_by_query in [false, true] {
+        let key = format!("ec-lost-reservation-{seen_by_query}");
+        let key = key.as_bytes();
+        if seen_by_query {
+            inject(&engine, StageWritePoint::Reservation, true);
+            assert!(matches!(
+                engine.begin(key, &spec),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            assert!(engine.query(key, &spec.stage_id).unwrap().needs_reconcile);
+        } else {
+            engine.begin(key, &spec).unwrap();
+        }
+        // Remove all three effects, including the bitmap bit. The retained
+        // holder alone must never be treated as evidence of a failed Begin.
+        let record = store.stage_record(key).unwrap().unwrap();
+        let mut batch = RocksDB::new_write_batch();
+        MetaStore::stage_abort(key, &record, &mut batch).unwrap();
+        batch.delete(stage_key(key));
+        store.write(batch, true).unwrap();
+        reject(key);
+    }
+    for bitmap_only in [false, true] {
+        let key = format!("ec-partial-reservation-{bitmap_only}");
+        let key = key.as_bytes();
+        inject(&engine, StageWritePoint::Reservation, bitmap_only);
+        assert!(matches!(
+            engine.begin(key, &spec),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        let reverse = stage_position_key(position(&engine, key));
+        let mut batch = RocksDB::new_write_batch();
+        if bitmap_only {
+            batch.delete(stage_key(key));
+            batch.delete(reverse);
+        } else {
+            batch.put(reverse, stage_key(key));
+        }
+        store.write(batch, true).unwrap();
+        reject(key);
+    }
 }
 
 #[test]
