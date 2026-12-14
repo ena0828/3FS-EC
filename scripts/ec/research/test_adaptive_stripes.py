@@ -27,6 +27,39 @@ def loss(order, costs, terms, confirmed=0):
 
 
 class ExactPrefixTests(unittest.TestCase):
+    def test_forest_merges_high_density_descendants_and_keeps_fifo_ties(self):
+        # Jobs 1 and 2 compete to follow 0. A merged group's tie is broken
+        # by its first job, not by the highest-weight member or the job ID.
+        for fifo in ([2, 3, 0, 1], [1, 0, 3, 2], [3, 2, 1, 0]):
+            costs = [1, 1, 1, 3]
+            terms = {1: 1, 3: 7, 5: 7, 8: 15}
+            plan = solve_exact(RepairQueue(costs, fifo), terms)
+            expected = min(permutations(fifo), key=lambda p: loss(p, costs, terms))
+            self.assertEqual(plan["order"], list(expected))
+            self.assertEqual(plan["method"], "prefix-forest")
+            self.assertEqual(plan["lower"], loss(expected, costs, terms))
+            self.assertEqual(plan["lower"], plan["upper"])
+
+    def test_forest_after_receipt_merges_paths_and_leaves_unused_jobs_last(self):
+        queue = RepairQueue([1, 2, 3, 1, 9, 3], [5, 4, 3, 1, 2, 0])
+        terms = {1: 9, 3: 7, 2: 3, 7: 11, 11: 5, 8: 0}
+        plan = solve_exact(queue, terms, confirmed=1)
+        candidates = permutations([i for i in queue.fifo if i])
+        expected = min(candidates, key=lambda p: loss(p, queue.cost, terms, 1))
+        self.assertEqual(plan["method"], "prefix-forest")
+        self.assertEqual(plan["order"], list(expected))
+        self.assertEqual(plan["order"][-2:], [5, 4])
+        self.assertEqual(plan["upper"], loss(expected, queue.cost, terms, 1))
+
+    def test_non_tree_or_missing_positive_parent_uses_general_solver(self):
+        queue = RepairQueue([1, 2, 3, 4], [2, 3, 0, 1])
+        for terms in ({1: 7, 2: 4, 3: 9}, {1: 7, 3: 0, 7: 2}, {1: 2, 2: 3, 7: 4}):
+            plan = solve_exact(queue, terms)
+            expected = min(permutations(queue.fifo), key=lambda p: loss(p, queue.cost, terms))
+            self.assertEqual(plan["method"], "closure-subset")
+            self.assertEqual(plan["order"], list(expected))
+            self.assertEqual(plan["upper"], loss(expected, queue.cost, terms))
+
     def test_local_counterexample(self):
         queue = RepairQueue([4] + [1] * 15, [2, 0, 1, *range(3, 16)])
         terms = {1: 10, 3: 10, 4: 3}

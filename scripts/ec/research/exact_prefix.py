@@ -90,12 +90,74 @@ def _subset(files, cost, terms):
     return order, loss[0], size
 
 
+def _forest(files, cost, terms):
+    """Recognize positive root paths after contraction, then schedule the forest."""
+    if not terms or len(terms) > len(files):
+        return None
+
+    # A proper submask sorts before its superset. Each term must extend
+    # an existing path by exactly one previously unseen job. Mixed initial
+    # read sets and zero marginal work can break this property.
+    endpoints = {0: None}
+    parent = dict.fromkeys(files)
+    weight = dict.fromkeys(files, 0)
+    seen = 0
+    for mask in sorted(terms):
+        bit = mask & ~seen
+        prefix = mask ^ bit
+        if not bit or bit & (bit - 1) or prefix not in endpoints:
+            return None
+        job = bit.bit_length() - 1
+        parent[job] = endpoints[prefix]
+        endpoints[mask] = job
+        weight[job] = terms[mask]
+        seen |= bit
+
+    # A child before a missing ancestor can be moved just after its last
+    # missing ancestor without delaying any benefit. That ancestor's positive
+    # path weight then finishes strictly earlier. Thus every optimum respects
+    # the forest, and each path earns its weight at its final job.
+    order = []
+    groups = {i: [i] for i in files}
+    duration = {i: cost[i] for i in files}
+    total = weight.copy()
+    while groups:
+        # Move a maximum-density group immediately after its parent (or
+        # first for a root). A tie can cross only equal-density groups.
+        # Keep the earliest FIFO head so old durable choices replay exactly.
+        best = next(iter(groups))
+        for i in groups:
+            if total[i] * duration[best] > total[best] * duration[i]:
+                best = i
+        target = parent[best]
+        group = groups.pop(best)
+        if target is None:
+            order.extend(group)
+        else:
+            groups[target].extend(group)
+            duration[target] += duration[best]
+            total[target] += total[best]
+        for i in groups:
+            if parent[i] == best:
+                parent[i] = target
+
+    elapsed = loss = 0
+    for i in order:
+        elapsed += cost[i]
+        loss += weight[i] * elapsed
+    return order, loss
+
+
 def solve_exact(queue, weights, *, confirmed=0):
     """Use a certified density split where possible, then solve each part exactly."""
     if queue.n > 16:
         raise ValueError("exact scheduling supports at most 16 stripes")
     files, terms = queue.pending(weights, confirmed)
     cost = queue.cost
+    forest = _forest(files, cost, terms)
+    if forest is not None:
+        order, opt = forest
+        return dict(order=order, lower=opt, upper=opt, exact=True, method="prefix-forest", states=len(files))
 
     def solve(batch, needs):
         if not needs:
