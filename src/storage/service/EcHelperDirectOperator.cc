@@ -4,6 +4,7 @@
 #include <folly/experimental/coro/Sleep.h>
 
 #include "fbs/storage/EcStageValidationV2.h"
+#include "storage/ec_helper/EcHelperPrefixWait.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
 #include "storage/ec_repair/EcHelperDirectFrame.h"
@@ -280,6 +281,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       // At most 64 rounds; sleep yields the helper executor, never a disk worker
       // or window mutex. Missing lower blocks fail instead of creating new IDs.
       uint8_t lagging = 0;
+      EcHelperPrefixWait waitForPrefix;
       for (uint32_t round = 0; round != 64; ++round) {
         bool allReady = true;
         const auto first = lagging;
@@ -319,17 +321,18 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         CO_RETURN_ON_ERROR(check());
         if (round == 63) break;
         const auto backoff = std::chrono::milliseconds(std::min<uint32_t>(50, 5 * (round + 1)));
-        // A hint arriving during Query is retained for this admitted block.
-        // It can shorten one wait, and never authorizes an Append.
-        const auto wake = plan->input().maxBlocksInFlight > 1 ? ecHelpers_->watchPredecessor(windowKey, block)
-                                                              : std::optional<CancellationToken>(std::in_place);
+        // A hint can shorten one wait, never authorize an Append. Replacing
+        // the token here on a retry could lose a wakeup during that Query.
+        if (!round && plan->input().maxBlocksInFlight > 1)
+          waitForPrefix.wake = ecHelpers_->watchPredecessor(windowKey, block);
         const auto remaining = deadline - EcHelperDeadline::Clock::now();
         if (remaining <= EcHelperDeadline::Clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
-        if (wake) {
+        if (waitForPrefix.shouldSleep()) {
           const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(
               std::min<EcHelperDeadline::Clock::duration>(backoff, remaining));
-          co_await folly::coro::co_withCancellation(*wake, folly::coro::sleepReturnEarlyOnCancel(delay));
+          co_await folly::coro::co_withCancellation(*waitForPrefix.wake, folly::coro::sleepReturnEarlyOnCancel(delay));
         }
+        waitForPrefix.finishRound();
         CO_RETURN_ON_ERROR(check());
       }
       if (!ready) co_return makeError(StorageClientCode::kTimeout, "direct helper prefix wait exhausted");

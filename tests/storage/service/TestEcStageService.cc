@@ -35,6 +35,7 @@
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
+#include "storage/ec_helper/EcHelperPrefixWait.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "storage/service/Components.h"

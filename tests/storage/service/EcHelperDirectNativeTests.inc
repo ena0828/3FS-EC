@@ -357,7 +357,11 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
   ASSERT_ERROR(runtime.enterBlock(key, 2, 4), StorageClientCode::kResourceBusy);
   // A notice arriving with the target Query in flight is remembered once.
   runtime.notifySuccessor(key, 0);
-  EXPECT_FALSE(runtime.watchPredecessor(key, 1));
+  EcHelperPrefixWait early{runtime.watchPredecessor(key, 1)};
+  EXPECT_FALSE(early.wake);
+  EXPECT_FALSE(early.shouldSleep());
+  early.finishRound();
+  EXPECT_TRUE(early.shouldSleep());
   runtime.notifySuccessor(key, 0);
   auto spent = runtime.watchPredecessor(key, 1);
   ASSERT_TRUE(spent);
@@ -377,6 +381,25 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
   runtime.notifySuccessor(key, 1);
   EXPECT_TRUE(callback);
   EXPECT_FALSE(unrelated->isCancellationRequested());
+
+  // Block 2's timer ran to completion. Its next Query sampled a stale
+  // prefix before block 1 finished, but the reply is still in flight.
+  ASSERT_OK(runtime.enterBlock(other, 4, 4));
+  EcHelperPrefixWait retry{runtime.watchPredecessor(other, 2)};
+  ASSERT_TRUE(retry.shouldSleep());
+  retry.finishRound();
+  ASSERT_TRUE(retry.shouldSleep());
+  runtime.notifySuccessor(other, 1);
+  // A second subscription here would receive a spent, uncancellable token.
+  auto replaced = runtime.watchPredecessor(other, 2);
+  ASSERT_TRUE(replaced && !replaced->canBeCancelled());
+  EXPECT_FALSE(retry.shouldSleep());
+  retry.finishRound();
+  runtime.notifySuccessor(other, 1);
+  ASSERT_TRUE(retry.shouldSleep());
+  EXPECT_FALSE(retry.wake->canBeCancelled());
+  EXPECT_FALSE(unrelated->isCancellationRequested());
+  runtime.leaveBlock(other, 4);
 
   // A new owner of block one receives a fresh token, even when a waiter
   // from its previous admission still holds the old token.
