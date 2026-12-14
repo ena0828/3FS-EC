@@ -264,6 +264,56 @@ class TestEcRpcFrameSizes : public testing::Test {
   UserRequestOptions options_;
 };
 
+TEST(TestEcPackedFrame, HeadersAndTimestampsRoundTripAtEveryByteOffset) {
+  for (bool request : {false, true}) {
+    for (bool compressed : {false, true}) {
+      CoreRequestOptions options;
+      options.compression = {compressed ? 1u : 0u, 0_B};
+      unsigned residues = 0;
+      for (size_t i = 0; i < 8; ++i) {
+        Payload input;
+        input.value.assign(256 + i, 'p');
+        serde::MessagePacket packet(input);
+        if (request) packet.flags = serde::EssentialFlags::IsReq;
+        packet.timestamp = serde::Timestamp{1, 2, 3, 4, 5, 6, 7, 8};
+        auto frame = SerdeBuffer::create(packet, options);
+        const auto header = frame->header();
+        ASSERT_EQ(header.isCompressed(), compressed);
+        ASSERT_EQ(header.checksum, Checksum::calcSerde(frame->rawMsg(), header.size, compressed));
+        if (!compressed) residues |= 1u << (reinterpret_cast<uintptr_t>(frame->buff()) % 8);
+
+        // The next header starts immediately after a variable-size frame.
+        const MessageHeader prior{0, uint32_t(i)};
+        auto bytes = MessageWrapper::allocate(sizeof(prior) + i + frame->length());
+        std::memcpy(bytes->writableData(), &prior, sizeof(prior));
+        std::memcpy(bytes->writableData() + sizeof(prior) + i, frame->buff(), frame->length());
+        bytes->append(sizeof(prior) + i + frame->length());
+        MessageWrapper stream(std::move(bytes));
+        stream.next();
+        ASSERT_TRUE(stream.messageComplete());
+        EXPECT_EQ(stream.header().checksum, header.checksum);
+        EXPECT_EQ(stream.messageLength(), frame->length());
+
+        auto body = stream.cloneMessage();
+        std::string decoded(serde::serialize(packet).size(), '\0');
+        if (compressed) {
+          ASSERT_EQ(ZSTD_decompress(decoded.data(), decoded.size(), body->data(), body->length()), decoded.size());
+        } else {
+          decoded.assign(reinterpret_cast<const char *>(body->data()), body->length());
+        }
+        serde::MessagePacket<> received;
+        ASSERT_TRUE(serde::deserialize(received, decoded));
+        ASSERT_TRUE(received.timestamp);
+        const auto time = request ? received.timestamp->clientSerialized : received.timestamp->serverSerialized;
+        ASSERT_GT(time, 8);
+        (request ? packet.timestamp->clientSerialized : packet.timestamp->serverSerialized) = time;
+        EXPECT_EQ(decoded, serde::serialize(packet));
+      }
+      if (!compressed) EXPECT_EQ(residues, 0xffu);
+    }
+  }
+}
+
 TEST_F(TestEcRpcFrameSizes, ActualEncodedFramesIncludeHeaderAcrossCompression) {
   for (bool compressed : {false, true}) {
     TcpPeer peer;

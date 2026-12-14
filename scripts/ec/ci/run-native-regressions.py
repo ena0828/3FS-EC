@@ -113,6 +113,7 @@ RPC_OBSERVER_CASES = (
     "TestEcRepairPipeline.RpcFrameObservationCountsMissingErrorsExceptionsAndSaturates",
 )
 CLIENT_MANDATORY |= set(RPC_FRAME_CASES) | set(RPC_OBSERVER_CASES)
+CLIENT_MANDATORY.add("TestEcPackedFrame.HeadersAndTimestampsRoundTripAtEveryByteOffset")
 CLIENT_MANDATORY |= {
     "TestEcBlockRead.QuorumFirstReadsTenHealthySourcesAndReplacesCorruption",
     "TestEcBlockRead.QuorumFirstHedgesTwoStalledSourcesAndJoinsThem",
