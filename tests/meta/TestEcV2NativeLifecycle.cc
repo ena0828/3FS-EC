@@ -646,6 +646,13 @@ struct SharedReadTrace {
   size_t workerSeals = 0;
   std::vector<uint8_t> verifierSeals;
   size_t returningAtFirstSeal = 0;
+  // Flat V2 publication only. Inject a refusal after a successful Storage read.
+  uint16_t busyMask = 0;
+  uint32_t busyBlock = 0;
+  size_t refusalsLeft = 0;
+  std::vector<std::pair<uint16_t, uint32_t>> busy;
+  std::vector<size_t> returnedAtRead;
+  std::vector<std::pair<uint16_t, uint16_t>> flatSeals;  // shard, prior completion mask
 };
 
 struct RmwActionTrace {
@@ -739,7 +746,9 @@ class ControlFailureStorageService : public storage::StorageService {
         ++trace->reads;
         const auto shard = req.request.identity.shard;
         trace->requests.emplace_back(shard, req.blockIndex);
-        trace->peak = std::max(trace->peak, trace->reads - trace->returning);
+        const auto returned = trace->returning + trace->busy.size();
+        trace->peak = std::max(trace->peak, trace->reads - returned);
+        if (trace->child == fault_.publicationChild) trace->returnedAtRead.push_back(returned);
         if (shard < 12 && req.blockIndex < trace->blocks.size())
           trace->blocks[req.blockIndex] |= uint16_t(1u << shard);
       }
@@ -765,6 +774,10 @@ class ControlFailureStorageService : public storage::StorageService {
       if (req.request.operationId == fault_.publicationChild && shard < 12) {
         fault_.completedReads |= uint16_t(1u << shard);
         if (fault_.damageReadReply && shard == 1) ++response->result->blockIndex;
+        if (trace && trace->refusalsLeft && (trace->busyMask & (1u << shard)) && req.blockIndex == trace->busyBlock) {
+          --trace->refusalsLeft;
+          response->result = makeError(StorageClientCode::kResourceBusy);
+        }
       }
     }
     if (gate) {
@@ -775,9 +788,14 @@ class ControlFailureStorageService : public storage::StorageService {
       gate->changed.notify_one();
       co_await gate->release;
     }
-    if (trace && response && response->result) {
+    if (trace && response) {
       std::lock_guard lock(fault_.mutex);
-      ++trace->returning;
+      if (response->result) {
+        ++trace->returning;
+      } else if (trace->child == fault_.publicationChild &&
+                 response->result.error().code() == StorageClientCode::kResourceBusy) {
+        trace->busy.emplace_back(req.request.identity.shard, req.blockIndex);
+      }
       trace->changed.notify_one();
     }
     co_return response;
@@ -798,6 +816,10 @@ class ControlFailureStorageService : public storage::StorageService {
           trace->verifierSeals.push_back(req.request.identity.shard);
         } else {
           ++trace->workerSeals;
+          if (trace->child == fault_.publicationChild) {
+            if (trace->flatSeals.empty()) trace->returningAtFirstSeal = trace->returning;
+            trace->flatSeals.emplace_back(req.request.identity.shard, fault_.completedSeals);
+          }
         }
       }
     }
@@ -1605,9 +1627,10 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
                uint32_t seed,
                bool badParity = false,
                uint64_t stripe = 0,
-               size_t logicalLength = 10 * kShardBytes - 37) {
+               size_t logicalLength = 10 * kShardBytes - 37,
+               uint32_t shardBytes = kShardBytes) {
     out.logical = bytes(logicalLength, seed);
-    auto encoded = storage::EcCodec::encode(out.logical, kShardBytes);
+    auto encoded = storage::EcCodec::encode(out.logical, shardBytes);
     ASSERT_OK(encoded);
     out.shards = std::move(*encoded);
     if (badParity) out.shards[11][17] ^= 0x53;
@@ -1699,8 +1722,12 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
       storage::EcAppendStageV2Req append;
       append.request = begin.request;
       append.grant = begin.grant;
-      append.payload.data = mutation.shards[i];
-      ASSERT_OK(blockingWait(storageClient_->appendEcStageV2Controlled(append, control())));
+      for (uint32_t block = 0; block < begin.request.integrity.blockCount; ++block) {
+        append.blockIndex = block;
+        append.payload.data =
+            mutation.shards[i].substr(block * storage::kEcIntegrityBlockBytes, storage::kEcIntegrityBlockBytes);
+        ASSERT_OK(blockingWait(storageClient_->appendEcStageV2Controlled(append, control())));
+      }
       storage::EcSealStageV2Req seal;
       seal.request = begin.request;
       seal.grant = begin.grant;
@@ -1715,12 +1742,13 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     req.pin = Uuid::random();
     return req;
   }
-  Result<storage::EcReadBlockResultV2> readOne(const AcquireEcReadV2Rsp &pin, size_t index) {
+  Result<storage::EcReadBlockResultV2> readOne(const AcquireEcReadV2Rsp &pin, size_t index, uint32_t block = 0) {
     if (!pin.readGrants[index]) return makeError(StatusCode::kInvalidArg);
     EcV2AllocationBinding allocation;
     allocation.fragment = pin.manifest.fragments[index];
     storage::EcReadBlockV2Req read;
     read.request = access(allocation);
+    read.blockIndex = block;
     read.grant = *pin.readGrants[index];
     return blockingWait(storageClient_->readEcBlockV2Controlled(read, control()));
   }
@@ -2386,41 +2414,116 @@ class TestEcV2NativePublishBatch : public TestEcV2NativeLifecycle {
  protected:
   uint32_t ecAdmissionLimit() const override { return 4; }
   uint32_t clientReadLimit() const override { return 4; }
+
+  auto disableMetaRetries() {
+    const auto wait = metaClientConfig_.retry_default().retry_init_wait();
+    metaClientConfig_.retry_default().set_retry_init_wait(0_ms);
+    return folly::makeGuard([this, wait] { metaClientConfig_.retry_default().set_retry_init_wait(wait); });
+  }
+  void stage(Mutation &mutation, uint32_t shardBytes) {
+    auto create = request<CreateEcFileV2Req>();
+    create.path = PathAt(parent_, "flat-publish-batch");
+    create.shardBytes = shardBytes;
+    auto created = blockingWait(metaClient_->createEcFileV2(create));
+    ASSERT_OK(created);
+    ASSERT_NO_FATAL_FAILURE(prepare(mutation, created->object.object, 0, 71, false, 0, 10 * shardBytes - 37, shardBytes));
+    ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+  }
+  void watch(const Mutation &mutation, const std::shared_ptr<SharedReadTrace> &trace, bool damage = false) {
+    std::lock_guard lock(controlFault_.mutex);
+    trace->child = mutation.begin.operation;
+    controlFault_.sharedReads = trace;
+    controlFault_.publicationChild = trace->child;
+    controlFault_.damageReadReply = damage;
+    controlFault_.completedReads = 0;
+    controlFault_.completedSeals = 0;
+  }
+  void checkPreparing(const Mutation &mutation) {
+    auto get = request<GetEcOperationV2Req>();
+    get.object = mutation.begin.object;
+    get.operation = mutation.begin.operation;
+    auto observed = blockingWait(metaClient_->getEcOperationV2(get));
+    ASSERT_OK(observed);
+    EXPECT_EQ(observed->record.state, EcOperationState::Preparing);
+    EXPECT_FALSE(observed->drain);
+  }
+  // Caller holds controlFault_.mutex. Flat V2 grants combine ReadBlock and Seal.
+  void checkNoSeals(const SharedReadTrace &trace) {
+    EXPECT_EQ(trace.workerSeals, 0u);
+    EXPECT_TRUE(trace.verifierSeals.empty());
+    EXPECT_TRUE(trace.flatSeals.empty());
+    EXPECT_EQ(controlFault_.completedSeals, 0u);
+  }
+  void checkPublished(const Mutation &mutation, const EcV2MutationRsp &published, const SharedReadTrace &trace) {
+    EXPECT_EQ(published.record.state, EcOperationState::Published);
+    EXPECT_EQ(published.record.intent.operation, mutation.begin.operation);
+    ASSERT_TRUE(published.drain);
+    EXPECT_EQ(published.drain->state, EcV2DrainState::Published);
+    EXPECT_EQ(published.drain->acknowledgedEndpoints, 12);
+    const auto blocks = mutation.bind.descriptors[0].blockCount;
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      auto expected = trace.busy;
+      for (uint16_t shard = 0; shard < 12; ++shard) {
+        for (uint32_t block = 0; block < blocks; ++block) expected.emplace_back(shard, block);
+      }
+      auto actual = trace.requests;
+      std::sort(expected.begin(), expected.end());
+      std::sort(actual.begin(), actual.end());
+      EXPECT_EQ(actual, expected);
+      EXPECT_EQ(trace.reads, expected.size());
+      EXPECT_EQ(trace.returning, 12u * blocks);
+      EXPECT_EQ(trace.returningAtFirstSeal, trace.returning);
+      for (size_t b = 0; b < blocks; ++b) EXPECT_EQ(trace.blocks[b], 0xfffu);
+      EXPECT_EQ(controlFault_.completedReads, 0xfffu);
+      EXPECT_EQ(trace.workerSeals, 12u);
+      EXPECT_TRUE(trace.verifierSeals.empty());
+      ASSERT_EQ(trace.flatSeals.size(), 12u);
+      for (size_t i = 0; i < 12; ++i) {
+        EXPECT_EQ(trace.flatSeals[i].first, i);
+        EXPECT_EQ(trace.flatSeals[i].second, (1u << i) - 1);
+      }
+      EXPECT_EQ(controlFault_.completedSeals, 0xfffu);
+      controlFault_.sharedReads.reset();
+      controlFault_.publicationChild = Uuid::zero();
+    }
+    auto pinReq = readRequest(mutation.begin.object);
+    auto pinned = blockingWait(metaClient_->acquireEcReadV2(pinReq));
+    ASSERT_OK(pinned);
+    EXPECT_EQ(pinned->contentSha256, mutation.begin.contentSha256);
+    for (size_t i = 0; i != 12; ++i) {
+      std::string data;
+      for (uint32_t b = 0; b < blocks; ++b) {
+        auto read = readOne(*pinned, i, b);
+        ASSERT_OK(read);
+        EXPECT_EQ(read->blockIndex, b);
+        data.append(read->payload.data);
+      }
+      EXPECT_EQ(data, mutation.shards[i]);
+    }
+    auto release = request<ReleaseEcReadV2Req>();
+    release.object = mutation.begin.object;
+    release.pin = pinReq.pin;
+    ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+  }
 };
 
 TEST_F(TestEcV2NativePublishBatch, JoinsFailedReadBatchBeforeRetryingPublication) {
   static_assert(kShardBytes <= storage::kEcIntegrityBlockBytes);
-  auto create = request<CreateEcFileV2Req>();
-  create.path = PathAt(parent_, "flat-publish-batch");
-  create.shardBytes = kShardBytes;
-  auto created = blockingWait(metaClient_->createEcFileV2(create));
-  ASSERT_OK(created);
-  const auto object = created->object.object;
   Mutation mutation;
-  ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 71));
-  ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
-
-  // Trace only Meta verification. Hold shard 0's real response and corrupt
-  // the block index in shard 1's reply without changing any stored bytes.
+  ASSERT_NO_FATAL_FAILURE(stage(mutation, kShardBytes));
+  auto restore = disableMetaRetries();
+  // Hold shard 0's real response and corrupt shard 1's returned block index.
   auto gate = std::make_shared<PublicationReadGate>();
   auto trace = std::make_shared<SharedReadTrace>();
-  trace->child = mutation.begin.operation;
   trace->gates[0] = gate;
-  {
-    std::lock_guard lock(controlFault_.mutex);
-    controlFault_.sharedReads = trace;
-    controlFault_.publicationChild = trace->child;
-    controlFault_.damageReadReply = true;
-  }
+  watch(mutation, trace, true);
   auto checkFailedBatch = [&](size_t returning) {
     EXPECT_EQ(trace->reads, 4u);
     EXPECT_EQ(trace->returning, returning);
     EXPECT_EQ(trace->blocks[0], 0x00fu);
     EXPECT_EQ(controlFault_.completedReads, 0x00fu);
-    // Flat V2 issues a combined ReadBlock | Seal grant.
-    EXPECT_EQ(trace->workerSeals, 0u);
-    EXPECT_TRUE(trace->verifierSeals.empty());
-    EXPECT_EQ(controlFault_.completedSeals, 0u);
+    checkNoSeals(*trace);
   };
   auto pending = std::async(std::launch::async, [&] {
     return blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
@@ -2432,66 +2535,118 @@ TEST_F(TestEcV2NativePublishBatch, JoinsFailedReadBatchBeforeRetryingPublication
     ASSERT_TRUE(trace->changed.wait_for(lock, std::chrono::seconds(5), [&] { return trace->returning >= 3; }));
     checkFailedBatch(3);
   }
-  auto checkPreparing = [&] {
-    auto get = request<GetEcOperationV2Req>();
-    get.object = object;
-    get.operation = mutation.begin.operation;
-    auto observed = blockingWait(metaClient_->getEcOperationV2(get));
-    ASSERT_OK(observed);
-    EXPECT_EQ(observed->record.state, EcOperationState::Preparing);
-    EXPECT_FALSE(observed->drain);
-  };
-  ASSERT_NO_FATAL_FAILURE(checkPreparing());
+  ASSERT_NO_FATAL_FAILURE(checkPreparing(mutation));
   ASSERT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
   gate->release.post();
   unblock.dismiss();
   ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   ASSERT_ERROR(pending.get(), StorageClientCode::kProtocolMismatch);
-  ASSERT_NO_FATAL_FAILURE(checkPreparing());
-
-  auto retry = std::make_shared<SharedReadTrace>();
-  retry->child = trace->child;
+  EXPECT_EQ(replyDrop_.snapshot().calls, 1u);
+  ASSERT_NO_FATAL_FAILURE(checkPreparing(mutation));
   {
     std::lock_guard lock(controlFault_.mutex);
     checkFailedBatch(4);
-    controlFault_.damageReadReply = false;
-    controlFault_.completedReads = 0;
-    controlFault_.sharedReads = retry;
   }
+
+  auto retry = std::make_shared<SharedReadTrace>();
+  watch(mutation, retry);
   auto published = blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
   ASSERT_OK(published);
-  ASSERT_TRUE(published->drain);
-  EXPECT_EQ(published->drain->state, EcV2DrainState::Published);
-  EXPECT_EQ(published->drain->acknowledgedEndpoints, 12);
+  EXPECT_EQ(replyDrop_.snapshot().calls, 2u);
   {
     std::lock_guard lock(controlFault_.mutex);
-    EXPECT_EQ(retry->reads, 12u);
-    EXPECT_EQ(retry->returning, 12u);
-    EXPECT_EQ(retry->blocks[0], 0xfffu);
-    EXPECT_EQ(controlFault_.completedReads, 0xfffu);
-    EXPECT_EQ(retry->requests.size(), 12u);
+    ASSERT_EQ(retry->requests.size(), 12u);
     for (size_t i = 0; i < retry->requests.size(); ++i) {
       EXPECT_EQ(size_t(retry->requests[i].first) / 4, i / 4);
     }
-    EXPECT_EQ(retry->workerSeals, 12u);
-    EXPECT_TRUE(retry->verifierSeals.empty());
-    EXPECT_EQ(controlFault_.completedSeals, 0xfffu);
-    controlFault_.sharedReads.reset();
-    controlFault_.publicationChild = Uuid::zero();
   }
-  auto pinReq = readRequest(object);
-  auto pinned = blockingWait(metaClient_->acquireEcReadV2(pinReq));
-  ASSERT_OK(pinned);
-  EXPECT_EQ(pinned->contentSha256, mutation.begin.contentSha256);
-  for (size_t i = 0; i != 12; ++i) {
-    auto read = readOne(*pinned, i);
-    ASSERT_OK(read);
-    EXPECT_EQ(read->payload.data, mutation.shards[i]);
+  ASSERT_NO_FATAL_FAILURE(checkPublished(mutation, *published, *retry));
+}
+
+TEST_F(TestEcV2NativePublishBatch, ResumesOnlyBusyTailAndStopsOnPermanentOrRepeatedFailure) {
+  Mutation mutation;
+  ASSERT_NO_FATAL_FAILURE(stage(mutation, storage::kEcIntegrityBlockBytes + 7));
+  auto restore = disableMetaRetries();
+  enum class Fault { AllBusy, BusyAndDamaged, BusyTwice, BusyOnce };
+  struct Scenario {
+    Fault fault;
+    size_t refusals, firstBatch, total;
+  };
+  size_t calls = 0;
+  for (auto [fault, refusals, firstBatch, total] : {Scenario{Fault::AllBusy, 4, 4, 4},
+                                                   Scenario{Fault::BusyAndDamaged, 1, 7, 7},
+                                                   Scenario{Fault::BusyTwice, 2, 8, 9},
+                                                   Scenario{Fault::BusyOnce, 1, 8, 25}}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    const bool all = fault == Fault::AllBusy;
+    const bool mixed = fault == Fault::BusyAndDamaged;
+    auto trace = std::make_shared<SharedReadTrace>();
+    trace->busyMask = all ? 0xf : 1;
+    trace->busyBlock = all ? 0 : 1;
+    trace->refusalsLeft = refusals;
+    watch(mutation, trace, mixed);
+    auto published = blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
+    ++calls;
+    EXPECT_EQ(replyDrop_.snapshot().calls, calls);
+    if (fault != Fault::BusyOnce) {
+      ASSERT_ERROR(published, mixed ? StorageClientCode::kProtocolMismatch : StorageClientCode::kResourceBusy);
+      ASSERT_NO_FATAL_FAILURE(checkPreparing(mutation));
+    } else {
+      ASSERT_OK(published);
+    }
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      EXPECT_EQ(trace->refusalsLeft, 0u);
+      ASSERT_EQ(trace->busy.size(), refusals);
+      if (fault != Fault::BusyOnce) checkNoSeals(*trace);
+      ASSERT_EQ(trace->requests.size(), total);
+      ASSERT_EQ(trace->returnedAtRead.size(), total);
+      EXPECT_EQ(trace->returning, total - refusals);
+      // In-batch RPC order is unconstrained across shards, never within a shard.
+      std::array<uint32_t, 4> next{};
+      for (size_t i = 0; i < firstBatch; ++i) {
+        const auto [shard, block] = trace->requests[i];
+        ASSERT_LT(shard, next.size());
+        EXPECT_EQ(block, next[shard]);
+        ++next[shard];
+      }
+      for (size_t i = 0; i < next.size(); ++i) {
+        EXPECT_EQ(next[i], all || (mixed && i == 1) ? 1u : 2u);
+      }
+      // Only shard 0's seven-byte tail may be retried. Every later request
+      // must observe the return of all previous requests, including refusals.
+      for (size_t i = firstBatch; i < total; ++i) {
+        EXPECT_EQ(trace->returnedAtRead[i], i);
+        EXPECT_EQ(trace->requests[i].first, i == 8 ? 0u : 4u + (i - 9) / 2);
+        EXPECT_EQ(trace->requests[i].second, i == 8 ? 1u : (i - 9) % 2);
+      }
+    }
+    if (published) {
+      ASSERT_NO_FATAL_FAILURE(checkPublished(mutation, *published, *trace));
+    }
   }
-  auto release = request<ReleaseEcReadV2Req>();
-  release.object = object;
-  release.pin = pinReq.pin;
-  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+}
+
+class TestEcV2NativeSingleAdmission : public TestEcV2NativePublishBatch {
+ protected:
+  uint32_t ecAdmissionLimit() const override { return 1; }
+};
+
+TEST_F(TestEcV2NativeSingleAdmission, PublishesWithOneStoragePermitAndFourClientReads) {
+  Mutation mutation;
+  ASSERT_NO_FATAL_FAILURE(stage(mutation, storage::kEcIntegrityBlockBytes + 7));
+  auto restore = disableMetaRetries();
+  auto trace = std::make_shared<SharedReadTrace>();
+  watch(mutation, trace);
+  auto published = blockingWait(metaClient_->publishEcMutationV2(mutation.publish));
+  ASSERT_OK(published);
+  EXPECT_EQ(replyDrop_.snapshot().calls, 1u);
+  ASSERT_NO_FATAL_FAILURE(checkPublished(mutation, *published, *trace));
+  // Real admission depends on the worker schedule. At most three peers can
+  // be refused before a partially successful four-shard batch falls back.
+  std::lock_guard lock(controlFault_.mutex);
+  EXPECT_LE(trace->busy.size(), 3u);
+  RecordProperty("storage_busy_replies", std::to_string(trace->busy.size()));
 }
 
 TEST_F(TestEcV2NativeLifecycle, BadParityCannotPublishAndUnavailableHistoricalTargetsDoNotBlockAcquire) {

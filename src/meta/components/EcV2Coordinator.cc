@@ -443,11 +443,14 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
   }
   // Each task writes one row, reads its blocks in order and uses only the
   // grant issued above. The shared deadline includes waiting for earlier rows.
+  std::array<uint32_t, 12> nextBlock{};
   auto readShard = [&](size_t i) -> CoTryTask<Void> {
     const auto &allocation = (*snapshot.allocations)[i];
     const auto &fragment = allocation.fragment;
     bytes[i].reserve(fragment.integrity.wholeLength);
-    for (uint32_t block = 0; block != fragment.integrity.blockCount; ++block) {
+    // A busy read may resume after all peers have joined. Only complete,
+    // verified replies advance the cursor.
+    for (auto &block = nextBlock[i]; block != fragment.integrity.blockCount; ++block) {
       if (SteadyClock::now() >= deadline) co_return makeError(MetaCode::kOperationTimeout);
       auto current = route(allocation.endpoint());
       CO_RETURN_ON_ERROR(current);
@@ -468,7 +471,7 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
     if (i < 10) logical[i] = bytes[i];
     co_return Void{};
   };
-  CO_RETURN_ON_ERROR(co_await forEachPublicationItem(bytes.size(), readShard));
+  CO_RETURN_ON_ERROR(co_await forEachPublicationItem<PublicationRetry::ResumeBusyReads>(bytes.size(), readShard));
   const auto &format = manifest.fragments[0].integrity;
   CO_RETURN_ON_ERROR(storage::EcCodec::verify(
       views,

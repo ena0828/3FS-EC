@@ -232,6 +232,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             code = (meta / fixture).read_text(encoding="utf-8")
             expected.extend(suite + "." + case for suite, case in re.findall(
                 r"^\s*TEST_F\(\s*(\w+)\s*,\s*(\w+)\s*\)", code, re.M))
+        expected.extend(suite + "." + case for suite, case in re.findall(
+            r"^\s*TEST_F\(\s*(TestEcV2Native(?:PublishBatch|SingleAdmission))\s*,\s*(\w+)\s*\)", included, re.M))
         expected.extend((
             "TestEcRmwMaximumTtl.ExactExpirySurvivesAdjacentSecondAndFencesReplay",
             "TestEcMountedOpenRecovery.DefaultReadWindowRetainsExclusiveDebtUntilFlush",
@@ -243,7 +245,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 59)
+        self.assertEqual(len(cases), 62)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
