@@ -559,7 +559,106 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
     auto actual = bind(*direct);
     ASSERT_OK(actual);
     EXPECT_TRUE((*actual)->supportsHelperDirect());
-    ASSERT_OK(bind(*direct, true));
+    auto suffix = bind(*direct, true);
+    ASSERT_OK(suffix);
+    ASSERT_TRUE(client->calls.empty());
+
+    // A clean partial Begin supplies the first observation. Only Reconcile
+    // can authorize skipping that block, independently for each allocation.
+    EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+    EcStageStateV2 partial;
+    partial.state = 1;
+    partial.prefixBytes = kEcIntegrityBlockBytes;
+    partial.revision = 3;
+    partial.needsReconcile = false;
+    for (uint8_t i = 0; i < p.targetCount; ++i) {
+      partial.receipt = repair_test::receipt(p.targets[i]);
+      client->beginReply = client->reconcileReply = partial;
+      ASSERT_OK(blockingWait((*suffix)->begin(*plan, i, control)));
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[0].method, "begin");
+      EXPECT_EQ(client->calls[1].method, "reconcile");
+      for (const auto &call : client->calls) {
+        EXPECT_EQ(call.transport, Policy::TcpOnly);
+        EXPECT_EQ(call.deadline, control.deadline);
+        EXPECT_EQ(call.helperBootDeadlineMicros, control.helperBootDeadlineMicros);
+      }
+      client->calls.clear();
+    }
+    ASSERT_OK(blockingWait((*suffix)->helperDirectBlock(*plan, 0, control)));
+    EXPECT_TRUE(client->calls.empty());
+
+    partial.receipt = repair_test::receipt(p.targets[0]);
+    for (int fault : {0, 1, 2, 3, 4}) {
+      SCOPED_TRACE(fault);
+      auto attempt = bind(*direct, true);
+      ASSERT_OK(attempt);
+      client->beginReply = client->reconcileReply = partial;
+      switch (fault) {
+        case 0: --client->reconcileReply->revision; break;
+        case 1: client->reconcileReply->prefixBytes = 0; break;
+        case 2: client->reconcileReply->pendingBlock = true; break;
+        case 3: client->reconcileReply->needsReconcile = true; break;
+        case 4: client->reconcileReply->receipt.identity.allocation = Uuid::random(); break;
+      }
+      ASSERT_ERROR(blockingWait((*attempt)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[1].method, "reconcile");
+      client->calls.clear();
+      ASSERT_ERROR(blockingWait((*attempt)->helperDirectBlock(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 1u);
+      EXPECT_EQ(client->calls.front().method, "clocked-direct");
+      client->calls.clear();
+    }
+    // A reopened stage, a pending intent and an unexpected revision must
+    // still take the full observation path even on a fresh adapter.
+    client->queryError = StatusCode::kTokenMismatch;
+    for (int fault : {0, 1, 2}) {
+      SCOPED_TRACE(fault);
+      auto attempt = bind(*direct);
+      ASSERT_OK(attempt);
+      client->beginReply = partial;
+      client->beginReply->needsReconcile = fault == 0;
+      client->beginReply->pendingBlock = fault == 1;
+      if (fault != 0) ++client->beginReply->revision;
+      ASSERT_ERROR(blockingWait((*attempt)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[1].method, "query");
+      client->calls.clear();
+    }
+    client->queryError.reset();
+
+    // A simulated dispatch without an ACK forces Query despite a clean Begin.
+    // A newly observed intent cannot disappear before the next barrier.
+    client->dispatchClockedDirect = true;
+    ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 1, control)), StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_EQ(client->calls.size(), 1u);
+    EXPECT_EQ(client->calls.front().method, "clocked-direct");
+    client->dispatchClockedDirect = false;
+    client->calls.clear();
+    for (uint8_t i = 0; i < p.targetCount; ++i) {
+      partial.receipt = repair_test::receipt(p.targets[i]);
+      client->beginReply = client->queryReply = client->reconcileReply = partial;
+      client->queryReply->pendingBlock = true;
+      ++client->queryReply->revision;
+      ASSERT_ERROR(blockingWait((*suffix)->begin(*plan, i, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 3u);
+      EXPECT_EQ(client->calls[1].method, "query");
+      client->calls.clear();
+      client->reconcileReply = client->queryReply;
+      ASSERT_OK(blockingWait((*suffix)->begin(*plan, i, control)));
+      ASSERT_EQ(client->calls.size(), 3u);
+      client->calls.clear();
+    }
+    ASSERT_OK(blockingWait((*suffix)->helperDirectBlock(*plan, 0, control)));
+    EXPECT_TRUE(client->calls.empty());
+    ASSERT_ERROR(blockingWait((*suffix)->helperDirectBlock(*plan, 1, control)), StatusCode::kIOError);
+    ASSERT_EQ(client->calls.size(), 1u);
+    EXPECT_EQ(client->calls.front().method, "clocked-direct");
+    client->calls.clear();
+    client->queryReply.reset();
+    client->beginReply.reset();
+    client->reconcileReply.reset();
     ASSERT_ERROR(bind(std::nullopt, true), StatusCode::kInvalidArg);
     auto oneBlock = issueEcHelperDirectDelegation(**helperKey, **plan, append, query, 1, 1000, 30);
     ASSERT_OK(oneBlock);

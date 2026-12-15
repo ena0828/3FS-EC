@@ -1835,16 +1835,18 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     bool reuse;
     bool loseLastReply = false;
     bool beginUnconfirmed = false;
+    bool reopen = true;
   };
   const Trial trials[] = {
       {{0}, {3, 0}, true},     {{0, 11}, {0, 0}, true},       {{0, 11}, {3, 1}, false},
       {{0, 11}, {3, 1}, true}, {{0, 11}, {2, 4}, true, true}, {{0, 11}, {4, 4}, true},
       {{11}, {1, 0}, true, false, true},
+      {.missing = {0, 11}, .completed = {3, 1}, .reuse = true, .reopen = false},
   };
   folly::CPUThreadPoolExecutor executor(2);
   for (const auto &trial : trials) {
-    SCOPED_TRACE(fmt::format("targets={} prefix={}/{} reuse={}", trial.missing.size(),
-                             trial.completed[0], trial.completed[1], trial.reuse));
+    SCOPED_TRACE(fmt::format("targets={} prefix={}/{} reuse={} reopen={}", trial.missing.size(),
+                             trial.completed[0], trial.completed[1], trial.reuse, trial.reopen));
     auto value = prepare(trial.missing, bytes, 2);
     ASSERT_OK(value);
     ASSERT_OK(beginDirect(*value));
@@ -1872,23 +1874,32 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
           ASSERT_TRUE(directTrace().tcp);
           ASSERT_EQ(directTrace().shutdownResult, 0);
         } else {
-          ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(std::move(append), control())));
+          auto acknowledged = blockingWait(client_->appendEcStageV2Controlled(std::move(append), control()));
+          ASSERT_OK(acknowledged);
+          if (!trial.reopen) {
+            ASSERT_FALSE(acknowledged->needsReconcile);
+            ASSERT_FALSE(acknowledged->pendingBlock);
+            ASSERT_EQ(acknowledged->revision, 1 + 2 * (b + 1));
+            ASSERT_EQ(acknowledged->prefixBytes, (b + 1) * kEcIntegrityBlockBytes);
+          }
         }
       }
       const auto start = trial.reuse ? trial.completed[i] : 0u;
       common = std::min(common, start);
       for (uint32_t b = start; b < value->plan->blockCount(); ++b) expected.emplace_back(fixed.request.targetId, b);
     }
-    ASSERT_NO_FATAL_FAILURE(reopenStorage());
-    armDirect(*value);
-    for (uint8_t i = 0; i < trial.missing.size(); ++i) {
-      const auto &fixed = value->bindings.targets[i];
-      auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
-      ASSERT_OK(state);
-      ASSERT_TRUE(state->needsReconcile);
-      ASSERT_EQ(state->state, 1);
-      ASSERT_EQ(state->prefixBytes, std::min(bytes, trial.completed[i] * kEcIntegrityBlockBytes));
+    if (trial.reopen) {
+      ASSERT_NO_FATAL_FAILURE(reopenStorage());
+      for (uint8_t i = 0; i < trial.missing.size(); ++i) {
+        const auto &fixed = value->bindings.targets[i];
+        auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+        ASSERT_OK(state);
+        ASSERT_TRUE(state->needsReconcile);
+        ASSERT_EQ(state->state, 1);
+        ASSERT_EQ(state->prefixBytes, std::min(bytes, trial.completed[i] * kEcIntegrityBlockBytes));
+      }
     }
+    armDirect(*value);
     auto wire = directRequest(*value);
     ASSERT_OK(wire);
     EcRepairObservation observation;
@@ -1923,6 +1934,12 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     EXPECT_EQ(metrics.at(EcRepairPoint::NativeHelper).succeeded, value->plan->blockCount());
     EXPECT_EQ(metrics.at(EcRepairPoint::NativeHelper).apiInvocations, chains);
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::HelperDirect).entered, chains);
+    // Count only adapter calls. The last hop still probes every selected
+    // allocation before Append and does not share this client observation.
+    const auto queries = trial.reopen ? trial.missing.size() : 0u;
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Query).entered, queries);
+    EXPECT_EQ(metrics.at(EcRepairPoint::NativeBegin).apiInvocations,
+              2 * trial.missing.size() + queries + trial.beginUnconfirmed);
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Reconcile).entered, trial.missing.size());
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Seal).entered, trial.missing.size());
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Begin).entered, trial.missing.size() + trial.beginUnconfirmed);

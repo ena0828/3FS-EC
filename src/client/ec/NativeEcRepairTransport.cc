@@ -218,7 +218,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   // A resumed direct chain can have appended without returning its small ACK.
   // Re-establish the original allocation's durable state even when a fresh
   // adapter has no in-memory uncertainty from that prior process.
-  if (direct_) unconfirmed_[target].store(true);
+  const bool priorUnconfirmed = direct_ && unconfirmed_[target].exchange(true);
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
   storage::EcStageProgress progress;
@@ -243,10 +243,16 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     if (result->needsReconcile || result->pendingBlock) unconfirmed_[target].store(true);
   }
   if (direct_ || unconfirmed_[target].load()) {
-    // Begin supplies a verified prefix for an initial reservation. Reconcile
-    // observes progress since Begin and confirms it under the allocation lock.
+    // A confirmed Begin matched the full writer and the current stage record.
+    // A clean partial prefix has one reservation revision plus an intent and
+    // completion per block. Observe it directly against the mandatory barrier.
+    // Keep Query for local uncertainty, reopened stages and other transitions.
     const bool initialReservation = result && storage::EcStageProgress::confirmedEmpty(*result);
-    if (!initialReservation) {
+    const bool cleanPartial = direct_ && !priorUnconfirmed && result && !result->needsReconcile &&
+                              progress.state == 1 && !progress.pending && progress.prefix > 0 &&
+                              progress.prefix < request.request.integrity.wholeLength &&
+                              progress.revision == 1 + 2 * progress.nextBlock();
+    if (!initialReservation && !cleanPartial) {
       if (auto active = check(plan, control); !active) co_return failure(active.error());
       EcQueryStageV2Req query{request.request, request.grant};
       metric.noteInvocation();
