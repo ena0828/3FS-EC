@@ -300,7 +300,20 @@ TEST_F(TestEcFileTree, RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBu
   RecordProperty("retirement_range_finish_bytes", std::to_string(f.lastUsage.totalBytes()));
   RecordProperty("retirement_range_finish_operations", std::to_string(f.lastUsage.keyOperations));
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }));
+  auto observed = [&](Tx &t) { return TreeReads::observe(t, intent, target.key.get()); };
+  ASSERT_OK(runTreeRead(f, observed));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  EXPECT_LE(f.lastUsage.totalBytes(), 2u << 20);
+  EXPECT_LE(f.lastUsage.keyOperations, 8192u);
+  RecordProperty("retirement_range_replay_bytes", std::to_string(f.lastUsage.totalBytes()));
+  RecordProperty("retirement_range_replay_operations", std::to_string(f.lastUsage.keyOperations));
+  const auto verified = f.lastUsage;
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); }));
+  // Full replay authenticates all 96 references while reading each per-source
+  // retirement record once, just like the structural inspection.
+  EXPECT_EQ(f.lastUsage.keyOperations, verified.keyOperations);
+  EXPECT_EQ(f.lastUsage.readBytes, verified.readBytes);
+  EXPECT_EQ(f.lastUsage.conflictBytes, verified.conflictBytes);
   for (size_t n = 0; n < 8; ++n) {
     auto manifest = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, n, 1); });
     ASSERT_OK(manifest);
@@ -319,11 +332,15 @@ TEST_F(TestEcFileTree, RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBu
   }
   const auto key = retirementRecordKey(physical[11].endpoint());
   ASSERT_OK(f.run([&](Tx &t) { return t.clear(key); }));
+  ASSERT_ERROR(runTreeRead(f, observed), StatusCode::kDataCorruption);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); }), StatusCode::kDataCorruption);
   ASSERT_OK(f.run([&](Tx &t) { return store(t, key, retirements[11]); }));
   auto corrupt = retirements[11];
   corrupt.completion->observation.claims.bootNonce = Uuid::random();
   ASSERT_OK(f.run([&](Tx &t) { return store(t, key, corrupt); }));
+  ASSERT_ERROR(runTreeRead(f, observed), StatusCode::kDataCorruption);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); }), StatusCode::kDataCorruption);
   ASSERT_OK(f.run([&](Tx &t) { return store(t, key, retirements[11]); }));
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }));

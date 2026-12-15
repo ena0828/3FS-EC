@@ -139,6 +139,9 @@ TEST_F(TestEcFileTree, RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcqu
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, authority, revocations); }));
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, **key); }));
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, **key); }));
+  // A Zero-only range has no Storage receipt and needs no observation key.
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::observe(t, intent, makeError(StatusCode::kInvalidConfig)); }));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   closed = f.run([&](Tx &t) { return EcFileSessionCatalog::get(t, f.birth.object, opening->session, opening->owner); });
   ASSERT_OK(closed);
   EXPECT_EQ(closed->state, EcFileSessionState::Closed);
@@ -182,6 +185,8 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   EXPECT_TRUE(same(*original, *recovered));
   EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   ASSERT_TRUE(recovered->stripes[0].snapshot);
+  auto withoutKey = [&](Tx &t) { return TreeReads::observe(t, intent, makeError(StatusCode::kInvalidConfig)); };
+  ASSERT_OK(runTreeRead(f, withoutKey));
   EXPECT_EQ(recovered->stripes[0].snapshot->pin, intent.selection.pins[0].pin);
   auto retained = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
   ASSERT_OK(retained);
@@ -206,6 +211,7 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   auto drain = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); });
   ASSERT_OK(drain);
+  ASSERT_OK(runTreeRead(f, withoutKey));
   for (size_t n = 0; n < 12; ++n) {
     if (n == 11)
       ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }),
@@ -258,10 +264,85 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
     ASSERT_OK(
         runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, 0, *target.key, *evidence); }));
   }
-  auto released = runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); });
+  auto finish = [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); };
+  auto observe = [&](Tx &t) { return TreeReads::observe(t, intent, target.key.get()); };
+  auto competing = f.engine->createReadWriteTransaction();
+  Tx losing(*competing, TreeReads::transactionProfile());
+  ASSERT_OK(blockingWait(finish(losing)));
+  auto released = runTreeRead(f, finish);
   ASSERT_OK(released);
   EXPECT_EQ(released->state, EcTreeReadState::Released);
-  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }));
+  ASSERT_ERROR(blockingWait(losing.commit()), TransactionCode::kConflict);
+  ASSERT_ERROR(runTreeRead(f, withoutKey), StatusCode::kInvalidConfig);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  {
+    // A different key cannot authenticate this historical ACK. The failed
+    // observation must leave the committed range and its counters untouched.
+    const auto path = target.keys.path() / "other.key";
+    {
+      std::ofstream file(path.string(), std::ios::binary);
+      file << std::string(32, 'r');
+      ASSERT_TRUE(file.good());
+    }
+    ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+    auto other = storage::EcScopeControlKey::loadFile(std::filesystem::path(path.string()));
+    ASSERT_OK(other);
+    ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::observe(t, intent, other->get()); }),
+                 StatusCode::kAuthenticationFail);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  }
+  {
+    auto raw = f.engine->createReadWriteTransaction();
+    Tx txn(*raw, TreeReads::transactionProfile());
+    const auto id = idKey(kv::KeyPrefix::EcTreeSourcePin, f.birth.object, intent.selection.pins[0].pin);
+    auto source = blockingWait(require<EcTreeSourcePinRecord>(txn, id));
+    ASSERT_OK(source);
+    ASSERT_TRUE(source->drain && source->drain->observations[11]);
+    const auto reject = [&](status_code_t expected) {
+      const auto before = txn.usage().mutationBytes;
+      ASSERT_ERROR(blockingWait(observe(txn)), expected);
+      ASSERT_ERROR(blockingWait(finish(txn)), expected);
+      EXPECT_EQ(txn.usage().mutationBytes, before);
+    };
+    // Each change is confined to this uncommitted transaction. A damaged
+    // boot nonce is still well formed and must fail authentication.
+    auto changed = *source;
+    changed.drain->observations[11]->ack.claims.bootNonce = Uuid::random();
+    ASSERT_OK(blockingWait(store(txn, id, changed)));
+    ASSERT_NO_FATAL_FAILURE(reject(StatusCode::kAuthenticationFail));
+    changed = *source;
+    changed.drain->identity.revocationId = Uuid::random();
+    ASSERT_OK(blockingWait(store(txn, id, changed)));
+    ASSERT_NO_FATAL_FAILURE(reject(StatusCode::kDataCorruption));
+    changed = *source;
+    changed.drain->observations[11].reset();
+    ASSERT_OK(blockingWait(store(txn, id, changed)));
+    ASSERT_NO_FATAL_FAILURE(reject(StatusCode::kDataCorruption));
+    ASSERT_OK(blockingWait(txn.clear(id)));
+    ASSERT_NO_FATAL_FAILURE(reject(StatusCode::kDataCorruption));
+  }
+  auto replay = runTreeRead(f, finish);
+  ASSERT_OK(replay);
+  EXPECT_TRUE(same(*replay, *released));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto observed = runTreeRead(f, observe);
+  ASSERT_OK(observed);
+  EXPECT_TRUE(same(*observed, *released));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  const auto lookup = f.lastUsage;
+  auto repeat = [&](Tx &t) { return TreeReads::acquire(t, intent, target.key.get()); };
+  auto closeAgain = [&](Tx &t) {
+    return TreeReads::startClosing(t, intent, target.authority, revocations, target.key.get());
+  };
+  ASSERT_OK(runTreeRead(f, repeat));
+  EXPECT_EQ(f.lastUsage.keyOperations, lookup.keyOperations);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_OK(runTreeRead(f, closeAgain));
+  EXPECT_EQ(f.lastUsage.keyOperations, lookup.keyOperations);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }), StatusCode::kInvalidConfig);
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }),
+               StatusCode::kInvalidConfig);
   session =
       f.run([&](Tx &t) { return EcFileSessionCatalog::get(t, f.birth.object, opening->session, opening->owner); });
   ASSERT_OK(session);

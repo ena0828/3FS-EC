@@ -70,6 +70,9 @@ class EcTreeSourcePinCatalog {
   // different txn. Fresh Data pin only; Zero must not call this factory.
   static CoTryTask<EcTreeSourcePinEvidence> pinExactSource(Tx &, const EcTreeSourcePinIntent &);
   static CoTryTask<EcTreeSourcePinRecord> query(Tx &, const EcTreeSourcePinIntent &);
+  static CoTryTask<EcTreeSourcePinRecord> observeRelease(Tx &, const EcTreeSourcePinIntent &,
+                                                        const storage::EcScopeControlKey &,
+                                                        const Uuid &authority, const Uuid &revocation);
   static CoTryTask<EcTreeSourcePinEvidence> reserveIssuance(Tx &, const EcTreeSourcePinIntent &);
   // Commit T0 before issuing controls; do every Storage call outside txn.
   // Any semantic error requires discarding the complete caller transaction.
@@ -100,7 +103,13 @@ class EcTreeSourcePinCatalog {
   friend class EcSharedRepairCatalog;
   // A shared layout may reuse the birth it just validated in this same
   // transaction. All mutable pin, manifest and allocation reads still run.
-  static CoTryTask<EcTreeSourcePinRecord> queryWithBirth(Tx &, const EcTreeSourcePinIntent &, const EcTreeBirth *);
+  struct ReleaseObservation {
+    const storage::EcScopeControlKey &key;
+    Uuid authority;
+    Uuid revocation;
+  };
+  static CoTryTask<EcTreeSourcePinRecord> queryWithBirth(Tx &, const EcTreeSourcePinIntent &, const EcTreeBirth *,
+                                                        std::optional<ReleaseObservation> = {});
   static CoTryTask<EcTreeSourcePinEvidence> pinSource(Tx &, const EcTreeSourcePinIntent &);
   // For a fresh range, derive the slot inside this attempt. Zero needs no pin.
   static CoTryTask<std::optional<EcTreeSourcePinEvidence>> pinReadSlot(EcTreeContext &, uint64_t stripe,

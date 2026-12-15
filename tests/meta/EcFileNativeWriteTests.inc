@@ -778,6 +778,55 @@ TEST_F(TestEcFileNativeWrite, WriteOnlyZeroThenDataPatchPublishesAndReadsThrough
     wrong.claimId = Uuid::random();
     ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(wrong)), StatusCode::kTokenMismatch);
   }
+  // The old range remains observable after unlink, session close, retirement
+  // and physical collection. None of these replays may return a data grant.
+  auto history = request<QueryEcTreeReadReq>();
+  history.intent = release.intent;
+  auto observation = blockingWait(metaClient_->queryEcTreeRead(history));
+  ASSERT_OK(observation);
+  EXPECT_FALSE(observation->read);
+  EXPECT_TRUE(serde::equals(observation->record, released->record));
+  auto repeatedRelease = blockingWait(metaClient_->releaseEcTreeRead(release));
+  ASSERT_OK(repeatedRelease);
+  EXPECT_FALSE(repeatedRelease->read);
+  EXPECT_TRUE(serde::equals(repeatedRelease->record, released->record));
+  acquire.stripeIndex.reset();
+  auto repeatedAcquire = blockingWait(metaClient_->acquireEcTreeRead(acquire));
+  ASSERT_OK(repeatedAcquire);
+  EXPECT_FALSE(repeatedAcquire->read);
+  EXPECT_TRUE(serde::equals(repeatedAcquire->record, released->record));
+  auto changedRelease = release;
+  changedRelease.revocations[0] = Uuid::random();
+  ASSERT_ERROR(blockingWait(metaClient_->releaseEcTreeRead(changedRelease)), StatusCode::kTokenMismatch);
+  {
+    // Each RPC sees a fresh transaction. Inject only into this test's private
+    // FDB, and restore the original evidence even when a negative check fails.
+    using namespace ec_tree_detail;
+    const auto id = idKey(kv::KeyPrefix::EcTreeSourcePin, created->object.object, acquire.intent.selection.pins[0].pin);
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    auto original = blockingWait(require<EcTreeSourcePinRecord>(*raw, id));
+    ASSERT_OK(original);
+    ASSERT_EQ(original->state, EcTreeSourcePinState::Released);
+    ASSERT_TRUE(original->drain && original->drain->observations[11]);
+    auto damaged = *original;
+    damaged.drain->observations[11]->ack.claims.bootNonce = Uuid::random();
+    ASSERT_OK(blockingWait(store(*raw, id, damaged)));
+    SCOPE_EXIT {
+      auto restore = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(restore);
+      ASSERT_OK(blockingWait(store(*restore, id, *original)));
+      ASSERT_OK(blockingWait(restore->commit()));
+    };
+    ASSERT_OK(blockingWait(raw->commit()));
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcTreeRead(history)), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR(blockingWait(metaClient_->releaseEcTreeRead(release)), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeRead(acquire)), StatusCode::kAuthenticationFail);
+  }
+  auto restored = blockingWait(metaClient_->queryEcTreeRead(history));
+  ASSERT_OK(restored);
+  EXPECT_FALSE(restored->read);
+  EXPECT_TRUE(serde::equals(restored->record, released->record));
   oldOpen = blockingWait(metaClient_->openEcFileSession(open));
   ASSERT_OK(oldOpen);
   EXPECT_EQ(oldOpen->session.state, EcFileSessionState::Closed);

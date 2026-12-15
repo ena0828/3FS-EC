@@ -46,9 +46,9 @@ CoTryTask<EcTreeReadRsp> MetaOperator::acquireEcTreeRead(AcquireEcTreeReadReq re
   // The wire owner is informational. Bind the actual effective authenticated
   // UID and client namespace exactly as the permanent file-session service.
   req.intent.owner = EcOwner{req.user.uid, req.client.uuid};
-  auto work = [request = req](Catalog::Tx &txn) -> CoTryTask<EcTreeReadRsp> {
+  auto work = [request = req, key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) -> CoTryTask<EcTreeReadRsp> {
     if (!request.stripeIndex) {
-      auto record = co_await Catalog::acquire(txn, request.intent);
+      auto record = co_await Catalog::acquire(txn, request.intent, key.get());
       CO_RETURN_ON_ERROR(record);
       co_return response(std::move(*record));
     }
@@ -77,7 +77,9 @@ CoTryTask<EcTreeReadRsp> MetaOperator::queryEcTreeRead(QueryEcTreeReadReq req) {
   req.intent.owner = EcOwner{req.user.uid, req.client.uuid};
   auto value = co_await treeReadTransaction<EcTreeReadRecord>(
       kvEngine_,
-      [intent = req.intent](Catalog::Tx &txn) { return Catalog::query(txn, intent); },
+      [intent = req.intent, key = ecV2Coordinator_->controlKeyForObservation()](Catalog::Tx &txn) {
+        return Catalog::observe(txn, intent, key);
+      },
       false);
   CO_RETURN_ON_ERROR(value);
   co_return response(std::move(*value));
@@ -93,8 +95,9 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
       {},
       treeReadTransaction<EcTreeReadRecord>(
           kvEngine_,
-          [intent = req.intent, revocations = req.revocations, authority](Catalog::Tx &txn) {
-            return Catalog::startClosing(txn, intent, authority, revocations);
+          [intent = req.intent, revocations = req.revocations, authority,
+           key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) {
+            return Catalog::startClosing(txn, intent, authority, revocations, key.get());
           }));
   CO_RETURN_ON_ERROR(started);
   if (started->state == EcTreeReadState::Released) co_return response(std::move(*started));

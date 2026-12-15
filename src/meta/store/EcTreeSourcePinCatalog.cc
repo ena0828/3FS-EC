@@ -244,9 +244,15 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const Ec
   return queryWithBirth(txn, intent, nullptr);
 }
 
-CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(Tx &txn,
-                                                                       const EcTreeSourcePinIntent &intent,
-                                                                       const EcTreeBirth *checkedBirth) {
+CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::observeRelease(
+    Tx &txn, const EcTreeSourcePinIntent &intent, const storage::EcScopeControlKey &key,
+    const Uuid &authority, const Uuid &revocation) {
+  return queryWithBirth(txn, intent, nullptr, ReleaseObservation{key, authority, revocation});
+}
+
+CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(
+    Tx &txn, const EcTreeSourcePinIntent &intent, const EcTreeBirth *checkedBirth,
+    std::optional<ReleaseObservation> release) {
   CO_RETURN_ON_ERROR(validIntent(intent));
   EcTreeBirth localBirth;
   if (!checkedBirth) {
@@ -261,7 +267,16 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(Tx &txn,
   if (!same(r->intent.owner, intent.owner)) co_return makeError(MetaCode::kNoPermission);
   if (!same(r->intent, intent)) co_return makeError(StatusCode::kTokenMismatch, "exact source intent changed");
   CO_RETURN_ON_ERROR(validRecord(*r, *checkedBirth));
-  if (r->drain) CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
+  if (release) {
+    if (r->state != State::Released || !r->drain || r->drain->identity.clusterAuthority != release->authority ||
+        r->drain->identity.revocationId != release->revocation)
+      co_return makeError(StatusCode::kDataCorruption, "read release differs from the retained source");
+    // This includes checking each referenced retirement against its permanent
+    // record. Repeating the structural pass would load all those keys twice.
+    CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *r->drain, release->key, EcTerminalPurpose::ReadRelease));
+  } else if (r->drain) {
+    CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
+  }
   auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);
   CO_RETURN_ON_ERROR(m);
   if (!same(m->manifest, r->manifest) || (r->state != State::Released && (!m->pins || m->referencesReleased)))

@@ -15,8 +15,16 @@ class EcFileTreeReadCatalog {
   // One named Range profile accounts for the complete outer transaction; W0
   // constructors retain their separate 256 KiB / 1024-operation hard limit.
   static constexpr Tx::Profile transactionProfile() { return Tx::Profile::Range; }
-  static CoTryTask<EcTreeReadRecord> acquire(Tx &, const EcTreeReadIntent &);
+  // Replaying a completed Data range requires its retained release evidence.
+  // A missing key cannot certify that transition, including via startClosing.
+  static CoTryTask<EcTreeReadRecord> acquire(Tx &, const EcTreeReadIntent &,
+                                            const storage::EcScopeControlKey *key = nullptr);
+  // Structural inspection only. An RPC that can confirm a completed release
+  // must also authenticate the original per-source evidence via observe().
   static CoTryTask<EcTreeReadRecord> query(Tx &, const EcTreeReadIntent &);
+  static CoTryTask<EcTreeReadRecord> observe(Tx &,
+                                             const EcTreeReadIntent &,
+                                             Result<const storage::EcScopeControlKey *> observationKey);
   struct Reservation {
     EcTreeReadRecord range;
     EcTreeSourcePinEvidence source;
@@ -25,7 +33,8 @@ class EcFileTreeReadCatalog {
   static CoTryTask<EcTreeReadRecord> startClosing(Tx &,
                                                   const EcTreeReadIntent &,
                                                   const Uuid &authority,
-                                                  const std::array<Uuid, 8> &revocations);
+                                                  const std::array<Uuid, 8> &revocations,
+                                                  const storage::EcScopeControlKey *key = nullptr);
   static CoTryTask<EcV2DrainRecord> closingSource(Tx &, const EcTreeReadIntent &, size_t stripeIndex);
   static CoTryTask<EcV2DrainRecord> recordAck(Tx &,
                                               const EcTreeReadIntent &,

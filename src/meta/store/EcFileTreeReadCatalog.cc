@@ -140,32 +140,46 @@ Result<Void> dataIndex(const EcTreeReadRecord &r, size_t n) {
     return makeError(StatusCode::kInvalidArg, "tree read requires an actual Data stripe");
   return Void{};
 }
-CoTryTask<EcTreeReadRecord> retainedRange(Tx &txn, const EcTreeReadIntent &intent) {
-  auto value = co_await previous(txn, intent);
-  CO_RETURN_ON_ERROR(value);
-  if (!*value) co_return makeError(MetaCode::kNotFound, "unknown tree range is not release evidence");
-  auto r = std::move(**value);
+CoTryTask<Void> checkReadSession(Tx &txn, const EcTreeReadRecord &r) {
+  const auto &intent = r.intent;
   auto session = co_await EcFileSessionCatalog::get(txn, intent.selection.object, intent.session, intent.owner);
   CO_RETURN_ON_ERROR(session);
   if (!(session->intent.rights & kEcSessionRead) || session->intent.birth != r.root.birth ||
       (r.state != State::Released && (!session->activeReadRanges || session->state == EcFileSessionState::Closed)))
     co_return makeError(StatusCode::kDataCorruption, "tree range lost its READ session");
-  co_return r;
+  co_return Void{};
+}
+CoTryTask<EcTreeReadRecord> retainedRange(Tx &txn, const EcTreeReadIntent &intent) {
+  auto value = co_await previous(txn, intent);
+  CO_RETURN_ON_ERROR(value);
+  if (!*value) co_return makeError(MetaCode::kNotFound, "unknown tree range is not release evidence");
+  CO_RETURN_ON_ERROR(co_await checkReadSession(txn, **value));
+  co_return std::move(**value);
 }
 struct SelectedSource {
   size_t index;
   std::optional<EcTreeSourcePinRecord> pin;
 };
 
+using ObservationKey = Result<const storage::EcScopeControlKey *>;
 // Always validate the entire range in order. Issuance needs the same conflict
 // reads as query, including the protections on every unselected Data stripe.
-CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent, SelectedSource *selected) {
-  auto loaded = co_await retainedRange(txn, intent);
-  CO_RETURN_ON_ERROR(loaded);
-  auto r = std::move(*loaded);
+CoTryTask<Void> checkSources(Tx &txn, const EcTreeReadRecord &r, SelectedSource *selected,
+                             ObservationKey *observationKey) {
   for (size_t n = 0; n < r.stripeCount; ++n) {
     if (r.stripes[n].slot.kind == EcTreeSlotKind::Zero) continue;
-    auto source = co_await EcTreeSourcePinCatalog::query(txn, sourceIntent(r, n));
+    const auto intent = sourceIntent(r, n);
+    const storage::EcScopeControlKey *key = nullptr;
+    if (r.state == State::Released && observationKey) {
+      // A journal can complete from a query alone. Authenticate the retained
+      // evidence without requiring a live route, a live allocation or a new ACK.
+      CO_RETURN_ON_ERROR(*observationKey);
+      key = **observationKey;
+      if (!key) co_return makeError(StatusCode::kInvalidConfig, "missing tree read observation key");
+    }
+    auto source = key ? co_await EcTreeSourcePinCatalog::observeRelease(txn, intent, *key, r.closeAuthority,
+                                                                       r.revocations[n])
+                      : co_await EcTreeSourcePinCatalog::query(txn, intent);
     CO_RETURN_ON_ERROR(source);
     if (!same(snapshot(*source), *r.stripes[n].snapshot) ||
         (r.state == State::Active && source->state != EcTreeSourcePinState::Active) ||
@@ -176,7 +190,14 @@ CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent
       co_return makeError(StatusCode::kDataCorruption, "tree range/source state differs");
     if (selected && selected->index == n) selected->pin.emplace(std::move(*source));
   }
-  co_return r;
+  co_return Void{};
+}
+CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent, SelectedSource *selected,
+                                        std::optional<ObservationKey> observationKey = {}) {
+  auto loaded = co_await retainedRange(txn, intent);
+  CO_RETURN_ON_ERROR(loaded);
+  CO_RETURN_ON_ERROR(co_await checkSources(txn, *loaded, selected, observationKey ? &*observationKey : nullptr));
+  co_return std::move(*loaded);
 }
 }  // namespace
 
@@ -184,10 +205,21 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::query(Tx &txn, const EcTreeRe
   return checkedRange(txn, intent, nullptr);
 }
 
-CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::acquire(Tx &txn, const EcTreeReadIntent &intent) {
+CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::observe(
+    Tx &txn, const EcTreeReadIntent &intent, Result<const storage::EcScopeControlKey *> observationKey) {
+  return checkedRange(txn, intent, nullptr, std::move(observationKey));
+}
+
+CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::acquire(Tx &txn, const EcTreeReadIntent &intent,
+                                                          const storage::EcScopeControlKey *key) {
   auto old = co_await previous(txn, intent);
   CO_RETURN_ON_ERROR(old);
-  if (*old) co_return co_await query(txn, intent);
+  if (*old) {
+    CO_RETURN_ON_ERROR(co_await checkReadSession(txn, **old));
+    ObservationKey observationKey = key;
+    CO_RETURN_ON_ERROR(co_await checkSources(txn, **old, nullptr, &observationKey));
+    co_return std::move(**old);
+  }
   CO_RETURN_ON_ERROR(
       co_await EcFileSessionCatalog::retainReadRange(txn, intent.selection.object, intent.session, intent.owner));
   auto context = co_await EcFileTreeCatalog::open(txn, intent.selection.object);
@@ -242,12 +274,17 @@ CoTryTask<EcFileTreeReadCatalog::Reservation> EcFileTreeReadCatalog::reserveRang
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::startClosing(Tx &txn,
                                                                 const EcTreeReadIntent &intent,
                                                                 const Uuid &authority,
-                                                                const std::array<Uuid, 8> &revocations) {
+                                                                const std::array<Uuid, 8> &revocations,
+                                                                const storage::EcScopeControlKey *key) {
   auto r = co_await retainedRange(txn, intent);
   CO_RETURN_ON_ERROR(r);
   if (r->state != State::Active) {
     if (r->closeAuthority != authority || r->revocations != revocations)
       co_return makeError(StatusCode::kTokenMismatch, "tree range changed closing identity");
+    if (r->state == State::Released) {
+      ObservationKey observationKey = key;
+      CO_RETURN_ON_ERROR(co_await checkSources(txn, *r, nullptr, &observationKey));
+    }
     co_return r;
   }
   r->state = State::Closing;
@@ -336,7 +373,7 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordRangeRetirements(EcFileTreeTxnB
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::finishRelease(Tx &txn,
                                                                  const EcTreeReadIntent &intent,
                                                                  const storage::EcScopeControlKey &key) {
-  auto r = co_await query(txn, intent);
+  auto r = co_await observe(txn, intent, &key);
   CO_RETURN_ON_ERROR(r);
   if (r->state == State::Released) co_return r;
   if (r->state != State::Closing) co_return makeError(StatusCode::kInvalidArg, "tree range requires committed T0");
