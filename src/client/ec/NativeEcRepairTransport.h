@@ -24,8 +24,8 @@ struct EcRepairNativeBindings {
 class NativeEcRepairTransport final : public EcRepairTransport {
  public:
   // Optional observation must outlive this adapter and all its joined calls.
-  // reusePrefix is local to a direct repair. Only a successful Reconcile
-  // can remove already durable blocks from this adapter's helper requests.
+  // Local to a client pipeline or direct repair. Only a successful
+  // Reconcile can remove durable blocks from the transfer.
   static Result<std::shared_ptr<NativeEcRepairTransport>> create(
       Plan plan,
       std::shared_ptr<storage::client::StorageClient> client,
@@ -38,6 +38,10 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
       Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
       Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport, bool verifiedPadding = false);
+  static Result<std::shared_ptr<NativeEcRepairTransport>> createPinned(
+      Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+      Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport,
+      bool verifiedPadding, bool reusePrefix);
   // Shared Helper sources join the child operation with ReadBlock only. The
   // physical targets are the one or two replacement allocations in the plan.
   static Result<std::shared_ptr<NativeEcRepairTransport>> createSharedHelper(
@@ -54,6 +58,7 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   CoTryTask<storage::EcFragmentReceiptV2> seal(Plan, uint8_t target, EcRepairControl) override;
   CoTryTask<storage::EcRepairBlock> helperBlock(Plan, uint32_t block, EcRepairControl) override;
   CoTryTask<void> helperDirectBlock(Plan, uint32_t block, EcRepairControl) override;
+  uint32_t clientResumeBlock() const override;
 
  private:
   static Result<std::shared_ptr<NativeEcRepairTransport>> createChecked(

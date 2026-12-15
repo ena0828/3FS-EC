@@ -186,7 +186,7 @@ int execute(int argc, char **argv) {
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
-                 "Direct mode4-resume-repair: repair_reuse_prefix=true skips blocks verified by Reconcile (default false).\n"
+                 "Client pipeline or direct mode4-resume-repair: repair_reuse_prefix=true skips blocks verified by Reconcile (default false).\n"
                  "Pipeline repair/resume: repair_client_read_order=plan|staggered|block-first (default plan, local to this call).\n"
                  "Optional repair_layout=full|shared (default full). Shared repairs replace only the missing shards.\n"
                  "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"

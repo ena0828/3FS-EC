@@ -50,6 +50,10 @@ class EcRepairTransport {
   virtual CoTryTask<void> helperDirectBlock(Plan, uint32_t, EcRepairControl) {
     co_return makeError(StatusCode::kNotImplemented, "transport has no native helper direct delivery");
   }
+  // Called once after successful Begin on every ClientPipeline target.
+  // A nonzero count attests to a common, reconciled prefix of this run.
+  // No pending intent may contribute. Every target will still be sealed.
+  virtual uint32_t clientResumeBlock() const { return 0; }
 };
 
 struct EcRepairSealed {

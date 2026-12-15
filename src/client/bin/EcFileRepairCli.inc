@@ -206,8 +206,9 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto old = EcTreeRepairJournal::resume(cfg.run_dir());
       if (!old) return fail(std::move(old.error()));
       journal = std::move(*old);
-      if (cfg.repair_reuse_prefix() && journal->record().intent.mode != meta::EcFileRepairMode::HelperChainDirect)
-        return fail(Status(StatusCode::kInvalidArg, "repair_reuse_prefix requires direct delivery"), 2);
+      if (cfg.repair_reuse_prefix() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline &&
+          journal->record().intent.mode != meta::EcFileRepairMode::HelperChainDirect)
+        return fail(Status(StatusCode::kInvalidArg, "repair_reuse_prefix requires client pipeline or direct delivery"), 2);
       if (cfg.verified_padding() && journal->record().intent.version != meta::kEcSharedFileRepairVersion)
         return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
       if (!readOrderOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)

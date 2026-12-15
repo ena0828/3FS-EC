@@ -272,6 +272,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
             "TestEcFileNativeRepair.CentralPendingTargetResumesAfterEngineReopen",
             "TestEcFileNativeRepair.PipelinePendingTargetResumesAfterEngineReopen",
+            "TestEcFileNativeRepair.PipelineReadsOnlyThePendingTailOnExplicitResume",
             "TestEcFileNativeRepair.HelperReturnPendingTargetResumesAfterEngineReopen",
             "TestEcFileNativeRepair.HelperDirectPendingTargetResumesAfterEngineReopen",
             "TestEcFileNativeRepair.HelperDirectCommittedIssuanceLostReplyAndFreshTwelvePublication",

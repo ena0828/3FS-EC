@@ -85,6 +85,7 @@ REPAIR_CASES = (
     "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
     "TestEcFileNativeRepair.CentralPendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.PipelinePendingTargetResumesAfterEngineReopen",
+    "TestEcFileNativeRepair.PipelineReadsOnlyThePendingTailOnExplicitResume",
     "TestEcFileNativeRepair.HelperReturnPendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.HelperDirectPendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.HelperDirectCommittedIssuanceLostReplyAndFreshTwelvePublication",

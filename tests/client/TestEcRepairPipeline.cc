@@ -70,9 +70,11 @@ class TestTransport final : public EcRepairTransport {
   folly::coro::Baton appendWaiting, readFailureReturning;
   std::mutex mutex;
   std::array<std::string, 2> written;
+  uint32_t resumeBlock = 0;
 
   bool supportsHelperChain() const override { return allowHelper; }
   bool supportsHelperDirect() const override { return allowDirect; }
+  uint32_t clientResumeBlock() const override { return resumeBlock; }
   CoTryTask<void> begin(Plan, uint8_t, EcRepairControl) override {
     ++begun;  // Models an entered mutation, not evidence of a real remote commit.
     inject(FaultAt::Begin);
@@ -432,6 +434,105 @@ TEST(TestEcRepairPipeline, BlockFirstRefillsReadersBehindCompletedBlocks) {
   EXPECT_EQ(transport->seals.load(), 2u);
   EXPECT_EQ(transport->written[0], data.shards[0]);
   EXPECT_EQ(transport->written[1], data.shards[11]);
+}
+
+TEST(TestEcRepairPipeline, ClientSuffixKeepsOriginalBlockNumbersAndAlwaysSeals) {
+  folly::CPUThreadPoolExecutor executor(4);
+  auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 37, {0, 11});
+  for (uint8_t width : {1, 2, 3, 4}) {
+    data.input.maxBlocksInFlight = width;
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    const uint32_t count = (*plan)->blockCount();
+    for (auto order : {EcClientSourceOrder::Plan, EcClientSourceOrder::Staggered, EcClientSourceOrder::BlockFirst}) {
+      for (uint32_t first = 0; first <= count; ++first) {
+        SCOPED_TRACE(::testing::Message() << "W=" << int(width) << " order=" << int(order) << " first=" << first);
+        auto t = std::make_shared<TestTransport>(data);
+        t->resumeBlock = first;
+        for (uint8_t i = 0; i < 2; ++i)
+          t->written[i] = data.shards[(*plan)->targets()[i]].substr(0, size_t(first) * kEcIntegrityBlockBytes);
+        EcRepairObservation observation;
+        auto result = folly::coro::blockingWait(EcRepairPipeline::run(
+            *plan, t, EcRepairMode::ClientPipeline, control(), executor, &observation,
+            EcRepairDelivery::ClientAppend, order));
+        ASSERT_OK(result);
+        EXPECT_EQ(result->blocks, count);
+        EXPECT_EQ(t->begun.load(), 2u);
+        EXPECT_EQ(t->reads.load(), 10 * (count - first));
+        EXPECT_EQ(t->startedBlocks.load(), (1u << count) - (1u << first));
+        EXPECT_EQ(t->appends.load(), 2 * (count - first));
+        EXPECT_EQ(t->seals.load(), 2u);
+        EXPECT_EQ(t->written[0], data.shards[0]);
+        EXPECT_EQ(t->written[1], data.shards[11]);
+        const auto sample = observation.snapshot();
+        EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, count - first);
+        EXPECT_LE(sample.at(EcRepairPoint::BlockActor).peakActive, width);
+        EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).succeeded, count - first);
+      }
+    }
+  }
+}
+
+TEST(TestEcRepairPipeline, ClientSuffixRejectsInvalidCountsAndFailedRevalidation) {
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto data = repair_test::makeData(kEcIntegrityBlockBytes + 37, {0});
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (uint32_t first : {2u, 3u, UINT32_MAX}) {
+    auto t = std::make_shared<TestTransport>(data);
+    t->resumeBlock = first;
+    t->written[0] = data.shards[0];
+    t->written[0].back() ^= 1;
+    auto result = folly::coro::blockingWait(EcRepairPipeline::run(
+        *plan, t, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+        EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+    if (first == (*plan)->blockCount()) {
+      ASSERT_ERROR(result, StatusCode::kDataCorruption);
+      EXPECT_EQ(t->seals.load(), 1u);
+    } else {
+      ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+      EXPECT_EQ(t->seals.load(), 0u);
+    }
+    EXPECT_EQ(t->reads.load(), 0u);
+    EXPECT_EQ(t->appends.load(), 0u);
+  }
+}
+
+TEST(TestEcRepairPipeline, BlockFirstAdmissionIsRelativeToTheReconciledPrefix) {
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto data = repair_test::makeData(8 * kEcIntegrityBlockBytes + 37, {0}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto t = std::make_shared<TestTransport>(data);
+  t->resumeBlock = 4;
+  t->written[0] = data.shards[0].substr(0, size_t(4) * kEcIntegrityBlockBytes);
+  folly::coro::Baton release;
+  t->beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+    if (block == 4 && source == 0) co_await release;
+    co_return Void{};
+  };
+  EcRepairObservation observation;
+  std::optional<Result<EcRepairSealed>> result;
+  std::thread runner([&] {
+    result = folly::coro::blockingWait(EcRepairPipeline::run(
+        *plan, t, EcRepairMode::ClientPipeline, control(), executor, &observation,
+        EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+  });
+  SCOPE_EXIT {
+    release.post();
+    if (runner.joinable()) runner.join();
+  };
+  ASSERT_TRUE(waitFor([&] { return observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active == 3; }));
+  EXPECT_EQ(t->reads.load(), 40u);
+  EXPECT_EQ(t->appends.load(), 0u);
+  EXPECT_EQ(t->startedBlocks.load(), 0xf0u);
+  release.post();
+  runner.join();
+  ASSERT_OK(*result);
+  EXPECT_EQ(t->reads.load(), 50u);
+  EXPECT_EQ(t->appends.load(), 5u);
+  EXPECT_EQ(t->seals.load(), 1u);
+  EXPECT_EQ(t->written[0], data.shards[0]);
 }
 
 TEST(TestEcRepairPipeline, BlockFirstJoinsParkedBlocksOnFailureAndCancellation) {

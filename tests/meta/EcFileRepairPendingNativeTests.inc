@@ -9,6 +9,9 @@ TEST_F(TestEcFileNativeRepair, CentralPendingTargetResumesAfterEngineReopen) {
 TEST_F(TestEcFileNativeRepair, PipelinePendingTargetResumesAfterEngineReopen) {
   recoverPendingBlock(EcFileRepairMode::ClientPipeline, 3, 1);
 }
+TEST_F(TestEcFileNativeRepair, PipelineReadsOnlyThePendingTailOnExplicitResume) {
+  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 1, 0, true);
+}
 TEST_F(TestEcFileNativeRepair, HelperReturnPendingTargetResumesAfterEngineReopen) {
   recoverPendingBlock(EcFileRepairMode::HelperChain, 1, 0);
 }
@@ -16,7 +19,7 @@ TEST_F(TestEcFileNativeRepair, HelperDirectPendingTargetResumesAfterEngineReopen
   recoverPendingBlock(EcFileRepairMode::HelperChainDirect, 3, 1);
 }
 
-void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t mask, size_t shard) {
+void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix) {
   using namespace hf3fs::client::ec;
   namespace fault = hf3fs::test::ec_pending;
   constexpr uint32_t blockBytes = storage::kEcIntegrityBlockBytes;
@@ -207,7 +210,8 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.obscureCopyBegin = fixed.targets[shard + 1].fragment.identity.allocation;
   }
-  auto completed = client->repair(*journal, ctl(), true);
+  auto completed = reusePrefix ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, true)
+                               : client->repair(*journal, ctl(), true);
   ASSERT_FALSE(completed.failure) << completed.failure->describe();
   if (copy) {
     std::lock_guard lock(controlFault_.mutex);
@@ -220,6 +224,8 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
     const auto targets = mask == 1 ? 1u : 2u;
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeSeal).succeeded, targets);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeAppend).apiInvocations, direct ? 0u : 2 * targets - 1);
+    if (mode == EcFileRepairMode::ClientPipeline)
+      EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeRead).apiInvocations, reusePrefix ? 10u : 20u);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 2 * (12 - targets));
   }
   const auto replayed = fault::observation();

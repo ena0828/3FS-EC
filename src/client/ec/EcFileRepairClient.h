@@ -30,7 +30,7 @@ class EcFileRepairClient final {
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow);
   // Non-default source order applies only to ClientPipeline. Prefix reuse
-  // applies only to direct delivery. Neither changes the journal or plan.
+  // applies to ClientPipeline and HelperChainDirect. Neither changes the journal or plan.
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow,
                              EcClientSourceOrder sourceOrder, bool reusePrefix = false);
   EcTreeRepairOutcome query(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);

@@ -128,6 +128,9 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWindowBounded",
     "TestEcRepairPipeline.BlockFirstRefillsReadersBehindCompletedBlocks",
     "TestEcRepairPipeline.BlockFirstJoinsParkedBlocksOnFailureAndCancellation",
+    "TestEcRepairPipeline.ClientSuffixKeepsOriginalBlockNumbersAndAlwaysSeals",
+    "TestEcRepairPipeline.ClientSuffixRejectsInvalidCountsAndFailedRevalidation",
+    "TestEcRepairPipeline.BlockFirstAdmissionIsRelativeToTheReconciledPrefix",
     "TestEcRepairPipeline.BlockFirstAllErasureSetsAndWindowsMatchIndependentCodewords",
     "TestEcRepairPipeline.BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding",
     "TestEcRepairPipeline.LocalCompletionOrderCannotWeakenHelperPrefixChecks",
@@ -192,6 +195,7 @@ SERVICE_MANDATORY = {
     "TestEcNativeRepairService.WindowTwoLostAppendReplyRecoversBothOriginalTargets",
     "TestEcNativeRepairFullWindow.ClientPipelineResumesBothFixedTargetsAfterReopen",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
+    "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefixAfterLostAppend",
     "TestEcRetiredWrite.DelayedAppendAndOldRequestsStayRejectedAfterEngineReopen",
 }
 SERVICE_MANDATORY |= {
@@ -268,6 +272,7 @@ SERVICE_MANDATORY |= {
     "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
+    "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefixAfterLostAppend",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
     "TestEcNativeRepairService.HelperReadsRespectDeadlineAndRevocationInDiskQueue",
     "TestEcRmwNative.ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit",
@@ -290,6 +295,7 @@ TRANSPORT_REQUIRED = {
         "TestEcNativeTransportPolicy.ReadAdaptersPreservePolicyAndRejectInvalidBeforeDispatch",
         "TestEcNativeTransportPolicy.RepairPolicyReachesRecoveryStagesAndBothHelperModes",
         "TestEcNativeTransportPolicy.PendingIntentResumesAtTheFirstUnconfirmedBlock",
+        "TestEcNativeTransportPolicy.ClientResumeUsesTheShortestReconciledPrefixOfThisAttempt",
         "TestEcTransportPolicy.ActualContextRejectsForcedTcpAndNullTransportBeforeEncoding",
         "TestEcTransportPolicy.ExplicitRoutesFilterServiceAndNeverFallBack",
         "TestEcTransportPolicy.LegacyAutomaticAndChunkRoutesKeepTheirOriginalPreference",

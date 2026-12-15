@@ -424,7 +424,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
       ? NativeEcRepairTransport::createSharedHelper(*plan, storage_, std::move(bindings), std::move(*helpers),
                                                     observation, std::move(direct), control.transport, reusePrefix)
       : NativeEcRepairTransport::createPinned(*plan, storage_, std::move(bindings), i.sourcePin, observation,
-                                              control.transport, control.verifiedPadding);
+                                              control.transport, control.verifiedPadding, reusePrefix);
   CO_RETURN_ON_ERROR(transport);
   EcRepairObservation::Scope selected(observation, EcRepairPoint::SelectedRepair);
   const auto mode = sharedHelper ? EcRepairMode::HelperChain
@@ -489,8 +489,9 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     const auto &r = j.record();
     if (action == 1 && c.verifiedPadding && r.intent.version != meta::kEcSharedFileRepairVersion)
       return fail(Status(StatusCode::kInvalidArg, "verified padding requires a pinned client repair"));
-    if (reusePrefix && r.intent.mode != meta::EcFileRepairMode::HelperChainDirect)
-      return fail(Status(StatusCode::kInvalidArg, "prefix reuse requires direct delivery"));
+    if (reusePrefix && r.intent.mode != meta::EcFileRepairMode::ClientPipeline &&
+        r.intent.mode != meta::EcFileRepairMode::HelperChainDirect)
+      return fail(Status(StatusCode::kInvalidArg, "prefix reuse requires client pipeline or direct delivery"));
     if (!validClientSourceOrder(sourceOrder, r.intent.mode == meta::EcFileRepairMode::ClientPipeline))
       return fail(Status(StatusCode::kInvalidArg));
     auto state = j.latest().value_or(EcTreeRepairState{});

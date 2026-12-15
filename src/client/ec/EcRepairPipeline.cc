@@ -73,6 +73,7 @@ struct Window {
   EcRepairMode mode;
   EcRepairDelivery delivery;
   EcClientSourceOrder sourceOrder;
+  uint32_t firstBlock = 0;
   EcRepairControl control;
   EcRepairObservation *observation = nullptr;
   std::mutex mutex;
@@ -159,12 +160,12 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
   const uint32_t sources = state->plan->input().sources.size();
   while (!state->stopped()) {
     const auto ticket = queue.next.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t index = ticket / sources;
+    const uint32_t index = state->firstBlock + ticket / sources;
     if (index >= state->plan->blockCount()) break;
     const uint8_t source = ticket % sources;
     // Do not start block b until b-W has committed both target appends.
     // The baton also wakes on failure. Check the shared result before I/O.
-    if (index >= width) co_await state->writeTurn[index + 1 - width];
+    if (index >= state->firstBlock + width) co_await state->writeTurn[index + 1 - width];
     if (state->stopped()) break;
     CO_RETURN_ON_ERROR(active(state->control));
     auto &slot = queue.slots[index];
@@ -193,14 +194,14 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
     }
     if (!complete) continue;
     slot.waiting.emplace(state->observation, EcRepairPoint::OrderedAppendWait);
-    // Two events arrive once each at b > 0: the last validated contribution
+    // Two events arrive once each after the first block: the last contribution
     // for b and the successful append of b-1. The first publishes its work
     // and resumes reading. Only the second can append b and signal b+1.
     // A failed append never signals its successor, even when fail() wakes
-    // all admission waiters. Block zero has no predecessor to wait for.
+    // all admission waiters. The confirmed prefix has no running predecessor.
     for (uint32_t b = index; b < state->plan->blockCount(); ++b) {
       auto &next = queue.slots[b];
-      if (b && !next.firstArrival.exchange(true, std::memory_order_acq_rel)) break;
+      if (b != state->firstBlock && !next.firstArrival.exchange(true, std::memory_order_acq_rel)) break;
       next.waiting->success();
       next.waiting->finish();
       CO_RETURN_ON_ERROR(co_await appendBlock(state, std::move(*next.block), &*next.actor));
@@ -234,9 +235,10 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
     // shares unused slots across its fixed actors.
     // Their quotas sum to the window, bounding both reads and retained source
     // payloads to W blocks; a completed batch drops its payloads before refill.
-    const uint32_t blocks = state->plan->blockCount();
+    const uint32_t blocks = state->plan->blockCount() - state->firstBlock;
     const uint32_t window = state->plan->input().maxBlocksInFlight;
-    const uint8_t quota = blocks < window ? window / blocks + (blockIndex < window % blocks) : 1;
+    const uint32_t relative = blockIndex - state->firstBlock;
+    const uint8_t quota = blocks < window ? window / blocks + (relative < window % blocks) : 1;
     const auto sources = state->plan->input().sources.size();
     // Distribute starting plan positions across active blocks. A source's
     // slot in the plan, bound endpoint and code coefficient stay together.
@@ -369,22 +371,28 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
     state->sourceOrder = sourceOrder;
     state->control = control;
     state->observation = observation;
-    state->writeTurn[0].post();
     for (uint8_t target = 0; target != state->plan->input().targetCount; ++target) {
       CO_RETURN_ON_ERROR(active(control));
       auto begun = co_await mutationCall<void>([&] { return state->transport->begin(state->plan, target, control); });
       if (!begun) co_return makeError(std::move(begun.error()));
     }
+    if (mode == EcRepairMode::ClientPipeline) {
+      state->firstBlock = state->transport->clientResumeBlock();
+      if (state->firstBlock > state->plan->blockCount())
+        co_return makeError(StorageCode::kEcSealOutcomeUnknown, "repair prefix exceeds the fixed plan");
+    }
+    state->writeTurn[state->firstBlock].post();
     if (mode == EcRepairMode::CentralSerial) {
       auto completed = co_await central(state);
       if (!completed) co_return makeError(std::move(completed.error()));
-    } else {
+    } else if (state->firstBlock < state->plan->blockCount()) {
       const auto width = state->plan->input().maxBlocksInFlight;
       auto queue = sourceOrder == EcClientSourceOrder::BlockFirst ? std::make_unique<SourceQueue>() : nullptr;
-      const uint32_t count = queue ? width : state->plan->blockCount();
+      const uint32_t count = queue ? width : state->plan->blockCount() - state->firstBlock;
       std::vector<CoTask<void>> tasks;
       tasks.reserve(count);
-      for (uint32_t i = 0; i < count; ++i) tasks.push_back(ownedWorker(state, i, queue.get()));
+      for (uint32_t i = 0; i < count; ++i)
+        tasks.push_back(ownedWorker(state, state->firstBlock + i, queue.get()));
       // collectAllWindowed joins all started children; no task returns early on
       // another task's failure. Payload allocation happens only inside its slot.
       co_await folly::coro::collectAllWindowed(std::move(tasks), width);

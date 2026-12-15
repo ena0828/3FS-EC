@@ -527,6 +527,7 @@ TEST(TestEcNativeTransportPolicy, PendingIntentResumesAtTheFirstUnconfirmedBlock
   pending.needsReconcile = false;
   client->reconcileReply = pending;
   ASSERT_OK(blockingWait((*repair)->begin(*plan, 0, control)));
+  EXPECT_EQ((*repair)->clientResumeBlock(), 0u);
   ASSERT_EQ(client->calls.size(), 3u);
   EXPECT_EQ(client->calls[1].method, "query");
   EXPECT_EQ(client->calls[2].method, "reconcile");
@@ -557,6 +558,96 @@ TEST(TestEcNativeTransportPolicy, PendingIntentResumesAtTheFirstUnconfirmedBlock
                StorageCode::kEcSealOutcomeUnknown);
   EXPECT_EQ(client->lastAppend, 0u);
   ASSERT_EQ(client->calls.size(), 1u);
+}
+
+TEST(TestEcNativeTransportPolicy, ClientResumeUsesTheShortestReconciledPrefixOfThisAttempt) {
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  storage::client::StorageClient::Config config;
+  auto client = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+  const auto data = repair_test::makeData(3 * kEcIntegrityBlockBytes + 37);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  std::array<uint8_t, 32> secret;
+  secret.fill(1);
+  EcCapabilityKey key(secret);
+  const auto pin = Uuid::random();
+  EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+  for (bool pinned : {false, true}) {
+    SCOPED_TRACE(pinned);
+    EcRepairNativeBindings bindings;
+    for (size_t i = 0; i < data.input.sources.size(); ++i) {
+      const auto &source = data.input.sources[i];
+      auto read = grant(data.input, source, uint16_t(EcGrantRightV2::ReadBlock), key);
+      ASSERT_OK(read);
+      if (pinned) {
+        auto claims = read->claims;
+        claims.scopeKind = EcGrantScope::ReadPin;
+        claims.scopeId = pin;
+        read = signEcGrantV2(key, claims, 1000);
+        ASSERT_OK(read);
+      }
+      bindings.sources[i].request = access(source);
+      bindings.sources[i].grant = *read;
+    }
+    for (size_t i = 0; i < data.input.targetCount; ++i) {
+      const auto &target = data.input.targets[i];
+      auto write = grant(data.input, target, kEcSharedRepairTargetRights, key);
+      ASSERT_OK(write);
+      bindings.targets[i] = {access(target), *write};
+    }
+    auto adapter = pinned
+        ? NativeEcRepairTransport::createPinned(*plan, client, bindings, pin, nullptr, Policy::TcpOnly, false, true)
+        : NativeEcRepairTransport::create(*plan, client, bindings, std::nullopt, nullptr, std::nullopt,
+                                          Policy::TcpOnly, true);
+    ASSERT_OK(adapter);
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 0u);
+    const auto &first = data.input.targets[0];
+    const auto &second = data.input.targets[1];
+    EcStageStateV2 partial;
+    partial.receipt = repair_test::receipt(first);
+    partial.state = 1;
+    partial.revision = 7;
+    partial.needsReconcile = false;
+    partial.prefixBytes = 3 * kEcIntegrityBlockBytes;
+    client->beginReply = client->reconcileReply = partial;
+    client->calls.clear();
+    ASSERT_OK(blockingWait((*adapter)->begin(*plan, 0, control)));
+    ASSERT_EQ(client->calls.size(), 2u);
+    EXPECT_EQ(client->calls.back().method, "reconcile");
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 0u);
+    partial.receipt = repair_test::receipt(second);
+    partial.prefixBytes = 2 * kEcIntegrityBlockBytes;
+    partial.pendingBlock = true;
+    partial.revision = 6;
+    client->beginReply = client->queryReply = client->reconcileReply = partial;
+    ASSERT_OK(blockingWait((*adapter)->begin(*plan, 1, control)));
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 2u);
+    client->calls.clear();
+    ASSERT_OK(blockingWait((*adapter)->append(*plan, 0, 2, repair_test::blockBytes(data, first, 2), control)));
+    EXPECT_TRUE(client->calls.empty());
+
+    // A sealed Begin alone cannot skip a short final block. An unconfirmed
+    // or contradictory barrier must erase the older candidate immediately.
+    auto sealed = partial;
+    sealed.prefixBytes = second.integrity.wholeLength;
+    sealed.state = 2;
+    sealed.pendingBlock = false;
+    sealed.revision = 10;
+    client->beginReply = client->queryReply = sealed;
+    client->reconcileReply.reset();
+    ASSERT_ERROR(blockingWait((*adapter)->begin(*plan, 1, control)), StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 0u);
+    client->reconcileReply = partial;
+    ASSERT_ERROR(blockingWait((*adapter)->begin(*plan, 1, control)), StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 0u);
+    client->reconcileReply = sealed;
+    ASSERT_OK(blockingWait((*adapter)->begin(*plan, 1, control)));
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 3u);
+    sealed.receipt = repair_test::receipt(first);
+    client->beginReply = client->queryReply = client->reconcileReply = sealed;
+    ASSERT_OK(blockingWait((*adapter)->begin(*plan, 0, control)));
+    EXPECT_EQ((*adapter)->clientResumeBlock(), 4u);
+  }
 }
 
 TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplacementOutputs) {

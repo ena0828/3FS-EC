@@ -96,10 +96,18 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createPinned(
     Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
     Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport, bool verifiedPadding) {
+  return createPinned(std::move(plan), std::move(client), std::move(bindings), sourcePin, observation,
+                      transport, verifiedPadding, false);
+}
+
+Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createPinned(
+    Plan plan, std::shared_ptr<storage::client::StorageClient> client, EcRepairNativeBindings bindings,
+    Uuid sourcePin, EcRepairObservation *observation, EcStorageTransportPolicy transport,
+    bool verifiedPadding, bool reusePrefix) {
   if (sourcePin.is_nil() || !plan || sourcePin == plan->input().operationId)
     return makeError(StatusCode::kInvalidArg, "shared repair requires a distinct fixed source pin");
   return createChecked(std::move(plan), std::move(client), std::move(bindings), std::nullopt, observation,
-                       std::nullopt, transport, sourcePin, verifiedPadding, false);
+                       std::nullopt, transport, sourcePin, verifiedPadding, reusePrefix);
 }
 
 Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::createSharedHelper(
@@ -153,8 +161,9 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
     bool verifiedPadding, bool reusePrefix) {
   RETURN_ON_ERROR(validateEcStorageTransport(transport));
   if (!plan || !client) return makeError(StatusCode::kInvalidArg, "native repair requires plan and StorageClient");
-  if (reusePrefix && (!direct || direct->directGrant.claims.blockMask != (1u << plan->blockCount()) - 1))
-    return makeError(StatusCode::kInvalidArg, "prefix reuse requires direct delivery for the entire repair plan");
+  if (reusePrefix && (direct ? direct->directGrant.claims.blockMask != (1u << plan->blockCount()) - 1
+                             : helpers.has_value()))
+    return makeError(StatusCode::kInvalidArg, "prefix reuse requires client reads or full direct delegation");
   for (size_t i = 0; i != 10; ++i) {
     RETURN_ON_ERROR(binding(*plan,
                             plan->input().sources[i],
@@ -216,7 +225,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   // A resumed direct chain can have appended without returning its small ACK.
   // Re-establish the original allocation's durable state even when a fresh
   // adapter has no in-memory uncertainty from that prior process.
-  const bool priorUnconfirmed = direct_ && unconfirmed_[target].exchange(true);
+  const bool priorUnconfirmed = direct_ ? unconfirmed_[target].exchange(true) : unconfirmed_[target].load();
   metric.noteInvocation();
   auto result = co_await client_->beginEcStageV2Controlled(request, options(control, observation_, transport_));
   storage::EcStageProgress progress;
@@ -238,7 +247,8 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
       co_return failure(valid.error());
     }
     if (!progress.observe(*result)) co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
-    if (result->needsReconcile || result->pendingBlock) unconfirmed_[target].store(true);
+    if (result->needsReconcile || result->pendingBlock || (reusePrefix_ && result->prefixBytes))
+      unconfirmed_[target].store(true);
   }
   if (direct_ || unconfirmed_[target].load()) {
     // A confirmed Begin matched the full writer and the current stage record.
@@ -246,7 +256,7 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     // completion per block. Observe it directly against the mandatory barrier.
     // Keep Query for local uncertainty, reopened stages and other transitions.
     const bool initialReservation = result && storage::EcStageProgress::confirmedEmpty(*result);
-    const bool cleanPartial = direct_ && !priorUnconfirmed && result && !result->needsReconcile &&
+    const bool cleanPartial = (direct_ || reusePrefix_) && !priorUnconfirmed && result && !result->needsReconcile &&
                               progress.state == 1 && !progress.pending && progress.prefix > 0 &&
                               progress.prefix < request.request.integrity.wholeLength &&
                               progress.revision == 1 + 2 * progress.nextBlock();
@@ -301,13 +311,23 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   auto valid = stage(plan_->input().targets[target], *result, progress.prefix, true);
   if (!valid) co_return failure(valid.error());
   alreadySealed_[target].store(result->state == 2);
-  // Both direct prefix reuse and pending intents require Reconcile above.
+  // A nonempty reusable prefix or a pending intent requires Reconcile above.
   // A duplicate Append before a pending intent returns that same intent.
   // Its ACK cannot pass the strict completion check, so replay must start
   // at the intent even when optional prefix reuse is disabled.
   if (reusePrefix_ || result->pendingBlock) reconciledBlocks_[target].store(progress.nextBlock());
   metric.success();
   co_return Void{};
+}
+
+uint32_t NativeEcRepairTransport::clientResumeBlock() const {
+  if (!reusePrefix_ || helpers_) return 0;
+  uint32_t first = plan_->blockCount();
+  for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
+    if (unconfirmed_[target].load()) return 0;
+    first = std::min(first, reconciledBlocks_[target].load());
+  }
+  return first;
 }
 
 CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,

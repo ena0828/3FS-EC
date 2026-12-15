@@ -204,7 +204,9 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 29, (
+            "client": (regression.CLIENT_MANDATORY, 34, (
+                "TestEcNativeTransportPolicy.PendingIntentResumes", "TestEcNativeTransportPolicy.ClientResumeUses",
+                "TestEcRepairPipeline.ClientSuffix", "TestEcRepairPipeline.BlockFirstAdmissionIsRelative",
                 "TestEcFlatReadClient.",
                 "TestEcBlockRead.Verified", "TestEcTreeReadClient.VerifiedPadding",
                 "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
@@ -213,7 +215,8 @@ class SystemEntrypoints(unittest.TestCase):
             "storage/store": (regression.MANDATORY, 5, (
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 10, (
+            "storage/service": (regression.SERVICE_MANDATORY, 11, (
+                "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefix",
                 "TestEcNativeRepairService.HelperReadsRespectDeadline", "TestEcRmwNative.ReceivingRenewal",
                 "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",
                 "TestEcGcAbsentDiscoveryService.AdjacentSeconds", "TestEcNativeRepairService.DirectSameBlock",

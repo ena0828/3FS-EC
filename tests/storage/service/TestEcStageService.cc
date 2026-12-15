@@ -2148,6 +2148,7 @@ TEST_F(TestEcNativeRepairService, VerifiedPaddingCountsOnlyRemoteSourceReadsAndR
 
 class TestEcNativeRepairFullWindow : public TestEcNativeRepairService {
  protected:
+  void recoverLostAppend(bool reusePrefix);
   // Twelve targets share a single server. Four source reads and one ordered
   // append can overlap. Use the production default for this capacity case.
   uint32_t fragmentAdmissionLimit() const override { return 8; }
@@ -2178,6 +2179,14 @@ TEST_F(TestEcNativeRepairFullWindow, ClientPipelineResumesBothFixedTargetsAfterR
 }
 
 TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations) {
+  recoverLostAppend(false);
+}
+
+TEST_F(TestEcNativeRepairFullWindow, BlockFirstReusesReconciledPrefixAfterLostAppend) {
+  recoverLostAppend(true);
+}
+
+void TestEcNativeRepairFullWindow::recoverLostAppend(bool reusePrefix) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(4);
   constexpr uint32_t bytes = 7 * kEcIntegrityBlockBytes + 103;
@@ -2193,7 +2202,8 @@ TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOr
   // reconstruct the original operation from persistent records alone.
   auto run = [&](EcRepairObservation &observation) -> Result<EcRepairSealed> {
     CHECK_RESULT(transport, NativeEcRepairTransport::create(value->plan, client_, value->bindings,
-                                                           value->helpers, &observation));
+                                                           std::nullopt, &observation, std::nullopt,
+                                                           EcStorageTransportPolicy::TcpOnly, reusePrefix));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     return blockingWait(EcRepairPipeline::run(value->plan, transport, EcRepairMode::ClientPipeline, {deadline, {}},
                                              executor, &observation, EcRepairDelivery::ClientAppend,
@@ -2219,17 +2229,23 @@ TEST_F(TestEcNativeRepairFullWindow, BlockFirstRecoversLostAppendAfterReopenOnOr
   auto repaired = run(recovered);
   ASSERT_OK(repaired);
   const auto sample = recovered.snapshot();
-  EXPECT_EQ(sample.at(EcRepairPoint::NativeRead).succeeded, 80u);
+  const auto remaining = reusePrefix ? 6u : 8u;
+  EXPECT_EQ(sample.at(EcRepairPoint::NativeRead).succeeded, remaining * 10u);
   EXPECT_LE(sample.at(EcRepairPoint::NativeRead).peakActive, 4u);
   EXPECT_LE(sample.at(EcRepairPoint::BlockActor).peakActive, 4u);
   EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Reconcile).entered, 2u);
-  EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Append).entered, 16u);
+  EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Append).entered, remaining * 2u);
+  EXPECT_EQ(sample.storageRpc.at(client::EcRpcMethod::Seal).entered, 2u);
   ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repaired, before, bytes));
   const auto count = replyDrop_.snapshot().appendCalls;
-  EXPECT_EQ(count, lost.appendCalls + 16u);
+  EXPECT_EQ(count, lost.appendCalls + remaining * 2u);
   EcRepairObservation replay;
   auto repeated = run(replay);
   ASSERT_OK(repeated);
+  const auto sealed = replay.snapshot();
+  EXPECT_EQ(sealed.at(EcRepairPoint::NativeRead).succeeded, reusePrefix ? 0u : 80u);
+  EXPECT_EQ(sealed.storageRpc.at(client::EcRpcMethod::Append).entered, 0u);
+  EXPECT_EQ(sealed.storageRpc.at(client::EcRpcMethod::Seal).entered, 2u);
   EXPECT_EQ(replyDrop_.snapshot().appendCalls, count);
   ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *repeated, before, bytes));
 }
