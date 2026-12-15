@@ -60,6 +60,7 @@ class UpdateWorker {
   void run(Queue &queue);
 
  private:
+  friend class StorageEcStageAuthorizationTestAccess;
   bool isCurrentWorkerThread() const noexcept;
   template <typename Job>
   static void rejectBeforeQueue(Job *job, uint16_t code) {

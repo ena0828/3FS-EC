@@ -42,6 +42,7 @@
 namespace hf3fs::storage {
 
 struct Components;
+class EcHelperSource;
 
 class StorageOperator {
  public:
@@ -228,6 +229,11 @@ class StorageOperator {
   friend class StorageEcStageAuthorizationTestAccess;
 
   Result<Void> initEcHelpers();
+  static EcScopeBinding helperBinding(const EcHelperSource &, const EcScopeTargetIdentity &);
+  CoTryTask<EcReadBlockResultV2> readEcHelperSource(const EcHelperSource &,
+                                                   const TargetPtr &,
+                                                   const EcHelperDeadline &,
+                                                   std::function<Result<Void>()> checkHop);
   CoTryTask<EcHelperHopRsp> dispatchEcHelper(const EcHelperHopReq &, std::optional<EcHelperDeadline>, net::Address::Type);
   CoTryTask<EcHelperDirectHopRsp> dispatchEcHelperDirect(const EcHelperDirectHopReq &, std::optional<EcHelperDeadline>,
                                                         net::Address::Type);

@@ -5,6 +5,7 @@
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "fbs/storage/EcGrantDelay.h"
+#include "storage/ec_helper/EcHelperSource.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
@@ -23,8 +24,7 @@ std::array<uint8_t, 16> bytes(const Uuid &value) {
   std::copy(std::begin(value.data), std::end(value.data), result.begin());
   return result;
 }
-EcScopeBinding scopeBinding(const VerifiedEcGrantV2 &verified, const EcScopeTargetIdentity &target) {
-  const auto &claims = verified.claims();
+EcScopeBinding scopeBinding(const EcGrantClaimsV2 &claims, const EcScopeTargetIdentity &target) {
   EcScopeBinding result{};
   result.target = target;
   result.object = bytes(claims.scopeObject);
@@ -33,6 +33,16 @@ EcScopeBinding scopeBinding(const VerifiedEcGrantV2 &verified, const EcScopeTarg
   result.owner_uid = claims.ownerUid;
   result.client_namespace = bytes(claims.clientNamespace);
   return result;
+}
+EcStageRequest stageInput(const EcFragmentAccessV2 &request, EcStageOperation operation) {
+  EcStageRequest input;
+  input.operation = operation;
+  input.identity = request.identity;
+  input.vChainId = request.vChainId;
+  input.targetId = request.targetId;
+  input.operationId = request.operationId;
+  input.integrity = request.integrity;
+  return input;
 }
 EcFragmentReceiptV2 receipt(const EcFragmentAccessV2 &request, const EcScopeTargetIdentity &target) {
   EcFragmentReceiptV2 result;
@@ -47,7 +57,58 @@ EcFragmentReceiptV2 receipt(const EcFragmentAccessV2 &request, const EcScopeTarg
   result.integrityRoot = request.integrity.root;
   return result;
 }
+EcReadBlockResultV2 blockResult(const EcReadBlockV2Req &wire, const EcScopeTargetIdentity &target, std::string data) {
+  EcReadBlockResultV2 result;
+  result.receipt = receipt(wire.request, target);
+  result.blockIndex = wire.blockIndex;
+  result.payload.data = std::move(data);
+  return result;
+}
 }  // namespace
+
+EcScopeBinding StorageOperator::helperBinding(const EcHelperSource &source, const EcScopeTargetIdentity &target) {
+  return scopeBinding(source.read().grant.claims, target);
+}
+
+// The enclosing hop has authenticated this exact, immutable V2 read and
+// holds a ticket on its prepared scope. Re-admit the disk job independently
+// under the same close/retire fences. tryAdmit does no I/O and refuses a
+// cold or closing gate. No second scope load or admission queue is needed.
+CoTryTask<EcReadBlockResultV2> StorageOperator::readEcHelperSource(const EcHelperSource &source,
+                                                                 const TargetPtr &target,
+                                                                 const EcHelperDeadline &budget,
+                                                                 std::function<Result<Void>()> checkHop) {
+  const auto checkAccess = [&]() -> Result<Void> {
+    RETURN_ON_ERROR(checkHop());
+    if (budget.expired()) return makeError(StorageClientCode::kTimeout);
+    return Void{};
+  };
+  CO_RETURN_ON_ERROR(checkAccess());
+  if (!ecFragmentSemaphore_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
+  auto release = folly::makeGuard([this] { ecFragmentSemaphore_.signal(); });
+  auto session = updateWorker_.acquireEcSession();
+  CO_RETURN_ON_ERROR(session);
+  auto scope = target->storageTarget->ecScopeState();
+  CO_RETURN_ON_ERROR(scope);
+  auto ticket = scope->first->tryAdmit(helperBinding(source, scope->second));
+  CO_RETURN_ON_ERROR(ticket);
+  CO_RETURN_ON_ERROR(checkAccess());
+  const auto &wire = source.read();
+  auto input = stageInput(wire.request, EcStageOperation::ReadBlock);
+  input.blockIndex = static_cast<uint8_t>(wire.blockIndex);
+  try {
+    // checkAccess runs on the worker before I/O and again in takeResult.
+    // Keep the hop, its deadline and both tickets alive even on cancellation.
+    EcStageJob job(std::move(*ticket), *session, std::move(input), target->storageTarget, checkAccess);
+    co_await folly::coro::co_withCancellation(folly::CancellationToken{}, updateWorker_.enqueue(&job));
+    co_await folly::coro::co_withCancellation(folly::CancellationToken{}, job.complete());
+    auto result = job.takeResult();
+    CO_RETURN_ON_ERROR(result);
+    co_return blockResult(wire, scope->second, std::move(result->data));
+  } catch (...) {
+    co_return makeError(StatusCode::kNotEnoughMemory);
+  }
+}
 
 template <typename Request>
 CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(const Request &wire,
@@ -108,7 +169,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     return Void{};
   };
   try {
-    EcAdmissionJob admission(scopeBinding(*verified, identity),
+    EcAdmissionJob admission(scopeBinding(verified->claims(), identity),
                              scope->first,
                              *session,
                              target->storageTarget,
@@ -126,13 +187,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     auto ticket = admission.takeTicket();
     CO_RETURN_ON_ERROR(ticket);
     CO_RETURN_ON_ERROR(validateAccess());
-    EcStageRequest input;
-    input.operation = operation;
-    input.identity = request.identity;
-    input.vChainId = request.vChainId;
-    input.targetId = request.targetId;
-    input.operationId = request.operationId;
-    input.integrity = request.integrity;
+    auto input = stageInput(request, operation);
     if constexpr (std::is_same_v<Request, EcBeginStageV2Req>) {
       auto derived = deriveEcStageSpecV2(*verified);
       CO_RETURN_ON_ERROR(derived);
@@ -165,11 +220,7 @@ CoTryTask<EcReadBlockV2Rsp> StorageOperator::readEcBlockV2(const EcReadBlockV2Re
     response.result = makeError(executed.error());
     co_return response;
   }
-  EcReadBlockResultV2 result;
-  result.receipt = receipt(request.request, executed->second);
-  result.blockIndex = request.blockIndex;
-  result.payload.data = std::move(executed->first.data);
-  response.result = std::move(result);
+  response.result = blockResult(request, executed->second, std::move(executed->first.data));
   co_return response;
 }
 

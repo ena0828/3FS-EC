@@ -1578,7 +1578,8 @@ class TestEcNativeRepairService : public TestEcStageService {
                        uint32_t length = kEcIntegrityBlockBytes + 7,
                        uint8_t window = 2,
                        uint64_t logicalLength = UINT64_MAX,
-                       std::string_view payload = {}) {
+                       std::string_view payload = {},
+                       bool sealFirstSource = true) {
     Case result;
     result.data = repair_test::makeData(length, missing, window, logicalLength, payload);
     auto &input = result.data.input;
@@ -1606,7 +1607,7 @@ class TestEcNativeRepairService : public TestEcStageService {
         append.payload.data = repair_test::blockBytes(result.data, fragment, block);
         RETURN_ON_ERROR(blockingWait(client_->appendEcStageV2(append)));
       }
-      RETURN_ON_ERROR(blockingWait(client_->sealEcStageV2({request, write})));
+      if (i || sealFirstSource) RETURN_ON_ERROR(blockingWait(client_->sealEcStageV2({request, write})));
       CHECK_RESULT(read, token(fragment, input, uint16_t(EcGrantRightV2::ReadBlock), input.operationId));
       result.bindings.sources[i].request = request;
       result.bindings.sources[i].grant = read;
@@ -1756,6 +1757,7 @@ class TestEcNativeRepairService : public TestEcStageService {
 #include "EcHelperDirectNativeTests.inc"
 #include "EcHelperTransportNativeTests.inc"
 #include "EcHelperStampNativeTests.inc"
+#include "EcHelperQueueNativeTests.inc"
 
 TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen) {
   using namespace hf3fs::client::ec;

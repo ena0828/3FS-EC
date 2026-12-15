@@ -14,11 +14,6 @@ Uuid uuid(const std::array<uint8_t, 16> &bytes) {
   std::copy(bytes.begin(), bytes.end(), std::begin(result.data));
   return result;
 }
-std::array<uint8_t, 16> bytes(const Uuid &value) {
-  std::array<uint8_t, 16> result{};
-  std::copy(std::begin(value.data), std::end(value.data), result.begin());
-  return result;
-}
 Result<net::Address> helperAddress(const hf3fs::client::RoutingInfo &routing,
                                    const EcScopeEndpoint &endpoint,
                                    net::Address::Type transportType) {
@@ -137,7 +132,6 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
                                                  request.reads[position], *ecHelpers_->key,
                                                  components_.sharedEcCapabilityKey(), localTarget(), ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(verified);
-    const auto &read = verified->read();
     // Forwarding replaces the packet and its predecessor. Keep only the time
     // interval of the authenticated incoming stamp for later local checks.
     struct Lifetime {
@@ -163,20 +157,14 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     const auto activation = co_await verifyEcHelperProofWhenActive(
         budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, validate);
     CO_RETURN_ON_ERROR(activation);
-    if (budget.bootDeadlineMicros && position)
+    if (position)
       incomingWindow = Lifetime{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
     const uint16_t blockBit = uint16_t{1} << block;
     CO_RETURN_ON_ERROR(ecHelpers_->enterBlock(windowKey, blockBit, plan->input().maxBlocksInFlight));
     auto releaseWindow = folly::makeGuard([&] { ecHelpers_->leaveBlock(windowKey, blockBit); });
-    EcScopeBinding binding{};
-    binding.target = identity;
-    binding.object = bytes(source.identity.object);
-    binding.kind = 2;
-    binding.scope = bytes(plan->input().operationId);
-    binding.owner_uid = plan->input().ownerUid.toUnderType();
-    binding.client_namespace = bytes(plan->input().clientNamespace);
+    const auto binding = helperBinding(*verified, identity);
     // RocksDB cold fence loading runs on the separate helper executor. Do not
     // register a target here or keep any DB transaction across a remote await.
     auto grantExpires = verified->expires();
@@ -185,20 +173,19 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());
-    CO_RETURN_ON_ERROR(target->storageTarget->checkEcScopeTarget(identity));
     auto ticket = scope->first->tryAdmit(binding);
     CO_RETURN_ON_ERROR(ticket);
-    CO_RETURN_ON_ERROR(validate());
-    CO_RETURN_ON_ERROR(ticket->checkExecution());
-    auto readResponse = co_await readEcBlockV2(read);  // Real V2 authorization, queued Rust Engine block read.
+    const auto check = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      RETURN_ON_ERROR(validate(sampled));
+      return ticket->checkExecution();
+    };
+    auto readResponse = co_await readEcHelperSource(*verified, target, budget, check);
     CO_RETURN_ON_ERROR(readResponse);
-    CO_RETURN_ON_ERROR(readResponse->result);
-    CO_RETURN_ON_ERROR(validate());
-    CO_RETURN_ON_ERROR(ticket->checkExecution());
-    if (readResponse->result->blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
-    auto computed = verified->advance(*plan, repairBlock(std::move(request.packet)), *readResponse->result);
+    CO_RETURN_ON_ERROR(check());
+    if (readResponse->blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
+    auto computed = verified->advance(*plan, repairBlock(std::move(request.packet)), *readResponse);
     CO_RETURN_ON_ERROR(computed);
-    std::string{}.swap(readResponse->result->payload.data);
+    std::string{}.swap(readResponse->payload.data);
     const auto now = ecAuthorizationNow_();
     if (incomingWindow) CO_RETURN_ON_ERROR(incomingWindow->check(now));
     auto expires = verified->expires();
@@ -262,15 +249,10 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       const auto finalProof = [&](uint64_t now, uint64_t) {
         return verifyEcHelperFinal(*ecHelpers_->key, *plan, result, now, budget.bootDeadlineMicros.has_value());
       };
-      const auto stillAdmitted = [&](uint64_t now) -> Result<Void> {
-        RETURN_ON_ERROR(validate(now));
-        return ticket->checkExecution();
-      };
       CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
-                                                                ecAuthorizationNow_, finalProof, stillAdmitted));
+                                                                ecAuthorizationNow_, finalProof, check));
     }
-    CO_RETURN_ON_ERROR(validate());
-    CO_RETURN_ON_ERROR(ticket->checkExecution());
+    CO_RETURN_ON_ERROR(check());
     // Owned response construction and the last route/expiry checks happen
     // before ticket destruction. No response is a drain or publication proof.
     co_return result;

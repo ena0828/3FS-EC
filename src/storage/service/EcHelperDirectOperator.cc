@@ -19,11 +19,6 @@ Uuid directUuid(const std::array<uint8_t, 16> &value) {
   std::copy(value.begin(), value.end(), std::begin(out.data));
   return out;
 }
-std::array<uint8_t, 16> directBytes(const Uuid &value) {
-  std::array<uint8_t, 16> out{};
-  std::copy(std::begin(value.data), std::end(value.data), out.begin());
-  return out;
-}
 Result<net::Address> directAddress(const hf3fs::client::RoutingInfo &routing,
                                    const EcScopeEndpoint &endpoint,
                                    ChainVer version,
@@ -151,7 +146,6 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
                                                  request.reads[position], *ecHelpers_->key,
                                                  components_.sharedEcCapabilityKey(), localTarget(), ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(verified);
-    const auto &read = verified->read();
     const auto checkSource = [&](uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
       return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
@@ -181,13 +175,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto bit = uint16_t(uint16_t{1} << block);
     CO_RETURN_ON_ERROR(ecHelpers_->enterBlock(windowKey, bit, plan->input().maxBlocksInFlight));
     auto releaseWindow = folly::makeGuard([&] { ecHelpers_->leaveBlock(windowKey, bit); });
-    EcScopeBinding binding{};
-    binding.target = identity;
-    binding.object = directBytes(source.identity.object);
-    binding.kind = 2;
-    binding.scope = directBytes(plan->input().operationId);
-    binding.owner_uid = plan->input().ownerUid.toUnderType();
-    binding.client_namespace = directBytes(plan->input().clientNamespace);
+    const auto binding = helperBinding(*verified, identity);
     auto expires = std::min(verified->expires(), request.delegation.directGrant.claims.expiresAtSeconds);
     if (position) expires = std::min(expires, request.predecessor.expiresAtSeconds);
     auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), expires, ecAuthorizationNow_());
@@ -222,18 +210,16 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       out.requireRdma = transportType == net::Address::RDMA;
       return out;
     };
-    CO_RETURN_ON_ERROR(check());
-    auto local = co_await readEcBlockV2(read);
+    auto local = co_await readEcHelperSource(*verified, target, budget, check);
     CO_RETURN_ON_ERROR(local);
-    CO_RETURN_ON_ERROR(local->result);
     CO_RETURN_ON_ERROR(check());
     // Authentication (including any delayed recheck) has finished. Moving
     // this aggregate transfers the private accumulators and copies the scalar
     // blockIndex and nextHelper still used by the frame. Only the computed
     // packet supplies output bytes for forwarding or completion.
-    auto computed = verified->advance(*plan, repairBlock(std::move(owned.packet)), *local->result);
+    auto computed = verified->advance(*plan, repairBlock(std::move(owned.packet)), *local);
     CO_RETURN_ON_ERROR(computed);
-    std::string{}.swap(local->result->payload.data);
+    std::string{}.swap(local->payload.data);
     auto packet = helperPacket(std::move(*computed));
     EcHelperDirectHopResult result;
     if (position != 9) {
