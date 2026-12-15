@@ -218,6 +218,7 @@ SERVICE_MANDATORY |= {
         "ClockedDirectStopsWhenAnEarlierHelperGrantExpiresWhileWaitingForPrefix",
         "DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask",
         "PartialPredecessorDoesNotReleaseTheOtherTarget",
+        "PrefixProbeDeferralRequiresAdjacentLiveSubscriptionsAndBothBudgets",
         "MissingPrefixStopsOnTheWireDeadlineBeforePollExhaustion",
         "HelperDirectLostSecondAppendReplyReconcilesOriginalAllocations",
         "HelperDirectLostFinalAndIntermediateSmallRepliesRemainUnknown",

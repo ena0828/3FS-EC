@@ -70,6 +70,19 @@ std::optional<folly::CancellationToken> EcHelperRuntime::watchPredecessor(const 
   return window.waiters.emplace_back(Window::Waiter{bit, remaining, {}}).timer.getToken();
 }
 
+bool EcHelperRuntime::adjacentPrefixWaiters(const std::string &key, uint32_t block, uint8_t targetBit) {
+  if (block < 2 || block >= kEcIntegrityMaxBlocks || (targetBit != 1 && targetBit != 2)) return false;
+  std::lock_guard lock(windowMutex_);
+  const auto found = activeBlocks_.find(key);
+  if (found == activeBlocks_.end()) return false;
+  const auto pair = uint16_t(3u << (block - 1));
+  uint16_t watching = 0;
+  for (const auto &waiter : found->second.waiters) {
+    if (waiter.targets & targetBit) watching |= waiter.bit;
+  }
+  return (watching & pair) == pair;
+}
+
 void EcHelperRuntime::notifySuccessor(const std::string &key, uint32_t block, uint8_t completedTargetMask) {
   if (block >= kEcIntegrityMaxBlocks - 1 || !completedTargetMask || completedTargetMask > 3) return;
   std::optional<folly::CancellationSource> wake;

@@ -344,6 +344,63 @@ TEST_F(TestEcNativeRepairService, HelperDirectW1W2W4WriteOriginalTargetsWithSmal
                               "each handler small response; original target Seal/readback; not full-wire accounting");
 }
 
+TEST_F(TestEcNativeRepairService, PrefixProbeDeferralRequiresAdjacentLiveSubscriptionsAndBothBudgets) {
+  using namespace std::chrono_literals;
+  auto made = EcHelperRuntime::create(config_.forward_client(), std::move(helperKey_));
+  ASSERT_OK(made);
+  auto &runtime = **made;
+  const std::string key(33, 'a'), other(33, 'b');
+  EcHelperPrefixWait inactive;
+  EXPECT_FALSE(inactive.canDeferProbe(1, 1s, 1000000));
+  for (uint32_t block = 2; block != kEcIntegrityMaxBlocks; ++block) {
+    const auto high = uint16_t(1u << block);
+    const auto low = uint16_t(high >> 1);
+    for (uint8_t lower : {1, 2, 3}) {
+      for (uint8_t upper : {1, 2, 3}) {
+        SCOPED_TRACE(fmt::format("block={} lower={} upper={}", block, lower, upper));
+        ASSERT_OK(runtime.enterBlock(key, high, 4));
+        ASSERT_OK(runtime.enterBlock(other, low, 4));
+        EcHelperPrefixWait wait{runtime.watchPredecessor(key, block, upper)};
+        auto separate = runtime.watchPredecessor(other, block - 1, lower);
+        ASSERT_TRUE(separate && separate->canBeCancelled());
+        ASSERT_OK(runtime.enterBlock(key, low, 4));
+        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
+        auto prior = runtime.watchPredecessor(key, block - 1, lower);
+        ASSERT_TRUE(prior && prior->canBeCancelled());
+        for (uint8_t mask : {0, 1, 2, 3, 4}) {
+          const bool common = (mask == 1 || mask == 2) && (mask & lower & upper);
+          EXPECT_EQ(runtime.adjacentPrefixWaiters(key, block, mask), common);
+          EXPECT_FALSE(runtime.adjacentPrefixWaiters(other, block, mask));
+        }
+        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, 0, 1));
+        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, 1, 1));
+        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, kEcIntegrityMaxBlocks, 1));
+        std::chrono::microseconds sum{};
+        for (uint32_t i = 0; i != 64; ++i) {
+          EXPECT_EQ(wait.canDeferProbe(i, 50ms, std::nullopt), i > 0 && i < 4);
+          EXPECT_EQ(wait.canDeferProbe(i, 50ms, 50000), i > 0 && i < 4);
+          EXPECT_FALSE(wait.canDeferProbe(i, 49999us, UINT64_MAX));
+          EXPECT_FALSE(wait.canDeferProbe(i, 1s, 49999));
+          if (!i || wait.canDeferProbe(i, 1s, UINT64_MAX)) sum += ecHelperPrefixDelay(i, 1s, UINT64_MAX);
+        }
+        EXPECT_EQ(sum, 50ms);
+        runtime.notifySuccessor(key, block - 1, upper);
+        EXPECT_FALSE(wait.canDeferProbe(1, 1s, UINT64_MAX));
+        EXPECT_FALSE(wait.shouldSleep());
+        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
+        runtime.leaveBlock(key, high);
+        ASSERT_OK(runtime.enterBlock(key, high, 4));
+        EcHelperPrefixWait retry{runtime.watchPredecessor(key, block, upper)};
+        ASSERT_TRUE(retry.shouldSleep());
+        runtime.leaveBlock(key, low);
+        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
+        runtime.leaveBlock(key, high);
+        runtime.leaveBlock(other, low);
+      }
+    }
+  }
+}
+
 TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuccessor) {
   using namespace std::chrono_literals;
   for (uint32_t round = 0; round < 63; ++round) {
