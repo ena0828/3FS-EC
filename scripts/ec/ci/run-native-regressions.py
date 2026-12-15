@@ -260,6 +260,8 @@ SERVICE_MANDATORY |= {
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
+    "TestEcNativeRepairService.HelperReadsRespectDeadlineAndRevocationInDiskQueue",
+    "TestEcRmwNative.ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit",
 }
 
 # Strict transport policy cases are functional checks, not RDMA hardware acceptance.
@@ -514,6 +516,8 @@ def main():
         source / "tests/storage/service/EcStageClockNativeTests.inc",
         source / "tests/storage/service/EcRetiredWriteNativeTests.inc",
         source / "tests/storage/service/EcHelperDirectNativeTests.inc",
+        source / "tests/storage/service/EcHelperQueueNativeTests.inc",
+        source / "tests/storage/service/EcStageAuthorizationTestAccess.h",
         source / "tests/storage/service/EcHelperTransportNativeTests.inc",
         source / "tests/storage/service/EcRmwNativeTests.inc",
         source / "tests/storage/EcRmwTestAccess.h",

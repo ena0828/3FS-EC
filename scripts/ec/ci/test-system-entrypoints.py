@@ -212,7 +212,8 @@ class SystemEntrypoints(unittest.TestCase):
             "storage/store": (regression.MANDATORY, 5, (
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 8, (
+            "storage/service": (regression.SERVICE_MANDATORY, 10, (
+                "TestEcNativeRepairService.HelperReadsRespectDeadline", "TestEcRmwNative.ReceivingRenewal",
                 "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",
                 "TestEcGcAbsentDiscoveryService.AdjacentSeconds", "TestEcNativeRepairService.DirectSameBlock",
                 "TestEcHelperClockSamples.ActivationDelay", "TestEcHelperClockSamples.ShortProofBudget",
