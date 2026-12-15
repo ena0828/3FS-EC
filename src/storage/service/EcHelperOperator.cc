@@ -2,6 +2,7 @@
 #include <chrono>
 #include <folly/ScopeGuard.h>
 
+#include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
 #include "storage/service/Components.h"
@@ -14,16 +15,26 @@ Uuid uuid(const std::array<uint8_t, 16> &bytes) {
   std::copy(bytes.begin(), bytes.end(), std::begin(result.data));
   return result;
 }
-Result<net::Address> helperAddress(const hf3fs::client::RoutingInfo &routing,
-                                   const EcScopeEndpoint &endpoint,
-                                   net::Address::Type transportType) {
-  auto node = routing.getNode(endpoint.nodeId);
-  auto target = routing.getTarget(endpoint.targetId);
+}  // namespace
+
+Result<net::Address> StorageOperator::ecHelperAddress(const EcScopeEndpoint &endpoint,
+                                                       ChainVer version,
+                                                       net::Address::Type transportType) const {
+  // Keep only the selected address across an RPC. The next request takes
+  // its own live snapshot and must still use the original chain version.
+  auto mgmtd = components_.mgmtdClient.load();
+  if (!mgmtd) return makeError(StorageClientCode::kRoutingError);
+  auto routing = mgmtd->getRoutingInfo();
+  if (!routing) return makeError(StorageClientCode::kRoutingError);
+  const auto node = routing->getNode(endpoint.nodeId);
+  const auto target = routing->getTarget(endpoint.targetId);
+  const auto chain = routing->getChain(endpoint.chainId);
   if (!node || node->type != flat::NodeType::STORAGE || node->status != flat::NodeStatus::HEARTBEAT_CONNECTED ||
       !target || target->nodeId != endpoint.nodeId || target->chainId != endpoint.chainId ||
-      target->publicState != flat::PublicTargetState::SERVING) {
-    return makeError(StorageClientCode::kRoutingError, "fixed helper node or target is not serving");
-  }
+      target->publicState != flat::PublicTargetState::SERVING || !chain || chain->chainVersion != version ||
+      chain->targets.size() != 1 || chain->targets.front().targetId != endpoint.targetId ||
+      chain->targets.front().publicState != flat::PublicTargetState::SERVING)
+    return makeError(StorageClientCode::kRoutingVersionMismatch);
   for (const auto &group : node->app.serviceGroups) {
     if (!group.services.contains("StorageSerde")) continue;
     for (const auto &address : group.endpoints)
@@ -31,8 +42,6 @@ Result<net::Address> helperAddress(const hf3fs::client::RoutingInfo &routing,
   }
   return makeError(StorageClientCode::kRoutingError, "fixed helper has no matching transport StorageSerde endpoint");
 }
-}  // namespace
-
 Result<Void> StorageOperator::initEcHelpers() {
   if (!config_.enable_ec_helpers()) return Void{};
   if (!config_.enable_ec_fragments() || !components_.config.targets().ec_staging_v2() ||
@@ -108,7 +117,6 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     const uint32_t block = request.packet.blockIndex;
     if (position >= 10) co_return makeError(StatusCode::kInvalidArg, "helper position is out of range");
     if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
-    const auto deadline = budget.localDeadline;
     const auto &source = plan->input().sources[position];
     const auto route = request.routeVersions[position];
     auto selected = ecTarget({source.endpoint.chainId, route}, source.endpoint.targetId, false);
@@ -198,48 +206,44 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       result.packet = std::move(packet);
       result.finalStamp = std::move(*stamp);
     } else {
-      auto mgmtd = components_.mgmtdClient.load();
-      if (!mgmtd) co_return makeError(StorageClientCode::kRoutingError);
-      auto routing = mgmtd->getRoutingInfo();
-      if (!routing) co_return makeError(StorageClientCode::kRoutingError);
-      auto address = helperAddress(*routing, plan->input().sources[position + 1].endpoint, transportType);
+      const auto &next = plan->input().sources[position + 1].endpoint;
+      const auto version = request.routeVersions[position + 1];
+      auto address = ecHelperAddress(next, version, transportType);
       CO_RETURN_ON_ERROR(address);
-      CO_RETURN_ON_ERROR(validate());
-      CO_RETURN_ON_ERROR(ticket->checkExecution());
       request.packet = std::move(packet);
       request.predecessor = std::move(*stamp);
-      net::UserRequestOptions options;
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
-      options.timeout = Duration(remaining);
-      options.sendRetryTimes = 0;
-      options.requireRdma = transportType == net::Address::RDMA;
-      // Request and ticket stay on this coroutine frame until the selected transport Waiter
-      // returns. Timeout can leave a downstream server running; Meta drains it.
+      const auto options = [&]() -> Result<net::UserRequestOptions> {
+        RETURN_ON_ERROR(check());
+        return ec_helper_detail::requestOptions(budget, transportType);
+      };
+      // The request and ticket stay owned until the selected transport
+      // returns. A timeout is not a drain certificate.
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
       auto forward = [&]() -> CoTryTask<EcHelperHopRsp> {
-        if (!budget.bootDeadlineMicros) co_return co_await ecHelpers_->messenger.executeEcHelper(*address, request, &options);
+        if (!budget.bootDeadlineMicros) {
+          auto opts = options();
+          CO_RETURN_ON_ERROR(opts);
+          co_return co_await ecHelpers_->messenger.executeEcHelper(*address, request, &*opts);
+        }
         auto prepare = [&](const EcHelperClockPrepareReq &probe) -> CoTryTask<EcHelperClockPrepareRsp> {
-          CO_RETURN_ON_ERROR(validate());
-          CO_RETURN_ON_ERROR(ticket->checkExecution());
-          const auto remaining = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
-          if (!remaining) co_return makeError(StorageClientCode::kTimeout);
-          auto probeOptions = options;
-          probeOptions.timeout = Duration(std::chrono::microseconds(remaining));
-          co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &probeOptions);
+          auto probeOptions = options();
+          CO_RETURN_ON_ERROR(probeOptions);
+          co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &*probeOptions);
         };
-        auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
+        const auto end = ec_helper_detail::forwardBootDeadline(budget);
+        auto confirmation = co_await client::prepareEcHelperClockExchange(end, plan->digest(),
             block, position + 1, kEcHelperClockReturn, request.helpers[position + 1], prepare);
         CO_RETURN_ON_ERROR(confirmation);
-        CO_RETURN_ON_ERROR(validate());
-        CO_RETURN_ON_ERROR(ticket->checkExecution());
+        CO_RETURN_ON_ERROR(check());
+        auto current = ecHelperAddress(next, version, transportType);
+        CO_RETURN_ON_ERROR(current);
+        if (*current != *address) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
         auto mac = ec_helper_detail::clockForwardMac(*ecHelpers_->key, *confirmation, request.predecessor);
         CO_RETURN_ON_ERROR(mac);
-        const auto remaining = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
-        if (!remaining) co_return makeError(StorageClientCode::kTimeout);
-        options.timeout = Duration(std::chrono::microseconds(remaining));
         EcClockedHelperReq clocked{*confirmation, std::move(request), *mac};
-        co_return co_await ecHelpers_->messenger.executeClockedEcHelper(*address, clocked, &options);
+        auto execOptions = options();
+        CO_RETURN_ON_ERROR(execOptions);
+        co_return co_await ecHelpers_->messenger.executeClockedEcHelper(*address, clocked, &*execOptions);
       };
       auto response = co_await forward();
       CO_RETURN_ON_ERROR(response);

@@ -4,6 +4,7 @@
 #include <folly/experimental/coro/Sleep.h>
 
 #include "fbs/storage/EcStageValidationV2.h"
+#include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperPrefixWait.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
@@ -18,26 +19,6 @@ Uuid directUuid(const std::array<uint8_t, 16> &value) {
   auto out = Uuid::zero();
   std::copy(value.begin(), value.end(), std::begin(out.data));
   return out;
-}
-Result<net::Address> directAddress(const hf3fs::client::RoutingInfo &routing,
-                                   const EcScopeEndpoint &endpoint,
-                                   ChainVer version,
-                                   net::Address::Type transportType) {
-  const auto node = routing.getNode(endpoint.nodeId);
-  const auto target = routing.getTarget(endpoint.targetId);
-  const auto chain = routing.getChain(endpoint.chainId);
-  if (!node || node->type != flat::NodeType::STORAGE || node->status != flat::NodeStatus::HEARTBEAT_CONNECTED ||
-      !target || target->nodeId != endpoint.nodeId || target->chainId != endpoint.chainId ||
-      target->publicState != flat::PublicTargetState::SERVING || !chain || chain->chainVersion != version ||
-      std::none_of(chain->targets.begin(), chain->targets.end(), [&](const auto &member) {
-        return member.targetId == endpoint.targetId && member.publicState == flat::PublicTargetState::SERVING;
-      }))
-    return makeError(StorageClientCode::kRoutingVersionMismatch);
-  for (const auto &group : node->app.serviceGroups)
-    if (group.services.contains("StorageSerde"))
-      for (const auto &address : group.endpoints)
-        if (address.type == transportType) return address;
-  return makeError(StorageClientCode::kRoutingError);
 }
 EcFragmentAccessV2 directAccess(const EcRepairFragment &fragment, ChainVer version) {
   EcFragmentAccessV2 access;
@@ -189,26 +170,11 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       return ticket->checkExecution();
     };
     const auto address = [&](const EcScopeEndpoint &endpoint, ChainVer version) -> Result<net::Address> {
-      auto mgmtd = components_.mgmtdClient.load();
-      if (!mgmtd) return makeError(StorageClientCode::kRoutingError);
-      auto routing = mgmtd->getRoutingInfo();
-      if (!routing) return makeError(StorageClientCode::kRoutingError);
-      return directAddress(*routing, endpoint, version, transportType);
+      return ecHelperAddress(endpoint, version, transportType);
     };
     const auto options = [&]() -> Result<net::UserRequestOptions> {
       RETURN_ON_ERROR(check());
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      if (remaining <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
-      net::UserRequestOptions out;
-      out.timeout = Duration(remaining);
-      if (budget.bootDeadlineMicros) {
-        const auto bootLeft = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
-        if (!bootLeft) return makeError(StorageClientCode::kTimeout);
-        out.timeout = std::min(*out.timeout, Duration(std::chrono::microseconds(bootLeft)));
-      }
-      out.sendRetryTimes = 0;
-      out.requireRdma = transportType == net::Address::RDMA;
-      return out;
+      return ec_helper_detail::requestOptions(budget, transportType);
     };
     auto local = co_await readEcHelperSource(*verified, target, budget, check);
     CO_RETURN_ON_ERROR(local);
@@ -225,15 +191,16 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     if (position != 9) {
       auto stamp = frame.forward(packet, ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(stamp);
-      auto nextAddress = address(plan->input().sources[position + 1].endpoint,
-                                  request.sourceRouteVersions[position + 1]);
+      const auto &next = plan->input().sources[position + 1].endpoint;
+      const auto version = request.sourceRouteVersions[position + 1];
+      auto nextAddress = address(next, version);
       CO_RETURN_ON_ERROR(nextAddress);
       auto forwarded = makeForwardedEcHelperDirectRequest(request, std::move(packet), std::move(*stamp));
-      auto opts = options();
-      CO_RETURN_ON_ERROR(opts);
       if (!budget.canForward()) co_return makeError(StorageClientCode::kTimeout);
       auto forward = [&]() -> CoTryTask<EcHelperDirectHopRsp> {
         if (!budget.bootDeadlineMicros) {
+          auto opts = options();
+          CO_RETURN_ON_ERROR(opts);
           dispatchedMutation = true;
           co_return co_await ecHelpers_->messenger.executeEcHelperDirect(*nextAddress, forwarded, &*opts);
         }
@@ -242,15 +209,19 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           CO_RETURN_ON_ERROR(probeOptions);
           co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*nextAddress, probe, &*probeOptions);
         };
-        auto confirmation = co_await client::prepareEcHelperClockExchange(*budget.bootDeadlineMicros, plan->digest(),
+        const auto end = ec_helper_detail::forwardBootDeadline(budget);
+        auto confirmation = co_await client::prepareEcHelperClockExchange(end, plan->digest(),
             block, position + 1, kEcHelperClockDirect, forwarded.helpers[position + 1], prepare);
         CO_RETURN_ON_ERROR(confirmation);
         CO_RETURN_ON_ERROR(check());
+        auto current = address(next, version);
+        CO_RETURN_ON_ERROR(current);
+        if (*current != *nextAddress) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
         auto mac = ec_helper_detail::clockForwardMac(*ecHelpers_->key, *confirmation, forwarded.predecessor);
         CO_RETURN_ON_ERROR(mac);
+        EcClockedHelperDirectReq clocked{*confirmation, std::move(forwarded), *mac};
         auto execOptions = options();
         CO_RETURN_ON_ERROR(execOptions);
-        EcClockedHelperDirectReq clocked{*confirmation, std::move(forwarded), *mac};
         dispatchedMutation = true;
         co_return co_await ecHelpers_->messenger.executeClockedEcHelperDirect(*nextAddress, clocked, &*execOptions);
       };

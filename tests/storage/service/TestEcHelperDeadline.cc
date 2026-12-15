@@ -3,6 +3,7 @@
 #include <limits>
 
 #include "fbs/storage/EcHelperDeadline.h"
+#include "storage/ec_helper/EcHelperForward.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -72,6 +73,37 @@ TEST(TestEcHelperDeadline, ForwardingCannotReturnLocalProcessingTimeToTheNextHop
   EXPECT_TRUE(budget->canForward(arrival + 2010ms, 110000));
   EXPECT_FALSE(budget->canForward(arrival + 2010ms, 119900));
   EXPECT_FALSE(budget->canForward(budget->localDeadline, 119899));
+
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  auto clocked = EcHelperDeadline::fromBootDeadline(*boot + 20'000'000);
+  ASSERT_TRUE(clocked);
+  clocked->localDeadline = Clock::now() + 5s;
+  const auto projected = ec_helper_detail::forwardBootDeadline(*clocked);
+  ASSERT_GT(projected, *boot);
+  const auto after = ecHelperBootMicros();
+  ASSERT_TRUE(after);
+  EXPECT_LE(projected, *after + 5'000'000);
+  const auto steadyFirst = ec_helper_detail::requestOptions(*clocked, net::Address::TCP);
+  ASSERT_TRUE(steadyFirst);
+  ASSERT_TRUE(steadyFirst->timeout);
+  EXPECT_LE(steadyFirst->timeout->asUs(), 5s);
+  EXPECT_EQ(steadyFirst->sendRetryTimes, 0u);
+  EXPECT_FALSE(steadyFirst->requireRdma);
+  clocked->localDeadline = Clock::now() + 40s;
+  EXPECT_EQ(ec_helper_detail::forwardBootDeadline(*clocked), *clocked->bootDeadlineMicros);
+  const auto bootFirst = ec_helper_detail::requestOptions(*clocked, net::Address::RDMA);
+  ASSERT_TRUE(bootFirst);
+  ASSERT_TRUE(bootFirst->timeout);
+  EXPECT_LE(bootFirst->timeout->asUs(), 20s);
+  EXPECT_EQ(bootFirst->sendRetryTimes, 0u);
+  EXPECT_TRUE(bootFirst->requireRdma);
+  clocked->bootDeadlineMicros = *boot;
+  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP));
+  clocked->bootDeadlineMicros = *boot + 20'000'000;
+  clocked->localDeadline = Clock::now();
+  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP));
+  EXPECT_EQ(ec_helper_detail::forwardBootDeadline(*clocked), 0u);
 }
 
 TEST(TestEcHelperDeadline, ClockReadPreemptionAndSubmillisecondRoundingKeepValidHops) {

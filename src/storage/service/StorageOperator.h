@@ -229,6 +229,7 @@ class StorageOperator {
   friend class StorageEcStageAuthorizationTestAccess;
 
   Result<Void> initEcHelpers();
+  Result<net::Address> ecHelperAddress(const EcScopeEndpoint &, ChainVer, net::Address::Type) const;
   static EcScopeBinding helperBinding(const EcHelperSource &, const EcScopeTargetIdentity &);
   CoTryTask<EcReadBlockResultV2> readEcHelperSource(const EcHelperSource &,
                                                    const TargetPtr &,
