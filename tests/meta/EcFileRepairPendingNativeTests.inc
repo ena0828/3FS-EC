@@ -1,31 +1,45 @@
 // Real Intent WAL write followed by a single test-executable-only data pwrite
 // refusal. No synthetic success, metadata edit, or production hook.
 TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen) {
-  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 3, 2);
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 2);
+}
+TEST_F(TestEcFileNativeRepair, ProbesPreservePartialWritesAndReconcileUncertainReservations) {
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 2, true);
+}
+TEST_F(TestEcFileNativeRepair, RecoverLostHealthySealWithoutRereadingFailedSource) {
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 11, true, StopAfter::LastCopySeal);
 }
 TEST_F(TestEcFileNativeRepair, CentralPendingTargetResumesAfterEngineReopen) {
-  recoverPendingBlock(EcFileRepairMode::CentralSerial, 1, 0);
+  recoverInterruptedTransfer(EcFileRepairMode::CentralSerial, 1, 0);
 }
 TEST_F(TestEcFileNativeRepair, PipelinePendingTargetResumesAfterEngineReopen) {
-  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 3, 1);
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 1);
 }
 TEST_F(TestEcFileNativeRepair, PipelineReadsOnlyThePendingTailOnExplicitResume) {
-  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 1, 0, true);
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 1, 0, true);
 }
 TEST_F(TestEcFileNativeRepair, HelperReturnPendingTargetResumesAfterEngineReopen) {
-  recoverPendingBlock(EcFileRepairMode::HelperChain, 1, 0);
+  recoverInterruptedTransfer(EcFileRepairMode::HelperChain, 1, 0);
 }
 TEST_F(TestEcFileNativeRepair, HelperDirectPendingTargetResumesAfterEngineReopen) {
-  recoverPendingBlock(EcFileRepairMode::HelperChainDirect, 3, 1);
+  recoverInterruptedTransfer(EcFileRepairMode::HelperChainDirect, 3, 1);
 }
 
-void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix) {
+void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard,
+                                                        bool reusePrefix, StopAfter stop) {
   using namespace hf3fs::client::ec;
   namespace fault = hf3fs::test::ec_pending;
   constexpr uint32_t blockBytes = storage::kEcIntegrityBlockBytes;
   constexpr uint32_t shardBytes = 2 * blockBytes;
   const bool copy = !(mask & (1u << shard));
   const bool direct = mode == EcFileRepairMode::HelperChainDirect;
+  using storage::client::EcRpcMethod;
+  const bool loseSeal = stop == StopAfter::LastCopySeal;
+  if (loseSeal) {
+    ASSERT_TRUE(copy && reusePrefix && mode == EcFileRepairMode::ClientPipeline);
+    ASSERT_EQ(mask, 3);
+    ASSERT_EQ(shard, 11u);
+  }
   const auto label = fmt::format("pending-{}-{}-{}", uint8_t(mode), mask, shard);
   SCOPED_TRACE(label);
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
@@ -69,7 +83,8 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
   const std::array<uint8_t, 10> selected{2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
   // W=1 forces a replay from zero to encounter the earlier completed
   // block before a second worker could clear the pending intent.
-  auto run = prepareEcTreeRepair(opened->session, opened->root, label, 0, mask, mode, selected, copy ? 2 : 1);
+  const uint16_t window = copy && !loseSeal ? 2 : 1;
+  auto run = prepareEcTreeRepair(opened->session, opened->root, label, 0, mask, mode, selected, window);
   ASSERT_OK(run);
   const auto journalPath = std::filesystem::path(traces_.path().string()) / label;
   auto made = EcTreeRepairJournal::create(journalPath, *run);
@@ -117,51 +132,82 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
   auto initialUsed = accounting();
   ASSERT_OK(initialUsed);
 
-  // First observe one actual, successful write to this very allocation. The
-  // wrapper only records its call-site dev/ino/offset; the real Append response
-  // below, not the wrapper, proves the completed prefix before arming EIO.
-  ASSERT_OK(blockingWait(storageClient_->beginEcStageV2Controlled({target, write}, control())));
-  fault::captureNext(classDirectory, firstBytes);
-  storage::EcAppendStageV2Req append{target, 0, {}, write};
-  append.payload.data = firstBytes;
-  auto prefix = blockingWait(storageClient_->appendEcStageV2Controlled(std::move(append), control()));
-  ASSERT_OK(prefix);
-  ASSERT_OK(storage::validateEcStageStateV2(*prefix, target, write.claims));
-  ASSERT_EQ(prefix->prefixBytes, blockBytes);
-  ASSERT_FALSE(prefix->pendingBlock);
-  ASSERT_FALSE(prefix->needsReconcile);
+  if (loseSeal) {
+    // With one healthy copy at a time, slot 11 is the last of the twelve fixed outputs.
+    std::lock_guard lock(controlFault_.mutex);
+    auto &loss = controlFault_.healthySealLoss.emplace();
+    loss.source = fixed.sources[shard].fragment.identity.allocation;
+    loss.target = target.identity.allocation;
+    ASSERT_NE(loss.source, loss.target);
+  } else {
+    // First observe one actual, successful write to this very allocation. The
+    // wrapper only records its call-site dev/ino/offset; the real Append response
+    // below, not the wrapper, proves the completed prefix before arming EIO.
+    ASSERT_OK(blockingWait(storageClient_->beginEcStageV2Controlled({target, write}, control())));
+    fault::captureNext(classDirectory, firstBytes);
+    storage::EcAppendStageV2Req append{target, 0, {}, write};
+    append.payload.data = firstBytes;
+    auto prefix = blockingWait(storageClient_->appendEcStageV2Controlled(std::move(append), control()));
+    ASSERT_OK(prefix);
+    ASSERT_OK(storage::validateEcStageStateV2(*prefix, target, write.claims));
+    ASSERT_EQ(prefix->prefixBytes, blockBytes);
+    ASSERT_FALSE(prefix->pendingBlock);
+    ASSERT_FALSE(prefix->needsReconcile);
+  }
   const auto captured = fault::observation();
-  ASSERT_EQ(captured.captures, 1);
-  ASSERT_EQ(captured.failures, 0);
-  ASSERT_EQ(captured.interceptionErrors, 0);
-  fault::failNext(captured, blockBytes, pendingBytes);
+  if (!loseSeal) {
+    ASSERT_EQ(captured.captures, 1);
+    ASSERT_EQ(captured.failures, 0);
+    ASSERT_EQ(captured.interceptionErrors, 0);
+    fault::failNext(captured, blockBytes, pendingBytes);
+  }
 
   auto borrowed = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
   auto connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   auto client = std::move(*connected);
-  auto interrupted = client->repair(*journal, ctl());
+  auto interrupted = loseSeal ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, false)
+                              : client->repair(*journal, ctl());
   ASSERT_TRUE(interrupted.failure);
   const auto refused = fault::observation();
-  ASSERT_EQ(refused.captures, 1);
-  ASSERT_EQ(refused.failures, 1);  // No hit, wrong symbol, or other failure is not coverage.
-  ASSERT_EQ(refused.interceptionErrors, 0);
-  ASSERT_EQ(refused.device, captured.device);
-  ASSERT_EQ(refused.inode, captured.inode);
-  ASSERT_EQ(refused.offset, captured.offset + blockBytes);
+  if (loseSeal) {
+    ASSERT_EQ(interrupted.failure->code(), StorageCode::kEcSealOutcomeUnknown);
+    const auto &rpc = interrupted.metrics.healthyCopyRpc.at(EcRpcMethod::Seal);
+    EXPECT_EQ(rpc.messengerInvocations, 10u);
+    EXPECT_EQ(rpc.missingEncodedResponseFrames, 1u);
+    EXPECT_EQ(interrupted.metrics.at(EcRepairPoint::Publish).entered, 0u);
+    std::lock_guard lock(controlFault_.mutex);
+    const auto &loss = *controlFault_.healthySealLoss;
+    ASSERT_TRUE(loss.dropped);
+    ASSERT_OK(storage::validateEcReceiptV2(*loss.dropped, target, write.claims));
+  } else {
+    ASSERT_EQ(refused.captures, 1);
+    ASSERT_EQ(refused.failures, 1);  // No hit, wrong symbol, or other failure is not coverage.
+    ASSERT_EQ(refused.interceptionErrors, 0);
+    ASSERT_EQ(refused.device, captured.device);
+    ASSERT_EQ(refused.inode, captured.inode);
+    ASSERT_EQ(refused.offset, captured.offset + blockBytes);
+  }
   auto pending = blockingWait(storageClient_->queryEcStageV2Controlled({target, write}, control()));
   ASSERT_OK(pending);
   ASSERT_OK(storage::validateEcStageStateV2(*pending, target, write.claims));
-  ASSERT_EQ(pending->state, 1);
-  ASSERT_EQ(pending->prefixBytes, blockBytes);
-  ASSERT_TRUE(pending->pendingBlock);
-  ASSERT_TRUE(pending->needsReconcile);
-  auto confirmed = blockingWait(storageClient_->reconcileEcStageV2Controlled({target, write}, control()));
-  ASSERT_OK(confirmed);
-  ASSERT_FALSE(confirmed->needsReconcile);
-  ASSERT_TRUE(confirmed->pendingBlock);  // Reconcile must not invent completed bytes.
-  ASSERT_EQ(confirmed->prefixBytes, blockBytes);
-  ASSERT_EQ(confirmed->revision, pending->revision);
+  if (loseSeal) {
+    ASSERT_EQ(pending->state, 2);
+    ASSERT_EQ(pending->prefixBytes, shardBytes);
+    ASSERT_FALSE(pending->pendingBlock);
+    ASSERT_EQ(pending->revision, 6u);  // Reservation, two intent/completion pairs and Seal.
+  } else {
+    ASSERT_EQ(pending->state, 1);
+    ASSERT_EQ(pending->prefixBytes, blockBytes);
+    ASSERT_TRUE(pending->pendingBlock);
+    ASSERT_TRUE(pending->needsReconcile);
+    auto confirmed = blockingWait(storageClient_->reconcileEcStageV2Controlled({target, write}, control()));
+    ASSERT_OK(confirmed);
+    ASSERT_FALSE(confirmed->needsReconcile);
+    ASSERT_TRUE(confirmed->pendingBlock);  // Reconcile must not invent completed bytes.
+    ASSERT_EQ(confirmed->prefixBytes, blockBytes);
+    ASSERT_EQ(confirmed->revision, pending->revision);
+  }
   auto observed = client->query(*journal, ctl());
   ASSERT_FALSE(observed.failure);
   ASSERT_TRUE(observed.progress.record);
@@ -173,7 +219,7 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
   const auto sequence = journal->latest()->sequence;
   auto pendingUsed = accounting();
   ASSERT_OK(pendingUsed);
-  EXPECT_EQ(*pendingUsed, *initialUsed);  // This allocation has not been sealed.
+  EXPECT_EQ(*pendingUsed, *initialUsed + (loseSeal ? shardBytes : 0u));
 
   // No client coroutine or Engine/fd lease survives this boundary. The fixture
   // stops/joins the real service and StorageOperator, closes the real Engine,
@@ -194,28 +240,74 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
   const auto &recoveredWrite = renewed.writes[shard];
   auto reopened = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
   ASSERT_OK(reopened);
-  ASSERT_EQ(reopened->state, 1);
-  ASSERT_TRUE(reopened->pendingBlock);
+  ASSERT_OK(storage::validateEcStageStateV2(*reopened, target, recoveredWrite.claims));
+  ASSERT_EQ(reopened->state, loseSeal ? 2 : 1);
+  ASSERT_EQ(reopened->pendingBlock, !loseSeal);
   ASSERT_TRUE(reopened->needsReconcile);
-  ASSERT_EQ(reopened->prefixBytes, blockBytes);
-  ASSERT_EQ(reopened->revision, confirmed->revision);
+  ASSERT_EQ(reopened->prefixBytes, loseSeal ? shardBytes : blockBytes);
+  ASSERT_EQ(reopened->revision, pending->revision);
 
-  // Observe the successful replay's physical location as well: logical UUID
-  // equality alone would not prove the retained allocation position is reused.
-  fault::captureNext(classDirectory, pendingBytes);
+  if (loseSeal) {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.healthySealLoss->denyRead = true;
+  } else {
+    // Observe the successful replay's physical location as well: logical UUID
+    // equality alone would not prove the retained allocation position is reused.
+    fault::captureNext(classDirectory, pendingBytes);
+  }
   connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   client = std::move(*connected);
-  if (copy) {
+  if (loseSeal) {
+    // Same plan and read order. With reuse disabled the selected repairs must
+    // finish before the old source refuses the final copy's ReadPin request.
+    auto blocked = client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, false);
+    ASSERT_TRUE(blocked.failure);
+    EXPECT_EQ(blocked.failure->code(), StatusCode::kIOError);
+    ASSERT_TRUE(blocked.progress.record);
+    EXPECT_EQ(blocked.progress.record->state, EcFileRepairState::Planned);
+    EXPECT_EQ(blocked.metrics.at(EcRepairPoint::SelectedRepair).succeeded, 1u);
+    EXPECT_EQ(blocked.metrics.at(EcRepairPoint::HealthyCopy).succeeded, 9u);
+    EXPECT_EQ(blocked.metrics.at(EcRepairPoint::Publish).entered, 0u);
+    ASSERT_TRUE(journal->latest());
+    EXPECT_FALSE(journal->latest()->dataComplete);
+    std::lock_guard lock(controlFault_.mutex);
+    ASSERT_EQ(controlFault_.healthySealLoss->denied, 1u);
+  } else if (copy) {
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.obscureCopyBegin = fixed.targets[shard + 1].fragment.identity.allocation;
   }
   auto completed = reusePrefix ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, true)
                                : client->repair(*journal, ctl(), true);
   ASSERT_FALSE(completed.failure) << completed.failure->describe();
-  if (copy) {
+  if (loseSeal) {
+    const auto &metrics = completed.metrics;
+    ASSERT_TRUE(metrics.available);
+    EXPECT_FALSE(metrics.overflow);
+    EXPECT_EQ(metrics.at(EcRepairPoint::HealthyCopy).succeeded, 10u);
+    EXPECT_EQ(metrics.at(EcRepairPoint::Publish).succeeded, 1u);
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Read).entered, 0u);
+    EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Append).entered, 0u);
+    EXPECT_EQ(metrics.selectedRepairRpc.at(EcRpcMethod::Seal).messengerInvocations, 2u);
+    const auto expectedCalls =
+        ExpectedRepairRpcs{.begin = 10, .query = 10, .reconcile = 10, .seal = 10}.byMethod();
+    for (size_t i = 0; i != expectedCalls.size(); ++i) {
+      const auto &method = metrics.healthyCopyRpc.methods[i];
+      EXPECT_EQ(method.entered, expectedCalls[i]);
+      EXPECT_EQ(method.finished, expectedCalls[i]);
+      EXPECT_EQ(method.messengerInvocations, expectedCalls[i]);
+      EXPECT_EQ(method.observedEncodedRequestFrames, expectedCalls[i]);
+      EXPECT_EQ(method.observedEncodedResponseFrames, expectedCalls[i]);
+      EXPECT_EQ(method.outerOk, expectedCalls[i]);
+    }
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.healthySealLoss->denied, 1u);
+  } else if (copy) {
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_EQ(controlFault_.confirmedCopyBegins, 2u);
+    EXPECT_EQ(controlFault_.unknownCopyProbes, reusePrefix ? 1u : 0u);
+    EXPECT_EQ(completed.metrics.healthyCopyRpc.at(EcRpcMethod::Query).messengerInvocations, reusePrefix ? 10u : 0u);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyRead).succeeded, 20u);
     // One reopened pending slot, one lost Begin, and eight fresh reservations.
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyBegin).apiInvocations, 11u);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyReconcile).succeeded, 2u);
@@ -228,13 +320,15 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
       EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeRead).apiInvocations, reusePrefix ? 10u : 20u);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 2 * (12 - targets));
   }
-  const auto replayed = fault::observation();
-  ASSERT_EQ(replayed.captures, 1);
-  ASSERT_EQ(replayed.failures, 0);
-  ASSERT_EQ(replayed.interceptionErrors, 0);
-  EXPECT_EQ(replayed.device, refused.device);
-  EXPECT_EQ(replayed.inode, refused.inode);
-  EXPECT_EQ(replayed.offset, refused.offset);
+  if (!loseSeal) {
+    const auto replayed = fault::observation();
+    ASSERT_EQ(replayed.captures, 1);
+    ASSERT_EQ(replayed.failures, 0);
+    ASSERT_EQ(replayed.interceptionErrors, 0);
+    EXPECT_EQ(replayed.device, refused.device);
+    EXPECT_EQ(replayed.inode, refused.inode);
+    EXPECT_EQ(replayed.offset, refused.offset);
+  }
   fault::reset();
   ASSERT_TRUE(completed.progress.record);
   EXPECT_EQ(completed.progress.record->state, EcFileRepairState::Published);
@@ -299,7 +393,12 @@ void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t
   end.object = opened->object.object;
   end.session = open.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
-  RecordProperty("pending_fault", "one exact-inode/offset/payload pwrite EIO after actual Intent WAL; not power loss");
-  RecordProperty("pending_recovery",
-                 "same journal, allocation UUID, inode/offset and Engine identity; 12 shards, 24 block reads");
+  if (loseSeal) {
+    RecordProperty("healthy_seal_recovery",
+                   "lost final Seal reply, one original source refused, no retry reads or appends, all outputs verified");
+  } else {
+    RecordProperty("pending_fault", "one exact-inode/offset/payload pwrite EIO after actual Intent WAL; not power loss");
+    RecordProperty("pending_recovery",
+                   "same journal, allocation UUID, inode/offset and Engine identity; 12 shards, 24 block reads");
+  }
 }

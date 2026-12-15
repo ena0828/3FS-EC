@@ -83,6 +83,8 @@ REPAIR_CASES = (
     "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
     "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",
     "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
+    "TestEcFileNativeRepair.ProbesPreservePartialWritesAndReconcileUncertainReservations",
+    "TestEcFileNativeRepair.RecoverLostHealthySealWithoutRereadingFailedSource",
     "TestEcFileNativeRepair.CentralPendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.PipelinePendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.PipelineReadsOnlyThePendingTailOnExplicitResume",

@@ -210,9 +210,13 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*observed, begin.request, write.claims));
       if (observed->state == 3) co_return makeError(StatusCode::kTokenStale);
       if (!progress.observe(*observed)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
-    } else if (observed.error().code() != StorageCode::kChunkMetadataNotFound) {
+    } else if (observed.error().code() != StorageCode::kChunkMetadataNotFound &&
+               observed.error().code() != StorageCode::kEcSealOutcomeUnknown) {
       co_return makeError(std::move(observed.error()));
     }
+    // A failed initial reservation can leave a held position with no
+    // visible record. Query alone cannot resolve it. Keep the source read
+    // and the original Begin/Reconcile writer check in that case.
   }
   std::array<EcSlicePayloadV2, kEcIntegrityMaxBlocks> blocks;
   if (progress.prefix != descriptor.wholeLength) {

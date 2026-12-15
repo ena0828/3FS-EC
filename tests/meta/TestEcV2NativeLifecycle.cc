@@ -681,8 +681,17 @@ struct ControlFailure {
   status_code_t failureCode = StatusCode::kNotImplemented;
   size_t actualRevokes = 0;
   Uuid observedRepair = Uuid::zero();
+  struct HealthySealLoss {
+    Uuid source = Uuid::zero();
+    Uuid target = Uuid::zero();
+    std::optional<storage::EcFragmentReceiptV2> dropped;
+    bool denyRead = false;
+    size_t denied = 0;
+  };
+  std::optional<HealthySealLoss> healthySealLoss;
   Uuid obscureCopyBegin = Uuid::zero();
   size_t confirmedCopyBegins = 0;
+  size_t unknownCopyProbes = 0;
   std::array<size_t, 12> actualPartialReconciles{};
   Uuid interleavedRepair = Uuid::zero();
   std::function<CoTryTask<Void>(const storage::EcReconcileStageV2Req &)> beforeReconcile;
@@ -741,6 +750,17 @@ class ControlFailureStorageService : public storage::StorageService {
     std::shared_ptr<SharedReadTrace> trace;
     {
       std::lock_guard lock(fault_.mutex);
+      // A pipeline read of the same source has a WriteOperation grant. Let the
+      // control run finish reconstruction and fail only on its healthy copy.
+      if (auto &loss = fault_.healthySealLoss; loss && loss->denyRead &&
+          req.request.identity.allocation == loss->source &&
+          req.grant.claims.scopeKind == storage::EcGrantScope::ReadPin) {
+        ++loss->denied;
+        storage::EcReadBlockV2Rsp denied;
+        denied.tag = req.request.tag;
+        denied.result = makeError(StatusCode::kIOError, "unavailable original healthy copy source");
+        co_return denied;
+      }
       if (fault_.sharedReads && fault_.sharedReads->child == req.request.operationId) {
         trace = fault_.sharedReads;
         ++trace->reads;
@@ -824,8 +844,15 @@ class ControlFailureStorageService : public storage::StorageService {
       }
     }
     auto response = co_await StorageService::sealEcStageV2(ctx, req);
+    bool drop = false;
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
+      if (auto &loss = fault_.healthySealLoss; loss && !loss->dropped &&
+          req.request.identity.allocation == loss->target &&
+          req.grant.claims.rights != uint16_t(storage::EcGrantRightV2::Seal)) {
+        loss->dropped = *response->result;
+        drop = true;
+      }
       const auto shard = req.request.identity.shard;
       auto &t = fault_.readback;
       if (t && t->child == req.request.operationId && req.grant.claims.rights == uint16_t(storage::EcGrantRightV2::Seal)) {
@@ -838,6 +865,8 @@ class ControlFailureStorageService : public storage::StorageService {
         if (fault_.damageSealReplies && shard == 5) response->result->operationId = Uuid::zero();
       }
     }
+    // The worker completed its real Seal. Invalidate before the response can be sent.
+    if (drop) ctx.transport()->invalidate(false);
     co_return response;
   }
   CoTryTask<storage::EcRmwStatusRsp> installEcRmw(serde::CallContext &ctx, const storage::EcRmwInstallReq &req) {
@@ -895,6 +924,15 @@ class ControlFailureStorageService : public storage::StorageService {
           response->result->planDigest[0] ^= 1;
         }
       }
+    }
+    co_return response;
+  }
+  CoTryTask<storage::EcStageV2Rsp> queryEcStageV2(serde::CallContext &ctx, const storage::EcQueryStageV2Req &req) {
+    auto response = co_await storage::StorageService::queryEcStageV2(ctx, req);
+    if (response && !response->result && response->result.error().code() == StorageCode::kChunkMetadataNotFound) {
+      std::lock_guard lock(fault_.mutex);
+      if (req.request.identity.allocation == fault_.obscureCopyBegin && ++fault_.unknownCopyProbes == 1)
+        response->result = makeError(StorageCode::kEcSealOutcomeUnknown, "test inconclusive reservation query");
     }
     co_return response;
   }
