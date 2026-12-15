@@ -368,7 +368,7 @@ impl ImmutableStagingEngine {
                         Self::check_reservation(&engine, key, &record)?;
                         registry.active += 1;
                         let allocator = engine.allocators.select_by_pos(record.pos)?;
-                        Some(Arc::new(allocator.reference(record.metadata(), false)))
+                        Some(Arc::new(allocator.try_reference(record.metadata(), false)?))
                     }
                     ImmutableStageState::Sealed => {
                         if actual != Some(record.metadata())
@@ -1185,7 +1185,7 @@ impl ImmutableStagingEngine {
             let chunk = engine
                 .allocators
                 .select_by_pos(meta.pos)?
-                .reference(meta, false);
+                .try_reference(meta, false)?;
             entry.insert(Arc::new(chunk));
         }
         Ok(())

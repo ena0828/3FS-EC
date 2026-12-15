@@ -24,11 +24,15 @@ impl Allocator {
         }))
     }
 
+    fn lock_allocator(&self) -> Result<std::sync::MutexGuard<'_, ChunkAllocator>> {
+        self.allocator.lock().map_err(|_| {
+            Error::MetaError("allocator interrupted; reopen to reload position ownership".into())
+        })
+    }
+
     pub fn allocate(self: &Arc<Self>, allow_to_allocate: bool) -> Result<Chunk> {
-        let this = self.as_ref();
-        let mut allocator = this.allocator.lock().unwrap();
-        allocator
-            .allocate(&this.clusters, allow_to_allocate)
+        self.lock_allocator()?
+            .allocate(&self.clusters, allow_to_allocate)
             .map(|pos| {
                 Chunk::new(
                     ChunkMeta {
@@ -41,26 +45,35 @@ impl Allocator {
     }
 
     pub fn reference(self: &Arc<Self>, meta: ChunkMeta, first_ref: bool) -> Chunk {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator.reference(meta.pos, first_ref);
-        Chunk::new(meta, self.clone())
+        // Keep the existing Clone contract. Never hand out an untracked chunk.
+        self.try_reference(meta, first_ref)
+            .expect("cannot reference chunk")
+    }
+
+    pub(crate) fn try_reference(self: &Arc<Self>, meta: ChunkMeta, first_ref: bool) -> Result<Chunk> {
+        self.lock_allocator()?.reference(meta.pos, first_ref);
+        Ok(Chunk::new(meta, self.clone()))
     }
 
     pub fn dereference(&self, pos: Position) {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator.dereference(pos)
+        // Called by Drop, including during unwinding. Quarantine this size
+        // class until reopen. Never decrement or recycle an uncertain slot.
+        if let Ok(mut allocator) = self.allocator.lock() {
+            allocator.dereference(pos);
+        }
     }
 
     pub fn get_allocate_task(&self, min_remain: usize, max_remain: usize) -> AllocateTask {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator
-            .group_allocator
-            .get_allocate_task(min_remain, max_remain)
+        match self.allocator.lock() {
+            Ok(mut allocator) => allocator.group_allocator.get_allocate_task(min_remain, max_remain),
+            Err(_) => AllocateTask::None,
+        }
     }
 
     pub fn finish_allocate_task(&self, task: AllocateTask, succ: bool) {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator.group_allocator.finish_allocate_task(task, succ);
+        if let Ok(mut allocator) = self.allocator.lock() {
+            allocator.group_allocator.finish_allocate_task(task, succ);
+        }
     }
 
     pub fn do_allocate_task(
@@ -69,7 +82,10 @@ impl Allocator {
         max_remain: usize,
         meta_store: &MetaStore,
     ) -> Result<AllocateTask> {
-        let task = self.get_allocate_task(min_remain, max_remain);
+        let task = self
+            .lock_allocator()?
+            .group_allocator
+            .get_allocate_task(min_remain, max_remain);
 
         let result = match task {
             AllocateTask::None => return Ok(task),
@@ -84,20 +100,22 @@ impl Allocator {
             })(),
         };
 
-        self.finish_allocate_task(task, result.is_ok());
+        self.lock_allocator()?
+            .group_allocator
+            .finish_allocate_task(task, result.is_ok());
 
         result?;
         Ok(task)
     }
 
     pub fn get_compact_task(&self, max_reserved: u64) -> Option<GroupId> {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator.get_compact_task(max_reserved)
+        self.allocator.lock().ok()?.get_compact_task(max_reserved)
     }
 
     pub fn finish_compact_task(&self, group_id: GroupId) {
-        let mut allocator = self.allocator.lock().unwrap();
-        allocator.finish_compact_task(group_id)
+        if let Ok(mut allocator) = self.allocator.lock() {
+            allocator.finish_compact_task(group_id);
+        }
     }
 }
 
@@ -261,5 +279,18 @@ mod tests {
         let s = allocator.counter.used_size();
         assert_eq!(s.allocated_size, S * GroupState::TOTAL_BITS as u64 * 2);
         assert_eq!(s.reserved_size, S * GroupState::TOTAL_BITS as u64 * 2);
+    }
+}
+
+#[cfg(test)]
+impl Allocator {
+    pub(crate) fn poison_for_stage_test(&self) {
+        assert!(!self.allocator.is_poisoned());
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.allocator.lock().unwrap();
+            panic!("interrupted allocator guard");
+        }));
+        assert!(interrupted.is_err());
+        assert!(self.allocator.is_poisoned());
     }
 }

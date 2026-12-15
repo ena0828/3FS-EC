@@ -1080,3 +1080,145 @@ fn live_stage_poison_cannot_be_cleared_by_an_absence_request() {
     assert_eq!(restored.0.engine.meta_store.stage_record(key).unwrap().unwrap(), record);
     assert!(restored.confirm_absent_after_close(key, &c, false).is_err());
 }
+
+#[test]
+fn gc_poisoned_allocator_reopens_original_reservations() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "HF3FS_STAGE_ALLOCATOR_TEST_CHILD";
+    const FILTER: &str = "core::immutable_stage::immutable_gc::tests::gc_poisoned_allocator_reopens_original_reservations";
+    let keys: [&[u8]; 3] = [b"ec-held-a", b"ec-held-b", b"ec-cold"];
+    let other = b"ec-other-class";
+    let refused = b"ec-refused";
+    let small = [data(), data().into_iter().map(|b| !b).collect(), data()[..4096].to_vec()];
+    let large = vec![0x5a; CHUNK_SIZE_SMALL.0 as usize + 1];
+    let independent = spec(&large, 4);
+
+    // A panic in the second Chunk destructor during unwinding would abort the
+    // process. Keep that failure observable without losing the test runner.
+    if let Some(path) = std::env::var_os(CHILD) {
+        let engine = open(&EngineConfig {
+            path: path.into(),
+            create: false,
+            prefix_len: 2,
+        });
+        let class = engine.0.engine.allocators.select_by_size(CHUNK_SIZE_SMALL).unwrap().clone();
+        let held = class.counter.used_size();
+        assert_eq!((held.position_count, held.position_rc), (2, 2));
+        // Keep two independent slot pins through teardown. Tuple fields drop
+        // in order, even on unwind. Do not depend on HashMap's drop order.
+        let holders = (engine.slot(keys[0]).unwrap(), engine.slot(keys[1]).unwrap());
+        class.poison_for_stage_test();
+
+        // A different size class must still support the complete write path.
+        let id = &independent.stage_id;
+        engine.begin(other, &independent).unwrap();
+        for (i, bytes) in large.chunks(IMMUTABLE_STAGE_BLOCK_BYTES).enumerate() {
+            engine.append(other, id, i, bytes).unwrap();
+        }
+        let sealed = engine.seal(other, id).unwrap();
+        assert_ne!(sealed.pos.chunk_size(), CHUNK_SIZE_SMALL);
+        for (i, bytes) in large.chunks(IMMUTABLE_STAGE_BLOCK_BYTES).enumerate() {
+            assert_eq!(engine.read_sealed_block(other, id, i).unwrap(), bytes);
+        }
+
+        // Catch and report each additional panic separately. Check outcomes
+        // after normal drop so a failed assertion cannot cause the unwind.
+        let begin = catch_unwind(AssertUnwindSafe(|| engine.begin(refused, &spec(&small[0], 5))));
+        let cold = catch_unwind(AssertUnwindSafe(|| engine.read_sealed_block(keys[2], &[3; 16], 0)));
+        let active = engine.lock_registry().unwrap().active;
+        let absent = engine.query(refused, &[5; 16]);
+        eprintln!(
+            "allocator before drop: begin_panic={} read_panic={} active={active}",
+            begin.is_err(),
+            cold.is_err()
+        );
+        drop((engine, holders));
+        assert_eq!(Arc::strong_count(&class), 1);
+        assert_eq!(class.counter.used_size(), held);
+        assert!(matches!(class.get_allocate_task(1, 2), AllocateTask::None));
+        assert!(class.get_compact_task(0).is_none());
+        assert_eq!(active, 2);
+        assert_eq!(absent, Err(ImmutableStageError::Missing));
+        for error in [begin.unwrap().unwrap_err(), cold.unwrap().unwrap_err()] {
+            assert!(matches!(error, ImmutableStageError::Storage(Error::MetaError(_))));
+        }
+        eprintln!("allocator child closed");
+        return;
+    }
+
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (dir, mut config) = root(true);
+    let engine = open(&config);
+    for (i, &key) in keys.iter().enumerate() {
+        let request = spec(&small[i], i as u8 + 1);
+        engine.begin(key, &request).unwrap();
+        engine.append(key, &request.stage_id, 0, &small[i]).unwrap();
+        if i == 2 {
+            engine.seal(key, &request.stage_id).unwrap();
+        }
+    }
+    let original = keys.map(|key| record(&engine, key));
+    assert_ne!(original[0].pos, original[1].pos);
+    drop(engine);
+
+    let log = dir.path().join("allocator-child.stderr");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", FILTER, "--nocapture"])
+        .env(CHILD, &config.path)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("allocator child timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let output = std::fs::read_to_string(log).unwrap();
+    assert!(
+        status.success() && output.lines().any(|line| line == "allocator child closed"),
+        "allocator child exited {status}: {output}"
+    );
+
+    config.create = false;
+    let engine = open(&config);
+    assert_eq!(engine.lock_registry().unwrap().active, 2);
+    assert_eq!(engine.query(refused, &[5; 16]), Err(ImmutableStageError::Missing));
+    assert_eq!(keys.map(|key| record(&engine, key)), original);
+    let mut bound = Vec::new();
+    for (i, key) in keys.into_iter().chain([other.as_slice()]).enumerate() {
+        let before = record(&engine, key);
+        let id = &before.spec.stage_id;
+        let bytes = if i < 3 { &small[i] } else { &large };
+        assert_eq!(before.spec, spec(bytes, i as u8 + 1));
+        assert!(engine.query(key, id).unwrap().needs_reconcile);
+        let confirmed = engine.reconcile(key, id).unwrap();
+        assert!(!confirmed.needs_reconcile);
+        assert_eq!(confirmed.prefix_bytes as usize, bytes.len());
+        assert_eq!(engine.seal(key, id).unwrap().pos, before.pos);
+        for (index, block) in bytes.chunks(IMMUTABLE_STAGE_BLOCK_BYTES).enumerate() {
+            assert_eq!(engine.read_sealed_block(key, id, index).unwrap(), block);
+        }
+        bound.push((key, claim(&engine, &before.spec, i as u8 + 10)));
+    }
+    assert_eq!(engine.lock_registry().unwrap().active, 0);
+    assert_eq!(engine.0.engine.used_size().position_count, 4);
+    assert_eq!(engine.committed_size(b"ec").unwrap(), 5 * CHUNK_SIZE_SMALL.0);
+    for (i, (key, gc)) in bound.into_iter().enumerate() {
+        let receipt = engine.collect_known_stage_after_claim(key, &gc).unwrap();
+        assert_eq!(engine.query_known_stage_gc(key, &gc).unwrap(), receipt);
+        assert_eq!(engine.collect_known_stage_after_claim(key, &gc).unwrap(), receipt);
+        assert_eq!(engine.0.engine.used_size().position_count, 3 - i as u64);
+    }
+    assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+    assert_eq!(engine.0.engine.used_size().position_rc, 0);
+}

@@ -189,7 +189,7 @@ impl Engine {
                 let prefix: Bytes = chunk_id[..engine.prefix_len].into();
                 let mut writing_list = engine.writing_list.entry(prefix).or_default();
                 let allocator = engine.allocators.select_by_pos(meta.pos)?;
-                let chunk = allocator.reference(meta.clone(), old_chunk.is_none());
+                let chunk = allocator.try_reference(meta.clone(), old_chunk.is_none())?;
                 writing_list.insert(chunk_id.clone(), WritingHolder { chunk, abort: true });
             }
             meta_store.vacate_uncommitted_positions(uncommitted_chunks)?;
@@ -335,7 +335,7 @@ impl Engine {
         let allocator = self.allocators.select_by_pos(meta.pos)?;
         // A failed commit's writing holder can already own this position.
         // first_ref=true would assert after incrementing its reference count.
-        let chunk = Arc::new(allocator.reference(meta, false));
+        let chunk = Arc::new(allocator.try_reference(meta, false)?);
         entry.insert(chunk.clone());
         Ok(Some(chunk))
     }
@@ -352,7 +352,7 @@ impl Engine {
                 if let Some(mut meta) = meta {
                     meta.set_default_etag_if_need();
                     let allocator = self.allocators.select_by_pos(meta.pos)?;
-                    let chunk = Arc::new(allocator.reference(meta, true));
+                    let chunk = Arc::new(allocator.try_reference(meta, true)?);
                     entry.insert(chunk.clone());
                     Ok(Some(chunk))
                 } else {
@@ -691,7 +691,7 @@ impl Engine {
                 let allocator = self.allocators.select_by_pos(meta.pos)?;
                 // A failed commit may already retain this position in the
                 // writing list. This is not necessarily its first reference.
-                let chunk = Arc::new(allocator.reference(meta, false));
+                let chunk = Arc::new(allocator.try_reference(meta, false)?);
                 // Keep a persistent reference even when validation/sync fails;
                 // dropping the last temporary reference would free the position.
                 entry.insert(chunk.clone());
