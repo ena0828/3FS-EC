@@ -3344,6 +3344,7 @@ TEST_F(TestEcStageService, BlockQuorumReadyPrecedesRealTcpLateCleanup) {
   EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0);
 }
 
+#include "EcResumeInteractionTests.inc"
 #include "EcStageClockNativeTests.inc"
 #include "EcRetiredWriteNativeTests.inc"
 #include "EcRmwNativeTests.inc"
