@@ -20,6 +20,23 @@ def _exists(path):
     return True
 
 
+def _resume_options(args, expected):
+    # Local execution choices only. Never change the journal's strategy,
+    # source order, replacement mask or window after a queue decision.
+    strategy = expected["strategy"]
+    direct = strategy == "helper" and expected["delivery"] == "direct"
+    fields = {}
+    if getattr(args, "reuse_confirmed_prefix", False) and (strategy == "pipeline" or direct):
+        fields["repair_reuse_prefix"] = "true"
+    if (getattr(args, "verified_padding", False) and expected.get("repair_layout") == "shared"
+            and strategy in ("pipeline", "central")):
+        fields["verified_padding"] = "true"
+    order = getattr(args, "client_read_order", None)
+    if strategy == "pipeline" and order:
+        fields["repair_client_read_order"] = order
+    return fields
+
+
 def step(args):
     cfg = read_json(args.registration)
     if not is_stripe_policy(cfg):
@@ -82,8 +99,14 @@ def step(args):
                 receipt = native(args, run, "mode4-prepare-repair", **fields)
             return (receipt, table) if receipt is not None else None
 
+        # open_queue requires a distinct canonical run directory for every job.
+        jobs = {job["run_dir"]: job["expect"] for job in queue.config["jobs"].values()}
+
+        def resume(run):
+            return native(args, run, "mode4-resume-repair", **_resume_options(args, jobs[run]))
+
         return queue.drive_once(prepare=prepare, recover_prepared=lambda i, job: prepare(i, job, True),
-                                query=query, resume=lambda run: native(args, run, "mode4-resume-repair"),
+                                query=query, resume=resume,
                                 clock=stream.receipt_time, arrivals=stream.arrivals)
 
 
@@ -102,7 +125,17 @@ def main():
     parser.add_argument("--arrivals", type=Path, help="durable array of [monotonic_ns, path] from start")
     parser.add_argument("--file-cli", type=Path, help="native ec_file_cli executable")
     parser.add_argument("--client-config", type=Path)
+    options = parser.add_argument_group("transfer options for eligible jobs in this dispatch only")
+    options.add_argument("--reuse-confirmed-prefix", action="store_true",
+                         help="reuse reconciled blocks on client pipelines and direct helper deliveries")
+    options.add_argument("--verified-padding", action="store_true",
+                         help="verify known zeros locally on shared central or pipeline repairs")
+    options.add_argument("--client-read-order", choices=("plan", "staggered", "block-first"),
+                         help="source scheduling for client pipelines, preserving the original plan")
     args = parser.parse_args()
+    if ((args.reuse_confirmed_prefix or args.verified_padding or args.client_read_order)
+            and (args.initialize or args.list_cleanup or args.settle is not None or args.inspect_reservation is not None)):
+        parser.error("transfer options require a dispatch")
     if (args.inspect_reservation is None) != (args.current is None):
         parser.error("--inspect-reservation and --current are required together")
     if not args.initialize and not args.list_cleanup:

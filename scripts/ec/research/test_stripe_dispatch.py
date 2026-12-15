@@ -549,6 +549,8 @@ class StripeDispatchTest(unittest.TestCase):
 
     def test_dispatch_rechecks_the_original_journal_even_after_a_success_reply(self):
         args = self._dispatcher(helper=True)
+        args.reuse_confirmed_prefix = args.verified_padding = True
+        args.client_read_order = "block-first"
         job = self.cfg["jobs"]["7"]
         args.arrivals.write_text(encode([[0, [3]], [11, [0]], [12, [1]]]))
         prepared = self.record(7, job)
@@ -558,6 +560,8 @@ class StripeDispatchTest(unittest.TestCase):
             self.assertEqual([c.args[2] for c in cli.call_args_list], [
                 "mode4-prepare-repair", "mode4-query-repair", "mode4-resume-repair", "mode4-query-repair"])
             self.assertEqual({c.args[1] for c in cli.call_args_list}, {job["run_dir"]})
+            # Mixed queues may enable all three. Only prefix reuse applies to direct delivery.
+            self.assertEqual([c.kwargs for c in cli.call_args_list[1:]], [{}, {"repair_reuse_prefix": "true"}, {}])
             self.assertEqual(cli.call_args_list[0].kwargs, dict(
                 session_run_dir=job["session_run_dir"], repair_layout="shared", repair_delivery="direct",
                 repair_stripe_decimal="7", repair_mode="helper", repair_mask_decimal="2049",
@@ -593,8 +597,44 @@ class StripeDispatchTest(unittest.TestCase):
         with patch.object(dispatch, "native", side_effect=[self._query("Planned"), None,
                                                            self._query("Published")]) as cli:
             self.assertEqual(dispatch.step(args), ("Published", 7))
+            self.assertTrue(all(not c.kwargs for c in cli.call_args_list))
             self.assertEqual([c.args[2] for c in cli.call_args_list],
                              ["mode4-query-repair", "mode4-resume-repair", "mode4-query-repair"])
+
+    def test_dispatch_options_follow_bound_strategy_and_never_replace_publication_evidence(self):
+        args = self._dispatcher()
+        args.reuse_confirmed_prefix = args.verified_padding = True
+        args.client_read_order = "staggered"
+        prefix = {"repair_reuse_prefix": "true"}
+        padding = {"verified_padding": "true"}
+        order = {"repair_client_read_order": "staggered"}
+        for mode, delivery, full, shared in (
+                ("central", "return", {}, padding),
+                ("pipeline", "return", prefix | order, prefix | order | padding),
+                ("helper", "return", {}, {}),
+                ("helper", "direct", prefix, prefix)):
+            job = dict(strategy=mode, delivery=delivery)
+            for layout, want in ((None, full), ("full", full), ("shared", shared)):
+                with self.subTest(mode=mode, delivery=delivery, layout=layout):
+                    if layout:
+                        job["repair_layout"] = layout
+                    self.assertEqual(dispatch._resume_options(args, job), want)
+                    self.assertEqual(dispatch._resume_options(SimpleNamespace(), job), {})
+        job = self.cfg["jobs"]["7"]
+        with open_queue(self.path, self.cfg, create=False) as q:
+            q.next_action(lambda i, j: (self.record(i, j), self.accepted_snapshots(i)[0]))
+        with patch.object(dispatch, "native", side_effect=[self._query("Planned"), self._query("Published"), None]) as cli:
+            self.assertEqual(dispatch.step(args), ("unknown", 7))
+            self.assertEqual([c.args[1] for c in cli.call_args_list], [job["run_dir"]] * 3)
+            self.assertEqual([c.kwargs for c in cli.call_args_list], [{}, prefix | order, {}])
+        with open_queue(self.path, self.cfg, create=False) as q:
+            replay = q.restore()
+            self.assertEqual((replay.inflight, replay.completed), (7, []))
+        args.reuse_confirmed_prefix = args.verified_padding = False
+        args.client_read_order = None
+        with patch.object(dispatch, "native", return_value=self._query("Published")) as cli:
+            self.assertEqual(dispatch.step(args), ("Published", 7))
+            cli.assert_called_once_with(args, job["run_dir"], "mode4-query-repair")
 
     def test_driver_waits_without_local_transfer_evidence_and_never_resumes_a_substituted_journal(self):
         args = self._dispatcher()
