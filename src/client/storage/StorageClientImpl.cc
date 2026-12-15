@@ -47,6 +47,13 @@ std::chrono::steady_clock::duration ecTimeLeft(const EcRequestControl &control) 
   return duration_cast<steady_clock::duration>(microseconds(boot));
 }
 
+Result<Duration> ecHelperTimeLeft(const EcRequestControl &control) {
+  if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+  const auto remaining = ecTimeLeft(control);
+  if (remaining <= remaining.zero()) return makeError(StorageClientCode::kTimeout);
+  return Duration(remaining);
+}
+
 // One sleeping Append retains at most one 64 KiB integrity block. Share the
 // 2 MiB payload bound across methods and clients without taking I/O permits.
 Semaphore &grantActivationWaiters() {
@@ -4157,12 +4164,7 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
   if (!limit || *boot > std::numeric_limits<uint64_t>::max() - limit) co_return makeError(StorageClientCode::kTimeout);
   const auto bootDeadline = std::min(*boot + limit, control.helperBootDeadlineMicros.value_or(*boot + limit));
   control.helperBootDeadlineMicros = bootDeadline;
-  const auto timeLeft = [&]() -> Result<Duration> {
-    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
-    const auto remaining = ecTimeLeft(control);
-    if (remaining <= remaining.zero()) return makeError(StorageClientCode::kTimeout);
-    return Duration(remaining);
-  };
+  const auto timeLeft = [&] { return ecHelperTimeLeft(control); };
   CO_RETURN_ON_ERROR(timeLeft());
   auto &request = wire.request;
   const auto position = request.packet.nextHelper;
@@ -4227,6 +4229,8 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeClockedEcHelper(EcHelperH
   CO_RETURN_ON_ERROR(response);
   if (response->result->packet.blockIndex != inner.packet.blockIndex) co_return makeError(StatusCode::kDataCorruption);
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(**plan, response->result->packet));
+  // Completion can hash two full blocks after the messenger's last sample.
+  CO_RETURN_ON_ERROR(ecHelperTimeLeft(control));
   co_return std::move(*response->result);
 }
 
@@ -4249,6 +4253,9 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeClockedEcHelperDire
     if (!response) co_return error(response.error());
     auto valid = validateEcHelperDirectResult(**plan, inner, *response->result);
     if (!valid) co_return error(valid.error());
+    // A late, valid reply cannot prove that an already dispatched write failed.
+    auto current = ecHelperTimeLeft(control);
+    if (!current) co_return error(current.error());
     co_return std::move(*response->result);
   } catch (const std::bad_alloc &) {
     co_return error(Status(StatusCode::kNotEnoughMemory));
