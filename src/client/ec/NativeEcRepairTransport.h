@@ -59,6 +59,9 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   CoTryTask<storage::EcRepairBlock> helperBlock(Plan, uint32_t block, EcRepairControl) override;
   CoTryTask<void> helperDirectBlock(Plan, uint32_t block, EcRepairControl) override;
   uint32_t clientResumeBlock() const override;
+  // Minimum durable prefix seen at Begin, never advanced by this transfer.
+  // Direct helpers retain their own per-target dispatch rules.
+  uint32_t reconciledPrefix() const;
 
  private:
   static Result<std::shared_ptr<NativeEcRepairTransport>> createChecked(

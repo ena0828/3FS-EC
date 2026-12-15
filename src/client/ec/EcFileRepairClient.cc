@@ -186,17 +186,40 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
                                             const meta::EcV2AllocationBinding &t,
                                             EcCapabilityV2 read,
                                             EcCapabilityV2 write,
-                                            EcStripeControl c, EcRepairObservation *observation) {
+                                            EcStripeControl c, EcRepairObservation *observation,
+                                            bool probeComplete) {
   CO_RETURN_ON_ERROR(active(c));
-  auto sr = route(*mgmtd_, s.fragment.placement);
-  CO_RETURN_ON_ERROR(sr);
   auto tr = route(*mgmtd_, t.fragment.placement);
   CO_RETURN_ON_ERROR(tr);
-  // checkedFileRepairPlan bound both allocations to the same content identity and
-  // descriptor. Keep the verified payloads in block order until Begin.
+  // checkedFileRepairPlan bound both allocations to the same content. Check
+  // the independent whole CRC before any target RPC, including a retry.
   const auto &descriptor = t.fragment.integrity;
+  CO_RETURN_ON_ERROR(validateEcReadbackDescriptorV2(t.fragment.identity, descriptor));
+  EcBeginStageV2Req begin;
+  begin.request = access(t, *tr);
+  begin.grant = write;
+  storage::EcStageProgress progress;
+  if (probeComplete) {
+    // A lost Seal ACK can leave all copies durable but no transfer journal
+    // entry. Query is only a hint to omit the source read. Begin must still
+    // match the writer, Reconcile must confirm this prefix and Seal must
+    // actually verify the contents before the caller can record success.
+    CO_RETURN_ON_ERROR(active(c));
+    auto observed = co_await storage_->queryEcStageV2Controlled({begin.request, write}, options(c, observation));
+    if (observed) {
+      CO_RETURN_ON_ERROR(validateEcStageStateV2(*observed, begin.request, write.claims));
+      if (observed->state == 3) co_return makeError(StatusCode::kTokenStale);
+      if (!progress.observe(*observed)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+    } else if (observed.error().code() != StorageCode::kChunkMetadataNotFound) {
+      co_return makeError(std::move(observed.error()));
+    }
+  }
   std::array<EcSlicePayloadV2, kEcIntegrityMaxBlocks> blocks;
-  {
+  if (progress.prefix != descriptor.wholeLength) {
+    // A new or partial reservation retains the full source verification
+    // before Begin. A shorter prefix can never replace an observed full one.
+    auto sr = route(*mgmtd_, s.fragment.placement);
+    CO_RETURN_ON_ERROR(sr);
     // Only blockIndex varies for this immutable source. Each RPC owns its
     // request, and each reply still has to match the exact requested block.
     CO_RETURN_ON_ERROR(active(c));
@@ -221,13 +244,6 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       blocks[b] = std::move(value->payload);
     }
   }
-  // Every block has passed its length, CRC and SHA checks. Also verify the
-  // target root and the whole CRC, which need not agree with the block CRCs
-  // even when the root is valid. No target RPC precedes this check.
-  CO_RETURN_ON_ERROR(validateEcReadbackDescriptorV2(t.fragment.identity, descriptor));
-  EcBeginStageV2Req begin;
-  begin.request = access(t, *tr);
-  begin.grant = write;
   bool invoked = false;
   try {
     CO_RETURN_ON_ERROR(active(c));
@@ -235,7 +251,6 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope beginMetric(observation, EcRepairPoint::CopyBegin);
     beginMetric.noteInvocation();
     auto state = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-    storage::EcStageProgress progress;
     const bool confirmWriter = !state;
     if (state) {
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
@@ -355,10 +370,13 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
   }
   // The selected erasures use the requested real strategy; surviving fragments
   // are separately copied into fresh allocations. This is deliberately visible.
+  // These copies cannot have started until every selected target was complete.
+  const bool probeComplete = (*transport)->reconciledPrefix() == plan->blockCount();
   co_return co_await detail::copyHealthyShards(r.intent.replacementMask, healthyCopyWindow,
       [&](size_t n) -> CoTryTask<Void> {
         EcRepairObservation::Scope copied(observation, EcRepairPoint::HealthyCopy);
-        CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation));
+        CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation,
+                                           probeComplete));
         copied.success();
         co_return Void{};
       });

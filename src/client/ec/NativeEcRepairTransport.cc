@@ -321,7 +321,11 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
 }
 
 uint32_t NativeEcRepairTransport::clientResumeBlock() const {
-  if (!reusePrefix_ || helpers_) return 0;
+  return helpers_ ? 0 : reconciledPrefix();
+}
+
+uint32_t NativeEcRepairTransport::reconciledPrefix() const {
+  if (!reusePrefix_) return 0;
   uint32_t first = plan_->blockCount();
   for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
     if (unconfirmed_[target].load()) return 0;

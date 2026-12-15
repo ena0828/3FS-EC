@@ -30,7 +30,8 @@ class EcFileRepairClient final {
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow);
   // Non-default source order applies only to ClientPipeline. Prefix reuse
-  // applies to ClientPipeline and HelperChainDirect. Neither changes the journal or plan.
+  // applies to ClientPipeline and HelperChainDirect, including any complete
+  // healthy copies after a lost response. No journal or plan format change.
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow,
                              EcClientSourceOrder sourceOrder, bool reusePrefix = false);
   EcTreeRepairOutcome query(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
@@ -65,7 +66,7 @@ class EcFileRepairClient final {
                           const meta::EcV2AllocationBinding &,
                           storage::EcCapabilityV2,
                           storage::EcCapabilityV2,
-                          EcStripeControl, EcRepairObservation *);
+                          EcStripeControl, EcRepairObservation *, bool probeComplete);
   std::shared_ptr<meta::client::MetaClient> meta_;
   std::shared_ptr<storage::client::StorageClient> storage_;
   std::shared_ptr<hf3fs::client::ICommonMgmtdClient> mgmtd_;
