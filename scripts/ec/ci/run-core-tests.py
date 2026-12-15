@@ -85,6 +85,7 @@ REPAIR_CASES = (
     "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
     "TestEcFileNativeRepair.ProbesPreservePartialWritesAndReconcileUncertainReservations",
     "TestEcFileNativeRepair.RecoverLostHealthySealWithoutRereadingFailedSource",
+    "TestEcFileNativeRepair.RebindsTheWriterAfterALaggingUnconfirmedBegin",
     "TestEcFileNativeRepair.CentralPendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.PipelinePendingTargetResumesAfterEngineReopen",
     "TestEcFileNativeRepair.PipelineReadsOnlyThePendingTailOnExplicitResume",

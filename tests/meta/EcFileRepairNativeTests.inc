@@ -13,7 +13,7 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
                                  std::optional<ReadbackFault> fault = std::nullopt);
   void rejectMissingReplacement();
-  enum class StopAfter { PendingWrite, LastCopySeal };
+  enum class StopAfter { PendingWrite, LastCopySeal, LastCopySealWithLegacyBegin };
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
 };

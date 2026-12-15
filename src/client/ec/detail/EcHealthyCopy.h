@@ -7,10 +7,31 @@
 #include <vector>
 
 #include "common/utils/Coroutine.h"
+#include "fbs/storage/EcStageProgress.h"
 
 namespace hf3fs::client::ec::detail {
 
 inline constexpr uint32_t kMaxHealthyCopyWindow = 4;
+
+// Older engines can return the in-memory slot from Begin even though Query
+// saw the immediately following RocksDB write. Never install that older slot.
+// It only permits a barrier followed by a fresh writer check at the barrier.
+inline bool isUnconfirmedCopyPredecessor(const storage::EcStageProgress &probe,
+                                         bool probeUnconfirmed,
+                                         const storage::EcStageStateV2 &begin) {
+  if (!probeUnconfirmed || !begin.needsReconcile || begin.state != 1 ||
+      (probe.state != 1 && probe.state != 2) || probe.revision <= 1 || begin.revision != probe.revision - 1)
+    return false;
+  const auto blocks = probe.nextBlock();
+  if (probe.pending || probe.state == 2) {
+    // Intent and Seal both follow a completed prefix, without adding bytes.
+    return probe.revision == 2 + 2 * blocks && !begin.pendingBlock && begin.prefixBytes == probe.prefix;
+  }
+  // A completed block consumes exactly the preceding intent, including
+  // when the newly committed block is the short tail.
+  return blocks && probe.revision == 1 + 2 * blocks && begin.pendingBlock &&
+         begin.prefixBytes == (blocks - 1) * storage::kEcIntegrityBlockBytes;
+}
 
 // Each slot owns its fixed allocation. Only different slots may overlap.
 template <typename Copy>

@@ -13,6 +13,60 @@ namespace {
 using folly::coro::blockingWait;
 using namespace std::chrono_literals;
 
+TEST(EcHealthyCopy, OnlyAnAdjacentUnconfirmedBeginMayReachTheBarrier) {
+  using storage::EcStageProgress;
+  using storage::EcStageStateV2;
+  using storage::kEcIntegrityBlockBytes;
+  const auto check = [](EcStageStateV2 query, EcStageStateV2 begin) {
+    EcStageProgress floor;
+    ASSERT_TRUE(floor.observe(query));
+    ASSERT_FALSE(floor.observe(begin));
+    EXPECT_TRUE(detail::isUnconfirmedCopyPredecessor(floor, true, begin));
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, false, begin));
+    auto changed = begin;
+    changed.needsReconcile = false;
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, true, changed));
+    EXPECT_FALSE(floor.observe(changed));
+    EXPECT_FALSE(floor.confirms(changed));
+    changed = begin;
+    changed.pendingBlock = !begin.pendingBlock;
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, true, changed));
+    changed = begin;
+    changed.state = 2;
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, true, changed));
+    changed = begin;
+    --changed.revision;
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, true, changed));
+    changed.revision = query.revision;
+    EXPECT_FALSE(detail::isUnconfirmedCopyPredecessor(floor, true, changed));
+    EXPECT_FALSE(floor.observe(changed));
+    EXPECT_FALSE(floor.confirms(query));
+    query.needsReconcile = false;
+    EXPECT_TRUE(floor.confirms(query));
+  };
+  for (uint32_t b = 0; b < storage::kEcIntegrityMaxBlocks; ++b) {
+    EcStageStateV2 current;
+    current.state = 1;
+    current.revision = 1 + 2 * b;
+    current.prefixBytes = b * kEcIntegrityBlockBytes;
+    current.needsReconcile = true;
+    auto pending = current;
+    ++pending.revision;
+    pending.pendingBlock = true;
+    check(pending, current);
+    for (const auto size : {1u, kEcIntegrityBlockBytes - 1, kEcIntegrityBlockBytes}) {
+      auto complete = current;
+      complete.revision += 2;
+      complete.prefixBytes += size;
+      check(complete, pending);
+      auto sealed = complete;
+      ++sealed.revision;
+      sealed.state = 2;
+      check(sealed, complete);
+    }
+  }
+}
+
 TEST(EcHealthyCopy, WindowBoundsAndExactSlots) {
   for (uint16_t mask : {1, 1 | (1 << 11)}) {
     for (uint32_t window = 0; window <= 5; ++window) {

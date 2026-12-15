@@ -687,6 +687,8 @@ struct ControlFailure {
     std::optional<storage::EcFragmentReceiptV2> dropped;
     bool denyRead = false;
     size_t denied = 0;
+    bool laggingBegin = false;
+    size_t priorSlots = 0, rebound = 0;
   };
   std::optional<HealthySealLoss> healthySealLoss;
   Uuid obscureCopyBegin = Uuid::zero();
@@ -947,6 +949,21 @@ class ControlFailureStorageService : public storage::StorageService {
       std::lock_guard lock(fault_.mutex);
       if (req.request.identity.allocation == fault_.obscureCopyBegin && ++fault_.confirmedCopyBegins == 1)
         response->result = makeError(StorageCode::kEcSealOutcomeUnknown, "test withheld durable Begin result");
+      if (auto &loss = fault_.healthySealLoss; loss && loss->laggingBegin &&
+          req.request.identity.allocation == loss->target && response->result) {
+        auto &stage = *response->result;
+        if (stage.state == 2 && stage.revision == 6) {
+          if (stage.needsReconcile) {
+            // Legacy Begin returned the cached active slot after RocksDB
+            // committed Seal. Query and Reconcile still see revision six.
+            stage.state = 1;
+            --stage.revision;
+            ++loss->priorSlots;
+          } else {
+            ++loss->rebound;
+          }
+        }
+      }
     }
     co_return response;
   }

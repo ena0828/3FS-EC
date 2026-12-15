@@ -235,6 +235,7 @@ SERVICE_MANDATORY |= {
 
 CLIENT_MANDATORY |= {
     "EcHealthyCopy.JoinsAdmittedSiblingOnFailure",
+    "EcHealthyCopy.OnlyAnAdjacentUnconfirmedBeginMayReachTheBarrier",
     "TestEcReadSpool.ReopensNamespaceWithMaximumEscapedCluster",
     "TestEcFilePwritePoll.WaitRequiresAnOptedInRunningJobAndTimeForTheReply",
     "TestEcBlockRead.VerifiedPaddingHedgesTwoStalledRowsAndKeepsTheExistingLease",

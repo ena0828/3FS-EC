@@ -9,6 +9,9 @@ TEST_F(TestEcFileNativeRepair, ProbesPreservePartialWritesAndReconcileUncertainR
 TEST_F(TestEcFileNativeRepair, RecoverLostHealthySealWithoutRereadingFailedSource) {
   recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 11, true, StopAfter::LastCopySeal);
 }
+TEST_F(TestEcFileNativeRepair, RebindsTheWriterAfterALaggingUnconfirmedBegin) {
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 11, true, StopAfter::LastCopySealWithLegacyBegin);
+}
 TEST_F(TestEcFileNativeRepair, CentralPendingTargetResumesAfterEngineReopen) {
   recoverInterruptedTransfer(EcFileRepairMode::CentralSerial, 1, 0);
 }
@@ -34,7 +37,8 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   const bool copy = !(mask & (1u << shard));
   const bool direct = mode == EcFileRepairMode::HelperChainDirect;
   using storage::client::EcRpcMethod;
-  const bool loseSeal = stop == StopAfter::LastCopySeal;
+  const bool laggingBegin = stop == StopAfter::LastCopySealWithLegacyBegin;
+  const bool loseSeal = stop == StopAfter::LastCopySeal || laggingBegin;
   if (loseSeal) {
     ASSERT_TRUE(copy && reusePrefix && mode == EcFileRepairMode::ClientPipeline);
     ASSERT_EQ(mask, 3);
@@ -273,6 +277,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     EXPECT_FALSE(journal->latest()->dataComplete);
     std::lock_guard lock(controlFault_.mutex);
     ASSERT_EQ(controlFault_.healthySealLoss->denied, 1u);
+    controlFault_.healthySealLoss->laggingBegin = laggingBegin;
   } else if (copy) {
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.obscureCopyBegin = fixed.targets[shard + 1].fragment.identity.allocation;
@@ -290,7 +295,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     EXPECT_EQ(metrics.storageRpc.at(EcRpcMethod::Append).entered, 0u);
     EXPECT_EQ(metrics.selectedRepairRpc.at(EcRpcMethod::Seal).messengerInvocations, 2u);
     const auto expectedCalls =
-        ExpectedRepairRpcs{.begin = 10, .query = 10, .reconcile = 10, .seal = 10}.byMethod();
+        ExpectedRepairRpcs{.begin = laggingBegin ? 11u : 10u, .query = 10, .reconcile = 10, .seal = 10}.byMethod();
     for (size_t i = 0; i != expectedCalls.size(); ++i) {
       const auto &method = metrics.healthyCopyRpc.methods[i];
       EXPECT_EQ(method.entered, expectedCalls[i]);
@@ -302,6 +307,8 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     }
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_EQ(controlFault_.healthySealLoss->denied, 1u);
+    EXPECT_EQ(controlFault_.healthySealLoss->priorSlots, laggingBegin ? 1u : 0u);
+    EXPECT_EQ(controlFault_.healthySealLoss->rebound, laggingBegin ? 1u : 0u);
   } else if (copy) {
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_EQ(controlFault_.confirmedCopyBegins, 2u);

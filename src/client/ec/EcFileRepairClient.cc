@@ -199,6 +199,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
   begin.request = access(t, *tr);
   begin.grant = write;
   storage::EcStageProgress progress;
+  bool probeUnconfirmed = false;
   if (probeComplete) {
     // A lost Seal ACK can leave all copies durable but no transfer journal
     // entry. Query is only a hint to omit the source read. Begin must still
@@ -210,6 +211,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*observed, begin.request, write.claims));
       if (observed->state == 3) co_return makeError(StatusCode::kTokenStale);
       if (!progress.observe(*observed)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      probeUnconfirmed = observed->needsReconcile;
     } else if (observed.error().code() != StorageCode::kChunkMetadataNotFound &&
                observed.error().code() != StorageCode::kEcSealOutcomeUnknown) {
       co_return makeError(std::move(observed.error()));
@@ -255,10 +257,16 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope beginMetric(observation, EcRepairPoint::CopyBegin);
     beginMetric.noteInvocation();
     auto state = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-    const bool confirmWriter = !state;
+    bool confirmWriter = !state;
     if (state) {
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
-      if (!progress.observe(*state)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      if (!progress.observe(*state)) {
+        if (!detail::isUnconfirmedCopyPredecessor(progress, probeUnconfirmed, *state))
+          co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        // Retain Query as the lower bound. A previous slot cannot establish
+        // the writer at the higher revision, even if Reconcile succeeds.
+        confirmWriter = true;
+      }
       beginMetric.success();
     } else if (state.error().code() != StorageCode::kEcSealOutcomeUnknown)
       co_return makeError(std::move(state.error()));
@@ -279,8 +287,8 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       reconcileMetric.success();
       reconcileMetric.finish();
       if (confirmWriter) {
-        // Only Begin matches the full writer spec. A lost response requires
-        // the same writer and revision before reusing a reconciled prefix.
+        // Only Begin matches the full writer spec. A lost or lagging response
+        // requires the same writer and revision before prefix reuse.
         CO_RETURN_ON_ERROR(active(c));
         EcRepairObservation::Scope retry(observation, EcRepairPoint::CopyBegin);
         retry.noteInvocation();
