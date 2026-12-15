@@ -247,7 +247,8 @@ class StorageOperator {
 
   Result<Void> initEcGc();
   Result<Void> initEcRmw();
-  CoTryTask<EcRmwStatus> installEcRmwOwned(EcRmwInstallReq, net::Address::Type transportType);
+  CoTryTask<EcRmwStatus> installEcRmwOwned(EcRmwInstallReq, client::EcRequestControl,
+                                          std::chrono::steady_clock::time_point received);
   std::shared_ptr<const EcRmwKey> ecRmwKey_;
   Uuid ecRmwAuthority_ = Uuid::zero();
   std::unique_ptr<EcRmwRuntime> ecRmw_;

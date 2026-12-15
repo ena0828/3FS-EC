@@ -146,7 +146,20 @@ CoTryTask<EcRmwStatusRsp> StorageOperator::installEcRmw(const EcRmwInstallReq &w
     co_return out;
   }
   try {
-    out.result = co_await folly::coro::co_withCancellation({}, installEcRmwOwned(wire, transportType));
+    // Charge copying the owned request and scheduling the installer to
+    // the same budget used for activation, admission and final replacement.
+    const auto received = std::chrono::steady_clock::now();
+    const auto budget = installBudgetMillis(wire, rmwMillis());
+    if (!budget) {
+      out.result = makeError(StorageClientCode::kTimeout);
+      co_return out;
+    }
+    client::EcRequestControl control;
+    control.transport = transportType == net::Address::RDMA
+                            ? client::EcRequestControl::TransportPolicy::RdmaOnly
+                            : client::EcRequestControl::TransportPolicy::TcpOnly;
+    control.deadline = received + std::chrono::milliseconds(budget);
+    out.result = co_await folly::coro::co_withCancellation({}, installEcRmwOwned(wire, control, received));
   } catch (const std::bad_alloc &) {
     out.result = makeError(StatusCode::kNotEnoughMemory);
   } catch (...) {
@@ -154,22 +167,16 @@ CoTryTask<EcRmwStatusRsp> StorageOperator::installEcRmw(const EcRmwInstallReq &w
   }
   co_return out;
 }
-CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, net::Address::Type transportType) {
-  const auto policy = transportType == net::Address::RDMA
-                          ? client::EcRequestControl::TransportPolicy::RdmaOnly
-                          : client::EcRequestControl::TransportPolicy::TcpOnly;
-  const auto received = std::chrono::steady_clock::now();
-  const auto budgetMillis = installBudgetMillis(req, rmwMillis());
-  if (!budgetMillis) co_return makeError(StorageClientCode::kTimeout);
+CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
+                                                         client::EcRequestControl control,
+                                                         std::chrono::steady_clock::time_point received) {
+  if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
   if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
   auto planResult = EcRmwPlan::create(req.plan.input);
   CO_RETURN_ON_ERROR(planResult);
   auto plan = std::move(*planResult);
   if ((plan->input().sourceKind == EcRmwSourceKind::Data) != req.reads.has_value())
     co_return makeError(StatusCode::kAuthenticationFail);
-  client::EcRequestControl control;
-  control.transport = policy;
-  control.deadline = received + std::chrono::milliseconds(budgetMillis);
   EcRmwActivation activation;
   std::shared_ptr<EcWorkerSession> activationSession;
   const auto sampled = ecAuthorizationNow_();
@@ -199,11 +206,17 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       if (config_.read_only()) co_return makeError(StatusCode::kReadOnlyMode);
     }
   }
-  auto prepare = ecRmw_->prepareInstall(plan, req.grant, policy);
+  auto prepare = ecRmw_->prepareInstall(plan, req.grant, control.transport, control.deadline);
   CO_RETURN_ON_ERROR(prepare);
-  if (!*prepare) co_return rmwStatus(ecRmw_->query(plan->input().planId, req.grant));
-  auto lease = ecRmwResources_->acquire();
-  CO_RETURN_ON_ERROR(lease);
+  if (!prepare->needed) co_return rmwStatus(ecRmw_->query(plan->input().planId, req.grant));
+  std::shared_ptr<EcRmwJobLease> lease;
+  if (prepare->renewal) {
+    lease = prepare->renewal->lease;
+  } else {
+    auto acquired = ecRmwResources_->acquire();
+    CO_RETURN_ON_ERROR(acquired);
+    lease = std::move(*acquired);
+  }
   activationSession.reset();  // The job lease now prevents teardown.
   auto version = rmwRoute(*ecRmwMgmtd_, plan->worker());
   CO_RETURN_ON_ERROR(version);
@@ -267,7 +280,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       actual,
       target->storageTarget,
       std::move(*ticket),
-      std::move(*lease),
+      std::move(lease),
       ecRmwStorage_,
       req.reads.value_or(std::array<EcCapabilityV2, 12>{}),
       std::move(binder),
@@ -276,7 +289,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req, n
       validate,
       control);
   CO_RETURN_ON_ERROR(io);
-  CO_RETURN_ON_ERROR(ecRmw_->install(plan, req.grant, std::move(*io)));
+  CO_RETURN_ON_ERROR(ecRmw_->install(plan, req.grant, std::move(*io), prepare->renewal));
   co_return rmwStatus(ecRmw_->query(plan->input().planId, req.grant));
 }
 CoTryTask<EcRmwStatusRsp> StorageOperator::putEcRmw(const EcRmwPutReq &req,
@@ -297,9 +310,7 @@ CoTryTask<EcRmwStatusRsp> StorageOperator::putEcRmw(const EcRmwPutReq &req,
   const auto policy = transportType == net::Address::RDMA
                           ? client::EcRequestControl::TransportPolicy::RdmaOnly
                           : client::EcRequestControl::TransportPolicy::TcpOnly;
-  auto put = ecRmw_->put(req.planId, req.grant, req.blockIndex, req.payload.data, policy);
-  out.result =
-      put ? rmwStatus(ecRmw_->query(req.planId, req.grant)) : Result<EcRmwStatus>(makeError(std::move(put.error())));
+  out.result = rmwStatus(ecRmw_->put(req.planId, req.grant, req.blockIndex, req.payload.data, policy));
   co_return out;
 }
 CoTryTask<EcRmwStatusRsp> StorageOperator::actionEcRmw(const EcRmwActionReq &req,

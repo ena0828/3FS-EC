@@ -35,6 +35,14 @@ struct AuthorizationTestAccess {
   }
 };
 struct RuntimeTestAccess {
+  static std::pair<uintptr_t, size_t> receivingBuffer(EcRmwRuntime &runtime) {
+    std::lock_guard lock(runtime.mutex_);
+    if (!runtime.entry_ || runtime.entry_->observation.state != EcRmwLocalState::Receiving ||
+        !runtime.entry_->patch)
+      return {};
+    const auto &patch = runtime.entry_->patch;
+    return {reinterpret_cast<uintptr_t>(patch.get()), patch->capacity()};
+  }
   static std::optional<folly::CancellationToken> observer(EcRmwRuntime &runtime) {
     std::lock_guard lock(runtime.mutex_);
     if (auto wake = runtime.activeObserver_.lock()) return wake->getToken();

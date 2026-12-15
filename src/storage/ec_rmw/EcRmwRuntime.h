@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -36,14 +37,23 @@ class EcRmwRuntime final {
                                                       flat::NodeId localNode,
                                                       Clock);
   ~EcRmwRuntime();
-  // Receiving replay discards only volatile bytes and renews the same plan;
-  // running/complete-success replay never restarts the job. The caller acquires
-  // the one-job reservation and the actual scope ticket only when true.
-  Result<bool> prepareInstall(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &,
-                              TransportPolicy = TransportPolicy::TcpOnly);
-  Result<Void> install(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &, std::shared_ptr<NativeEcRmwIo>);
-  Result<Void> put(const Uuid &planId, const EcRmwGrant &, uint32_t block, std::string_view ownedCallBytes,
-                   TransportPolicy = TransportPolicy::TcpOnly);
+  // An upload with acknowledged blocks keeps its ticket and bytes until its
+  // replacement is ready. The candidate shares only the job reservation.
+  struct Renewal {
+    std::shared_ptr<EcRmwJobLease> lease;
+    std::chrono::steady_clock::time_point deadline;
+  };
+  struct Preparation {
+    bool needed;
+    std::shared_ptr<const Renewal> renewal{};
+  };
+  Result<Preparation> prepareInstall(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &,
+                                     TransportPolicy = TransportPolicy::TcpOnly,
+                                     std::chrono::steady_clock::time_point = std::chrono::steady_clock::time_point::max());
+  Result<Void> install(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &, std::shared_ptr<NativeEcRmwIo>,
+                       const std::shared_ptr<const Renewal> & = {});
+  Result<EcRmwObservation> put(const Uuid &planId, const EcRmwGrant &, uint32_t block, std::string_view ownedCallBytes,
+                               TransportPolicy = TransportPolicy::TcpOnly);
   Result<EcRmwObservation> submit(const Uuid &planId, const EcRmwGrant &,
                                  TransportPolicy = TransportPolicy::TcpOnly);
   Result<EcRmwObservation> query(const Uuid &planId, const EcRmwGrant &) const;
@@ -66,6 +76,8 @@ class EcRmwRuntime final {
     std::shared_ptr<const EcRmwPlan> plan;
     std::unique_ptr<EcRmwPatchBuffer> patch;
     std::shared_ptr<EcRmwIo> io;
+    std::weak_ptr<EcRmwJobLease> lease;
+    std::weak_ptr<const Renewal> renewal;
     EcRmwGrant installed;
     // Local session affinity survives io.reset(); it is not part of the wire/MAC or disk format.
     TransportPolicy transport = TransportPolicy::TcpOnly;
@@ -81,7 +93,8 @@ class EcRmwRuntime final {
         node_(node),
         clock_(std::move(clock)) {}
   Result<Void> installInternal(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &, std::shared_ptr<EcRmwIo>,
-                               TransportPolicy = TransportPolicy::TcpOnly);
+                               TransportPolicy = TransportPolicy::TcpOnly, const NativeEcRmwIo * = nullptr,
+                               const std::shared_ptr<const Renewal> & = {});
   Result<VerifiedEcRmwPlan> verify(const Entry &, const EcRmwGrant &, EcRmwRight) const;
   Result<EcRmwObservation> queryLocked(const Uuid &, const EcRmwGrant &) const;
   void work() noexcept;

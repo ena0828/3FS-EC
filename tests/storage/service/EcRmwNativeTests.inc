@@ -68,7 +68,10 @@ class TestEcRmwNative : public TestEcNativeRepairService {
                                                 std::shared_ptr<EcRmwResources> resources,
                                                 std::array<EcCapabilityV2, 12> reads = {},
                                                 client::EcRequestControl::TransportPolicy transport =
-                                                    client::EcRequestControl::TransportPolicy::TcpOnly) {
+                                                    client::EcRequestControl::TransportPolicy::TcpOnly,
+                                                std::shared_ptr<EcRmwJobLease> lease = {},
+                                                folly::CancellationToken cancellation = {},
+                                                std::function<uint64_t()> clock = [] { return uint64_t{1000}; }) {
     CHECK_RESULT(loaded, components_->targetMap.getByTargetId(plan->worker().targetId));
     auto target = loaded->storageTarget;
     CHECK_RESULT(state, target->ecScopeState());
@@ -83,12 +86,15 @@ class TestEcRmwNative : public TestEcNativeRepairService {
     RETURN_ON_ERROR(state.first->prepare(binding));
     auto ticket = state.first->tryAdmit(binding);
     RETURN_ON_ERROR(ticket);
-    auto lease = resources->acquire();
-    RETURN_ON_ERROR(lease);
+    if (!lease) {
+      CHECK_RESULT(acquired, resources->acquire());
+      lease = std::move(acquired);
+    }
     const auto actual = state.second;
     const auto targetId = plan->worker().targetId;
     auto requestControl = control();
     requestControl.transport = transport;
+    requestControl.cancellation = std::move(cancellation);
     return NativeEcRmwIo::create(
         plan,
         grant,
@@ -98,14 +104,14 @@ class TestEcRmwNative : public TestEcNativeRepairService {
         plan->worker(),
         target,
         std::move(*ticket),
-        std::move(*lease),
+        std::move(lease),
         client_,
         std::move(reads),
         std::move(binder),
         [](const EcScopeEndpoint &e) -> Result<VersionedChainId> {
           return VersionedChainId{e.chainId, ChainVer(1)};
         },
-        [] { return uint64_t(1000); },
+        std::move(clock),
         [this, target, targetId, actual]() -> Result<Void> {
           CHECK_RESULT(current, components_->targetMap.getByTargetId(targetId));
           if (current->storageTarget != target) return makeError(StorageCode::kTargetStateInvalid);
@@ -114,6 +120,162 @@ class TestEcRmwNative : public TestEcNativeRepairService {
         requestControl);
   }
 };
+TEST_F(TestEcRmwNative, ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit) {
+  using namespace ec_rmw_detail;
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  constexpr auto tcp = EcRmwRuntime::TransportPolicy::TcpOnly;
+  const std::string patch(kEcRmwPatchBlockBytes + 9, 'p');
+  const auto first = std::string_view(patch).substr(0, kEcRmwPatchBlockBytes);
+  const auto last = std::string_view(patch).substr(kEcRmwPatchBlockBytes);
+  auto input = zeroPlan(patch);
+  for (size_t i = 0; i < 12; ++i) input.targets[i].endpoint = endpoints_[i];
+  auto plan = EcRmwPlan::create(input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto grant = AuthorizationTestAccess::grant(*key, **plan);
+  auto shortGrant = AuthorizationTestAccess::grant(*key, **plan, kEcRmwAllRights, 901);
+  ASSERT_OK(grant);
+  ASSERT_OK(shortGrant);
+  auto data = std::make_shared<EcCapabilityKey>(std::span<const uint8_t, 32>(keyBytes_));
+  auto binder = std::make_shared<RmwFixtureBinder>(data, key);
+  auto resources = EcRmwResources::create();
+  const auto caller = std::this_thread::get_id();
+  unsigned expireAt = 0;
+  auto runtime = EcRmwRuntime::create(key, Uuid::from(91, 92), (*plan)->worker().nodeId, [&] {
+    if (std::this_thread::get_id() == caller && expireAt && !--expireAt) return uint64_t{1001};
+    return uint64_t{1000};
+  });
+  ASSERT_OK(runtime);
+  auto cleanup = folly::makeGuard([&] {
+    EXPECT_TRUE(bool((*runtime)->stopAndJoin()));
+    resources->closeAndWait();
+  });
+  auto io = makeIo(*plan, *grant, key, data, binder, resources);
+  ASSERT_OK(io);
+  ASSERT_OK((*runtime)->install(*plan, *grant, std::move(*io)));
+  const auto id = input.planId;
+  auto upload = AuthorizationTestAccess::grant(*key, **plan, uint16_t(EcRmwRight::Upload));
+  ASSERT_OK(upload);
+  ASSERT_ERROR((*runtime)->put(id, *upload, 0, first), StatusCode::kAuthenticationFail);
+  auto empty = (*runtime)->query(id, *grant);
+  ASSERT_OK(empty);
+  ASSERT_TRUE(empty->received.none());
+  auto ack = (*runtime)->put(id, *grant, 0, first);
+  ASSERT_OK(ack);
+  ASSERT_EQ(ack->state, EcRmwLocalState::Receiving);
+  ASSERT_TRUE(ack->received[0]);
+  const auto original = RuntimeTestAccess::receivingBuffer(**runtime);
+  ASSERT_GE(original.second, patch.size());
+  const auto retained = [&] {
+    auto old = (*runtime)->query(id, *grant);
+    ASSERT_OK(old);
+    ASSERT_EQ(old->state, EcRmwLocalState::Receiving);
+    ASSERT_EQ(old->received.count(), 1);
+    ASSERT_TRUE(old->received[0]);
+    ASSERT_ERROR((*runtime)->put(id, *grant, 0, std::string(first.size(), 'x')), StatusCode::kTokenMismatch);
+    ASSERT_ERROR(resources->acquire(), StorageClientCode::kResourceBusy);
+  };
+  // The installer can also unwind immediately after prepare, before it
+  // acquires any new scope ticket. No successful Install has taken place.
+  ASSERT_OK((*runtime)->prepareInstall(*plan, *grant));
+  ASSERT_NO_FATAL_FAILURE(retained());
+  ASSERT_ERROR((*runtime)->prepareInstall(*plan, *grant, tcp, Clock::now()), StorageClientCode::kTimeout);
+  ASSERT_NO_FATAL_FAILURE(retained());
+  // A canceled candidate releases its slot, never the original job lease.
+  {
+    auto prepared = (*runtime)->prepareInstall(*plan, *grant);
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->renewal);
+    ASSERT_ERROR((*runtime)->prepareInstall(*plan, *grant), StorageClientCode::kResourceBusy);
+    folly::CancellationSource cancel;
+    auto next = makeIo(*plan, *grant, key, data, binder, resources, {}, tcp, prepared->renewal->lease, cancel.getToken());
+    ASSERT_OK(next);
+    cancel.requestCancellation();
+    ASSERT_ERROR((*runtime)->install(*plan, *grant, std::move(*next), prepared->renewal),
+                 StorageClientCode::kRequestCanceled);
+    ASSERT_NO_FATAL_FAILURE(retained());
+  }
+  for (bool expireGrant : {false, true}) {
+    SCOPED_TRACE(expireGrant);
+    const auto &token = expireGrant ? *shortGrant : *grant;
+    const auto deadline = Clock::now() + (expireGrant ? 10s : 200ms);
+    auto prepared = (*runtime)->prepareInstall(*plan, token, tcp, deadline);
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->needed && prepared->renewal);
+    auto next = makeIo(*plan, token, key, data, binder, resources, {}, tcp, prepared->renewal->lease);
+    ASSERT_OK(next);
+    // Cross the deadline after admission, or the signed expiry between
+    // install's entry check and its locked replacement. The old grant stays live.
+    if (expireGrant)
+      expireAt = 2;
+    else
+      std::this_thread::sleep_until(deadline);
+    ASSERT_ERROR((*runtime)->install(*plan, token, std::move(*next), prepared->renewal),
+                 expireGrant ? StatusCode::kAuthenticationFail : StorageClientCode::kTimeout);
+    ASSERT_EQ(expireAt, 0);
+    ASSERT_NO_FATAL_FAILURE(retained());
+  }
+  // Corruption in an untrusted block may become visible only at Submit.
+  // A successful replacement must allow that block to be corrected.
+  auto bad = (*runtime)->put(id, *grant, 1, std::string(last.size(), 'z'));
+  ASSERT_OK(bad);
+  ASSERT_EQ(bad->received.count(), 2);
+  ASSERT_ERROR((*runtime)->submit(id, *grant), StatusCode::kDataCorruption);
+  ASSERT_ERROR((*runtime)->put(id, *grant, 1, last), StatusCode::kTokenMismatch);
+  {
+    auto prepared = (*runtime)->prepareInstall(*plan, *grant);
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->renewal);
+    auto next = makeIo(*plan, *grant, key, data, binder, resources, {}, tcp, prepared->renewal->lease);
+    ASSERT_OK(next);
+    ASSERT_OK((*runtime)->install(*plan, *grant, std::move(*next), prepared->renewal));
+    auto fresh = (*runtime)->query(id, *grant);
+    ASSERT_OK(fresh);
+    ASSERT_EQ(fresh->state, EcRmwLocalState::Receiving);
+    ASSERT_TRUE(fresh->received.none());
+    auto replayIo = makeIo(*plan, *grant, key, data, binder, resources, {}, tcp, prepared->renewal->lease);
+    ASSERT_OK(replayIo);
+    ASSERT_ERROR((*runtime)->install(*plan, *grant, std::move(*replayIo), prepared->renewal),
+                 StatusCode::kTokenMismatch);
+    const auto renewed = RuntimeTestAccess::receivingBuffer(**runtime);
+    ASSERT_TRUE(original == renewed);
+    RecordProperty("reused_patch_capacity_bytes", std::to_string(renewed.second));
+    auto tail = (*runtime)->put(id, *grant, 1, last);
+    ASSERT_OK(tail);
+    ASSERT_EQ(tail->received.count(), 1);
+    ASSERT_FALSE(tail->received[0]);
+    ASSERT_ERROR((*runtime)->submit(id, *grant), StorageClientCode::kResourceBusy);
+  }
+  // Submit on the original upload wins while another candidate is in admission.
+  {
+    auto prepared = (*runtime)->prepareInstall(*plan, *grant);
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->renewal);
+    auto next = makeIo(*plan, *grant, key, data, binder, resources, {}, tcp, prepared->renewal->lease);
+    ASSERT_OK(next);
+    ASSERT_OK((*runtime)->put(id, *grant, 0, first));
+    ASSERT_OK((*runtime)->submit(id, *grant));
+    ASSERT_OK((*runtime)->install(*plan, *grant, std::move(*next), prepared->renewal));
+  }
+  const auto until = Clock::now() + 30s;
+  for (;;) {
+    auto observed = blockingWait((*runtime)->waitForCompletion(id, *grant));
+    ASSERT_OK(observed);
+    ASSERT_NE(observed->state, EcRmwLocalState::Receiving);
+    if (observed->state == EcRmwLocalState::Complete) {
+      ASSERT_EQ(observed->error, StatusCode::kOK);
+      ASSERT_TRUE(observed->sealed);
+      ASSERT_EQ(observed->received.count(), 2);
+      break;
+    }
+    ASSERT_LT(Clock::now(), until);
+  }
+  auto replay = (*runtime)->prepareInstall(*plan, *grant);
+  ASSERT_OK(replay);
+  EXPECT_FALSE(replay->needed);
+  ASSERT_OK(resources->acquire());
+}
 TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOutputs) {
   using namespace ec_rmw_detail;
   const std::string patch(65536 + 17, 'w');
@@ -244,6 +406,55 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
     auto signedRead = signEcGrantV2(*data, claims, 1000);
     ASSERT_OK(signedRead);
     reads[i] = std::move(*signedRead);
+  }
+  // A replacement may finish scope admission just as one read grant
+  // expires. Neither the installer grant nor the old job expires here.
+  {
+    auto overwrite = tail;
+    overwrite.action = EcRmwAction::Pwrite;
+    overwrite.planId = Uuid::from(8500, 1);
+    overwrite.operationId = Uuid::from(8501, 1);
+    overwrite.patchLength = 1;
+    overwrite.patchSha256 = *sha256("x");
+    overwrite.targetLogicalLength = input.targetLogicalLength;
+    for (size_t i = 0; i < 12; ++i) overwrite.targets[i].identity.allocation = Uuid::from(8600 + i, 1);
+    auto dataPlan = EcRmwPlan::create(overwrite);
+    ASSERT_OK(dataPlan);
+    auto permit = AuthorizationTestAccess::grant(*key, **dataPlan);
+    ASSERT_OK(permit);
+    auto pool = EcRmwResources::create();
+    auto dataBinder = std::make_shared<RmwFixtureBinder>(data, key);
+    std::atomic<uint64_t> epoch{1000};
+    auto now = [&] { return epoch.load(); };
+    auto runtime = EcRmwRuntime::create(key, Uuid::from(91, 92), (*dataPlan)->worker().nodeId, now);
+    ASSERT_OK(runtime);
+    auto cleanup = folly::makeGuard([&] {
+      EXPECT_TRUE(bool((*runtime)->stopAndJoin()));
+      pool->closeAndWait();
+    });
+    auto initial = makeIo(*dataPlan, *permit, key, data, dataBinder, pool, reads);
+    ASSERT_OK(initial);
+    ASSERT_OK((*runtime)->install(*dataPlan, *permit, std::move(*initial)));
+    ASSERT_OK((*runtime)->put(overwrite.planId, *permit, 0, "x"));
+    auto prepared = (*runtime)->prepareInstall(*dataPlan, *permit);
+    ASSERT_OK(prepared);
+    ASSERT_TRUE(prepared->renewal);
+    auto shorter = reads;
+    auto claims = shorter.back().claims;
+    claims.expiresAtSeconds = 1001;
+    auto token = signEcGrantV2(*data, claims, 1000);
+    ASSERT_OK(token);
+    shorter.back() = *token;
+    auto candidate = makeIo(*dataPlan, *permit, key, data, dataBinder, pool, shorter,
+                            EcRmwRuntime::TransportPolicy::TcpOnly, prepared->renewal->lease, {}, now);
+    ASSERT_OK(candidate);
+    epoch.store(1001);
+    ASSERT_ERROR((*runtime)->install(*dataPlan, *permit, std::move(*candidate), prepared->renewal),
+                 StatusCode::kAuthenticationFail);
+    auto kept = (*runtime)->query(overwrite.planId, *permit);
+    ASSERT_OK(kept);
+    ASSERT_EQ(kept->state, EcRmwLocalState::Receiving);
+    ASSERT_TRUE(kept->received[0]);
   }
   auto tailPlan = EcRmwPlan::create(tail);
   ASSERT_OK(tailPlan);

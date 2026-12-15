@@ -89,6 +89,19 @@ Result<Void> NativeEcRmwIo::check() const {
   RETURN_ON_ERROR(target_->checkEcScopeTarget(ticket_->binding().target));
   return ticket_->checkExecution();
 }
+Result<Void> NativeEcRmwIo::checkInstall() const {
+  RETURN_ON_ERROR(check());
+  if (plan_->input().sourceKind == EcRmwSourceKind::Data) {
+    // create() has already authenticated each immutable source binding. Only
+    // time can change while waiting for the runtime's replacement lock.
+    const auto now = clock_();
+    for (const auto &read : reads_) {
+      if (now < read.claims.issuedAtSeconds || now >= read.claims.expiresAtSeconds)
+        return makeError(StatusCode::kAuthenticationFail);
+    }
+  }
+  return Void{};
+}
 namespace {
 EcGrantBindingV2 expected(const EcRmwPlanInput &plan, const EcRepairFragment &f, EcGrantScope kind, const Uuid &scope) {
   EcGrantBindingV2 b;

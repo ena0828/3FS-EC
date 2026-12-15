@@ -131,6 +131,22 @@ TEST(TestEcRmw, ExactPlanRightsPatchAndSparseTail) {
   EXPECT_FALSE((*buffer)->put(0, std::string(patch.size(), 'x')));
   auto bytes = (*buffer)->finish();
   ASSERT_OK(bytes);
+  {
+    // Record the maximum upload's storage, independently of process RSS.
+    constexpr uint32_t maxPatch = kEcRmwMaxPatchBlocks * kEcRmwPatchBlockBytes;
+    auto largest = zeroPlan(std::string(maxPatch, 'p'), kEcFragmentRpcMaxBytes);
+    largest.patchOffset = 0;
+    largest.targetLogicalLength = maxPatch;
+    auto full = EcRmwPlan::create(largest);
+    ASSERT_OK(full);
+    ASSERT_EQ((*full)->patchBlocks(), kEcRmwMaxPatchBlocks);
+    auto buffer = EcRmwPatchBuffer::create(*full);
+    ASSERT_OK(buffer);
+    const auto capacity = (*buffer)->capacity();
+    EXPECT_GE(capacity, maxPatch);
+    EXPECT_LT(capacity, EcRmwJobLease::kBytes);
+    RecordProperty("maximum_patch_capacity_bytes", std::to_string(capacity));
+  }
   auto auth = execution(*key, *plan);
   ASSERT_OK(auth);
   auto io = std::make_shared<MemoryIo>(*plan);
@@ -412,7 +428,7 @@ TEST(TestEcRmw, TransportAffinityRejectsMutationsButKeepsQueryAndJoin) {
   ASSERT_ERROR((*runtime)->prepareInstall(*plan, *grant), StatusCode::kTokenMismatch);
   auto replay = (*runtime)->prepareInstall(*plan, *grant, Policy::RdmaOnly);
   ASSERT_OK(replay);
-  EXPECT_FALSE(*replay);  // Matching replay observes; it cannot start another job.
+  EXPECT_FALSE(replay->needed);  // Matching replay observes; it cannot start another job.
   auto running = (*runtime)->query((*plan)->input().planId, *grant);
   ASSERT_OK(running);
   EXPECT_EQ(running->state, EcRmwLocalState::Running);
@@ -448,7 +464,7 @@ TEST(TestEcRmw, TransportInstallReservationSurvivesAdmissionGap) {
   auto firstIo = std::make_shared<MemoryIo>(*first);
   auto secondIo = std::make_shared<MemoryIo>(*second);
   ASSERT_OK(RuntimeTestAccess::install(**runtime, *first, *firstGrant, firstIo));
-  std::promise<Result<bool>> prepared;
+  std::promise<Result<EcRmwRuntime::Preparation>> prepared;
   auto atGap = prepared.get_future();
   std::promise<void> resume;
   auto resumeFuture = resume.get_future();
@@ -463,7 +479,7 @@ TEST(TestEcRmw, TransportInstallReservationSurvivesAdmissionGap) {
   // Entry, at the production admission-await boundary (no synthetic result).
   late = std::async(std::launch::async, [&]() -> Result<Void> {
     auto wanted = (*runtime)->prepareInstall(*first, *firstGrant, Policy::TcpOnly);
-    const bool continueInstall = wanted && *wanted;
+    const bool continueInstall = wanted && wanted->needed;
     prepared.set_value(std::move(wanted));
     resumeFuture.wait();
     if (!continueInstall) return makeError(StatusCode::kInvalidArg);
@@ -472,12 +488,12 @@ TEST(TestEcRmw, TransportInstallReservationSurvivesAdmissionGap) {
   ASSERT_EQ(atGap.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   auto preparedFirst = atGap.get();
   ASSERT_OK(preparedFirst);
-  ASSERT_TRUE(*preparedFirst);
+  ASSERT_TRUE(preparedFirst->needed);
   ASSERT_ERROR((*runtime)->query((*first)->input().planId, *firstGrant), StatusCode::kKVStoreNotFound);
   ASSERT_ERROR((*runtime)->prepareInstall(*first, *firstGrant, Policy::RdmaOnly), StatusCode::kTokenMismatch);
   auto preparedSecond = (*runtime)->prepareInstall(*second, *secondGrant, Policy::RdmaOnly);
   ASSERT_OK(preparedSecond);
-  ASSERT_TRUE(*preparedSecond);
+  ASSERT_TRUE(preparedSecond->needed);
   ASSERT_OK(RuntimeTestAccess::install(**runtime, *second, *secondGrant, secondIo, Policy::RdmaOnly));
   resume.set_value();
   unblocked = true;

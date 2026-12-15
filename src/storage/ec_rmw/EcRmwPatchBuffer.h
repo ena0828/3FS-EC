@@ -19,6 +19,12 @@ class EcRmwPatchBuffer final {
   size_t capacity() const noexcept { return bytes_.capacity(); }
 
  private:
+  friend class EcRmwRuntime;
+  // Only for a new Receiving entry with the same authenticated plan. No
+  // stale byte is observable: put checks duplicates only for set bits and
+  // finish requires every exact-length block to be overwritten and hashed.
+  void restartUpload() noexcept { received_.reset(); }
+
   explicit EcRmwPatchBuffer(std::shared_ptr<const EcRmwPlan> plan)
       : plan_(std::move(plan)) {}
   std::shared_ptr<const EcRmwPlan> plan_;

@@ -29,9 +29,10 @@ Result<VerifiedEcRmwPlan> EcRmwRuntime::verify(const Entry &entry, const EcRmwGr
   if (entry.plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
   return EcRmwAuthorization::verify(*key_, grant, entry.plan, entry.plan->worker(), authority_, right, clock_());
 }
-Result<bool> EcRmwRuntime::prepareInstall(std::shared_ptr<const EcRmwPlan> plan,
-                                          const EcRmwGrant &grant,
-                                          TransportPolicy transport) {
+Result<EcRmwRuntime::Preparation> EcRmwRuntime::prepareInstall(std::shared_ptr<const EcRmwPlan> plan,
+                                                              const EcRmwGrant &grant,
+                                                              TransportPolicy transport,
+                                                              std::chrono::steady_clock::time_point deadline) {
   if (!client::isExplicitEcTransportPolicy(transport)) return makeError(StatusCode::kInvalidArg);
   if (!plan || plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
   auto verified =
@@ -39,39 +40,57 @@ Result<bool> EcRmwRuntime::prepareInstall(std::shared_ptr<const EcRmwPlan> plan,
   RETURN_ON_ERROR(verified);
   std::lock_guard lock(mutex_);
   if (closing_) return makeError(StorageClientCode::kResourceBusy);
+  const auto now = clock_();
+  if (std::chrono::steady_clock::now() >= deadline) return makeError(StorageClientCode::kTimeout);
+  if (now < grant.claims.issuedAtSeconds || now >= grant.claims.expiresAtSeconds)
+    return makeError(StatusCode::kAuthenticationFail);
   if (installBinding_ && installBinding_->planId == plan->input().planId &&
       (installBinding_->digest != plan->digest() || installBinding_->transport != transport))
     return makeError(StatusCode::kTokenMismatch);
   if (!entry_) {
     installBinding_ = InstallBinding{plan->input().planId, plan->digest(), transport};
-    return true;
+    return Preparation{true};
   }
   const bool same = entry_->plan->input().planId == plan->input().planId;
   if (same && (entry_->plan->digest() != plan->digest() || entry_->transport != transport))
     return makeError(StatusCode::kTokenMismatch);
   if (entry_->observation.state == EcRmwLocalState::Running || entry_->observation.state == EcRmwLocalState::Queued) {
-    if (same) return false;
+    if (same) return Preparation{false};
     return makeError(StorageClientCode::kResourceBusy);
   }
   if (same && entry_->observation.state == EcRmwLocalState::Complete && entry_->observation.error == StatusCode::kOK)
-    return false;
-  if (!same && entry_->observation.state != EcRmwLocalState::Complete)
+    return Preparation{false};
+  if ((!same && entry_->observation.state != EcRmwLocalState::Complete) || !entry_->renewal.expired())
     return makeError(StorageClientCode::kResourceBusy);
+  if (entry_->observation.state == EcRmwLocalState::Receiving && entry_->observation.received.any()) {
+    // A failed admission drops the candidate's last strong reference, even
+    // on exception. Put and Submit remain available on the original entry.
+    constexpr auto needed = uint16_t(EcRmwRight::Execute) | uint16_t(EcRmwRight::Observe);
+    if ((grant.claims.rights & needed) != needed) return makeError(StatusCode::kAuthenticationFail);
+    auto lease = entry_->lease.lock();
+    if (!lease) return makeError(StorageClientCode::kResourceBusy);
+    auto renewal = std::make_shared<const Renewal>(Renewal{std::move(lease), deadline});
+    entry_->renewal = renewal;
+    return Preparation{true, std::move(renewal)};
+  }
   installBinding_ = InstallBinding{plan->input().planId, plan->digest(), transport};
   entry_.reset();  // No running job; releases its old ticket and reservation.
-  return true;
+  return Preparation{true};
 }
 Result<Void> EcRmwRuntime::install(std::shared_ptr<const EcRmwPlan> plan,
                                    const EcRmwGrant &grant,
-                                   std::shared_ptr<NativeEcRmwIo> io) {
+                                   std::shared_ptr<NativeEcRmwIo> io,
+                                   const std::shared_ptr<const Renewal> &renewal) {
   if (!plan || !io || io->planDigest() != plan->digest()) return makeError(StatusCode::kTokenMismatch);
   const auto transport = io->transportPolicy();
-  return installInternal(std::move(plan), grant, std::move(io), transport);
+  return installInternal(std::move(plan), grant, io, transport, io.get(), renewal);
 }
 Result<Void> EcRmwRuntime::installInternal(std::shared_ptr<const EcRmwPlan> plan,
                                            const EcRmwGrant &grant,
                                            std::shared_ptr<EcRmwIo> io,
-                                           TransportPolicy transport) {
+                                           TransportPolicy transport,
+                                           const NativeEcRmwIo *native,
+                                           const std::shared_ptr<const Renewal> &renewal) {
   if (!plan || !io || !client::isExplicitEcTransportPolicy(transport))
     return makeError(StatusCode::kInvalidArg);
   if (plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
@@ -81,45 +100,72 @@ Result<Void> EcRmwRuntime::installInternal(std::shared_ptr<const EcRmwPlan> plan
   RETURN_ON_ERROR(io->check());
   std::lock_guard lock(mutex_);
   if (closing_) return makeError(StorageClientCode::kResourceBusy);
+  if (renewal && (!native || native->lease_ != renewal->lease || !entry_ || entry_->renewal.lock() != renewal))
+    return makeError(StatusCode::kTokenMismatch);
   if (installBinding_ && (installBinding_->planId != plan->input().planId ||
                           installBinding_->digest != plan->digest() || installBinding_->transport != transport))
     return makeError(StatusCode::kTokenMismatch);
   if (entry_ && entry_->plan->input().planId == plan->input().planId) {
     if (entry_->plan->digest() != plan->digest() || entry_->transport != transport)
       return makeError(StatusCode::kTokenMismatch);
-    if (entry_->observation.state != EcRmwLocalState::Complete || entry_->observation.error == StatusCode::kOK)
+    if (renewal) {
+      // Submit, expiry or revocation won the race. Observe that job, never
+      // turn a pending replacement into an implicit retry of its execution.
+      if (entry_->observation.state != EcRmwLocalState::Receiving) return Void{};
+    } else if (entry_->observation.state != EcRmwLocalState::Complete || entry_->observation.error == StatusCode::kOK) {
       return Void{};  // Running/successful replay cannot restart; failed same-plan retry may reupload.
+    }
   }
-  if (entry_ && entry_->observation.state != EcRmwLocalState::Complete)
+  if (!renewal && entry_ && entry_->observation.state != EcRmwLocalState::Complete)
     return makeError(StorageClientCode::kResourceBusy);
-  auto patch = EcRmwPatchBuffer::create(plan);
-  RETURN_ON_ERROR(patch);
   auto entry = std::make_unique<Entry>();
   entry->plan = std::move(plan);
-  entry->patch = std::move(*patch);
+  if (!renewal) {
+    auto patch = EcRmwPatchBuffer::create(entry->plan);
+    RETURN_ON_ERROR(patch);
+    entry->patch = std::move(*patch);
+  }
   entry->io = std::move(io);
+  if (native) entry->lease = native->lease_;
   entry->installed = grant;
   entry->transport = transport;
   entry->observation.planId = entry->plan->input().planId;
   entry->observation.planDigest = entry->plan->digest();
+  if (native) {
+    RETURN_ON_ERROR(native->checkInstall());
+    const auto now = clock_();
+    if (renewal && std::chrono::steady_clock::now() >= renewal->deadline) return makeError(StorageClientCode::kTimeout);
+    if (now < grant.claims.issuedAtSeconds || now >= grant.claims.expiresAtSeconds)
+      return makeError(StatusCode::kAuthenticationFail);
+  }
+  // Commit only after all checks and allocations. A malformed uploaded
+  // block can only be detected by the final patch SHA. Keep the allocation,
+  // but require a complete fresh upload on successful reinstallation.
+  if (renewal) {
+    entry->patch = std::move(entry_->patch);
+    entry->patch->restartUpload();
+  }
   installBinding_ = InstallBinding{entry->plan->input().planId, entry->plan->digest(), transport};
   entry_ = std::move(entry);
   wake_.notify_one();
   return Void{};
 }
-Result<Void> EcRmwRuntime::put(const Uuid &id, const EcRmwGrant &grant, uint32_t block,
-                              std::string_view bytes, TransportPolicy transport) {
+Result<EcRmwObservation> EcRmwRuntime::put(const Uuid &id, const EcRmwGrant &grant, uint32_t block,
+                                          std::string_view bytes, TransportPolicy transport) {
   if (!client::isExplicitEcTransportPolicy(transport)) return makeError(StatusCode::kInvalidArg);
   std::lock_guard lock(mutex_);
   if (closing_) return makeError(StorageClientCode::kResourceBusy);
   if (!entry_ || entry_->plan->input().planId != id) return makeError(StatusCode::kKVStoreNotFound);
   RETURN_ON_ERROR(verify(*entry_, grant, EcRmwRight::Upload));
+  if (!(grant.claims.rights & uint16_t(EcRmwRight::Observe))) return makeError(StatusCode::kAuthenticationFail);
   if (entry_->transport != transport) return makeError(StatusCode::kTokenMismatch);
   if (entry_->observation.state != EcRmwLocalState::Receiving) return makeError(StatusCode::kTokenStale);
   RETURN_ON_ERROR(entry_->io->check());
   RETURN_ON_ERROR(entry_->patch->put(block, bytes));
   entry_->observation.received = entry_->patch->received();
-  return Void{};
+  // Recheck observation rights and capture the ack before a new Install
+  // can reset the bitmap or a concurrent Submit can advance the state.
+  return queryLocked(id, grant);
 }
 Result<EcRmwObservation> EcRmwRuntime::submit(const Uuid &id, const EcRmwGrant &grant, TransportPolicy transport) {
   if (!client::isExplicitEcTransportPolicy(transport)) return makeError(StatusCode::kInvalidArg);

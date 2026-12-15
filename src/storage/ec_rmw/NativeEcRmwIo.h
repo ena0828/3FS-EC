@@ -53,7 +53,9 @@ class NativeEcRmwIo final : public EcRmwIo {
   CoTryTask<EcFragmentReceiptV2> writeTarget(uint8_t, const EcIntegrityDescriptor &, std::string) override;
 
  private:
+  friend class EcRmwRuntime;
   NativeEcRmwIo() = default;
+  Result<Void> checkInstall() const;
   Status preserve(uint8_t, Status);
   // Declared first so reservations remain until buffers, credentials, target,
   // ticket and owned transport references have been destroyed.
