@@ -132,8 +132,9 @@ Result<Void> EcRmwRuntime::installInternal(std::shared_ptr<const EcRmwPlan> plan
   entry->observation.planId = entry->plan->input().planId;
   entry->observation.planDigest = entry->plan->digest();
   if (native) {
-    RETURN_ON_ERROR(native->checkInstall());
+    RETURN_ON_ERROR(native->check());
     const auto now = clock_();
+    RETURN_ON_ERROR(native->checkInstallAt(now));
     if (renewal && std::chrono::steady_clock::now() >= renewal->deadline) return makeError(StorageClientCode::kTimeout);
     if (now < grant.claims.issuedAtSeconds || now >= grant.claims.expiresAtSeconds)
       return makeError(StatusCode::kAuthenticationFail);

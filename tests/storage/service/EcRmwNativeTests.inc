@@ -426,7 +426,12 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
     auto dataBinder = std::make_shared<RmwFixtureBinder>(data, key);
     std::atomic<uint64_t> epoch{1000};
     auto now = [&] { return epoch.load(); };
-    auto runtime = EcRmwRuntime::create(key, Uuid::from(91, 92), (*dataPlan)->worker().nodeId, now);
+    const auto installer = std::this_thread::get_id();
+    unsigned advanceAt = 0;
+    auto runtime = EcRmwRuntime::create(key, Uuid::from(91, 92), (*dataPlan)->worker().nodeId, [&] {
+      if (std::this_thread::get_id() == installer && advanceAt && !--advanceAt) epoch.store(1001);
+      return now();
+    });
     ASSERT_OK(runtime);
     auto cleanup = folly::makeGuard([&] {
       EXPECT_TRUE(bool((*runtime)->stopAndJoin()));
@@ -445,16 +450,27 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
     auto token = signEcGrantV2(*data, claims, 1000);
     ASSERT_OK(token);
     shorter.back() = *token;
-    auto candidate = makeIo(*dataPlan, *permit, key, data, dataBinder, pool, shorter,
-                            EcRmwRuntime::TransportPolicy::TcpOnly, prepared->renewal->lease, {}, now);
-    ASSERT_OK(candidate);
-    epoch.store(1001);
-    ASSERT_ERROR((*runtime)->install(*dataPlan, *permit, std::move(*candidate), prepared->renewal),
-                 StatusCode::kAuthenticationFail);
-    auto kept = (*runtime)->query(overwrite.planId, *permit);
-    ASSERT_OK(kept);
-    ASSERT_EQ(kept->state, EcRmwLocalState::Receiving);
-    ASSERT_TRUE(kept->received[0]);
+    for (bool crossInsideLock : {false, true}) {
+      SCOPED_TRACE(crossInsideLock);
+      epoch.store(1000);
+      auto candidate = makeIo(*dataPlan, *permit, key, data, dataBinder, pool, shorter,
+                              EcRmwRuntime::TransportPolicy::TcpOnly, prepared->renewal->lease, {}, now);
+      ASSERT_OK(candidate);
+      // Expire only the last source grant, either before Install or in
+      // its final clock read after checking the worker ticket.
+      if (crossInsideLock)
+        advanceAt = 2;
+      else
+        epoch.store(1001);
+      ASSERT_ERROR((*runtime)->install(*dataPlan, *permit, std::move(*candidate), prepared->renewal),
+                   StatusCode::kAuthenticationFail);
+      ASSERT_EQ(advanceAt, 0u);
+      ASSERT_EQ(now(), 1001u);
+      auto kept = (*runtime)->query(overwrite.planId, *permit);
+      ASSERT_OK(kept);
+      ASSERT_EQ(kept->state, EcRmwLocalState::Receiving);
+      ASSERT_TRUE(kept->received[0]);
+    }
   }
   auto tailPlan = EcRmwPlan::create(tail);
   ASSERT_OK(tailPlan);

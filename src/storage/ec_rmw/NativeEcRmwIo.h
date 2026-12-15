@@ -55,7 +55,7 @@ class NativeEcRmwIo final : public EcRmwIo {
  private:
   friend class EcRmwRuntime;
   NativeEcRmwIo() = default;
-  Result<Void> checkInstall() const;
+  Result<Void> checkInstallAt(uint64_t now) const;
   Status preserve(uint8_t, Status);
   // Declared first so reservations remain until buffers, credentials, target,
   // ticket and owned transport references have been destroyed.
