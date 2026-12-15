@@ -17,7 +17,11 @@ class EcFileTreeReadCatalog {
   static constexpr Tx::Profile transactionProfile() { return Tx::Profile::Range; }
   static CoTryTask<EcTreeReadRecord> acquire(Tx &, const EcTreeReadIntent &);
   static CoTryTask<EcTreeReadRecord> query(Tx &, const EcTreeReadIntent &);
-  static CoTryTask<EcTreeSourcePinEvidence> reserveRead(Tx &, const EcTreeReadIntent &, size_t stripeIndex);
+  struct Reservation {
+    EcTreeReadRecord range;
+    EcTreeSourcePinEvidence source;
+  };
+  static CoTryTask<Reservation> reserveRangeRead(Tx &, const EcTreeReadIntent &, size_t stripeIndex);
   static CoTryTask<EcTreeReadRecord> startClosing(Tx &,
                                                   const EcTreeReadIntent &,
                                                   const Uuid &authority,

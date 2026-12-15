@@ -52,12 +52,10 @@ CoTryTask<EcTreeReadRsp> MetaOperator::acquireEcTreeRead(AcquireEcTreeReadReq re
       CO_RETURN_ON_ERROR(record);
       co_return response(std::move(*record));
     }
-    auto record = co_await Catalog::query(txn, request.intent);
-    CO_RETURN_ON_ERROR(record);
-    auto evidence = co_await Catalog::reserveRead(txn, request.intent, *request.stripeIndex);
-    CO_RETURN_ON_ERROR(evidence);
-    const auto &source = evidence->record();
-    auto rsp = response(std::move(*record));
+    auto reserved = co_await Catalog::reserveRangeRead(txn, request.intent, *request.stripeIndex);
+    CO_RETURN_ON_ERROR(reserved);
+    const auto &source = reserved->source.record();
+    auto rsp = response(std::move(reserved->range));
     rsp.read.emplace();
     rsp.read->manifest = source.manifest;
     rsp.read->contentSha256 = source.intent.slot.contentSha256;

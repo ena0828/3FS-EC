@@ -101,6 +101,11 @@ TEST_F(TestEcFileTree, RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcqu
     EXPECT_EQ(acquired->stripes[n].slot.stripe, n);
     EXPECT_FALSE(acquired->stripes[n].snapshot);
   }
+  for (size_t n : {0u, 3u}) {
+    ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, n); }),
+                 StatusCode::kInvalidArg);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  }
   auto replay = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
   ASSERT_OK(replay);
   EXPECT_TRUE(same(*acquired, *replay));
@@ -176,12 +181,17 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   EXPECT_EQ(session->activeReadRanges, 1u);
   auto inner = f.engine->createReadWriteTransaction();
   Tx issuing(*inner, TreeReads::transactionProfile());
-  ASSERT_OK(blockingWait(TreeReads::reserveRead(issuing, intent, 0)));
+  auto reservation = blockingWait(TreeReads::reserveRangeRead(issuing, intent, 0));
+  ASSERT_OK(reservation);
+  EXPECT_TRUE(same(reservation->range, *recovered));
+  EXPECT_EQ(reservation->source.record().issuanceSequence, 1u);
   std::array<Uuid, 8> revocations{};
   revocations[0] = Uuid::random();
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
   ASSERT_ERROR(blockingWait(issuing.commit()), TransactionCode::kConflict);
-  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRead(t, intent, 0); }), StatusCode::kTokenStale);
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }),
+               StatusCode::kTokenStale);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   auto drain = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); });
   ASSERT_OK(drain);
   for (size_t n = 0; n < 12; ++n) {
@@ -369,13 +379,60 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
     remember();
     ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); }));
     remember();
-    // Match RPC53's query + issuance in a single outer transaction.
-    ASSERT_OK(runTreeRead(f, [&](Tx &t) -> CoTryTask<Void> {
-      CO_RETURN_ON_ERROR(co_await TreeReads::query(t, intent));
-      CO_RETURN_ON_ERROR(co_await TreeReads::reserveRead(t, intent, 0));
-      co_return Void{};
-    }));
-    remember();
+    const auto queryUsage = f.lastUsage;
+    const size_t last = shape.stripes - 1;
+    const auto firstPin = idKey(kv::KeyPrefix::EcTreeSourcePin, f.birth.object, intent.selection.pins[0].pin);
+    {
+      // Even the last account of an unselected stripe participates in
+      // issuance. A concurrent change must invalidate the pending grant.
+      auto raw = f.engine->createReadWriteTransaction();
+      Tx pending(*raw, TreeReads::transactionProfile());
+      ASSERT_OK(blockingWait(TreeReads::reserveRangeRead(pending, intent, 0)));
+      ASSERT_TRUE(acquired->stripes[last].snapshot);
+      const auto &endpoint = acquired->stripes[last].snapshot->endpoints.back();
+      auto account = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, endpoint.identity);
+      ASSERT_OK(account);
+      auto saved = f.run([&](Tx &t) { return require<EcTreeSourceAllocationRecord>(t, *account); });
+      ASSERT_OK(saved);
+      auto damaged = *saved;
+      damaged.active = 0;
+      damaged.released = damaged.registered;
+      ASSERT_OK(f.run([&](Tx &t) { return store(t, *account, damaged); }));
+      ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+      ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }),
+                   StatusCode::kDataCorruption);
+      EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+      ASSERT_OK(f.run([&](Tx &t) { return store(t, *account, *saved); }));
+    }
+    {
+      auto raw = f.engine->createReadWriteTransaction();
+      Tx txn(*raw, TreeReads::transactionProfile());
+      auto pin = blockingWait(require<EcTreeSourcePinRecord>(txn, firstPin));
+      ASSERT_OK(pin);
+      EXPECT_EQ(pin->issuanceSequence, 0u);
+      pin->issuanceSequence = std::numeric_limits<uint64_t>::max();
+      ASSERT_OK(blockingWait(store(txn, firstPin, *pin)));
+      const auto before = txn.usage().mutationBytes;
+      ASSERT_ERROR(blockingWait(TreeReads::reserveRangeRead(txn, intent, 0)), StatusCode::kDataCorruption);
+      EXPECT_EQ(txn.usage().mutationBytes, before);
+    }
+    // RPC53 must charge the full query exactly once, plus the single
+    // durable increment for the requested pin, before signing any bearer.
+    for (size_t n : {size_t{0}, last}) {
+      auto issued = runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, n); });
+      ASSERT_OK(issued);
+      EXPECT_TRUE(same(*acquired, issued->range));
+      EXPECT_EQ(issued->source.record().intent.pin, intent.selection.pins[n].pin);
+      EXPECT_EQ(issued->source.record().issuanceSequence, 1u);
+      EXPECT_EQ(f.lastUsage.keyOperations, queryUsage.keyOperations + 1);
+      EXPECT_EQ(f.lastUsage.readBytes, queryUsage.readBytes);
+      EXPECT_GT(f.lastUsage.mutationBytes, 0u);
+      remember();
+    }
+    const auto prefix = "tree_read_" + std::to_string(shape.stripes) + "_issue_";
+    RecordProperty(prefix + "keys", std::to_string(f.lastUsage.keyOperations));
+    RecordProperty(prefix + "read_bytes", std::to_string(f.lastUsage.readBytes));
+    RecordProperty(prefix + "mutation_bytes", std::to_string(f.lastUsage.mutationBytes));
     std::array<Uuid, 8> revocations{};
     for (size_t n = 0; n < shape.stripes; ++n) revocations[n] = Uuid::random();
     ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));

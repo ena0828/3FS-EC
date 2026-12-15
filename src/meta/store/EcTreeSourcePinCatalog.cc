@@ -353,11 +353,15 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::reserveSource(Tx &txn
                                                                         const EcTreeSourcePinIntent &intent) {
   auto r = co_await query(txn, intent);
   CO_RETURN_ON_ERROR(r);
-  if (r->state != State::Active) co_return makeError(StatusCode::kTokenStale, "source issuance permanently closed");
-  if (r->issuanceSequence == std::numeric_limits<uint64_t>::max()) co_return makeError(StatusCode::kDataCorruption);
-  ++r->issuanceSequence;
-  CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
-  co_return EcTreeSourcePinEvidence(std::move(*r));
+  co_return co_await recordIssuance(txn, std::move(*r));
+}
+
+CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::recordIssuance(Tx &txn, EcTreeSourcePinRecord pin) {
+  if (pin.state != State::Active) co_return makeError(StatusCode::kTokenStale, "source issuance permanently closed");
+  if (pin.issuanceSequence == std::numeric_limits<uint64_t>::max()) co_return makeError(StatusCode::kDataCorruption);
+  ++pin.issuanceSequence;
+  CO_RETURN_ON_ERROR(co_await store(txn, pinKey(pin.intent), pin));
+  co_return EcTreeSourcePinEvidence(std::move(pin));
 }
 
 CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::startClosing(Tx &txn,

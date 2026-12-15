@@ -152,9 +152,14 @@ CoTryTask<EcTreeReadRecord> retainedRange(Tx &txn, const EcTreeReadIntent &inten
     co_return makeError(StatusCode::kDataCorruption, "tree range lost its READ session");
   co_return r;
 }
-}  // namespace
+struct SelectedSource {
+  size_t index;
+  std::optional<EcTreeSourcePinRecord> pin;
+};
 
-CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::query(Tx &txn, const EcTreeReadIntent &intent) {
+// Always validate the entire range in order. Issuance needs the same conflict
+// reads as query, including the protections on every unselected Data stripe.
+CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent, SelectedSource *selected) {
   auto loaded = co_await retainedRange(txn, intent);
   CO_RETURN_ON_ERROR(loaded);
   auto r = std::move(*loaded);
@@ -169,8 +174,14 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::query(Tx &txn, const EcTreeRe
         (r.state != State::Active && (!source->drain || source->drain->identity.clusterAuthority != r.closeAuthority ||
                                       source->drain->identity.revocationId != r.revocations[n])))
       co_return makeError(StatusCode::kDataCorruption, "tree range/source state differs");
+    if (selected && selected->index == n) selected->pin.emplace(std::move(*source));
   }
   co_return r;
+}
+}  // namespace
+
+CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::query(Tx &txn, const EcTreeReadIntent &intent) {
+  return checkedRange(txn, intent, nullptr);
 }
 
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::acquire(Tx &txn, const EcTreeReadIntent &intent) {
@@ -213,24 +224,20 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::acquire(Tx &txn, const EcTree
   co_return r;
 }
 
-CoTryTask<EcTreeSourcePinEvidence> EcFileTreeReadCatalog::reserveRead(Tx &txn,
-                                                                      const EcTreeReadIntent &intent,
-                                                                      size_t stripeIndex) {
-  auto r = co_await retainedRange(txn, intent);
+CoTryTask<EcFileTreeReadCatalog::Reservation> EcFileTreeReadCatalog::reserveRangeRead(
+    Tx &txn, const EcTreeReadIntent &intent, size_t stripeIndex) {
+  SelectedSource selected{stripeIndex, std::nullopt};
+  auto r = co_await checkedRange(txn, intent, &selected);
   CO_RETURN_ON_ERROR(r);
   CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
   if (r->state != State::Active) co_return makeError(StatusCode::kTokenStale, "tree range issuance closed");
-  auto session = co_await EcFileSessionCatalog::get(txn, intent.selection.object, intent.session, intent.owner);
-  CO_RETURN_ON_ERROR(session);
-  // Existing accepted reads survive chmod and a logical close request. They
-  // still require their own READ session and an unclosed fixed range.
-  if (!(session->intent.rights & kEcSessionRead) || session->state == EcFileSessionState::Closed)
-    co_return makeError(MetaCode::kNoPermission, "session lacks accepted READ rights");
-  auto evidence = co_await EcTreeSourcePinCatalog::reserveIssuance(txn, sourceIntent(*r, stripeIndex));
+  // retainedRange already checked READ, birth and the live range count. A
+  // logical close request alone cannot invalidate an accepted range.
+  if (!selected.pin || selected.pin->intent.version != kEcFileTreeVersion)
+    co_return makeError(StatusCode::kDataCorruption, "missing checked tree read source");
+  auto evidence = co_await EcTreeSourcePinCatalog::recordIssuance(txn, std::move(*selected.pin));
   CO_RETURN_ON_ERROR(evidence);
-  if (!same(snapshot(evidence->record()), *r->stripes[stripeIndex].snapshot))
-    co_return makeError(StatusCode::kDataCorruption, "tree range issuance changed its fixed snapshot");
-  co_return evidence;
+  co_return Reservation{std::move(*r), std::move(*evidence)};
 }
 
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::startClosing(Tx &txn,

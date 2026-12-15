@@ -96,6 +96,7 @@ class EcTreeSourcePinCatalog {
 
  private:
   friend class EcFileRepairCatalog;
+  friend class EcFileTreeReadCatalog;
   friend class EcSharedRepairCatalog;
   // A shared layout may reuse the birth it just validated in this same
   // transaction. All mutable pin, manifest and allocation reads still run.
@@ -104,5 +105,8 @@ class EcTreeSourcePinCatalog {
   // Counts all grants using this protected source. Only the shared catalog can
   // reserve a helper pin for its child's WriteOperation capability.
   static CoTryTask<EcTreeSourcePinEvidence> reserveSource(Tx &, const EcTreeSourcePinIntent &);
+  // Only consume a pin just returned by query in this same transaction
+  // attempt. Never accept a cached record or a caller-supplied snapshot.
+  static CoTryTask<EcTreeSourcePinEvidence> recordIssuance(Tx &, EcTreeSourcePinRecord);
 };
 }  // namespace hf3fs::meta::server
