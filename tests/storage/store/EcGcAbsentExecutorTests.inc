@@ -124,10 +124,17 @@ TEST_F(TestEcGcAbsentExecutor, AdjacentSecondAbsenceWaitsBeforeConfirmAndQuery) 
 
 TEST_F(TestEcGcAbsentExecutor, MissingRequiresOriginalDurableCloseAndQueryNeverCreatesLedger) {
   const auto before=used();
+  const auto query = op(EcStageOperation::Query);
+  ASSERT_ERROR(target->executeEcStage(query), StorageCode::kChunkMetadataNotFound);
   EXPECT_FALSE(exchange(EcGcAbsentAction::ConfirmAbsent));
   auto scope=target->ecScopeState();ASSERT_OK(scope);
   ASSERT_OK(scope->first->revoke(closure()));
-  EXPECT_FALSE(exchange(EcGcAbsentAction::QueryAbsent));
+  ASSERT_ERROR(exchange(EcGcAbsentAction::QueryAbsent), StorageCode::kChunkMetadataNotFound);
+  // The bridge may have cached an empty slot. Ordinary stage lookup still
+  // reports Missing, without granting a new writer or creating a GC receipt.
+  ASSERT_ERROR(target->executeEcStage(query), StorageCode::kChunkMetadataNotFound);
+  ASSERT_ERROR(scope->first->tryAdmit(closure().binding), StatusCode::kTokenStale);
+  ASSERT_ERROR(exchange(EcGcAbsentAction::QueryAbsent), StorageCode::kChunkMetadataNotFound);
   EXPECT_EQ(used(),before);
   auto issued=token(EcGcAbsentAction::ConfirmAbsent);
   ASSERT_NE(authority,controlAuthority);
@@ -215,6 +222,8 @@ TEST_F(TestEcGcAbsentExecutor, MissingRequiresOriginalDurableCloseAndQueryNeverC
   readOnly=false;
   auto queried=exchange(EcGcAbsentAction::QueryAbsent);ASSERT_OK(queried);
   EXPECT_EQ(queried->claims.ledgerSha256,confirmed->claims.ledgerSha256);
+  ASSERT_ERROR(target->executeEcStage(query), StorageCode::kChunkMetadataNotFound);
+  ASSERT_ERROR(scope->first->tryAdmit(closure().binding), StatusCode::kTokenStale);
   EXPECT_FALSE(target->executeEcStage(request));
   ASSERT_OK(absent->stopAndJoin());absent.reset();
   ASSERT_OK(executor->stopAndJoin());executor.reset();
@@ -224,6 +233,7 @@ TEST_F(TestEcGcAbsentExecutor, MissingRequiresOriginalDurableCloseAndQueryNeverC
   absent=std::move(*started);
   auto reopened=exchange(EcGcAbsentAction::QueryAbsent);ASSERT_OK(reopened);
   EXPECT_EQ(reopened->claims.ledgerSha256,confirmed->claims.ledgerSha256);
+  ASSERT_ERROR(target->executeEcStage(query), StorageCode::kChunkMetadataNotFound);
   EXPECT_EQ(used(),before);
 }
 
