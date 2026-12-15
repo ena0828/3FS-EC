@@ -78,12 +78,13 @@ Result<Void> validateFileStripe(const meta::EcRangeStripe &fixed,
                   partial->length >= fixed.logicalLength ||
                   partial->offsetInStripe > fixed.logicalLength - partial->length))
     return corrupt();
+  const auto expectedLength = partial && !read.verifiedWholeStripe ? partial->length : fixed.logicalLength;
   if ((!partial && !read.verifiedWholeStripe) || !serde::equals(fixed.snapshot, read.pinned.snapshot) ||
       fixed.contentSha256 != read.contentSha256 ||
       manifest.version != meta::kEcCatalogVersion || manifest.object != fixed.snapshot.object ||
       manifest.stripe != fixed.snapshot.stripe || manifest.revision != fixed.snapshot.revision ||
       manifest.generation != fixed.snapshot.generation || manifest.logicalLength != fixed.logicalLength ||
-      read.logicalData.size() != (partial ? partial->length : fixed.logicalLength))
+      read.logicalData.size() != expectedLength)
     return corrupt();
   for (size_t j = 0; j != 12; ++j) {
     const auto &f = manifest.fragments[j];

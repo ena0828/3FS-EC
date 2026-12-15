@@ -185,13 +185,16 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       if (!part)
         error = std::move(part.error());
       else if ((control.verifyWholeStripe && !part->verifiedWholeStripe) ||
-               !same(part->pinned.snapshot, *entry.snapshot) || part->logicalData.size() != range->length ||
+               !same(part->pinned.snapshot, *entry.snapshot) ||
+               part->logicalData.size() != (part->verifiedWholeStripe ? logicalLength : range->length) ||
                part->contentSha256 != entry.slot.contentSha256)
         error.emplace(StatusCode::kDataCorruption, "decoded stripe differs from fixed tree slot");
       else {
         output.wholeStripesVerified += part->verifiedWholeStripe;
         if (range->length) {
-          std::memcpy(output.data.bytes().data() + copied, part->logicalData.data(), range->length);
+          // Empty intervals can start in a hole beyond the stored data.
+          const auto begin = part->verifiedWholeStripe ? range->offset : 0u;
+          std::memcpy(output.data.bytes().data() + copied, part->logicalData.data() + begin, range->length);
           if (output.contiguousDataBytes == copied)
             *output.contiguousDataBytes += range->length;
           else

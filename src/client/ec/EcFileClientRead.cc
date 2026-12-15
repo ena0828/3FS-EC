@@ -69,8 +69,7 @@ CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRu
         if (!check)
           error = std::move(check.error());
         else {
-          // Even a full-SHA fallback returns the exact requested subrange.
-          const auto begin = partial ? 0u : slice.offsetInStripe;
+          const auto begin = part->verifiedWholeStripe ? slice.offsetInStripe : 0u;
           if (begin > part->logicalData.size() || slice.length > part->logicalData.size() - begin ||
               slice.length > output.data.size() - copied)
             error.emplace(StatusCode::kDataCorruption);

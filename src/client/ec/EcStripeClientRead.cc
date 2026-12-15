@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <bitset>
-#include <cstring>
 #include <folly/CancellationToken.h>
 
 #include "NativeEcBlockTransport.h"
@@ -429,13 +428,9 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   CO_RETURN_ON_ERROR(actual);
   if (*actual != acquired->contentSha256)
     co_return makeError(StatusCode::kDataCorruption, "logical content SHA mismatch");
+  // Keep the whole verified buffer in its original coordinates. Private
+  // range readers copy the requested slice directly into the file payload.
   output.verifiedWholeStripe = true;
-  if (state->range) {
-    // A zero-length interval can start in the logical hole beyond the stored data.
-    if (state->range->offset && state->range->length)
-      std::memmove(output.logicalData.data(), output.logicalData.data() + state->range->offset, state->range->length);
-    output.logicalData.resize(state->range->length);
-  }
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   output.readyElapsed = std::chrono::steady_clock::now() - started;
