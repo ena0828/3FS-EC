@@ -9,8 +9,8 @@ namespace hf3fs::storage {
 inline EcHelperDirectHopReq makeForwardedEcHelperDirectRequest(const EcHelperDirectHopReq &incoming,
                                                                EcHelperPacket &&packet,
                                                                EcHelperDirectStamp &&stamp) {
-  // A new wire member must be accounted for here. Keep the incoming packet
-  // available for checks after forwarding without copying its accumulators.
+  // Keep the authenticated request metadata for later checks. Its original
+  // accumulators may already have moved into the computed packet.
   const auto &[version, plan, helpers, reads, sourceRoutes, targetRoutes, delegation, activeTargetMask,
                incomingPacket, incomingPredecessor, deadline] = incoming;
   return {.version = version,
