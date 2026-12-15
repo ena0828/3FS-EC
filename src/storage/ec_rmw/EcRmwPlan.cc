@@ -132,7 +132,7 @@ Result<std::shared_ptr<const EcRmwPlan>> EcRmwPlan::create(EcRmwPlanInput input)
     for (size_t i = 0; i < p.sources.size(); ++i) {
       const auto &source = p.sources[i];
       const auto &id = source.identity;
-      RETURN_ON_ERROR(validateEcIntegrity(id, source.integrity));
+      CHECK_RESULT(hash, digestEcIntegrityV2(id, source.integrity));
       if (id.object != p.object || id.stripe != p.stripe || id.shard != i || id.generation != p.sourceGeneration ||
           source.operationId.is_nil() || source.operationId == p.operationId || source.writerNamespace.is_nil() ||
           !validEndpoint(source.endpoint) || source.integrity.wholeLength != p.shardBytes ||
@@ -142,7 +142,6 @@ Result<std::shared_ptr<const EcRmwPlan>> EcRmwPlan::create(EcRmwPlanInput input)
       uuid(canonical, source.operationId);
       uuid(canonical, source.writerNamespace);
       endpoint(canonical, source.endpoint);
-      CHECK_RESULT(hash, digestEcIntegrityV2(id, source.integrity));
       appendDigest(canonical, hash);
     }
   }

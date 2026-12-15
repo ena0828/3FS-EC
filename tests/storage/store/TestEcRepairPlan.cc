@@ -169,6 +169,15 @@ TEST(TestEcRepairPlan, RejectsExtentAndOwnershipChangesBeforeArithmetic) {
   changed = data.input;
   changed.maxBlocksInFlight = 5;
   EXPECT_FALSE(EcRepairPlan::create(changed));
+  for (size_t i = 0; i < 12; ++i) {
+    SCOPED_TRACE(i);
+    changed = data.input;
+    auto &fragment = i < 10 ? changed.sources[i] : changed.targets[i - 10];
+    fragment.integrity.root.back() ^= 1;
+    ASSERT_ERROR(EcRepairPlan::create(changed), StatusCode::kDataCorruption);
+    fragment.integrity.blocks.back().validLength = 1;
+    ASSERT_ERROR(EcRepairPlan::create(changed), StatusCode::kInvalidArg);
+  }
 }
 
 TEST(TestEcRepairPlan, PacketHashBindsPayloadAndRejectsOversizedOrNonzeroSeed) {

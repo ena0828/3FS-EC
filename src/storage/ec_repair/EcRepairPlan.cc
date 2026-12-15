@@ -44,8 +44,8 @@ Result<Void> fragment(std::string &out,
                       const EcRepairFragment &value,
                       const EcRepairPlanInput &input,
                       std::span<const EcScopeEndpoint> endpoints) {
-  RETURN_ON_ERROR(value.identity.validate());
-  RETURN_ON_ERROR(validateEcIntegrity(value.identity, value.integrity));
+  // The digest builder validates the identity, layout and descriptor root.
+  CHECK_RESULT(descriptorDigest, digestEcIntegrityV2(value.identity, value.integrity));
   if (value.operationId.is_nil() || value.writerNamespace.is_nil() || value.identity.shard >= 12 ||
       value.integrity.wholeLength == 0 || value.integrity.wholeLength > EcCodec::kMaxShardBytes ||
       std::none_of(endpoints.begin(), endpoints.end(), [&](const auto &item) {
@@ -59,7 +59,6 @@ Result<Void> fragment(std::string &out,
       value.integrity.wholeLength != first.integrity.wholeLength) {
     return makeError(StatusCode::kInvalidArg, "repair plan mixes stripe content identities or lengths");
   }
-  CHECK_RESULT(descriptorDigest, digestEcIntegrityV2(value.identity, value.integrity));
   integer(out, value.identity.version, 2);
   uuid(out, value.identity.object);
   integer(out, value.identity.stripe, 8);
