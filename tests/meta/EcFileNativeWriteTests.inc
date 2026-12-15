@@ -480,6 +480,37 @@ TEST_F(TestEcFileNativeWrite, FreshPublicationRejectsOrphanedPermanentEditBefore
         EXPECT_FALSE(*absent);
       }
     }
+    auto controlKey = storage::EcScopeControlKey::loadFile(std::filesystem::path(controlKeyPath_.string()));
+    ASSERT_OK(controlKey);
+    auto finish = [&](EcFileTreeTxnBudget &attempt) {
+      return blockingWait(EcFileExecutionCatalog::finishDrain(attempt, owner, object, accepted.child, **controlKey));
+    };
+    {
+      // The verifier committed Drained before installation failed. Rechecking
+      // that evidence in a fresh transaction must not rewrite the execution.
+      auto replayRaw = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(replayRaw);
+      EcFileTreeTxnBudget replayTx(*replayRaw, EcFileTreeTxnBudget::Profile::Rmw);
+      auto replay = finish(replayTx);
+      ASSERT_OK(replay);
+      EXPECT_EQ(serde::serialize(replay->record), serde::serialize(execution->record));
+      EXPECT_EQ(replayTx.usage().mutationBytes, 0u);
+      ASSERT_OK(blockingWait(replayTx.commit()));
+    }
+    {
+      // Corrupt only the last ACK in this transaction's view. Discard it
+      // without committing so the original candidate can still publish.
+      auto damaged = execution->record;
+      ASSERT_TRUE(damaged.drain && damaged.drain->observations[11]);
+      damaged.drain->observations[11]->ack.claims.bootNonce = Uuid::random();
+      auto faultRaw = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(faultRaw);
+      EcFileTreeTxnBudget faultTx(*faultRaw, EcFileTreeTxnBudget::Profile::Rmw);
+      ASSERT_OK(blockingWait(store(faultTx, idKey(kv::KeyPrefix::EcFileExecution, object, accepted.child), damaged)));
+      const auto staged = faultTx.usage().mutationBytes;
+      ASSERT_ERROR(finish(faultTx), StatusCode::kAuthenticationFail);
+      EXPECT_EQ(faultTx.usage().mutationBytes, staged);
+    }
   }
   {
     auto raw = kv_->createReadWriteTransaction();

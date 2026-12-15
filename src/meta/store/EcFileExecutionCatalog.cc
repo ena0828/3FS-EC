@@ -722,6 +722,9 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::finishDrain(Tx &tx
   if (o->record.drain->verifiedManifest && childState->state == EcFileChildState::Planned) {
     // Durable drain completion is not tree publication. Keep candidate holds
     // active until the root/manifest/parent transaction actually commits.
+    // Replay only after checking the ACKs and the live child. A fence after
+    // the first drain must still take the abort path and release its holds.
+    if (o->record.state == State::Drained) co_return o;
     o->record.state = State::Drained;
   } else {
     o->record.state = State::Aborted;
