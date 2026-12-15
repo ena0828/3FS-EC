@@ -42,43 +42,51 @@ void EcHelperRuntime::leaveBlock(const std::string &key, uint16_t bit) noexcept 
   if (it == activeBlocks_.end() || !(it->second.blocks & bit)) std::terminate();
   auto &window = it->second;
   std::erase_if(window.waiters, [bit](const auto &waiter) { return waiter.bit == bit; });
-  window.notified &= ~bit;
-  window.consumed &= ~bit;
+  const auto block = std::countr_zero(bit);
+  window.notified[block] = window.consumed[block] = 0;
   window.blocks &= ~bit;
   if (!window.blocks) activeBlocks_.erase(it);
 }
 
-std::optional<folly::CancellationToken> EcHelperRuntime::watchPredecessor(const std::string &key, uint32_t block) {
-  if (!block || block >= kEcIntegrityMaxBlocks) return folly::CancellationToken{};
+std::optional<folly::CancellationToken> EcHelperRuntime::watchPredecessor(const std::string &key,
+                                                                       uint32_t block,
+                                                                       uint8_t activeTargetMask) {
+  if (!block || block >= kEcIntegrityMaxBlocks || !activeTargetMask || activeTargetMask > 3)
+    return folly::CancellationToken{};
   std::lock_guard lock(windowMutex_);
   const auto bit = uint16_t(1u << block);
   auto found = activeBlocks_.find(key);
   if (found == activeBlocks_.end() || !(found->second.blocks & bit)) return folly::CancellationToken{};
   auto &window = found->second;
-  if (window.consumed & bit) return folly::CancellationToken{};
-  if (window.notified & bit) {
-    window.consumed |= bit;
+  const auto remaining = uint8_t(activeTargetMask & ~window.consumed[block]);
+  if (!remaining) return folly::CancellationToken{};
+  if (window.notified[block] & remaining) {
+    // Coalesce all notices that beat this subscription into one recheck.
+    window.consumed[block] |= window.notified[block] & remaining;
     return std::nullopt;
   }
   auto it = std::find_if(window.waiters.begin(), window.waiters.end(), [bit](const auto &w) { return w.bit == bit; });
   if (it != window.waiters.end()) return it->timer.getToken();
-  return window.waiters.emplace_back(Window::Waiter{bit, {}}).timer.getToken();
+  return window.waiters.emplace_back(Window::Waiter{bit, remaining, {}}).timer.getToken();
 }
 
-void EcHelperRuntime::notifySuccessor(const std::string &key, uint32_t block) {
-  if (block >= kEcIntegrityMaxBlocks - 1) return;
+void EcHelperRuntime::notifySuccessor(const std::string &key, uint32_t block, uint8_t completedTargetMask) {
+  if (block >= kEcIntegrityMaxBlocks - 1 || !completedTargetMask || completedTargetMask > 3) return;
   std::optional<folly::CancellationSource> wake;
   {
     std::lock_guard lock(windowMutex_);
     auto found = activeBlocks_.find(key);
     if (found == activeBlocks_.end() || !(found->second.blocks & uint16_t(1u << block))) return;
     auto &window = found->second;
-    const auto bit = uint16_t(1u << (block + 1));
-    if (!(window.blocks & bit) || (window.notified & bit)) return;
-    window.notified |= bit;
+    const auto next = block + 1;
+    const auto bit = uint16_t(1u << next);
+    if (!(window.blocks & bit)) return;
+    const auto fresh = uint8_t(completedTargetMask & ~window.notified[next]);
+    if (!fresh) return;
+    window.notified[next] |= fresh;
     auto it = std::find_if(window.waiters.begin(), window.waiters.end(), [bit](const auto &w) { return w.bit == bit; });
-    if (it != window.waiters.end()) {
-      window.consumed |= bit;
+    if (it != window.waiters.end() && (it->targets & fresh)) {
+      window.consumed[next] |= it->targets & fresh;
       wake.emplace(std::move(it->timer));
       window.waiters.erase(it);
     }

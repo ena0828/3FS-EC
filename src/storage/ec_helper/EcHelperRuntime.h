@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <folly/CancellationToken.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -10,6 +11,7 @@
 
 #include "client/storage/StorageMessenger.h"
 #include "common/utils/Semaphore.h"
+#include "fbs/storage/EcIntegrity.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/update/EcWorkerSession.h"
@@ -26,10 +28,13 @@ class EcHelperRuntime {
   void stopAndJoin();  // Call outside this executor and the network proc pool.
   Result<Void> enterBlock(const std::string &planAndHop, uint16_t blockBit, uint8_t limit);
   void leaveBlock(const std::string &planAndHop, uint16_t blockBit) noexcept;
-  // An empty optional means the hint arrived before this wait. An empty
-  // token keeps the ordinary backoff after the single hint has been spent.
-  std::optional<folly::CancellationToken> watchPredecessor(const std::string &planAndHop, uint32_t block);
-  void notifySuccessor(const std::string &planAndHop, uint32_t block);
+  // The successor watches its fixed active mask throughout one admission.
+  // nullopt means a hint arrived early. An inert token keeps the ordinary
+  // backoff after all selected targets have spent their one hint each.
+  std::optional<folly::CancellationToken> watchPredecessor(const std::string &planAndHop,
+                                                          uint32_t block,
+                                                          uint8_t activeTargetMask);
+  void notifySuccessor(const std::string &planAndHop, uint32_t block, uint8_t completedTargetMask);
 
   const std::unique_ptr<const EcHelperKey> key;
   EcHelperClockSamples clockSamples;
@@ -46,9 +51,12 @@ class EcHelperRuntime {
   std::mutex windowMutex_;
   struct Window {
     uint16_t blocks;
-    uint16_t notified = 0, consumed = 0;
+    // Indexed by successor. Its predecessor may leave and retry a different
+    // subset while the successor is still waiting for the same prefix.
+    std::array<uint8_t, kEcIntegrityMaxBlocks> notified{}, consumed{};
     struct Waiter {
       uint16_t bit;
+      uint8_t targets;
       folly::CancellationSource timer;
     };
     // At most one entry per admitted block. An in-order window allocates none.

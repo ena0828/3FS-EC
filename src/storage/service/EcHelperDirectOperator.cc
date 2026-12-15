@@ -277,10 +277,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         }
         CO_RETURN_ON_ERROR(check());
         if (round == 63) break;
-        // A hint can shorten one wait, never authorize an Append. Replacing
-        // the token here on a retry could lose a wakeup during that Query.
-        if (!round && plan->input().maxBlocksInFlight > 1)
-          waitForPrefix.wake = ecHelpers_->watchPredecessor(windowKey, block);
+        // A hint can shorten a wait, never authorize an Append. Keep the
+        // token across retries until consumed, then watch the other target.
+        if (plan->input().maxBlocksInFlight > 1 && waitForPrefix.needsWatch())
+          waitForPrefix.wake = ecHelpers_->watchPredecessor(windowKey, block, request.activeTargetMask);
         if (waitForPrefix.shouldSleep()) {
           std::optional<uint64_t> bootLeft;
           if (budget.bootDeadlineMicros) bootLeft = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
@@ -319,7 +319,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       }
       auto finished = frame.complete(packet, std::move(appended), ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(finished);
-      if (plan->input().maxBlocksInFlight > 1) ecHelpers_->notifySuccessor(windowKey, block);
+      if (plan->input().maxBlocksInFlight > 1)
+        ecHelpers_->notifySuccessor(windowKey, block, request.activeTargetMask);
       result = std::move(*finished);
     }
     const auto finalProof = [&](uint64_t now, uint64_t) {

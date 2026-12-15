@@ -21,18 +21,20 @@ inline std::chrono::microseconds ecHelperPrefixDelay(uint32_t round,
   return delay;
 }
 
-// The last hop subscribes once, on its first incomplete prefix observation.
-// Keep the same token across timer expiry and the next Query. A notification
-// during that Query cancels this token even though no timer is listening.
+// Keep the same token across timer expiry and the next Query. Replacing
+// it on every retry could discard a cancellation during that Query.
 struct EcHelperPrefixWait {
   std::optional<folly::CancellationToken> wake{std::in_place};
+  bool subscribe = true;
 
+  bool needsWatch() const { return subscribe; }
   bool shouldSleep() const { return wake && !wake->isCancellationRequested(); }
 
   void finishRound() {
-    // An early hint (nullopt) and cancellation during the query or sleep
-    // each spend the one wakeup. Subsequent rounds use the normal backoff.
-    if (!shouldSleep()) wake.emplace();
+    // Re-arm only after spending a hint. If the other target completes
+    // before the next watch, the runtime latches that hint for us.
+    subscribe = !shouldSleep();
+    if (subscribe) wake.emplace();
   }
 };
 

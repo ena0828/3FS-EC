@@ -366,18 +366,18 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
   ASSERT_OK(runtime.enterBlock(key, 4, 4));
   ASSERT_ERROR(runtime.enterBlock(key, 2, 4), StorageClientCode::kResourceBusy);
   // A notice arriving with the target Query in flight is remembered once.
-  runtime.notifySuccessor(key, 0);
-  EcHelperPrefixWait early{runtime.watchPredecessor(key, 1)};
+  runtime.notifySuccessor(key, 0, 1);
+  EcHelperPrefixWait early{runtime.watchPredecessor(key, 1, 1)};
   EXPECT_FALSE(early.wake);
   EXPECT_FALSE(early.shouldSleep());
   early.finishRound();
   EXPECT_TRUE(early.shouldSleep());
-  runtime.notifySuccessor(key, 0);
-  auto spent = runtime.watchPredecessor(key, 1);
+  runtime.notifySuccessor(key, 0, 1);
+  auto spent = runtime.watchPredecessor(key, 1, 1);
   ASSERT_TRUE(spent);
   EXPECT_FALSE(spent->canBeCancelled());
-  auto later = runtime.watchPredecessor(key, 2);
-  auto unrelated = runtime.watchPredecessor(other, 1);
+  auto later = runtime.watchPredecessor(key, 2, 1);
+  auto unrelated = runtime.watchPredecessor(other, 1, 1);
   ASSERT_TRUE(later && unrelated);
   EXPECT_FALSE(later->isCancellationRequested());
   EXPECT_FALSE(unrelated->isCancellationRequested());
@@ -385,27 +385,29 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
   // A callback may execute inline and reacquire the same window mutex.
   bool callback = false;
   folly::CancellationCallback observe(*later, [&] {
-    auto next = runtime.watchPredecessor(key, 2);
+    auto next = runtime.watchPredecessor(key, 2, 1);
     callback = next.has_value() && !next->canBeCancelled();
   });
-  runtime.notifySuccessor(key, 1);
+  runtime.notifySuccessor(key, 1, 1);
   EXPECT_TRUE(callback);
   EXPECT_FALSE(unrelated->isCancellationRequested());
 
   // Block 2's timer ran to completion. Its next Query sampled a stale
   // prefix before block 1 finished, but the reply is still in flight.
   ASSERT_OK(runtime.enterBlock(other, 4, 4));
-  EcHelperPrefixWait retry{runtime.watchPredecessor(other, 2)};
+  EcHelperPrefixWait retry{runtime.watchPredecessor(other, 2, 1)};
   ASSERT_TRUE(retry.shouldSleep());
   retry.finishRound();
   ASSERT_TRUE(retry.shouldSleep());
-  runtime.notifySuccessor(other, 1);
+  EXPECT_FALSE(retry.needsWatch());
+  runtime.notifySuccessor(other, 1, 1);
   // A second subscription here would receive a spent, uncancellable token.
-  auto replaced = runtime.watchPredecessor(other, 2);
+  auto replaced = runtime.watchPredecessor(other, 2, 1);
   ASSERT_TRUE(replaced && !replaced->canBeCancelled());
   EXPECT_FALSE(retry.shouldSleep());
   retry.finishRound();
-  runtime.notifySuccessor(other, 1);
+  EXPECT_TRUE(retry.needsWatch());
+  runtime.notifySuccessor(other, 1, 1);
   ASSERT_TRUE(retry.shouldSleep());
   EXPECT_FALSE(retry.wake->canBeCancelled());
   EXPECT_FALSE(unrelated->isCancellationRequested());
@@ -414,11 +416,13 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
   // A new owner of block one receives a fresh token, even when a waiter
   // from its previous admission still holds the old token.
   runtime.leaveBlock(other, 2);
-  runtime.notifySuccessor(other, 0);
+  runtime.notifySuccessor(other, 0, 1);
   ASSERT_OK(runtime.enterBlock(other, 2, 4));
-  auto fresh = runtime.watchPredecessor(other, 1);
+  auto fresh = runtime.watchPredecessor(other, 1, 1);
   ASSERT_TRUE(fresh && fresh->canBeCancelled());
-  runtime.notifySuccessor(other, 0);
+  runtime.notifySuccessor(other, 0, 2);
+  EXPECT_FALSE(fresh->isCancellationRequested());
+  runtime.notifySuccessor(other, 0, 1);
   EXPECT_TRUE(fresh->isCancellationRequested());
   EXPECT_FALSE(unrelated->isCancellationRequested());
   runtime.leaveBlock(key, 4);
@@ -426,6 +430,61 @@ TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuc
     runtime.leaveBlock(k, 2);
     runtime.leaveBlock(k, 1);
   }
+
+  // A predecessor can deliver different subsets on successive admissions.
+  // Exercise both target orders and both sides of the subscription race.
+  constexpr uint16_t low = 1u << 14, high = 1u << 15;
+  for (uint8_t first : {1, 2}) {
+    for (bool earlyFirst : {false, true}) {
+      ASSERT_OK(runtime.enterBlock(key, high, 2));
+      EcHelperPrefixWait wait;
+      ASSERT_TRUE(wait.needsWatch());
+      if (!earlyFirst) wait.wake = runtime.watchPredecessor(key, 15, 3);
+      ASSERT_OK(runtime.enterBlock(key, low, 2));
+      runtime.notifySuccessor(key, 14, first);
+      runtime.leaveBlock(key, low);
+      if (earlyFirst) wait.wake = runtime.watchPredecessor(key, 15, 3);
+      ASSERT_FALSE(wait.shouldSleep());
+      wait.finishRound();
+      ASSERT_TRUE(wait.needsWatch());
+      ASSERT_OK(runtime.enterBlock(key, low, 2));
+      if (earlyFirst) {
+        wait.wake = runtime.watchPredecessor(key, 15, 3);
+        runtime.notifySuccessor(key, 14, first);  // Duplicate cannot consume the other wakeup.
+        ASSERT_TRUE(wait.shouldSleep());
+        wait.finishRound();
+        ASSERT_FALSE(wait.needsWatch());
+      }
+      runtime.notifySuccessor(key, 14, 3);  // Overlap with the already delivered subset.
+      runtime.leaveBlock(key, low);
+      if (!earlyFirst) wait.wake = runtime.watchPredecessor(key, 15, 3);
+      ASSERT_FALSE(wait.shouldSleep());
+      wait.finishRound();
+      auto done = runtime.watchPredecessor(key, 15, 3);
+      ASSERT_TRUE(done && !done->canBeCancelled());
+      runtime.leaveBlock(key, high);
+    }
+  }
+
+  // Coalesce two early completions. Reusing the successor slot resets both
+  // spent bits even if its predecessor remains admitted.
+  ASSERT_OK(runtime.enterBlock(key, low, 2));
+  ASSERT_OK(runtime.enterBlock(key, high, 2));
+  runtime.notifySuccessor(key, 14, 2);
+  runtime.notifySuccessor(key, 14, 1);
+  EXPECT_FALSE(runtime.watchPredecessor(key, 15, 3));
+  auto coalesced = runtime.watchPredecessor(key, 15, 3);
+  ASSERT_TRUE(coalesced && !coalesced->canBeCancelled());
+  runtime.leaveBlock(key, high);
+  ASSERT_OK(runtime.enterBlock(key, high, 2));
+  auto completing = std::async(std::launch::async, [&] { runtime.notifySuccessor(key, 14, 3); });
+  auto racing = runtime.watchPredecessor(key, 15, 3);
+  completing.get();
+  EXPECT_TRUE(!racing || racing->isCancellationRequested());
+  auto exhausted = runtime.watchPredecessor(key, 15, 3);
+  ASSERT_TRUE(exhausted && !exhausted->canBeCancelled());
+  runtime.leaveBlock(key, high);
+  runtime.leaveBlock(key, low);
 }
 
 TEST_F(TestEcNativeRepairService, HelperDirectReverseArrivalWaitsForDurablePrefixAcrossWindows) {
