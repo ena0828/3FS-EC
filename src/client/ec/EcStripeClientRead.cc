@@ -34,8 +34,8 @@ Result<EcReadBlockAssembly> assembleColumn(std::array<storage::EcCodecShardView,
                                           uint32_t length,
                                           std::span<char> output,
                                           size_t begin,
-                                          const meta::EcManifest *rangeManifest) {
-  const size_t logicalSize = rangeManifest ? rangeManifest->logicalLength : output.size();
+                                          const meta::EcManifest *manifest) {
+  const size_t logicalSize = manifest ? manifest->logicalLength : output.size();
   if (!shardBytes || shardBytes > storage::EcCodec::kMaxShardBytes || offset >= shardBytes || !length ||
       length > shardBytes - offset || logicalSize > uint64_t(shardBytes) * sources.size() ||
       begin > logicalSize || output.size() > logicalSize - begin)
@@ -69,13 +69,13 @@ Result<EcReadBlockAssembly> assembleColumn(std::array<storage::EcCodecShardView,
   // Stable source/byte pairs give all arrival permutations the same codec plan key.
   auto recovered = storage::EcCodec::recoverMissingData(sources, logicalBlockLength, length);
   RETURN_ON_ERROR(recovered);
-  if (rangeManifest) {
-    // No full logical SHA will be computed. Verify every decoded block,
-    // including padding and missing shards outside the requested interval.
+  if (manifest) {
+    // The logical SHA covers neither padding nor the binding to each missing
+    // fragment. A full fallback must enforce the same checks as a column read.
     const auto block = offset / storage::kEcIntegrityBlockBytes;
     for (size_t i = 0; i < recovered->size(); ++i) {
       if ((*recovered)[i].empty()) continue;
-      const auto &fragment = rangeManifest->fragments[i];
+      const auto &fragment = manifest->fragments[i];
       RETURN_ON_ERROR(storage::verifyEcIntegrityBlock(fragment.identity, fragment.integrity, block, (*recovered)[i]));
     }
   }
@@ -190,12 +190,8 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   // Each actor writes disjoint ranges into a pre-sized logical buffer. No
   // resize, allocation or publication can occur while other actors write it.
   const auto &range = work->session->range;
-  if (range && range->rangeQuorumColumns) {
-    CO_RETURN_ON_ERROR(assembleColumn(views, shardBytes, offset, length, work->logical, range->offset,
-                                     &work->pinned.manifest));
-  } else {
-    CO_RETURN_ON_ERROR(assembleEcReadBlock(views, shardBytes, offset, length, work->logical));
-  }
+  const auto begin = range && range->rangeQuorumColumns ? range->offset : 0;
+  CO_RETURN_ON_ERROR(assembleColumn(views, shardBytes, offset, length, work->logical, begin, &work->pinned.manifest));
   // Local selector cleanup remains owned by EcBlockRead after this ready path.
   // Its 10+2 lease and this manager's outer lease both remain continuously held.
   co_return Void{};
@@ -216,6 +212,7 @@ CoTask<void> blockOwned(std::shared_ptr<BlockWork> work, uint32_t block) {
 CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
                                const storage::EcReadBlockV2Req &validated,
                                uint32_t block,
+                               uint32_t logicalBytes,
                                uint32_t skip,
                                std::span<char> destination,
                                EcReadControl control) {
@@ -226,8 +223,10 @@ CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
   auto data = co_await transport.read(std::move(request), control);
   CO_RETURN_ON_ERROR(data);
   const auto &bytes = data->payload.data;
-  if (skip > bytes.size() || destination.size() > bytes.size() - skip)
+  if (logicalBytes > bytes.size() || skip > logicalBytes || destination.size() > logicalBytes - skip)
     co_return makeError(StatusCode::kDataCorruption, "range exceeds verified block");
+  if (bytes.find_first_not_of('\0', logicalBytes) != std::string::npos)
+    co_return makeError(StatusCode::kDataCorruption, "EC logical tail has nonzero padding");
   std::copy_n(bytes.data() + skip, destination.size(), destination.data());
   co_return Void{};
 }
@@ -283,7 +282,8 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
     } else {
       if (tasks.size() >= columns.size()) co_return makeError(StatusCode::kDataCorruption);
       columns[tasks.size()] = block;
-      tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, skip,
+      const uint32_t logicalBytes = std::min<uint64_t>(bytes, manifest.logicalLength - (cursor - skip));
+      tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, logicalBytes, skip,
                                      std::span<char>(output).subspan(copied, length),
                                      {directDeadline, state.stop.getToken()}));
     }
@@ -431,6 +431,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       std::memmove(output.logicalData.data(), output.logicalData.data() + state->range->offset, state->range->length);
     output.logicalData.resize(state->range->length);
   }
+  CO_RETURN_ON_ERROR(core->active(state->control));
+  if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   output.readyElapsed = std::chrono::steady_clock::now() - started;
   co_return output;
 }

@@ -204,7 +204,7 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 34, (
+            "client": (regression.CLIENT_MANDATORY, 36, (
                 "TestEcNativeTransportPolicy.PendingIntentResumes", "TestEcNativeTransportPolicy.ClientResumeUses",
                 "TestEcRepairPipeline.ClientSuffix", "TestEcRepairPipeline.BlockFirstAdmissionIsRelative",
                 "TestEcFlatReadClient.",

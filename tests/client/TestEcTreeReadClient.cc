@@ -851,6 +851,35 @@ TEST_F(TestEcFlatReadClient, RequiresWholeStripeAfterCorruptionOrTimeout) {
   EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
 }
 
+TEST_F(TestEcFlatReadClient, WholeRecoveryCrossChecksBothMissingDescriptorsOnTheSamePin) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = block + 13;
+  const std::string contents(2 * width, 'x');
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, width, 0, 4));
+  storage_->missingMask = 3;
+  auto &read = calls_->flat->reads[0];
+  auto &missing = read.manifest.fragments[1];
+  auto changed = storage_->flatShards.at(0)[1];
+  changed.back() ^= 1;
+  auto integrity = storage::computeEcIntegrity(missing.identity, changed);
+  ASSERT_OK(integrity);
+  missing.integrity = *integrity;
+  auto digest = storage::digestEcIntegrityV2(missing.identity, *integrity);
+  ASSERT_OK(digest);
+  auto &claims = read.readGrants[1]->claims;
+  claims.expectedCrc32c = integrity->wholeCrc32c;
+  claims.integrityDigest = *digest;
+  // Ten surviving rows still reconstruct the correct logical SHA. The
+  // unrequested short block of the second missing fragment contradicts it.
+  for (auto options : {control(), direct()}) {
+    storage_->columns = 0;
+    ASSERT_ERROR(blockingWait(client_->read(run_, options)), StatusCode::kDataCorruption);
+    EXPECT_EQ(storage_->columns.load(), 3u);
+    EXPECT_FALSE(run_->latest()->dataReady);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
+
 TEST_F(TestEcFlatReadClient, NeverPublishesPartialDataOrRecoversAuthorizationErrors) {
   ASSERT_NO_FATAL_FAILURE(prepare("0123456789abcdefXYZ", 8, 7, 4));
   storage_->staleMask = 2;
@@ -1502,6 +1531,41 @@ TEST_F(TestEcTreeReadClient, RangeQuorumVerifiesUnrequestedDecodedShardBeforeDel
   EXPECT_EQ(storage_->payloadBytes.load(), 10u * block);
   EXPECT_FALSE(journal_->latest()->dataReady);
   EXPECT_EQ(storage_->active.load(), 0u);
+  options.verifyWholeStripe = true;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, VerifiedPaddingRejectsNonzeroTailOutsideTheDirectSlice) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = block + 37;
+  const auto input = rangeInput(2 * width - 11);
+  create(width + block + 3, 4, input.size(), width);
+  installData(input);
+  storage_->missingMask = 0;
+  auto &read = *calls_->data;
+  auto &fragment = read.manifest.fragments[1];
+  auto &row = storage_->shards[1];
+  row.back() = 1;
+  auto integrity = storage::computeEcIntegrity(fragment.identity, row);
+  ASSERT_OK(integrity);
+  fragment.integrity = *integrity;
+  auto digest = storage::digestEcIntegrityV2(fragment.identity, fragment.integrity);
+  ASSERT_OK(digest);
+  auto &claims = read.readGrants[1]->claims;
+  claims.expectedCrc32c = integrity->wholeCrc32c;
+  claims.integrityDigest = *digest;
+  for (bool padding : {false, true}) {
+    auto options = control();
+    options.recoverReadBlocks = true;
+    options.verifiedPadding = padding;
+    storage_->columns = 0;
+    ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+    EXPECT_TRUE(storage_->columns.load() & 2u);
+    EXPECT_FALSE(journal_->latest()->dataReady);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 

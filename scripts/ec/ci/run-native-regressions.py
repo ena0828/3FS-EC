@@ -242,6 +242,7 @@ CLIENT_MANDATORY |= {
         "RangeQuorumReusesCallerDeadlineForAllSingleAndDoubleErasures",
         "RangeQuorumHandlesLastColumnAndTrailingLogicalHole",
         "RangeQuorumVerifiesUnrequestedDecodedShardBeforeDelivery",
+        "VerifiedPaddingRejectsNonzeroTailOutsideTheDirectSlice",
         "RangeQuorumDoesNotMaskCorruptionOrBypassWholeDigest",
         "RangeQuorumRejectsStaleCancelledAndInsufficientSources",
         "RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded",
@@ -254,6 +255,7 @@ CLIENT_MANDATORY |= {
         "ClipsEofAndResumesCrossStripeReadsOnOriginalPins",
         "RejectsSnapshotWidthAndGrantDriftBeforeStorage",
         "RequiresWholeStripeAfterCorruptionOrTimeout",
+        "WholeRecoveryCrossChecksBothMissingDescriptorsOnTheSamePin",
         "NeverPublishesPartialDataOrRecoversAuthorizationErrors",
         "JoinsCancelledReadBeforeRetryAndRelease",
     )
