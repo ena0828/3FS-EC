@@ -38,6 +38,7 @@ TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
   EXPECT_EQ(config.ec_usrbio_read_batch(), 1u);
   EXPECT_FALSE(config.ec_usrbio_merge_overlaps());
   EXPECT_FALSE(config.ec_usrbio_merge_block_gaps());
+  EXPECT_FALSE(config.ec_usrbio_merge_covered());
   auto set = [&](std::string_view text, bool hot = false) { return config.atomicallyUpdate(text, hot); };
   EXPECT_FALSE(config.ec_read().range_read());
   ASSERT_OK(set("[ec_read]\nrange_read = true"));
@@ -52,6 +53,10 @@ TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
   ASSERT_OK(set("ec_usrbio_merge_block_gaps = true"));
   EXPECT_FALSE(set("ec_usrbio_merge_block_gaps = false", true));
   EXPECT_TRUE(config.ec_usrbio_merge_block_gaps());
+  EXPECT_FALSE(config.ec_usrbio_merge_covered());
+  ASSERT_OK(set("ec_usrbio_merge_covered = true"));
+  EXPECT_FALSE(set("ec_usrbio_merge_covered = false", true));
+  EXPECT_TRUE(config.ec_usrbio_merge_covered());
   ASSERT_OK(set("ec_recover_read_blocks = true"));
   ASSERT_OK(set("ec_verified_padding = true"));
   EXPECT_TRUE(config.ec_verified_padding());

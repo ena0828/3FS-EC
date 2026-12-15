@@ -52,6 +52,9 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // Bridge disjoint reads within one integrity block. Backward reads still
   // require merge_overlaps. The batch shares one snapshot and failure result.
   CONFIG_ITEM(ec_usrbio_merge_block_gaps, false);
+  // With merge_overlaps, allow a later SQE to fill an earlier gap if the
+  // selected submission prefix covers its entire file interval.
+  CONFIG_ITEM(ec_usrbio_merge_covered, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
     // Flat V2 only. Verify the intersecting blocks against the pinned

@@ -33,15 +33,32 @@ class EcRingReadBatch {
  public:
   static constexpr size_t kMaxItems = 16;
   static constexpr size_t kMaxBytes = 1u << 20;
+  struct Item {
+    uint64_t pos;
+    std::span<uint8_t> out;
+  };
 
   explicit EcRingReadBatch(bool mergeOverlaps = false, bool mergeBlockGaps = false)
       : mergeOverlaps_(mergeOverlaps), mergeBlockGaps_(mergeBlockGaps) {}
 
+  // Look only at a claimed same-file prefix. A missing entry is a hard
+  // boundary. A later SQE may fill a temporary gap, e.g. pages 0, 2, 1.
+  template <class Lookup>
+  void collect(uint32_t shard, size_t limit, bool mergeCovered, Lookup lookup) {
+    limit = std::min(limit, kMaxItems);
+    while (count_ < limit) {
+      auto item = lookup(count_);
+      if (!item) return;
+      if (append(item->pos, item->out, shard)) continue;
+      if (mergeCovered && mergeOverlaps_ && count_ && shard == shard_)
+        extendCovered(*item, limit, lookup);
+      return;
+    }
+  }
+
   bool append(uint64_t pos, std::span<uint8_t> out, uint32_t shard) {
     // Bound the total scatter work even when every request reads the same page.
-    if (!shard || !out.data() || out.empty() || count_ == kMaxItems || out.size() > kMaxBytes - requested_ ||
-        pos > UINT64_MAX - out.size())
-      return false;
+    if (!shard || count_ == kMaxItems || !fits(pos, out, requested_)) return false;
     const uint64_t end = pos + out.size();
     if (count_ && (shard != shard_ || (!mergeOverlaps_ && pos < end_))) return false;
     const uint64_t stripe = uint64_t(shard) * 10;
@@ -91,10 +108,60 @@ class EcRingReadBatch {
   }
 
  private:
-  struct Item {
-    uint64_t pos;
-    std::span<uint8_t> out;
-  };
+  static bool fits(uint64_t pos, std::span<uint8_t> out, size_t requested) {
+    return out.data() && !out.empty() && out.size() <= kMaxBytes - requested && pos <= UINT64_MAX - out.size();
+  }
+
+  // Track the disjoint intervals of each prefix, leaving destinations in SQ
+  // order. A prefix can lose and regain coverage, so remember the last one
+  // with a single interval. Its span cannot exceed the total scatter bytes.
+  template <class Lookup>
+  void extendCovered(Item first, size_t limit, Lookup &lookup) {
+    struct Interval {
+      uint64_t start, end;
+    };
+    std::array<Interval, kMaxItems> parts;
+    size_t used = 0;
+    const auto insert = [&](Interval next) {
+      size_t keep = 0;
+      for (size_t k = 0; k < used; ++k) {
+        const auto part = parts[k];
+        if (part.end < next.start || next.end < part.start) {
+          parts[keep++] = part;
+        } else {
+          next.start = std::min(next.start, part.start);
+          next.end = std::max(next.end, part.end);
+        }
+      }
+      parts[keep] = next;
+      used = keep + 1;
+    };
+    if (hasGaps_) {
+      for (size_t i = 0; i < count_; ++i) insert({outputs_[i].pos, outputs_[i].pos + outputs_[i].out.size()});
+    } else {
+      insert({start_, end_});
+    }
+    const uint64_t stripe = uint64_t(shard_) * 10;
+    const auto base = start_ - start_ % stripe;
+    auto bytes = requested_;
+    const size_t start = count_;
+    for (size_t i = start; i < limit; ++i) {
+      const auto item = i == start ? std::optional<Item>(first) : lookup(i);
+      if (!item || !fits(item->pos, item->out, bytes) || item->pos < base ||
+          item->pos + item->out.size() - base > stripe)
+        break;
+      bytes += item->out.size();
+      outputs_[i] = *item;
+      insert({item->pos, item->pos + item->out.size()});
+      if (used != 1) continue;
+      count_ = i + 1;
+      start_ = parts[0].start;
+      end_ = parts[0].end;
+      requested_ = bytes;
+      hasGaps_ = false;
+    }
+  }
+
   // Each completion is the intersection with the verified prefix. A request
   // ending past EOF must not consume bytes belonging to a later SQE.
   size_t delivered(const Item &item, size_t verified) const {

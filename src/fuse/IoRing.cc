@@ -175,11 +175,16 @@ CoTask<void> IoRing::process(
           const auto limit = clients.config->ec_usrbio_read_batch();
           if (forRead_ && limit > 1 && !(flags_ & HF3FS_IOR_FORBID_READ_HOLES)) {
             const auto *layout = inodes[i]->inode.asFile().layout.ecLayout();
-            for (int j = i; layout && j < toProc && group.count() < limit; ++j) {
-              const auto &next = arguments[j];
-              if (!validIndex[j] || inodes[j] != inodes[i] || next.fileIid != args.fileIid || !bufs[j] ||
-                  !group.append(next.fileOff, {bufs[j]->ptr(), next.ioLen}, layout->shardBytes))
-                break;
+            if (layout) {
+              const auto lookup = [&](size_t n) -> std::optional<EcRingReadBatch::Item> {
+                const auto j = i + static_cast<int>(n);
+                const auto &next = arguments[j];
+                if (!validIndex[j] || inodes[j] != inodes[i] || next.fileIid != args.fileIid || !bufs[j])
+                  return std::nullopt;
+                return EcRingReadBatch::Item{next.fileOff, {bufs[j]->ptr(), next.ioLen}};
+              };
+              group.collect(layout->shardBytes, std::min<size_t>(limit, toProc - i),
+                            clients.config->ec_usrbio_merge_covered(), lookup);
             }
           }
           const auto *batch = group.count() > 1 ? &group : nullptr;

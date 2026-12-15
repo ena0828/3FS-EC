@@ -145,6 +145,151 @@ TEST(TestEcRingIo, BatchStopsAtGapsOverflowLimitsAndStripeBoundaries) {
   EXPECT_EQ(duplicate.count(), 2u);
 }
 
+using RingItem = EcRingReadBatch::Item;
+
+EcRingReadBatch collectReads(std::span<const RingItem> items, uint32_t shard,
+                             bool covered = true, bool overlap = true, bool gaps = false) {
+  EcRingReadBatch group(overlap, gaps);
+  group.collect(shard, items.size(), covered, [&](size_t i) { return std::optional{items[i]}; });
+  return group;
+}
+
+TEST(TestEcRingIo, CoveredPrefixRequiresCompleteCoverageAndOptIn) {
+  std::array<uint8_t, 8> dst{};
+  const auto byte = std::span(dst).first(1);
+  std::array<RingItem, 8> items;
+  std::array<unsigned, 8> page{0, 1, 2, 3, 4, 5, 6, 7};
+  size_t permutations = 0;
+  do {
+    for (size_t i = 0; i < items.size(); ++i) items[i] = {page[i], byte};
+    const auto full = collectReads(items, 4096);
+    ASSERT_EQ(full.count(), items.size());
+    ASSERT_EQ(full.offset(), 0u);
+    ASSERT_EQ(full.bytes(), items.size());
+    // Distinct single-byte requests cover a prefix's hull iff its width
+    // equals the number of requests. This oracle does not sort or append.
+    unsigned first = 8, last = 0;
+    size_t expected = 0;
+    for (size_t i = 0; i < 5; ++i) {
+      first = std::min(first, page[i]);
+      last = std::max(last, page[i]);
+      if (last - first == i) expected = i + 1;
+    }
+    ASSERT_EQ(collectReads(std::span(items).first(5), 4096).count(), expected);
+    ++permutations;
+  } while (std::next_permutation(page.begin(), page.end()));
+  EXPECT_EQ(permutations, 40320u);
+
+  std::array<RingItem, 4> tail{{{0, byte}, {2, byte}, {1, byte}, {4, byte}}};
+  EXPECT_EQ(collectReads(tail, 4096, false).count(), 1u);
+  EXPECT_EQ(collectReads(tail, 4096, true, false).count(), 1u);
+  EXPECT_EQ(collectReads(tail, 4096).count(), 3u);
+  size_t lookups = 0;
+  EcRingReadBatch stopped(true);
+  stopped.collect(4096, 4, true, [&](size_t i) -> std::optional<RingItem> {
+    ++lookups;
+    if (i == 2) return std::nullopt;  // File, buffer or descriptor boundary.
+    return tail[i];
+  });
+  EXPECT_EQ(stopped.count(), 1u);
+  EXPECT_EQ(lookups, 3u);
+}
+
+TEST(TestEcRingIo, CoveredPrefixMatchesByteCoverageForOverlappingIntervals) {
+  std::array<uint8_t, 8> destination{};
+  std::array<RingItem, EcRingReadBatch::kMaxItems> items;
+  uint32_t state = 0x28416d95;
+  const auto next = [&] {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+  };
+  for (size_t trial = 0; trial < 32768; ++trial) {
+    const uint64_t base = trial % 2 ? UINT64_MAX - 64 : 0;
+    const size_t length = next() % items.size() + 1;
+    std::array<bool, 64> occupied{};
+    size_t first = occupied.size(), end = 0, best = 0, bestFirst = 0, bestEnd = 0;
+    for (size_t i = 0; i < length; ++i) {
+      const size_t start = next() % (8u << (trial % 3));
+      const size_t bytes = next() % destination.size() + 1;
+      items[i] = {base + start, std::span(destination).first(bytes)};
+      first = std::min(first, start);
+      end = std::max(end, start + bytes);
+      std::fill_n(occupied.begin() + start, bytes, true);
+      if (std::find(occupied.begin() + first, occupied.begin() + end, false) == occupied.begin() + end) {
+        best = i + 1;
+        bestFirst = first;
+        bestEnd = end;
+      }
+    }
+    const auto actual = collectReads(std::span(items).first(length), 4096);
+    ASSERT_EQ(actual.count(), best) << trial;
+    ASSERT_EQ(actual.offset(), base + bestFirst) << trial;
+    ASSERT_EQ(actual.bytes(), bestEnd - bestFirst) << trial;
+  }
+}
+
+TEST(TestEcRingIo, CoveredPrefixKeepsStripeByteAndItemLimits) {
+  std::array<uint8_t, 4> dst{};
+  const auto one = std::span(dst).first(1);
+  constexpr size_t block = storage::kEcIntegrityBlockBytes;
+  std::array<RingItem, 3> items{{{block - 4, one}, {block - 1, one}, {block - 3, dst}}};
+  EXPECT_EQ(collectReads(items, 2 * block, false, true, true).count(), 2u);
+  auto joined = collectReads(items, 2 * block, true, true, true);
+  EXPECT_EQ(joined.count(), 3u);
+  EXPECT_EQ(joined.bytes(), 5u);
+  items[1].pos = block;
+  items[2].out = std::span(dst).first(2);
+  EXPECT_EQ(collectReads(items, 2 * block, true, true, true).count(), 1u);  // One byte still missing.
+  items = {{{40958, one}, {40960, one}, {40959, one}}};
+  EXPECT_EQ(collectReads(items, 4096).count(), 1u);
+  items[1].pos = UINT64_MAX;
+  EXPECT_EQ(collectReads(items, 4096).count(), 1u);
+  items[1] = {40959, {}};
+  EXPECT_EQ(collectReads(items, 4096).count(), 1u);
+  std::vector<uint8_t> half(EcRingReadBatch::kMaxBytes / 2);
+  items = {{{0, half}, {half.size() + 1, one}, {1, half}}};
+  EXPECT_EQ(collectReads(items, 1u << 20).count(), 1u);  // Scatter would exceed the byte limit.
+  items[2] = {2, std::span(half).first(half.size() - 1)};
+  EXPECT_EQ(collectReads(items, 1u << 20).count(), 3u);
+  std::array<RingItem, 17> many;
+  for (size_t i = 0; i < many.size(); ++i) many[i] = {i, one};
+  std::swap(many[1], many[2]);
+  EXPECT_EQ(collectReads(many, 4096).count(), 16u);
+}
+
+TEST(TestEcRingIo, CoveredPrefixScattersOnlyVerifiedBytesInSubmissionOrder) {
+  RingJob job;
+  job.mount.sequence = true;
+  auto out = std::span(job.buffer);
+  const std::array<RingItem, 3> items{{{4, out.first(3)}, {10, out.subspan(1, 2)}, {7, out.subspan(2, 3)}}};
+  auto group = collectReads(items, job.mount.shard);
+  ASSERT_EQ(group.count(), 3u);
+  for (size_t eof = 0; eof <= 13; ++eof) {
+    job.buffer.fill(0xa5);
+    auto expected = job.buffer;
+    std::vector<ssize_t> completed(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      for (size_t j = 0; j < items[i].out.size() && items[i].pos + j < eof; ++j) {
+        expected[i + j] = uint8_t(items[i].pos + j);
+        ++completed[i];
+      }
+    }
+    job.mount.fileLength = eof;
+    job.mount.returnedBytes = std::clamp<size_t>(eof, 4, 12) - 4;
+    EXPECT_EQ(job.batch(group), completed) << eof;
+    EXPECT_EQ(job.buffer, expected) << eof;
+    EXPECT_TRUE(job.mount.closedAfterPayload);
+  }
+  const auto before = job.buffer;
+  job.mount.dataFault = RingMount::ReadCorrupt;
+  EXPECT_EQ(job.batch(group), std::vector<ssize_t>(3, -ssize_t(StatusCode::kDataCorruption)));
+  EXPECT_EQ(job.buffer, before);
+  EXPECT_EQ(job.mount.opens, 15u);
+  EXPECT_EQ(job.mount.releases, 15u);
+}
+
 TEST(TestEcRingIo, BatchGapsStayWithinOneIntegrityBlock) {
   RingJob job;
   constexpr uint32_t block = storage::kEcIntegrityBlockBytes;

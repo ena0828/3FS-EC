@@ -60,7 +60,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 bad[field]["cleanup"]["leader_reaped"] = False
             with self.subTest(field=field), self.assertRaises(ValueError):
                 RUNNER.check_meta_receipt(bad, binary, output, cases, test_filter)
-        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 77)
+        self.assertEqual(len(RUNNER.selection("core")[0]) + len(RUNNER.selection("core")[2]), 81)
         combined, combined_filter, combined_fuse = RUNNER.selection("service-contracts")
         self.assertEqual(combined, expected + (
             "TestMetaServiceReflection.RegistersAllMethodsIncludingBeyondDefaultFieldRank",))
@@ -340,7 +340,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             next(case for case in failed["cases"] if case["name"] == name)["failed"] = True
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
-        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 33)
+        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 37)
         for cases, test_filter in ((RUNNER.META_CASES, RUNNER.META_FILTER),
                                    (RUNNER.FUSE_CASES, RUNNER.FUSE_FILTER)):
             for name in cases:
