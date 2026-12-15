@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "fbs/meta/EcRequestDigest.h"
 #include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::storage {
@@ -73,7 +74,7 @@ CoTryTask<EcRmwSealedCandidate> EcRmwExecution::run(VerifiedEcRmwPlan authority,
       }
       if (selected.size() != 10) co_return makeError(std::move(lastError));
       CO_RETURN_ON_ERROR(io->check());
-      auto recovered = EcCodec::recover(selected, p.sourceLogicalLength, p.shardBytes);
+      auto recovered = EcCodec::recoverMissingData(selected, p.sourceLogicalLength, p.shardBytes);
       CO_RETURN_ON_ERROR(recovered);
       // Ten consistent inputs determine a codeword. A missing data row must
       // also match its own pinned descriptor, including padding and any bytes
@@ -91,20 +92,24 @@ CoTryTask<EcRmwSealedCandidate> EcRmwExecution::run(VerifiedEcRmwPlan authority,
           co_return makeError(StatusCode::kDataCorruption, "RMW recovered data differs from pinned source");
         rows[i] = (*recovered)[i];
       }
-      std::string original(p.sourceLogicalLength, '\0');
-      size_t copied = 0;
-      for (size_t i = 0; i < 10 && copied < p.sourceLogicalLength; ++i) {
-        const size_t length = std::min<size_t>(p.shardBytes, p.sourceLogicalLength - copied);
-        std::memcpy(original.data() + copied, rows[i].data(), length);
-        copied += length;
-      }
-      auto oldHash = ec_rmw_detail::sha256(original);
+      // Hash the entire old logical extent, including an overwritten or
+      // truncated suffix. Both owners outlive these synchronous views.
+      auto oldHash = hf3fs::meta::computeEcLogicalSha256(rows, p.sourceLogicalLength);
       CO_RETURN_ON_ERROR(oldHash);
       if (*oldHash != p.sourceLogicalSha256)
         co_return makeError(StatusCode::kDataCorruption, "RMW old logical SHA differs");
-      std::memcpy(logical.data(), original.data(), std::min(logical.size(), original.size()));
-      // Full old SHA is checked even when TruncateTail discards suffix bytes.
-      // All original shard/recovery buffers leave scope before output encode.
+      const size_t retained = std::min(p.sourceLogicalLength, p.targetLogicalLength);
+      const auto copyRange = [&](size_t begin, size_t end) {
+        while (begin < end) {
+          const auto offset = begin % p.shardBytes;
+          const auto length = std::min(end - begin, p.shardBytes - offset);
+          std::memcpy(logical.data() + begin, rows[begin / p.shardBytes].data() + offset, length);
+          begin += length;
+        }
+      };
+      // The gap between the old logical end and a later patch remains zero.
+      copyRange(0, std::min<size_t>(retained, p.patchOffset));
+      copyRange(size_t(p.patchOffset) + p.patchLength, retained);
     }
     CO_RETURN_ON_ERROR(io->check());
     if (!patch.empty()) std::memcpy(logical.data() + p.patchOffset, patch.data(), patch.size());

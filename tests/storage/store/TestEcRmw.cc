@@ -127,6 +127,106 @@ TEST(TestEcRmw, ReconstructedDataMustMatchThePinnedRowEvenOutsideTheRetainedExte
   }
 }
 
+TEST(TestEcRmw, CrossRowPatchReconstructsEveryPairIncludingPaddingAndParity) {
+  constexpr uint32_t width = 73, offset = width - 3;
+  const auto old = repair_test::makeData(width, {0, 11}, 2, 3 * width + 5);
+  const std::string patch("A\0BCDEFGH", 9);
+  auto bytes = old.logical;
+  bytes.replace(offset, patch.size(), patch);
+  const auto expected = repair_test::makeData(width, {0, 11}, 2, bytes.size(), bytes);
+  auto input = rmwDataInput(old, patch, offset);
+  ASSERT_OK(input);
+  auto plan = EcRmwPlan::create(*input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto auth = execution(*key, *plan);
+  ASSERT_OK(auth);
+  for (size_t a = 0; a < 11; ++a) {
+    for (size_t b = a + 1; b < 12; ++b) {
+      SCOPED_TRACE(::testing::Message() << a << "," << b);
+      auto io = std::make_shared<MemoryIo>(*plan);
+      io->sources = old.shards;
+      io->sources[a].back() ^= 1;
+      io->sources[b].back() ^= 1;
+      auto sealed = blockingWait(EcRmwExecution::run(*auth, patch, io));
+      ASSERT_OK(sealed);
+      EXPECT_EQ(io->reads, a == 10 ? 10u : (b == 11 ? 11u : 12u));
+      EXPECT_EQ(io->binds, 1u);
+      EXPECT_EQ(io->writes, 12u);
+      EXPECT_EQ(io->output, expected.shards);
+      EXPECT_EQ(sealed->commitment.logicalSha256, expected.input.logicalSha256);
+    }
+  }
+}
+
+TEST(TestEcRmw, SparseVisibleSuffixFullOverwriteAndTruncateRetainExactBytes) {
+  constexpr uint32_t width = kEcIntegrityBlockBytes + 37, visible = 6 * width + 17;
+  const auto old = repair_test::makeData(width, {0, 11}, 2, 2 * width + 3);
+  auto key = AuthorizationTestAccess::key();
+  for (const auto &[offset, length] :
+       {std::pair{5 * width, 19u}, std::pair{0u, 10 * width}, std::pair{0u, 0u}}) {
+    SCOPED_TRACE(::testing::Message() << offset << "," << length);
+    const std::string patch(length, 'X');
+    auto input = rmwDataInput(old, patch, offset);
+    ASSERT_OK(input);
+    input->lengthAtPlan = visible;
+    input->targetLogicalLength = std::max(visible, offset + length);
+    if (!length) {
+      input->action = EcRmwAction::TruncateTail;
+      input->targetLogicalLength = width + 2;
+    }
+    auto bytes = old.logical;
+    bytes.resize(input->targetLogicalLength, '\0');
+    bytes.replace(offset, length, patch);
+    const auto expected = repair_test::makeData(width, {0, 11}, 2, bytes.size(), bytes);
+    auto plan = EcRmwPlan::create(*input);
+    ASSERT_OK(plan);
+    auto auth = execution(*key, *plan);
+    ASSERT_OK(auth);
+    auto io = std::make_shared<MemoryIo>(*plan);
+    io->sources = old.shards;
+    io->missing = 2;
+    auto sealed = blockingWait(EcRmwExecution::run(*auth, patch, io));
+    ASSERT_OK(sealed);
+    EXPECT_EQ(io->reads, 12u);
+    EXPECT_EQ(io->output, expected.shards);
+    EXPECT_EQ(sealed->commitment.logicalSha256, expected.input.logicalSha256);
+    // A stale logical commitment must fail even for a complete overwrite.
+    input->sourceLogicalSha256.back() ^= 1;
+    auto stale = EcRmwPlan::create(*input);
+    ASSERT_OK(stale);
+    auto staleAuth = execution(*key, *stale);
+    ASSERT_OK(staleAuth);
+    auto failed = std::make_shared<MemoryIo>(*stale);
+    failed->sources = old.shards;
+    ASSERT_ERROR(blockingWait(EcRmwExecution::run(*staleAuth, patch, failed)), StatusCode::kDataCorruption);
+    EXPECT_EQ(failed->binds, 0u);
+    EXPECT_EQ(failed->writes, 0u);
+  }
+}
+
+TEST(TestEcRmw, FullOverwriteStillRejectsNonzeroPhysicalPadding) {
+  constexpr uint32_t width = 73;
+  auto old = repair_test::makeData(width, {0, 11}, 2, width + 3);
+  // Every descriptor and both parity equations are valid for the physical
+  // bytes, and the prefix SHA matches. The first padding byte must be zero.
+  const auto longer = old.logical + '!';
+  old.shards = repair_test::makeData(width, {0, 11}, 2, longer.size(), longer).shards;
+  const std::string patch(10 * width, 'x');
+  auto input = rmwDataInput(old, patch, 0);
+  ASSERT_OK(input);
+  auto plan = EcRmwPlan::create(*input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto auth = execution(*key, *plan);
+  ASSERT_OK(auth);
+  auto io = std::make_shared<MemoryIo>(*plan);
+  io->sources = old.shards;
+  ASSERT_ERROR(blockingWait(EcRmwExecution::run(*auth, patch, io)), StatusCode::kDataCorruption);
+  EXPECT_EQ(io->binds, 0u);
+  EXPECT_EQ(io->writes, 0u);
+}
+
 TEST(TestEcRmw, ExactPlanRightsPatchAndSparseTail) {
   const std::string patch = "replacement";
   auto p = zeroPlan(patch);

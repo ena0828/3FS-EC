@@ -33,6 +33,9 @@ MANDATORY = {
     "TestEcRmw." + name for name in (
         "ExactPlanRightsPatchAndSparseTail",
         "ReconstructedDataMustMatchThePinnedRowEvenOutsideTheRetainedExtent",
+        "CrossRowPatchReconstructsEveryPairIncludingPaddingAndParity",
+        "SparseVisibleSuffixFullOverwriteAndTruncateRetainExactBytes",
+        "FullOverwriteStillRejectsNonzeroPhysicalPadding",
         "DataRecoveryUsesParityAndKeepsReadOomDistinctFromMutationUnknown",
         "ShortSubmitAndStopJoinTheActualOwnedTask",
         "CompletionNotificationNeverSubstitutesForAValidatedObservation",
