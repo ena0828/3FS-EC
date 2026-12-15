@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Baton.h>
@@ -17,6 +18,7 @@
 #include "fbs/storage/Common.h"
 #include "storage/ec_repair/EcClientBlock.h"
 #include "storage/ec_repair/EcClientBlockSlot.h"
+#include "storage/ec_repair/EcHelperAuthorization.h"
 #include "tests/EcRepairTestData.h"
 
 namespace hf3fs::client::ec {
@@ -661,6 +663,135 @@ TEST(TestEcRepairPipeline, BlockFirstPreservesSuppliedBytesAndCanonicalLastShard
   ASSERT_OK(result);
   EXPECT_EQ(transport->written[0], payload.substr(9 * width) + std::string(width - 17, '\0'));
   EXPECT_EQ(transport->written[1], data.shards[10]);
+}
+
+// The full physical codeword and its descriptors agree. The logical extent
+// and its SHA exclude the final nonzero byte of the input.
+repair_test::Data nonzeroRepairTail(uint32_t width, std::vector<uint16_t> missing, uint32_t logical) {
+  const std::string payload(logical, 'X');
+  auto original = repair_test::makeData(width, missing, 2, logical, payload);
+  auto data = repair_test::makeData(width, missing, 2, logical + 1, payload + '!');
+  data.logical = payload;
+  data.input.logicalLength = logical;
+  data.input.logicalSha256 = original.input.logicalSha256;
+  return data;
+}
+
+TEST(TestEcRepairPipeline, RejectsNonzeroRepairSourceTailsBeforeAppend) {
+  using Mode = EcRepairMode;
+  using Order = EcClientSourceOrder;
+  using Delivery = EcRepairDelivery;
+  struct Trial {
+    uint16_t source;
+    std::vector<uint16_t> missing;
+    uint32_t logical;
+  };
+  struct TailPath {
+    Mode mode;
+    Order order = Order::Plan;
+    Delivery delivery = Delivery::ClientAppend;
+  };
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const auto &trial : {Trial{11, {0, 1}, 1}, Trial{10, {0, 11}, 1},
+                            Trial{1, {10, 11}, 3}, Trial{9, {10, 11}, 18}}) {
+    SCOPED_TRACE(trial.source);
+    auto data = nonzeroRepairTail(2, trial.missing, trial.logical);
+    auto &sources = data.input.sources;
+    auto found = std::find_if(sources.begin(), sources.end(), [&](const auto &f) {
+      return f.identity.shard == trial.source;
+    });
+    ASSERT_NE(found, sources.end());
+    if (found != sources.begin()) std::iter_swap(sources.begin(), found);
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    const auto bytes = repair_test::blockBytes(data, sources.front(), 0);
+    ASSERT_OK(verifyEcIntegrityBlock(sources.front().identity, sources.front().integrity, 0, bytes));
+    auto first = EcRepairBlockCore::begin(**plan, 0);
+    ASSERT_OK(first);
+    // Isolate a single contribution, before target validation could fail.
+    ASSERT_ERROR(EcRepairBlockCore::advance(**plan, 0, *first, bytes), StatusCode::kDataCorruption);
+    ASSERT_ERROR(accumulateClientSource(**plan, 0, *first, bytes), StatusCode::kDataCorruption);
+    ec_client_detail::BlockSlot slot;
+    slot.block = EcRepairBlockCore::begin(**plan, 0);
+    ASSERT_OK(slot.block);
+    ASSERT_ERROR(slot.accumulate(**plan, 0, 0, bytes), StatusCode::kDataCorruption);
+    ASSERT_OK(slot.block);
+    EXPECT_EQ(slot.block->contributorMask, 0u);
+    for (auto path : {TailPath{Mode::CentralSerial}, TailPath{Mode::ClientPipeline},
+                      TailPath{Mode::ClientPipeline, Order::BlockFirst}, TailPath{Mode::HelperChain},
+                      TailPath{Mode::HelperChain, Order::Plan, Delivery::HelperDirect}}) {
+      SCOPED_TRACE(::testing::Message() << int(path.mode) << "/" << int(path.order) << "/" << int(path.delivery));
+      auto transport = std::make_shared<TestTransport>(data);
+      transport->allowDirect = true;
+      auto result = folly::coro::blockingWait(
+          EcRepairPipeline::run(*plan, transport, path.mode, control(), executor, nullptr, path.delivery, path.order));
+      ASSERT_ERROR(result, StatusCode::kDataCorruption);
+      EXPECT_EQ(transport->appendCalls.load(), 0u);
+      EXPECT_EQ(transport->directWrites.load(), 0u);
+      EXPECT_EQ(transport->seals.load(), 0u);
+      EXPECT_EQ(transport->active.load(), 0u);
+    }
+  }
+}
+
+TEST(TestEcRepairPipeline, RejectsNonzeroCompletedTailsInBothRepresentations) {
+  constexpr uint32_t B = kEcIntegrityBlockBytes;
+  struct Trial {
+    uint16_t target;
+    uint32_t logical;
+  };
+  // Isolate target validation from any earlier source checks.
+  // Check both the first and the last byte of a short final block.
+  for (auto trial : {Trial{0, B}, Trial{1, 2 * B + 13}, Trial{10, B + 6}, Trial{11, B}}) {
+    SCOPED_TRACE(trial.target);
+    auto data = nonzeroRepairTail(B + 7, {trial.target}, trial.logical);
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    auto result = EcRepairBlockCore::begin(**plan, 1);
+    ASSERT_OK(result);
+    const auto &target = data.input.targets[0];
+    result->nextHelper = 10;
+    result->contributorMask = 0x3ff;
+    result->outputs[0] = repair_test::blockBytes(data, target, 1);
+    ASSERT_OK(verifyEcIntegrityBlock(target.identity, target.integrity, 1, result->outputs[0]));
+    ASSERT_OK(EcRepairBlockCore::validate(**plan, *result, 10));
+    ASSERT_ERROR(EcRepairBlockCore::validateComplete(**plan, *result), StatusCode::kDataCorruption);
+    ASSERT_ERROR(EcRepairBlockCore::validateComplete(**plan, helperPacket(*result)), StatusCode::kDataCorruption);
+  }
+}
+
+TEST(TestEcRepairPipeline, PreservesPartialParityAndUnknownLogicalLength) {
+  constexpr uint32_t B = kEcIntegrityBlockBytes, width = B + 7;
+  folly::CPUThreadPoolExecutor executor(2);
+  for (uint32_t logical : {0u, B, B + 1, width, width + 1}) {
+    SCOPED_TRACE(logical);
+    // For width + 1, row 1 ends at byte 1, while both parity rows
+    // still have nonzero bytes through the last byte of row 0.
+    const std::string payload(logical, 'X');
+    auto data = repair_test::makeData(width, {1, 10}, 2, logical, payload);
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    for (const auto mode : {EcRepairMode::CentralSerial, EcRepairMode::ClientPipeline, EcRepairMode::HelperChain}) {
+      auto transport = std::make_shared<TestTransport>(data);
+      auto result = folly::coro::blockingWait(EcRepairPipeline::run(*plan, transport, mode, control(), executor));
+      ASSERT_OK(result);
+      EXPECT_EQ(transport->written[0], data.shards[1]);
+      EXPECT_EQ(transport->written[1], data.shards[10]);
+    }
+  }
+  // Length zero also represents an unknown boundary in block-only plans.
+  // Preserve nonzero contributions and both completed outputs in that case.
+  auto opaque = repair_test::makeData(2, {0, 11}, 2, 2, "X!");
+  opaque.input.logicalLength = 0;
+  auto plan = EcRepairPlan::create(opaque.input);
+  ASSERT_OK(plan);
+  auto transport = std::make_shared<TestTransport>(opaque);
+  auto result = folly::coro::blockingWait(
+      EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+                            EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+  ASSERT_OK(result);
+  EXPECT_EQ(transport->written[0], opaque.shards[0]);
+  EXPECT_EQ(transport->written[1], opaque.shards[11]);
 }
 
 TEST(TestEcRepairPipeline, LocalCompletionOrderCannotWeakenHelperPrefixChecks) {

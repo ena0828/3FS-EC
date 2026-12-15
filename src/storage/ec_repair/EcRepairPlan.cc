@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <folly/lang/Bits.h>
 #include <new>
 #include <openssl/evp.h>
@@ -202,11 +203,33 @@ Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uin
   return validateAccumulator(plan, block);
 }
 
+// Apply the logical boundary to the actual source or completed target.
+// A partial accumulator can still have nonzero bytes which cancel later.
+Result<Void> verifyRepairBytes(const EcRepairPlan &plan,
+                              const EcRepairFragment &fragment,
+                              uint32_t index,
+                              std::string_view bytes) {
+  RETURN_ON_ERROR(verifyEcIntegrityBlock(fragment.identity, fragment.integrity, index, bytes));
+  const auto logical = plan.input().logicalLength;
+  if (!logical) return Void{};  // A missing logical length cannot establish padding.
+  const auto shard = fragment.identity.shard;
+  // Parity combines equal offsets. Only offsets past the end of data
+  // row 0 are padding across every input to a parity row.
+  const uint64_t start = uint64_t(index) * kEcIntegrityBlockBytes +
+                         (shard < 10 ? uint64_t(shard) * plan.shardBytes() : 0);
+  if (start + bytes.size() <= logical) return Void{};
+  const size_t valid = start < logical ? logical - start : 0;
+  static constexpr std::array<char, kEcIntegrityBlockBytes> zeros{};
+  if (std::memcmp(bytes.data() + valid, zeros.data(), bytes.size() - valid) != 0)
+    return makeError(StatusCode::kDataCorruption, "repair block has nonzero logical padding");
+  return Void{};
+}
+
 Result<Void> validateCompleteBlock(const EcRepairPlan &plan, const BlockView &block) {
   RETURN_ON_ERROR(validateBlock(plan, block, 10));
   for (size_t i = 0; i != block.targetCount; ++i) {
     const auto &target = plan.input().targets[i];
-    RETURN_ON_ERROR(verifyEcIntegrityBlock(target.identity, target.integrity, block.blockIndex, block.outputs[i]));
+    RETURN_ON_ERROR(verifyRepairBytes(plan, target, block.blockIndex, block.outputs[i]));
   }
   return Void{};
 }
@@ -298,7 +321,7 @@ Result<EcRepairBlock> addContribution(const EcRepairPlan &plan,
                                       EcRepairBlock &&incoming,
                                       std::string_view localBlock) {
   const auto &source = plan.input().sources[position];
-  RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, incoming.blockIndex, localBlock));
+  RETURN_ON_ERROR(verifyRepairBytes(plan, source, incoming.blockIndex, localBlock));
   return addVerifiedContribution(plan, position, std::move(incoming), localBlock);
 }
 
@@ -345,7 +368,7 @@ Result<uint8_t> ec_client_detail::BlockSlot::accumulate(const EcRepairPlan &plan
     // shared accumulator. No source bytes escape this validation and update.
     if (position >= plan.input().sources.size()) return makeError(StatusCode::kInvalidArg);
     const auto &source = plan.input().sources[position];
-    RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, index, bytes));
+    RETURN_ON_ERROR(verifyRepairBytes(plan, source, index, bytes));
 
     std::lock_guard lock(mutex);
     if (!block) return makeError(block.error());
