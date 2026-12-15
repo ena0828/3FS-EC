@@ -10,9 +10,9 @@ Result<Void> validateBinding(const EcBlockBinding &binding,
                              const storage::EcCapabilityV2 &grant,
                              storage::VersionedChainId route,
                              uint32_t block) {
-  RETURN_ON_ERROR(storage::validateEcIntegrity(binding.identity, binding.integrity));
   const auto &claims = grant.claims;
   const auto &endpoint = binding.endpoint;
+  // digestEcIntegrityV2 first validates the descriptor, including its root.
   CHECK_RESULT(digest, storage::digestEcIntegrityV2(binding.identity, binding.integrity));
   constexpr auto read = uint16_t(storage::EcGrantRightV2::ReadBlock);
   if (binding.originalOperation.is_nil() || endpoint.engineUuid.is_nil() || endpoint.targetIncarnation.is_nil() ||
@@ -53,6 +53,10 @@ size_t requiredResponses(const EcBlockReadInput &input) {
              : 10;
 }
 
+// Only the local factory has just checked all twelve bindings in order.
+// No indication of that fact survives on the mutable public input.
+enum class RequestOrigin { LocalFactory, Caller };
+template <RequestOrigin origin>
 Result<Void> validateInput(const EcBlockReadInput &input) {
   const auto &manifest = input.pinned.manifest;
   const auto &snapshot = input.pinned.snapshot;
@@ -83,9 +87,10 @@ Result<Void> validateInput(const EcBlockReadInput &input) {
         claims.ownerUid != snapshot.owner.uid || claims.clientNamespace != snapshot.owner.client) {
       return makeError(StatusCode::kInvalidArg, "V2 read candidate differs from pinned manifest or pin scope");
     }
-    auto binding = bindingAt(input.pinned, index);
-    RETURN_ON_ERROR(validateBinding(binding, wire.grant, request.vChainId, input.blockIndex));
-    endpoints[index] = binding.endpoint;
+    if constexpr (origin == RequestOrigin::Caller) {
+      RETURN_ON_ERROR(validateBinding(bindingAt(input.pinned, index), wire.grant, request.vChainId, input.blockIndex));
+    }
+    endpoints[index] = mapping.endpoint.controlEndpoint();
   }
   CHECK_RESULT(digest, storage::computeEcScopeEndpointDigest(endpoints));
   if (digest != snapshot.endpointSetDigest) return makeError(StatusCode::kInvalidArg, "V2 pin endpoint set mismatch");
@@ -102,7 +107,7 @@ struct BlockPolicy {
   static constexpr bool splitOutputReservation = true;
   std::shared_ptr<EcBlockReadTransport> transport;
   bool available() const { return bool(transport); }
-  Result<Void> validateInput(const Input &input) const { return ec::validateInput(input); }
+  Result<Void> validateInput(const Input &input) const { return ec::validateInput<RequestOrigin::Caller>(input); }
   size_t required(const Input &input) const { return requiredResponses(input); }
   size_t payloadLength(const Input &input) const {
     return input.pinned.manifest.fragments[0].integrity.blocks[input.blockIndex].validLength;
@@ -147,7 +152,7 @@ Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
     CHECK_RESULT(request, makeEcReadBlockRequest(bindingAt(result.pinned, index), grants[index], routes[index], block));
     result.requests[index] = std::move(request);
   }
-  RETURN_ON_ERROR(validateInput(result));
+  RETURN_ON_ERROR(validateInput<RequestOrigin::LocalFactory>(result));
   return result;
 }
 

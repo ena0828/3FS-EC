@@ -436,6 +436,37 @@ TEST(TestEcBlockRead, RejectsChangedScopeInstanceDescriptorAndRangeBeforeDispatc
     }
     EXPECT_FALSE(reader.start(std::move(changed), options()));
   }
+  // Factory construction checks every binding, including unused parity.
+  // start() must independently catch the same faults introduced afterwards.
+  const auto rejected = [&](const EcBlockReadInput &changed, status_code_t factory, status_code_t admission) {
+    std::array<storage::EcCapabilityV2, 12> grants;
+    std::array<storage::VersionedChainId, 12> routes;
+    for (size_t i = 0; i < grants.size(); ++i) {
+      grants[i] = changed.requests[i].grant;
+      routes[i] = changed.requests[i].request.vChainId;
+    }
+    auto built = makeEcBlockReadInput(changed.pinned, grants, routes, changed.blockIndex);
+    ASSERT_FALSE(built);
+    EXPECT_EQ(built.error().code(), factory);
+    auto started = reader.start(changed, options());
+    ASSERT_FALSE(started);
+    EXPECT_EQ(started.error().code(), admission);
+  };
+  for (size_t i = 0; i < fixed.requests.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto changed = fixed;
+    changed.requests[i].grant.claims.integrityDigest[0] ^= 1;
+    rejected(changed, StatusCode::kInvalidArg, StatusCode::kInvalidArg);
+    changed = fixed;
+    auto &descriptor = changed.pinned.manifest.fragments[i].integrity;
+    descriptor.root[0] ^= 1;
+    changed.requests[i].request.integrity = descriptor;
+    rejected(changed, StatusCode::kDataCorruption, StatusCode::kDataCorruption);
+    // The factory checks bindings before assembling the snapshot. Admission
+    // starts with the snapshot header, even if a later descriptor is corrupt.
+    ++changed.pinned.snapshot.revision;
+    rejected(changed, StatusCode::kDataCorruption, StatusCode::kInvalidArg);
+  }
   EXPECT_EQ(transport->started.load(), 0);
   EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0);
 }
