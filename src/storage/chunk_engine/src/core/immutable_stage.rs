@@ -154,6 +154,17 @@ struct StageSlot {
     pending_absence: Option<[u8; 32]>,
 }
 
+impl StageSlot {
+    fn is_idle_placeholder(&self) -> bool {
+        self.record.is_none()
+            && self.chunk.is_none()
+            && self.gc_pending.is_none()
+            && self.pending_absence.is_none()
+            && !self.reservation_unseen
+            && !self.unknown
+    }
+}
+
 #[derive(Default)]
 struct StageRegistry {
     slots: HashMap<Bytes, Arc<Mutex<StageSlot>>>,
@@ -541,7 +552,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<()> {
         self.check_key(key)?;
         let slot = self.slot(key)?;
-        let slot = Self::lock_slot(&slot)?;
+        let slot = self.lock_existing_stage(key, &slot)?;
         let record = slot.record.as_ref().ok_or_else(|| {
             ImmutableStageError::OutcomeUnknown("stage reservation not yet confirmed".into())
         })?;
@@ -594,6 +605,21 @@ impl ImmutableStagingEngine {
         })
     }
 
+    // An absence check can leave an empty serialization slot in the cache.
+    // Give existing-stage operations the same answer as a cold lookup. Missing
+    // here says nothing about GC eligibility or permission to begin a write.
+    fn lock_existing_stage<'a>(
+        &self,
+        key: &[u8],
+        slot: &'a Mutex<StageSlot>,
+    ) -> ImmutableStageResult<MutexGuard<'a, StageSlot>> {
+        let guard = Self::lock_slot(slot)?;
+        if guard.is_idle_placeholder() && self.0.engine.meta_store.stage_record(key)?.is_none() {
+            return Err(ImmutableStageError::Missing);
+        }
+        Ok(guard)
+    }
+
     fn lock_registry(&self) -> ImmutableStageResult<MutexGuard<'_, StageRegistry>> {
         self.0.registry.lock().map_err(|_| {
             ImmutableStageError::OutcomeUnknown("stage registry poisoned; reopen the engine".into())
@@ -615,7 +641,7 @@ impl ImmutableStagingEngine {
             if guard.pending_absence.is_some() {
                 return None;
             }
-            if guard.record.is_none() && !guard.unknown && guard.chunk.is_none() && guard.gc_pending.is_none() {
+            if guard.is_idle_placeholder() {
                 return Some(key.clone());
             }
             let record = guard.record.as_ref()?;
@@ -943,7 +969,7 @@ impl ImmutableStagingEngine {
         stage_id: &[u8; 16],
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let slot = self.slot(key)?;
-        let mut slot = Self::lock_slot(&slot)?;
+        let mut slot = self.lock_existing_stage(key, &slot)?;
         Self::record_for(&slot, stage_id)?;
         let actual = self.actual(key, &slot)?;
         slot.reservation_unseen = false;
@@ -969,7 +995,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = Self::lock_slot(&slot)?;
+        let mut slot = self.lock_existing_stage(key, &slot)?;
         let record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             return Err(ImmutableStageError::OutcomeUnknown(
@@ -1131,7 +1157,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = Self::lock_slot(&slot)?;
+        let mut slot = self.lock_existing_stage(key, &slot)?;
         Self::record_for(&slot, stage_id)?;
         self.reconcile_locked(key, &mut slot)
     }
@@ -1238,7 +1264,7 @@ impl ImmutableStagingEngine {
     pub fn seal(&self, key: &[u8], stage_id: &[u8; 16]) -> ImmutableStageResult<ChunkMeta> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = Self::lock_slot(&slot)?;
+        let mut slot = self.lock_existing_stage(key, &slot)?;
         let mut record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             if record.state == ImmutableStageState::Sealed && slot.chunk.is_none() {
@@ -1313,7 +1339,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<ImmutableStageStatus> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let mut slot = Self::lock_slot(&slot)?;
+        let mut slot = self.lock_existing_stage(key, &slot)?;
         let mut record = Self::record_for(&slot, stage_id)?.clone();
         if slot.unknown {
             if record.state == ImmutableStageState::Aborted && slot.chunk.is_none() {
@@ -1363,7 +1389,7 @@ impl ImmutableStagingEngine {
     ) -> ImmutableStageResult<Vec<u8>> {
         let _permit = self.permit()?;
         let slot = self.slot(key)?;
-        let slot = Self::lock_slot(&slot)?;
+        let slot = self.lock_existing_stage(key, &slot)?;
         let record = Self::record_for(&slot, stage_id)?;
         if record.state != ImmutableStageState::Sealed || index >= record.spec.block_count() {
             return Err(ImmutableStageError::NotActive);

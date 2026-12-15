@@ -618,26 +618,77 @@ fn absent_claim(engine:&ImmutableStagingEngine,id:u8)->EcStageAbsentClaim {
         id:[92;16],endpoint_set_digest:[93;32]};
     EcStageAbsentClaim {gc,closure_digest:[94;32],scope,retirement:None}
 }
+
+fn assert_missing_stage(engine: &ImmutableStagingEngine, key: &[u8], spec: &ImmutableStageSpec) {
+    use ImmutableStageError::Missing;
+
+    let id = &spec.stage_id;
+    // The CXX entry points check the binding before calling the stage methods.
+    assert_eq!(
+        engine.check_fragment_binding(key, id, spec.length, spec.checksum),
+        Err(Missing)
+    );
+    assert_eq!(engine.query(key, id), Err(Missing));
+    assert_eq!(engine.reconcile(key, id), Err(Missing));
+    assert_eq!(engine.append(key, id, 0, &data()), Err(Missing));
+    assert_eq!(engine.seal(key, id).err(), Some(Missing));
+    assert_eq!(engine.read_sealed_block(key, id, 0), Err(Missing));
+    assert_eq!(engine.cancel_after_fence(key, id), Err(Missing));
+    assert!(engine.0.engine.meta_store.stage_record(key).unwrap().is_none());
+    assert_eq!(engine.lock_registry().unwrap().active, 0);
+    assert_eq!(engine.0.engine.used_size().position_count, 0);
+}
+
 #[test]
 fn absence_query_is_not_confirmation_and_original_close_survives_reopen() {
-    let _serial=ENGINE_TEST.lock().unwrap();
-    let (_root,config)=root(true);let engine=open(&config);let key=b"ec-absent";
-    let c=absent_claim(&engine,4);
-    assert!(engine.confirm_absent_after_close(key,&c,false).is_err());
-    assert!(engine.0.engine.meta_store.stage_absent_record(key).unwrap().is_none());
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_root, config) = root(true);
+    let engine = open(&config);
+    let key = b"ec-absent";
+    let c = absent_claim(&engine, 4);
+    let store = &engine.0.engine.meta_store;
+    assert!(engine.confirm_absent_after_close(key, &c, false).is_err());
+    assert!(store.stage_absent_record(key).unwrap().is_none());
     engine.scopes().revoke(c.scope).unwrap();
-    assert!(matches!(engine.confirm_absent_after_close(key,&c,true),Err(ImmutableStageError::Missing)));
-    assert!(engine.0.engine.meta_store.stage_absent_record(key).unwrap().is_none());
-    let first=engine.confirm_absent_after_close(key,&c,false).unwrap();
-    assert_eq!(first.record_revision,1);
-    assert!(engine.begin(key,&c.gc.spec).is_err());
-    assert!(engine.collect_known_stage_after_claim(key,&c.gc).is_err());
-    assert!(engine.0.engine.meta_store.stage_record(key).unwrap().is_none());
-    drop(engine);let engine=open(&config);
-    let queried=engine.confirm_absent_after_close(key,&c,true).unwrap();
-    assert_eq!(first.ledger_sha256,queried.ledger_sha256);
-    let mut changed=c;changed.closure_digest=[7;32];
-    assert!(matches!(engine.confirm_absent_after_close(key,&changed,true),Err(ImmutableStageError::Conflict)));
+    assert_missing_stage(&engine, key, &c.gc.spec);
+    assert!(matches!(
+        engine.confirm_absent_after_close(key, &c, true),
+        Err(ImmutableStageError::Missing)
+    ));
+    assert_missing_stage(&engine, key, &c.gc.spec);
+    assert!(store.stage_absent_record(key).unwrap().is_none());
+
+    // Even a cached empty slot cannot mask an invalid durable stage record.
+    let mut corrupt = RocksDB::new_write_batch();
+    corrupt.put(stage_key(key), b"truncated");
+    store.write(corrupt, true).unwrap();
+    assert!(matches!(
+        engine.query(key, &c.gc.spec.stage_id),
+        Err(ImmutableStageError::Storage(Error::MetaError(_)))
+    ));
+    let mut undo = RocksDB::new_write_batch();
+    undo.delete(stage_key(key));
+    store.write(undo, true).unwrap();
+
+    let first = engine.confirm_absent_after_close(key, &c, false).unwrap();
+    assert_eq!(first.record_revision, 1);
+    assert_missing_stage(&engine, key, &c.gc.spec);
+    assert_eq!(engine.begin(key, &c.gc.spec), Err(ImmutableStageError::Conflict));
+    assert_eq!(engine.collect_known_stage_after_claim(key, &c.gc), Err(ImmutableStageError::Conflict));
+    assert!(store.stage_record(key).unwrap().is_none());
+    drop(engine);
+    let engine = open(&config);
+    assert_missing_stage(&engine, key, &c.gc.spec);
+    let queried = engine.confirm_absent_after_close(key, &c, true).unwrap();
+    assert_eq!(first.ledger_sha256, queried.ledger_sha256);
+    assert_missing_stage(&engine, key, &c.gc.spec);
+    assert_eq!(engine.begin(key, &c.gc.spec), Err(ImmutableStageError::Conflict));
+    let mut changed = c;
+    changed.closure_digest = [7; 32];
+    assert!(matches!(
+        engine.confirm_absent_after_close(key, &changed, true),
+        Err(ImmutableStageError::Conflict)
+    ));
 }
 
 #[test]
@@ -663,6 +714,7 @@ fn delayed_begin_cannot_replace_an_evicted_absence_receipt() {
         digest = Some(first.ledger_sha256);
         engine.confirm_absent_after_close(b"ec-pressure", &other, false).unwrap();
         assert!(engine.lookup_slot(key).unwrap().is_none());
+        assert_missing_stage(&engine, key, &c.gc.spec);
     });
     assert_eq!(result.err(), Some(ImmutableStageError::Conflict));
     assert_eq!(engine.lock_registry().unwrap().active, 0);
@@ -865,7 +917,12 @@ fn absence_lost_confirmation_reconciles_same_ledger_and_target_retirement_is_exa
     engine.scopes().prepare_target_retirement(retirement).unwrap();
     *engine.0.fault.lock().unwrap()=Some(StageFault {point:StageWritePoint::Absent,after_commit:true});
     assert!(engine.confirm_absent_after_close(key,&c,false).is_err());
+    assert!(matches!(
+        engine.query(key, &c.gc.spec.stage_id),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
     let r=engine.confirm_absent_after_close(key,&c,true).unwrap();assert_eq!(r.record_revision,1);
+    assert_missing_stage(&engine, key, &c.gc.spec);
     c.retirement.as_mut().unwrap().id=[82;16];
     assert!(engine.confirm_absent_after_close(key,&c,true).is_err());
 }
@@ -965,6 +1022,10 @@ fn uncommitted_absence_poison_never_creates_a_receipt_before_reopen() {
     let key = b"ec-absent-interrupt-before";
     let c = absent_claim(&engine, 22);
     let slot = interrupt_absence_write(&engine, key, &c, false);
+    assert!(matches!(
+        engine.query(key, &c.gc.spec.stage_id),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
     for query in [true, false] {
         assert!(matches!(
             engine.confirm_absent_after_close(key, &c, query),
