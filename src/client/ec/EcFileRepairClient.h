@@ -5,6 +5,11 @@
 #include "EcTreeRepairJournal.h"
 #include "NativeEcRepairTransport.h"
 namespace hf3fs::client::ec {
+namespace detail {
+// Client-side shape and identity checks only. Storage authenticates each grant.
+Result<std::shared_ptr<const storage::EcRepairPlan>> checkedFileRepairPlan(
+    const meta::EcFileRepairAccess &, const EcTreeRepairRun &, const meta::EcFileRepairRecord &);
+}
 struct EcTreeRepairOutcome {
   meta::EcFileRepairProgress progress;
   // A real successful query in THIS call, separately from historical journal.
@@ -48,7 +53,8 @@ class EcFileRepairClient final {
   EcTreeRepairOutcome execute(EcTreeRepairJournal &, EcStripeControl, uint8_t action, bool collectMetrics,
                               uint32_t healthyCopyWindow = 1, EcClientSourceOrder sourceOrder = EcClientSourceOrder::Plan,
                               bool reusePrefix = false);
-  CoTryTask<Void> transfer(meta::EcFileRepairAccess, const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
+  CoTryTask<Void> transfer(meta::EcFileRepairAccess, std::shared_ptr<const storage::EcRepairPlan>,
+                          const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
                           uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
                           std::optional<storage::EcHelperDirectDelegation> direct, bool reusePrefix);
   CoTryTask<EcRepairSealed> transferShared(meta::EcSharedFileRepairAccess, const meta::EcFileRepairRecord &,

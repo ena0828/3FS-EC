@@ -70,13 +70,13 @@ EcFragmentAccessV2 access(const meta::EcV2AllocationBinding &a, VersionedChainId
 }
 Result<Void> grant(const EcCapabilityV2 &g,
                    const meta::EcV2AllocationBinding &a,
+                   const EcSha256 &hash,
                    const meta::EcOwner &owner,
                    EcGrantScope kind,
                    Uuid scope,
                    uint16_t rights) {
   const auto &c = g.claims;
   const auto &f = a.fragment;
-  CHECK_RESULT(hash, digestEcIntegrityV2(f.identity, f.integrity));
   if (c.version != kEcGrantVersionV2 || !same(c.identity, f.identity) || c.fragmentOperationId != f.operation ||
       c.engineUuid != a.engineUuid || c.targetIncarnation != a.targetIncarnation || c.nodeId != f.placement.node ||
       c.chainId != f.placement.chain || c.targetId != f.placement.target || c.integrityDigest != hash ||
@@ -87,9 +87,9 @@ Result<Void> grant(const EcCapabilityV2 &g,
   // Shape binding only; each real Storage instance authenticates MAC/expiry.
   return Void{};
 }
-Result<std::shared_ptr<const EcRepairPlan>> validate(const meta::EcFileRepairAccess &a,
-                                                     const EcTreeRepairRun &r,
-                                                     const meta::EcFileRepairRecord &record) {
+}  // namespace
+Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
+    const meta::EcFileRepairAccess &a, const EcTreeRepairRun &r, const meta::EcFileRepairRecord &record) {
   CHECK_RESULT(plan, EcRepairPlan::create(a.plan));
   const auto &p = plan->input();
   const auto &i = r.intent;
@@ -100,6 +100,7 @@ Result<std::shared_ptr<const EcRepairPlan>> validate(const meta::EcFileRepairAcc
       p.maxBlocksInFlight != i.selection.maxBlocksInFlight || p.targetCount != std::popcount(i.replacementMask))
     return makeError(StatusCode::kTokenMismatch);
   std::set<Uuid> ids;
+  std::array<EcSha256, 12> sourceDigests;
   for (size_t n = 0; n < 12; ++n) {
     const auto &s = a.sources[n];
     const auto &t = a.targets[n];
@@ -108,21 +109,29 @@ Result<std::shared_ptr<const EcRepairPlan>> validate(const meta::EcFileRepairAcc
     if (s.object != i.object || t.object != i.object || si.object != i.object.incarnation || ti.object != si.object ||
         si.stripe != i.stripe || ti.stripe != i.stripe || si.shard != n || ti.shard != n ||
         si.generation != old.generation || ti.generation != si.generation || t.fragment.operation != i.child ||
-        !same(t.writer, i.owner) || t.fragment.integrity != s.fragment.integrity || !ids.insert(si.allocation).second)
+        !same(t.writer, i.owner) || t.fragment.integrity != s.fragment.integrity ||
+        s.fragment.integrity.wholeLength != plan->shardBytes() || !ids.insert(si.allocation).second)
       return makeError(StatusCode::kTokenMismatch);
-    RETURN_ON_ERROR(validateEcIntegrity(si, s.fragment.integrity));
-    RETURN_ON_ERROR(validateEcIntegrity(ti, t.fragment.integrity));
-    RETURN_ON_ERROR(
-        grant(a.reads[n], s, i.owner, EcGrantScope::ReadPin, i.sourcePin, uint16_t(EcGrantRightV2::ReadBlock)));
-    RETURN_ON_ERROR(grant(a.writes[n], t, i.owner, EcGrantScope::WriteOperation, i.child, kEcGrantAllRightsV2));
+    // Both calls validate the complete descriptor against its own identity.
+    // Save the source result for the pipeline grant on that same allocation.
+    CHECK_RESULT(sourceDigest, digestEcIntegrityV2(si, s.fragment.integrity));
+    CHECK_RESULT(targetDigest, digestEcIntegrityV2(ti, t.fragment.integrity));
+    sourceDigests[n] = sourceDigest;
+    RETURN_ON_ERROR(grant(a.reads[n], s, sourceDigest, i.owner, EcGrantScope::ReadPin, i.sourcePin,
+                          uint16_t(EcGrantRightV2::ReadBlock)));
+    RETURN_ON_ERROR(grant(a.writes[n], t, targetDigest, i.owner, EcGrantScope::WriteOperation, i.child,
+                          kEcGrantAllRightsV2));
   }
   for (const auto &t : a.targets)
     if (!ids.insert(t.fragment.identity.allocation).second) return makeError(StatusCode::kTokenMismatch);
   for (size_t n = 0; n < 10; ++n) {
-    const auto &s = a.sources[i.selection.sourceOrder[n]];
+    const auto index = i.selection.sourceOrder[n];
+    if (index >= a.sources.size()) return makeError(StatusCode::kTokenMismatch);
+    const auto &s = a.sources[index];
     if (!same(p.sources[n], fragment(s))) return makeError(StatusCode::kTokenMismatch);
     RETURN_ON_ERROR(grant(a.pipelineReads[n],
                           s,
+                          sourceDigests[index],
                           i.owner,
                           EcGrantScope::WriteOperation,
                           i.child,
@@ -138,7 +147,6 @@ Result<std::shared_ptr<const EcRepairPlan>> validate(const meta::EcFileRepairAcc
     return makeError(StatusCode::kTokenMismatch);
   return plan;
 }
-}  // namespace
 Result<std::unique_ptr<EcFileRepairClient>> EcFileRepairClient::connect(
     std::shared_ptr<meta::client::MetaClient> m,
     std::shared_ptr<storage::client::StorageClient> s,
@@ -184,27 +192,34 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
   CO_RETURN_ON_ERROR(sr);
   auto tr = route(*mgmtd_, t.fragment.placement);
   CO_RETURN_ON_ERROR(tr);
-  // validate() bound both allocations to the same content identity and
+  // checkedFileRepairPlan bound both allocations to the same content identity and
   // descriptor. Keep the verified payloads in block order until Begin.
   const auto &descriptor = t.fragment.integrity;
   std::array<EcSlicePayloadV2, kEcIntegrityMaxBlocks> blocks;
-  for (uint32_t b = 0; b < descriptor.blockCount; ++b) {
+  {
+    // Only blockIndex varies for this immutable source. Each RPC owns its
+    // request, and each reply still has to match the exact requested block.
     CO_RETURN_ON_ERROR(active(c));
     auto q = makeEcReadBlockRequest(
         {s.fragment.identity, s.fragment.operation, s.endpoint().controlEndpoint(), s.fragment.integrity},
         read,
         *sr,
-        b);
+        0);
     CO_RETURN_ON_ERROR(q);
-    EcRepairObservation::Scope readMetric(observation, EcRepairPoint::CopyRead);
-    readMetric.noteInvocation();
-    auto value = co_await storage_->readEcBlockV2Controlled(*q, options(c, observation));
-    CO_RETURN_ON_ERROR(value);
-    CO_RETURN_ON_ERROR(validateEcReadBlockV2(*value, *q));
-    readMetric.validated(value->payload.data.size());
-    readMetric.success();
-    readMetric.finish();
-    blocks[b] = std::move(value->payload);
+    if (q->request.integrity != descriptor) co_return makeError(StatusCode::kTokenMismatch);
+    for (uint32_t b = 0; b < descriptor.blockCount; ++b) {
+      CO_RETURN_ON_ERROR(active(c));
+      q->blockIndex = b;
+      EcRepairObservation::Scope readMetric(observation, EcRepairPoint::CopyRead);
+      readMetric.noteInvocation();
+      auto value = co_await storage_->readEcBlockV2Controlled(*q, options(c, observation));
+      CO_RETURN_ON_ERROR(value);
+      CO_RETURN_ON_ERROR(validateEcReadBlockV2(*value, *q));
+      readMetric.validated(value->payload.data.size());
+      readMetric.success();
+      readMetric.finish();
+      blocks[b] = std::move(value->payload);
+    }
   }
   // Every block has passed its length, CRC and SHA checks. Also verify the
   // target root and the whole CRC, which need not agree with the block CRCs
@@ -294,15 +309,15 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     co_return makeError(invoked ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
   }
 }
-CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const EcTreeRepairRun &r, EcStripeControl c,
+CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
+                                           std::shared_ptr<const EcRepairPlan> plan,
+                                           const EcTreeRepairRun &r, EcStripeControl c,
                                            EcRepairObservation *observation,
                                            uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
                                            std::optional<EcHelperDirectDelegation> direct, bool reusePrefix) {
   if ((r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value())
     co_return makeError(StatusCode::kTokenMismatch);
-  // validate() was completed against the fixed accepted record before entry.
-  auto plan = EcRepairPlan::create(a.plan);
-  CO_RETURN_ON_ERROR(plan);
+  // Keep the exact plan validated against the accepted record and delegation.
   EcRepairNativeBindings bindings;
   for (size_t n = 0; n < 10; ++n) {
     const auto &s = a.sources[r.intent.selection.sourceOrder[n]];
@@ -324,7 +339,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
       bindings.targets[index++] = {access(a.targets[n], *v), a.writes[n]};
     }
   auto transport = NativeEcRepairTransport::create(
-      *plan, storage_, std::move(bindings), a.helpers, observation, std::move(direct), c.transport, reusePrefix);
+      plan, storage_, std::move(bindings), a.helpers, observation, std::move(direct), c.transport, reusePrefix);
   CO_RETURN_ON_ERROR(transport);
   auto mode = r.intent.mode == meta::EcFileRepairMode::CentralSerial    ? EcRepairMode::CentralSerial
               : r.intent.mode == meta::EcFileRepairMode::ClientPipeline ? EcRepairMode::ClientPipeline
@@ -332,7 +347,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a, const E
   {
     EcRepairObservation::Scope selected(observation, EcRepairPoint::SelectedRepair);
     auto done = co_await EcRepairPipeline::run(
-        *plan, *transport, mode, {c.deadline, c.cancellation}, executor_, observation,
+        plan, *transport, mode, {c.deadline, c.cancellation}, executor_, observation,
         r.intent.mode == meta::EcFileRepairMode::HelperChainDirect ? EcRepairDelivery::HelperDirect
                                                                 : EcRepairDelivery::ClientAppend, sourceOrder);
     CO_RETURN_ON_ERROR(done);
@@ -603,7 +618,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         access = std::move(response->access);
       }
       if (!access || !state.progress.record) return fail(Status(StatusCode::kDataCorruption));
-      auto plan = validate(*access, r, *state.progress.record);
+      auto plan = detail::checkedFileRepairPlan(*access, r, *state.progress.record);
       if (!plan) return fail(std::move(plan.error()));
       if (direct) {
         const auto mask = static_cast<uint16_t>((uint32_t{1} << (*plan)->blockCount()) - 1);
@@ -612,7 +627,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         ok = validateEcHelperDirectDelegation(**plan, *direct, 0);
         if (!ok) return fail(std::move(ok.error()));
       }
-      auto moved = blockingWait(transfer(std::move(*access), r, c, metrics, healthyCopyWindow, sourceOrder,
+      auto moved = blockingWait(transfer(std::move(*access), std::move(*plan), r, c, metrics, healthyCopyWindow, sourceOrder,
                                          std::move(direct), reusePrefix));
       if (!moved) return fail(std::move(moved.error()));
       ok = saveTransfer();

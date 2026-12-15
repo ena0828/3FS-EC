@@ -156,6 +156,33 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     auto plan = storage::EcRepairPlan::create(a.base.plan);
     ASSERT_OK(plan);
     ASSERT_EQ((*plan)->blockCount(), 4);
+    auto checked = hf3fs::client::ec::detail::checkedFileRepairPlan(a.base, *run, *observed->progress.record);
+    ASSERT_OK(checked);
+    ASSERT_EQ((*checked)->digest(), (*plan)->digest());
+    if (mask == 1) {
+      // Shard 11 is healthy but not one of the ten selected inputs.
+      // Self-consistent descriptor and grant fields must still match the
+      // file's fixed width. No test RPC sends the modified credentials.
+      ASSERT_EQ(selected.back(), 10);
+      for (const auto length : {0u, shardBytes - 1}) {
+        auto changed = std::make_unique<EcFileRepairAccess>(a.base);
+        auto resize = [&](auto &fragment, auto &grant) {
+          auto descriptor = storage::computeEcIntegrity(fragment.identity, std::string(length, 'x'));
+          ASSERT_OK(descriptor);
+          fragment.integrity = *descriptor;
+          auto hash = storage::digestEcIntegrityV2(fragment.identity, *descriptor);
+          ASSERT_OK(hash);
+          grant.claims.expectedLength = length;
+          grant.claims.expectedCrc32c = descriptor->wholeCrc32c;
+          grant.claims.integrityDigest = *hash;
+        };
+        ASSERT_NO_FATAL_FAILURE(resize(changed->sources[11].fragment, changed->reads[11]));
+        ASSERT_NO_FATAL_FAILURE(resize(changed->targets[11].fragment, changed->writes[11]));
+        ASSERT_EQ(changed->sources[11].fragment.integrity, changed->targets[11].fragment.integrity);
+        ASSERT_ERROR(hf3fs::client::ec::detail::checkedFileRepairPlan(*changed, *run, *observed->progress.record),
+                     StatusCode::kTokenMismatch);
+      }
+    }
     const auto &original = *committed.access;
     for (const auto *reply : {&original, &a}) {
       ASSERT_TRUE(reply->base.helpers);
