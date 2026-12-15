@@ -337,7 +337,8 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
   EcRepairObservation::Scope metric(observation_, EcRepairPoint::NativeRead);
   CO_RETURN_ON_ERROR(check(plan, control));
   if (source >= 10) co_return makeError(StatusCode::kInvalidArg);
-  CO_RETURN_ON_ERROR(plan->blockLength(block));
+  auto length = plan->blockLength(block);
+  CO_RETURN_ON_ERROR(length);
   const auto &expected = plan_->input().sources[source];
   auto request =
       makeEcReadBlockRequest({expected.identity, expected.operationId, expected.endpoint, expected.integrity},
@@ -345,15 +346,19 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
                              bindings_.sources[source].request.vChainId,
                              block);
   CO_RETURN_ON_ERROR(request);
-  if (verifiedPadding_ && expected.identity.shard < 10 &&
-      expected.identity.shard >= detail::ecRequiredDataRows(plan_->input().logicalLength,
-                                                            expected.integrity.wholeLength, block)) {
-    auto zeros = detail::ecVerifiedPadding(expected.identity, expected.integrity, block);
-    CO_RETURN_ON_ERROR(zeros);
-    CO_RETURN_ON_ERROR(check(plan, control));
-    // No storage API invocation or returned payload can be attributed to this row.
-    metric.success();
-    co_return std::string(*zeros);
+  if (verifiedPadding_) {
+    const auto rows = detail::ecRequiredDataRows(plan_->input().logicalLength, expected.integrity.wholeLength, block);
+    const auto shard = expected.identity.shard;
+    // The codec combines equal byte offsets linearly. Both parity rows are
+    // known zero only when the entire column lies past the logical end.
+    if (rows == 0 || (shard < 10 && shard >= rows)) {
+      const auto zeros = detail::ecZeroBlock(*length);
+      CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(expected.identity, expected.integrity, block, zeros));
+      CO_RETURN_ON_ERROR(check(plan, control));
+      // No storage API invocation or returned payload can be attributed to this row.
+      metric.success();
+      co_return std::string(zeros);
+    }
   }
   // Use the same repair controls as Begin and Append. A foreground read's
   // control would discard the fixed BOOTTIME limit on the way to Storage.

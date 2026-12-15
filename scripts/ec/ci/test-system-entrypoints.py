@@ -216,7 +216,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcAuthorizationV2.OwnedStageRechecks",
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 13, (
+            "storage/service": (regression.SERVICE_MANDATORY, 14, (
+                "TestEcNativeRepairService.PinnedRepairSkipsParity",
                 "TestEcStageService.AdmissionUsesOne", "TestEcStageService.ReplacingBorrowedGrant",
                 "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefix",
                 "TestEcNativeRepairService.HelperReadsRespectDeadline", "TestEcRmwNative.ReceivingRenewal",

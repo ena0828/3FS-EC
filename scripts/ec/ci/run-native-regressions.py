@@ -281,6 +281,7 @@ SERVICE_MANDATORY |= {
     "TestEcNativeRepairFullWindow.BlockFirstRecoversLostAppendAfterReopenOnOriginalAllocations",
     "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefixAfterLostAppend",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
+    "TestEcNativeRepairService.PinnedRepairSkipsParityReadsOnlyForEntirelyPaddedColumns",
     "TestEcNativeRepairService.HelperReadsRespectDeadlineAndRevocationInDiskQueue",
     "TestEcRmwNative.ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit",
 }

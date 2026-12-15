@@ -2210,6 +2210,135 @@ TEST_F(TestEcNativeRepairService, VerifiedPaddingCountsOnlyRemoteSourceReadsAndR
   }
 }
 
+TEST_F(TestEcNativeRepairService, PinnedRepairSkipsParityReadsOnlyForEntirelyPaddedColumns) {
+  using namespace hf3fs::client::ec;
+  constexpr uint32_t B = kEcIntegrityBlockBytes;
+  struct Trial {
+    std::vector<uint16_t> missing;
+    uint32_t width, logical;
+    EcRepairMode mode;
+    EcClientSourceOrder order;
+    uint32_t reads, bytes;
+  };
+  // The fixture takes ten surviving shards in descending order. With 0
+  // missing, parity carries row 0. A single logical byte still needs a read.
+  const auto pipeline = EcRepairMode::ClientPipeline;
+  const auto plan = EcClientSourceOrder::Plan;
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const auto &trial : {
+           Trial{{0, 1}, B + 37, B, pipeline, EcClientSourceOrder::BlockFirst, 2, 2 * B},
+           Trial{{0, 1}, B + 37, B + 1, EcRepairMode::CentralSerial, plan, 4, 2 * (B + 37)},
+           Trial{{11}, B + 37, B, EcRepairMode::CentralSerial, plan, 1, B},
+           Trial{{0, 11}, 16 * B, 160 * 1024, pipeline, plan, 3, 3 * B},
+       }) {
+    SCOPED_TRACE(::testing::Message() << "logical=" << trial.logical << " missing=" << trial.missing.size());
+    // In the long trial, two columns contain explicit logical zeroes.
+    std::string payload(trial.logical, '\0');
+    payload.front() = 'x';
+    if (trial.logical == B + 1) payload.back() = 'y';
+    auto value = prepare(trial.missing, trial.width, 2, trial.logical, payload);
+    ASSERT_OK(value);
+    const auto &input = value->plan->input();
+    ASSERT_GE(input.sources[0].identity.shard, 10u);
+    const auto pin = Uuid::random();
+    auto bindings = value->bindings;
+    for (size_t i = 0; i < input.sources.size(); ++i) {
+      auto read = token(input.sources[i], input, uint16_t(EcGrantRightV2::ReadBlock), pin, EcGrantScope::ReadPin);
+      ASSERT_OK(read);
+      bindings.sources[i].grant = std::move(*read);
+    }
+    std::array<uint64_t, 2> before{};
+    for (size_t i = 0; i < input.targetCount; ++i) {
+      auto write = token(input.targets[i], input, kEcSharedRepairTargetRights, input.operationId);
+      ASSERT_OK(write);
+      bindings.targets[i].grant = std::move(*write);
+      auto bytes = committedBytes(input.targets[i]);
+      ASSERT_OK(bytes);
+      before[i] = *bytes;
+    }
+    const auto make = [&](const auto &p, const auto &fixed, EcRepairObservation *obs, bool enabled = true) {
+      return NativeEcRepairTransport::createPinned(p, client_, fixed, pin, obs, EcStorageTransportPolicy::TcpOnly,
+                                                   enabled);
+    };
+    const EcRepairControl ctl{control().deadline, {}};
+    if (trial.logical == B && input.targetCount == 2) {
+      auto wrong = bindings;
+      wrong.sources[0].grant.claims.rights = 0;
+      ASSERT_ERROR(make(value->plan, wrong, nullptr), StatusCode::kInvalidArg);
+      EcRepairObservation controls;
+      auto disabled = make(value->plan, bindings, &controls, false);
+      ASSERT_OK(disabled);
+      ASSERT_OK(blockingWait((*disabled)->read(value->plan, 0, 1, ctl)));
+      auto full = NativeEcRepairTransport::create(value->plan, client_, value->bindings, std::nullopt, &controls);
+      ASSERT_OK(full);
+      ASSERT_OK(blockingWait((*full)->read(value->plan, 0, 1, ctl)));
+      auto unknown = input;
+      unknown.logicalLength = 0;
+      auto other = EcRepairPlan::create(unknown);
+      ASSERT_OK(other);
+      auto fallback = make(*other, bindings, &controls);
+      ASSERT_OK(fallback);
+      ASSERT_OK(blockingWait((*fallback)->read(*other, 0, 1, ctl)));
+      EXPECT_EQ(controls.snapshot().storageRpc.at(client::EcRpcMethod::Read).entered, 3u);
+      EXPECT_EQ(controls.snapshot().at(EcRepairPoint::NativeRead).validatedReturnedPayloadBytes, 3u * 37);
+    }
+    if (trial.logical == B + 1) {
+      // A false logical end disagrees with both signed parity commitments.
+      auto shortened = input;
+      shortened.logicalLength = B;
+      auto other = EcRepairPlan::create(shortened);
+      ASSERT_OK(other);
+      EcRepairObservation probes;
+      auto conflict = make(*other, bindings, &probes);
+      ASSERT_OK(conflict);
+      for (uint8_t i = 0; i < 2; ++i) {
+        ASSERT_GE(input.sources[i].identity.shard, 10u);
+        ASSERT_ERROR(blockingWait((*conflict)->read(*other, i, 1, ctl)), StatusCode::kDataCorruption);
+      }
+      EXPECT_EQ(probes.snapshot().at(EcRepairPoint::NativeRead).apiInvocations, 0u);
+      auto invalid = bindings;
+      auto bytes = serde::serialize(invalid.sources[0].grant);
+      bytes.back() ^= 1;
+      ASSERT_OK(serde::deserialize(invalid.sources[0].grant, bytes));
+      auto unauthenticated = make(value->plan, invalid, nullptr);
+      ASSERT_OK(unauthenticated);
+      ASSERT_ERROR(blockingWait((*unauthenticated)->read(value->plan, 0, 1, ctl)), StatusCode::kAuthenticationFail);
+    }
+    const auto run = [&](const auto &transport, EcRepairObservation &obs) {
+      return blockingWait(EcRepairPipeline::run(value->plan, transport, trial.mode, {control().deadline, {}},
+                                                executor, &obs, EcRepairDelivery::ClientAppend, trial.order));
+    };
+    EcRepairObservation observation;
+    auto transport = make(value->plan, bindings, &observation);
+    ASSERT_OK(transport);
+    auto sealed = run(*transport, observation);
+    ASSERT_OK(sealed);
+    const auto metrics = observation.snapshot();
+    const auto &sources = metrics.at(EcRepairPoint::NativeRead);
+    EXPECT_EQ(sources.succeeded, 10u * value->plan->blockCount());
+    EXPECT_EQ(sources.apiInvocations, trial.reads);
+    EXPECT_EQ(sources.validatedReturnedPayloadBytes, trial.bytes);
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Read).entered, trial.reads);
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Append).entered,
+              trial.missing.size() * value->plan->blockCount());
+    EXPECT_EQ(metrics.storageRpc.at(client::EcRpcMethod::Seal).entered, input.targetCount);
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before, trial.width));
+    if (trial.order == EcClientSourceOrder::BlockFirst) {
+      ASSERT_NO_FATAL_FAILURE(reopenStorage());
+      EcRepairObservation recovery;
+      auto fresh = make(value->plan, bindings, &recovery);
+      ASSERT_OK(fresh);
+      auto replay = run(*fresh, recovery);
+      ASSERT_OK(replay);
+      const auto rpc = recovery.snapshot().storageRpc;
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Read).entered, trial.reads);
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Append).entered, 0u);
+      EXPECT_EQ(rpc.at(client::EcRpcMethod::Seal).entered, input.targetCount);
+      ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *replay, before, trial.width));
+    }
+  }
+}
+
 class TestEcNativeRepairFullWindow : public TestEcNativeRepairService {
  protected:
   void recoverLostAppend(bool reusePrefix);
