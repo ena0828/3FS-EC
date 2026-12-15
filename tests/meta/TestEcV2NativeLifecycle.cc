@@ -4489,6 +4489,24 @@ TEST_F(TestEcV2NativeFileRange, DescribeRequiresActualCredentialsGateAclAndTrack
   ASSERT_EQ(described->file.length, 0);
   ASSERT_EQ(described->file.layout.shardBytes, kShardBytes);
   ASSERT_EQ(described->file.epoch, 1);
+  // The wire field is a 32-bit mask. Describe accepts only one read or write
+  // bit, even though other metadata operations also use combinations.
+  ASSERT_EQ(serde::serialize(AccessType::READ), serde::serialize(uint32_t{4}));
+  ASSERT_EQ(serde::serialize(AccessType::WRITE), serde::serialize(uint32_t{2}));
+  for (uint32_t raw : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 255u, 0x80000004u, 0xffffffffu}) {
+    SCOPED_TRACE(raw);
+    const auto bytes = serde::serialize(raw);
+    ASSERT_OK(serde::deserialize(req.access, bytes));
+    const auto wire = serde::serialize(req);
+    DescribeEcFileV2Req decoded;
+    ASSERT_OK(serde::deserialize(decoded, wire));
+    ASSERT_EQ(serde::serialize(decoded.access), bytes);
+    if (raw == 2 || raw == 4) {
+      ASSERT_OK(decoded.valid());
+    } else {
+      ASSERT_ERROR(decoded.valid(), StatusCode::kInvalidArg);
+    }
+  }
   req.access = AccessType::WRITE;
   ASSERT_OK(blockingWait(metaClient_->describeEcFileV2(req)));
   req.access = static_cast<AccessType>(255);

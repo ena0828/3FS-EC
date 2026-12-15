@@ -53,7 +53,9 @@ struct SessionInfo {
   constexpr operator bool() const { return valid(); }
 };
 
-enum AccessType {
+// Binary Serde copies all four bytes before request validation. Keep unknown
+// bit patterns representable so each operation can reject unsupported masks.
+enum AccessType : uint32_t {
   EXEC = 1,
   WRITE = 2,
   READ = 4,
