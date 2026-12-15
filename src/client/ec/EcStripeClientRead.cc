@@ -110,6 +110,7 @@ class RoutedReadTransport final : public EcBlockReadTransport {
                       std::shared_ptr<EcPinnedReadRange> range)
       : native_(std::move(client), nullptr, transport),
         failures_(std::move(failures)), range_(std::move(range)) {}
+  const std::optional<Status> &routeFailure(size_t shard) const { return failures_[shard]; }
   CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req request, EcReadControl control) override {
     const auto index = request.request.identity.shard;
     if (index >= failures_.size()) co_return makeError(StatusCode::kInvalidArg);
@@ -257,6 +258,13 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
   if (now >= state.control.deadline) co_return makeError(StorageClientCode::kTimeout);
   const auto directDeadline = now + (state.control.deadline - now) / 2;
   std::vector<CoTryTask<Void>> tasks;
+  ReadColumns missing;
+  const auto markMissing = [&](const Status &error, uint32_t block) {
+    if (state.control.recoverReadBlocks && unavailableForRange(error))
+      missing.set(block);
+    else
+      missing.set();
+  };
   // collectAllWindowed returns results in input order. A contiguous range
   // intersects at most one interval in each systematic block.
   std::array<uint8_t, 10 * storage::kEcIntegrityMaxBlocks> columns{};
@@ -268,14 +276,19 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
     const auto bytes = manifest.fragments[shard].integrity.blocks[block].validLength;
     if (bytes <= skip) co_return makeError(StatusCode::kDataCorruption, "invalid systematic block extent");
     const auto length = std::min(range.length - copied, bytes - skip);
-    if (tasks.size() >= columns.size()) co_return makeError(StatusCode::kDataCorruption);
-    columns[tasks.size()] = block;
-    tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, skip,
-                                   std::span<char>(output).subspan(copied, length),
-                                   {directDeadline, state.stop.getToken()}));
+    // A known route failure needs no direct job. In particular, waiting for
+    // another job must not turn an invalid mapping into a retryable timeout.
+    if (const auto &error = transport.routeFailure(shard)) {
+      markMissing(*error, block);
+    } else {
+      if (tasks.size() >= columns.size()) co_return makeError(StatusCode::kDataCorruption);
+      columns[tasks.size()] = block;
+      tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, skip,
+                                     std::span<char>(output).subspan(copied, length),
+                                     {directDeadline, state.stop.getToken()}));
+    }
     copied += length;
   }
-  ReadColumns missing;
   auto results = co_await folly::coro::collectAllWindowed(std::move(tasks), core.limits.readBlocks);
   CO_RETURN_ON_ERROR(core.active(state.control));
   if (state.stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
@@ -287,10 +300,7 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
         code == StatusCode::kTokenStale || code == MetaCode::kNoPermission ||
         code == StorageClientCode::kRequestCanceled)
       co_return makeError(result.error());
-    if (state.control.recoverReadBlocks && unavailableForRange(result.error()))
-      missing.set(columns[i]);
-    else
-      missing.set();
+    markMissing(result.error(), columns[i]);
   }
   co_return missing;
 }
@@ -324,16 +334,23 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   std::array<storage::EcCapabilityV2, 12> grants;
   std::array<storage::VersionedChainId, 12> routes;
   std::array<std::optional<Status>, 12> failures;
-  for (size_t index = 0; index != 12; ++index) {
-    if (!acquired->readGrants[index]) co_return makeError(StatusCode::kDataCorruption, "Acquire omitted a fixed grant");
-    grants[index] = *acquired->readGrants[index];
-    const auto endpoint = acquired->snapshot.endpoints[index].endpoint.controlEndpoint();
-    auto current = core->route(endpoint);
-    if (current)
-      routes[index] = *current;
-    else {
-      failures[index] = current.error();
-      routes[index] = {endpoint.chainId, storage::ChainVer{0}};
+  {
+    // Use one published snapshot for all twelve candidates. A heartbeat
+    // transition must not mix membership and liveness from different versions.
+    const auto routing = core->mgmtd->getRoutingInfo();
+    if (!routing || !routing->raw() || routing->raw()->routingInfoVersion == 0)
+      co_return makeError(StorageClientCode::kNotInitialized, "EC read routing snapshot unavailable");
+    for (size_t index = 0; index != 12; ++index) {
+      if (!acquired->readGrants[index]) co_return makeError(StatusCode::kDataCorruption, "Acquire omitted a fixed grant");
+      grants[index] = *acquired->readGrants[index];
+      const auto endpoint = acquired->snapshot.endpoints[index].endpoint.controlEndpoint();
+      auto current = EcStripeClientCore::route(*routing->raw(), endpoint, EcStripeClientCore::RouteUse::ReadCandidate);
+      if (current)
+        routes[index] = *current;
+      else {
+        failures[index] = current.error();
+        routes[index] = {endpoint.chainId, storage::ChainVer{0}};
+      }
     }
   }
   meta::EcV2PinnedRead pinned{acquired->manifest, acquired->snapshot};

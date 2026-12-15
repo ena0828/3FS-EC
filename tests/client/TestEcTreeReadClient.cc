@@ -360,6 +360,7 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
   std::atomic<unsigned> transportMask{0}, payloadBytes{0}, columns{0};
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
+  status_code_t missingCode = StorageClientCode::kChunkNotFound;
   std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
   CoTryTask<storage::EcReadBlockResultV2> readEcBlockV2Controlled(storage::EcReadBlockV2Req wire,
                                                                   storage::client::EcRequestControl control) override {
@@ -377,7 +378,7 @@ class TreeStorage final : public storage::client::StorageClientInMem {
       co_return makeError(StorageClientCode::kTimeout);
     const auto bit = 1u << req.identity.shard;
     if (staleMask & bit) co_return makeError(StatusCode::kTokenStale);
-    if (missingMask & bit) co_return makeError(StorageClientCode::kChunkNotFound);
+    if (missingMask & bit) co_return makeError(missingCode);
     storage::EcReadBlockResultV2 rsp;
     rsp.receipt.identity = req.identity;
     rsp.receipt.operationId = req.operationId;
@@ -545,6 +546,17 @@ class TestEcTreeReadClient : public ::testing::Test {
     slot.contentSha256 = *hash;
     r.stripes[index].snapshot = s;
     ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), r));
+  }
+  void setHeartbeat(flat::RoutingInfo &routing, size_t shard, bool connected) {
+    const auto &p = calls_->data->manifest.fragments[shard].placement;
+    auto &chain = routing.chains.at(p.chain);
+    auto &target = routing.targets.at(p.target);
+    ++chain.chainVersion;
+    chain.targets[0].publicState = target.publicState =
+        connected ? flat::PublicTargetState::SERVING : flat::PublicTargetState::LASTSRV;
+    target.localState = connected ? flat::LocalTargetState::UPTODATE : flat::LocalTargetState::OFFLINE;
+    routing.nodes.at(p.node).status =
+        connected ? flat::NodeStatus::HEARTBEAT_CONNECTED : flat::NodeStatus::HEARTBEAT_FAILED;
   }
   folly::test::TemporaryDirectory temporary_;
   folly::CPUThreadPoolExecutor pool_{2};
@@ -953,6 +965,140 @@ TEST_F(TestEcTreeReadClient, RangeQuorumRecoversBothEndsOfPartialWidthAcrossTwoM
   EXPECT_EQ(complete->rangeQuorumColumns, 0u);
   EXPECT_EQ(complete->verifiedPayloadBytes, block + 10u * width);
   EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, RangeQuorumFollowsHeartbeatLossAndReturnOnTheSamePin) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = 16 * block;
+  constexpr uint32_t offset = width - 2 * block - 7, length = 2 * block + 24;
+  const auto input = rangeInput(2 * width);
+  create(offset, length, input.size(), width);
+  installData(input);
+  auto options = control();
+  options.recoverReadBlocks = true;
+  // Shard 0 needs its last three columns. Shard 1 contributes one direct
+  // block. The second unavailable shard moves from an RPC error to LASTSRV.
+  for (unsigned step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    auto next = mgmtd_->cloneRoutingInfo();
+    if (step != 1) setHeartbeat(*next->raw(), 0, step == 2);
+    if (step != 0) setHeartbeat(*next->raw(), 11, step == 2);
+    mgmtd_->setRoutingInfo(next);
+    storage_->missingMask = step == 0 ? 1u << 11 : 0;
+    storage_->mask = storage_->columns = storage_->calls = 0;
+    options.readQuorumFirst = step == 1;
+    auto read = blockingWait(client_->readTree(journal_, options));
+    ASSERT_OK(read);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+              std::string_view(input).substr(offset, length));
+    EXPECT_EQ(read->rangeQuorumColumns, step == 2 ? 0u : 3u);
+    EXPECT_EQ(read->wholeStripesVerified, 0u);
+    EXPECT_EQ(read->fallbackStripes, step == 2 ? 0u : 1u);
+    EXPECT_EQ(read->verifiedPayloadBytes, (step == 2 ? 4u : 31u) * block);
+    EXPECT_EQ(storage_->columns.load(), 1u | (7u << 13));
+    EXPECT_EQ(storage_->calls.load(), read->storageBlockCalls);
+    if (step == 0) {
+      EXPECT_EQ(storage_->mask.load() & 1u, 0u);
+      EXPECT_GE(read->storageBlockCalls, 31u);
+      EXPECT_LE(read->storageBlockCalls, 34u);
+    } else {
+      EXPECT_EQ(storage_->mask.load(), step == 1 ? 0x7feu : 3u);
+      EXPECT_EQ(read->storageBlockCalls, step == 1 ? 31u : 4u);
+    }
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  EXPECT_EQ(calls_->acquire, 1u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, RangeQuorumRequiresPublishedConsistentRoutesAndAllGrants) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = 4 * block;
+  const auto input = rangeInput(2 * width);
+  create(block + 17, 53, input.size(), width);
+  installData(input);
+  auto options = control();
+  options.recoverReadBlocks = true;
+  storage_->missingMask = 0;
+  auto offline = mgmtd_->cloneRoutingInfo();
+  setHeartbeat(*offline->raw(), 0, false);
+  setHeartbeat(*offline->raw(), 11, false);
+  mgmtd_->setRoutingInfo(offline);
+  auto &scope = calls_->data->readGrants[0]->claims.scopeId;
+  const auto pin = scope;
+  scope = Uuid::random();
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kInvalidArg);
+  scope = pin;
+  auto unpublished = mgmtd_->cloneRoutingInfo();
+  unpublished->raw()->routingInfoVersion = flat::RoutingInfoVersion(0);
+  mgmtd_->setRoutingInfo(unpublished);
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StorageClientCode::kNotInitialized);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+
+  const auto &p = calls_->data->manifest.fragments[0].placement;
+  const auto check = [&](const char *name, auto change) {
+    SCOPED_TRACE(name);
+    mgmtd_->setRoutingInfo(offline);
+    auto next = mgmtd_->cloneRoutingInfo();
+    change(*next->raw());
+    mgmtd_->setRoutingInfo(next);
+    storage_->columns = storage_->calls = storage_->mask = 0;
+    auto read = blockingWait(client_->readTree(journal_, options));
+    ASSERT_OK(read);
+    EXPECT_EQ(read->rangeQuorumColumns, 0u);
+    EXPECT_EQ(read->wholeStripesVerified, 1u);
+    EXPECT_EQ(read->verifiedPayloadBytes, 10u * width);
+    EXPECT_EQ(storage_->columns.load(), 15u);
+    EXPECT_EQ(storage_->calls.load(), 40u);
+    EXPECT_EQ(storage_->mask.load(), 0x7feu);
+  };
+  check("bootstrapping", [](auto &r) { r.bootstrapping = true; });
+  check("chain version", [&](auto &r) { r.chains.at(p.chain).chainVersion = flat::ChainVersion(0); });
+  check("absent node", [&](auto &r) { r.nodes.erase(p.node); });
+  check("wrong node", [&](auto &r) { r.targets.at(p.target).nodeId = flat::NodeId(999); });
+  check("state mismatch", [&](auto &r) { r.targets.at(p.target).publicState = flat::PublicTargetState::SERVING; });
+  check("unknown status", [&](auto &r) { r.nodes.at(p.node).status = flat::NodeStatus::PRIMARY_MGMTD; });
+  mgmtd_->setRoutingInfo(offline);
+  auto read = blockingWait(client_->readTree(journal_, options));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->rangeQuorumColumns, 1u);
+  EXPECT_EQ(read->wholeStripesVerified, 0u);
+  EXPECT_EQ(read->storageBlockCalls, 10u);
+  EXPECT_EQ(read->verifiedPayloadBytes, 10u * block);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+            std::string_view(input).substr(block + 17, 53));
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, RangeQuorumNeverMasksMixedRouteAndDirectReadErrors) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = 4 * block;
+  const auto input = rangeInput(2 * width);
+  create(width - 7, 21, input.size(), width);
+  installData(input);
+  auto offline = mgmtd_->cloneRoutingInfo();
+  setHeartbeat(*offline->raw(), 0, false);
+  mgmtd_->setRoutingInfo(offline);
+  auto &digest = calls_->record.stripes[0].slot.contentSha256;
+  digest[0] ^= 1;
+  calls_->data->contentSha256 = digest;
+  auto options = control();
+  options.recoverReadBlocks = true;
+  storage_->missingMask = 0;
+  storage_->staleMask = 2;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kTokenStale);
+  EXPECT_EQ(storage_->calls.load(), 1u);
+  storage_->staleMask = 0;
+  storage_->corruptMask = 2;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+  EXPECT_EQ(storage_->columns.load(), 15u);
+  storage_->columns = 0;
+  storage_->corruptMask = 0;
+  storage_->missingMask = 2;
+  storage_->missingCode = StorageClientCode::kNotInitialized;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, options)), StatusCode::kDataCorruption);
+  EXPECT_EQ(storage_->columns.load(), 15u);
+  EXPECT_EQ(storage_->mask.load() & 1u, 0u);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_EQ(storage_->active.load(), 0u);
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 

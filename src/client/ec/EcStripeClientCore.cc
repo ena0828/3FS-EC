@@ -41,17 +41,41 @@ void EcStripeClientCore::request(meta::ReqBase &value, const Uuid &id) const {
 }
 Result<storage::VersionedChainId> EcStripeClientCore::route(const storage::EcScopeEndpoint &endpoint) const {
   const auto routing = mgmtd->getRoutingInfo();
-  if (!routing) return makeError(StorageClientCode::kNotInitialized, "routing information unavailable");
-  const auto chain = routing->getChain(endpoint.chainId);
-  const auto target = routing->getTarget(endpoint.targetId);
-  const auto node = routing->getNode(endpoint.nodeId);
+  if (!routing || !routing->raw())
+    return makeError(StorageClientCode::kNotInitialized, "routing information unavailable");
+  return route(*routing->raw(), endpoint, RouteUse::Mutation);
+}
+Result<storage::VersionedChainId> EcStripeClientCore::route(const flat::RoutingInfo &routing,
+                                                           const storage::EcScopeEndpoint &endpoint,
+                                                           RouteUse use) {
+  using PS = flat::PublicTargetState;
+  using NS = flat::NodeStatus;
+  const auto *chain = routing.getChain(endpoint.chainId);
+  const auto *target = routing.getTarget(endpoint.targetId);
+  const auto *node = routing.getNode(endpoint.nodeId);
   if (!chain || !target || !node || chain->targets.size() != 1 || chain->targets[0].targetId != endpoint.targetId ||
-      chain->targets[0].publicState != flat::PublicTargetState::SERVING ||
-      target->publicState != flat::PublicTargetState::SERVING || target->chainId != endpoint.chainId ||
-      target->nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED) {
-    return makeError(StorageClientCode::kNotInitialized,
-                     "fixed EC endpoint is absent or not serving in current routing");
+      target->chainId != endpoint.chainId || target->nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
+      chain->targets[0].publicState != target->publicState) {
+    return makeError(StorageClientCode::kNotInitialized, "fixed EC endpoint absent or inconsistent in routing");
+  }
+  if (use == RouteUse::ReadCandidate &&
+      (chain->chainVersion == 0 || chain->chainId != endpoint.chainId || target->targetId != endpoint.targetId ||
+       node->app.nodeId != endpoint.nodeId))
+    return makeError(StorageClientCode::kNotInitialized, "invalid fixed EC read route version or identity");
+  const auto state = target->publicState;
+  const auto status = node->status;
+  if (state != PS::SERVING || status != NS::HEARTBEAT_CONNECTED) {
+    // Only a known, correctly bound read candidate can count as an erasure.
+    // A bad mapping or an unknown state still requires the full digest.
+    // During mgmtd bootstrap, connected routes remain usable but absence
+    // of service is not yet authoritative enough to narrow recovery.
+    if (use == RouteUse::ReadCandidate && !routing.bootstrapping &&
+        (state == PS::SERVING || state == PS::LASTSRV || state == PS::SYNCING || state == PS::WAITING ||
+         state == PS::OFFLINE) &&
+        (status == NS::HEARTBEAT_CONNECTED || status == NS::HEARTBEAT_CONNECTING ||
+         status == NS::HEARTBEAT_FAILED || status == NS::DISABLED))
+      return makeError(StorageClientCode::kNotAvailable, "fixed EC read endpoint is not serving");
+    return makeError(StorageClientCode::kNotInitialized, "fixed EC endpoint is not serving in current routing");
   }
   return storage::VersionedChainId{endpoint.chainId, chain->chainVersion};
 }

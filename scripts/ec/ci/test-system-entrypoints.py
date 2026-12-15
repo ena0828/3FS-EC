@@ -152,6 +152,9 @@ class SystemEntrypoints(unittest.TestCase):
                          "client/TestEcTreeReadClient.cc"):
                 fixture = source / "tests" / path
                 self.assertEqual(report["inputs_sha256"][str(fixture)], regression.digest(fixture))
+            for path in ("detail/EcStripeClientCore.h", "EcStripeClientCore.cc", "EcStripeClientRead.cc"):
+                implementation = source / "src/client/ec" / path
+                self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
 
     def test_regression_generation_is_fresh_canonical_and_bound_to_build_parent(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -201,7 +204,7 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 20, (
+            "client": (regression.CLIENT_MANDATORY, 23, (
                 "TestEcBlockRead.Verified", "TestEcTreeReadClient.VerifiedPadding",
                 "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
                 "TestEcTreeRepairJournal.FailedInitialWrite", "TestEcTreeRepairJournal.NeverReplaces",

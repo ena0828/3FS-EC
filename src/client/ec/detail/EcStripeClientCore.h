@@ -62,6 +62,10 @@ struct EcStripeClientCore : std::enable_shared_from_this<EcStripeClientCore> {
 
   Result<Void> active(const EcStripeControl &) const;
   Result<Void> validControl(const EcStripeControl &) const;
+  enum class RouteUse { Mutation, ReadCandidate };
+  static Result<storage::VersionedChainId> route(const flat::RoutingInfo &,
+                                                const storage::EcScopeEndpoint &,
+                                                RouteUse);
   Result<storage::VersionedChainId> route(const storage::EcScopeEndpoint &) const;
   Result<Void> validOwner(const meta::EcOwner &) const;
   Result<Void> validPin(const EcStripePinIds &) const;
