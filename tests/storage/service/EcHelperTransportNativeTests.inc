@@ -294,6 +294,60 @@ TEST_F(TestEcNativeRepairService, BothHelperProtocolsHonorAnEarlierLocalBootDead
   EXPECT_TRUE(directTrace().appends.empty());
 }
 
+TEST_F(TestEcNativeRepairService, LegacyDirectWireStopsAtEarlierBootDeadlineAfterDispatch) {
+  using namespace hf3fs::client::ec;
+  using Clock = std::chrono::steady_clock;
+  auto value = prepare({0, 11}, 257, 1);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  auto transport = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+                                                  nullptr, direct->delegation);
+  ASSERT_OK(transport);
+  ASSERT_FALSE((*transport)->usesHelperClockHandshake());
+  auto delay = std::make_shared<StageReplyDropState::ReadDelay>();
+  auto entered = delay->entered.get_future();
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.directDelayPosition = 4;
+    replyDrop_.directDelay = delay;
+  }
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  const auto releaseAt = Clock::now() + std::chrono::milliseconds(2100);
+  EcRepairControl ctl{Clock::now() + std::chrono::seconds(20), {}, *boot + 2'000'000};
+  auto running = std::async(std::launch::async, [&] {
+    return blockingWait((*transport)->helperDirectBlock(value->plan, 0, ctl));
+  });
+  SCOPE_EXIT { delay->unblock(); if (running.valid()) running.wait(); };
+  ASSERT_EQ(entered.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  ASSERT_GT(ecHelperClockRemainingMicros(*ctl.helperBootDeadlineMicros), 0u);
+  // Four upstream calls were sent. Release the fifth handler after BOOTTIME
+  // expired but long before the caller's steady deadline.
+  std::this_thread::sleep_until(releaseAt);
+  ASSERT_EQ(ecHelperClockRemainingMicros(*ctl.helperBootDeadlineMicros), 0u);
+  ASSERT_LT(Clock::now(), ctl.deadline);
+  delay->unblock();
+  ASSERT_ERROR(running.get(), StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_TRUE(replyDrop_.waitDirect([](const auto &t) { return t.entered == t.finished; }));
+  const auto trace = directTrace();
+  EXPECT_EQ(trace.entered, 5u);
+  EXPECT_TRUE(trace.appends.empty());
+  EcRepairControl retry{Clock::now() + std::chrono::seconds(20), {}};
+  for (uint8_t i = 0; i < 2; ++i) {
+    const auto &target = value->bindings.targets[i];
+    auto state = blockingWait(client_->queryEcStageV2Controlled({target.request, target.grant}, control()));
+    ASSERT_OK(state);
+    EXPECT_EQ(state->prefixBytes, 0u);
+    EXPECT_FALSE(state->pendingBlock);
+    ASSERT_OK(blockingWait((*transport)->begin(value->plan, i, retry)));
+  }
+  ASSERT_OK(blockingWait((*transport)->helperDirectBlock(value->plan, 0, retry)));
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
 TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoShards) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);

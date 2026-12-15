@@ -38,13 +38,17 @@ struct EcHelperDeadline {
                std::chrono::system_clock::now().time_since_epoch()).count();
   }
 
-  static uint64_t forSend(Clock::time_point deadline) {
+  static uint64_t forSend(Clock::time_point deadline, std::optional<uint64_t> bootEnd = std::nullopt) {
     // Read wall time first: a pause between samples must shorten the budget.
     const auto wall = wallMillis();
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    if (remaining <= 0) return 0;
-    const auto budget = std::min<uint64_t>(remaining, kMaximumMillis);
-    return wall > std::numeric_limits<uint64_t>::max() - budget ? 0 : wall + budget;
+    const auto now = Clock::now();
+    if (deadline <= now) return 0;
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    auto budget = std::min<uint64_t>(remaining, kMaximumMillis);
+    // Bind the legacy wire field before computing the direct context digest.
+    // Only the floor of the remaining interval may cross the clock boundary.
+    if (bootEnd) budget = std::min(budget, ecHelperClockRemainingMicros(*bootEnd) / 1000);
+    return !budget || wall > std::numeric_limits<uint64_t>::max() - budget ? 0 : wall + budget;
   }
 
   static std::optional<EcHelperDeadline> fromSamples(uint64_t wire, uint32_t uncertaintyMs,

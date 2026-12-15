@@ -304,11 +304,11 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     }
     unconfirmed_[target].store(false);
   }
+  auto valid = stage(plan_->input().targets[target], *result, progress.prefix, true);
   if (auto active = check(plan, control); !active) {
     unconfirmed_[target].store(true);
     co_return failure(active.error());
   }
-  auto valid = stage(plan_->input().targets[target], *result, progress.prefix, true);
   if (!valid) co_return failure(valid.error());
   alreadySealed_[target].store(result->state == 2);
   // A nonempty reusable prefix or a pending intent requires Reconcile above.
@@ -406,9 +406,6 @@ CoTryTask<void> NativeEcRepairTransport::append(Plan plan,
   metric.noteInvocation(request.payload.data.size());
   auto result = co_await client_->appendEcStageV2Controlled(std::move(request), options(control, observation_, transport_));
   if (!result) co_return failure(result.error());
-  if (!check(plan, control))
-    co_return failure(
-        Status(StorageCode::kEcSealOutcomeUnknown, "repair Append completed after local deadline/cancellation"));
   auto shape =
       validateEcStageStateV2(*result, bindings_.targets[target].request, bindings_.targets[target].grant.claims);
   if (!shape) {
@@ -416,6 +413,9 @@ CoTryTask<void> NativeEcRepairTransport::append(Plan plan,
     co_return failure(shape.error());
   }
   auto valid = stage(expected, *result, block * kEcIntegrityBlockBytes + expected.integrity.blocks[block].validLength);
+  if (!check(plan, control))
+    co_return failure(
+        Status(StorageCode::kEcSealOutcomeUnknown, "repair Append completed after local deadline/cancellation"));
   if (!valid) co_return failure(valid.error());
   metric.success();
   co_return Void{};
@@ -434,10 +434,10 @@ CoTryTask<storage::EcFragmentReceiptV2> NativeEcRepairTransport::seal(Plan plan,
   metric.noteInvocation();
   auto result = co_await client_->sealEcStageV2Controlled(std::move(request), options(control, observation_, transport_));
   if (!result) co_return failure(result.error());
+  auto valid = receipt(plan_->input().targets[target], *result);
   if (!check(plan, control))
     co_return failure(
         Status(StorageCode::kEcSealOutcomeUnknown, "repair Seal completed after local deadline/cancellation"));
-  auto valid = receipt(plan_->input().targets[target], *result);
   if (!valid) {
     unconfirmed_[target].store(true);
     co_return failure(valid.error());
@@ -465,7 +465,7 @@ CoTryTask<storage::EcRepairBlock> NativeEcRepairTransport::helperBlock(Plan plan
   request.packet = helperPacket(std::move(*seed));
   const bool clocked = client_->useEcHelperClockHandshake();
   if (!clocked) {
-    request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+    request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline, control.helperBootDeadlineMicros);
     if (!request.deadlineUnixMillis) co_return makeError(StorageClientCode::kTimeout);
   }
   storage::client::EcRequestControl options{control.deadline,
@@ -554,7 +554,7 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (clocked) {
       request.version = kEcHelperClockedDirectVersion;
     } else {
-      request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline);
+      request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline, control.helperBootDeadlineMicros);
       if (!request.deadlineUnixMillis) co_return makeError(failure(Status(StorageClientCode::kTimeout)));
     }
     if (auto valid = validateEcHelperDirectRequest(*plan_, request); !valid)

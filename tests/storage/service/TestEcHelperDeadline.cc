@@ -126,6 +126,14 @@ TEST(TestEcHelperDeadline, RejectsMalformedBudgetsWithoutUnsignedWraparound) {
   EXPECT_FALSE(EcHelperDeadline::fromSamples(max, 5, arrival, max - 4));
   EXPECT_TRUE(EcHelperDeadline::fromSamples(max, 5, arrival, max - 6));
   EXPECT_EQ(EcHelperDeadline::forSend(Clock::now() - 1ms), 0u);
+  EXPECT_EQ(EcHelperDeadline::forSend(Clock::time_point::min()), 0u);
+  EXPECT_EQ(EcHelperDeadline::forSend(Clock::now() + 1s, 0), 0u);
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  EXPECT_EQ(EcHelperDeadline::forSend(Clock::now() + 1s, *boot + 1000), 0u);
+  const auto limited = EcHelperDeadline::forSend(Clock::now() + 2s, max);
+  EXPECT_GT(limited, 0u);
+  EXPECT_LE(limited, EcHelperDeadline::wallMillis() + 2000);
 }
 }  // namespace
 }  // namespace hf3fs::storage

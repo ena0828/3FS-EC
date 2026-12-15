@@ -14,6 +14,7 @@
 #include "client/ec/detail/EcStripeClientCore.h"
 #include "client/storage/EcHelperClockExchange.h"
 #include "client/storage/StorageClientInMem.h"
+#include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcSharedRepairRights.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
 #include "tests/EcRepairTestData.h"
@@ -36,6 +37,7 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
     Policy transport;
     std::chrono::steady_clock::time_point deadline;
     std::optional<uint64_t> helperBootDeadlineMicros;
+    uint64_t wireMillis = 0;
   };
   std::vector<Call> calls;
   bool dispatchClockedDirect = false;
@@ -91,11 +93,13 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   }
   CoTryTask<EcHelperHopResult> executeEcHelper(EcHelperHopReq request, Control c) override {
     note("helper", c);
+    calls.back().wireMillis = request.deadlineUnixMillis;
     EXPECT_GT(request.deadlineUnixMillis, 0u);
     co_return makeError(StatusCode::kNotImplemented);
   }
   CoTryTask<EcHelperDirectHopResult> executeEcHelperDirect(EcHelperDirectHopReq request, Control c) override {
     note("direct", c);
+    calls.back().wireMillis = request.deadlineUnixMillis;
     EXPECT_EQ(request.version, kEcHelperDirectVersion);
     EXPECT_GT(request.deadlineUnixMillis, 0u);
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
@@ -310,7 +314,25 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
         EXPECT_EQ(sdk->calls[i].deadline, request.deadline);
         EXPECT_EQ(sdk->calls[i].helperBootDeadlineMicros, request.helperBootDeadlineMicros);
       }
-      if (!clocked) continue;
+      if (!clocked) {
+        // An earlier local boot deadline must cap the transmitted budget,
+        // including the deadline bound into a direct request's context.
+        auto limited = request;
+        const auto boot = ecHelperBootMicros();
+        ASSERT_TRUE(boot);
+        limited.helperBootDeadlineMicros = *boot + 2'000'000;
+        sdk->calls.clear();
+        ASSERT_ERROR(blockingWait((*transport)->helperBlock(*plan, 0, limited)), StatusCode::kNotImplemented);
+        ASSERT_ERROR(blockingWait((*transport)->helperDirectBlock(*plan, 0, limited)),
+                     StorageCode::kEcSealOutcomeUnknown);
+        ASSERT_EQ(sdk->calls.size(), 2u);
+        for (const auto &call : sdk->calls) {
+          EXPECT_EQ(call.helperBootDeadlineMicros, limited.helperBootDeadlineMicros);
+          EXPECT_GT(call.wireMillis, 0u);
+          EXPECT_LE(call.wireMillis, EcHelperDeadline::wallMillis() + 2000);
+        }
+        continue;
+      }
 
       // Begin above already left an unconfirmed mutation. Start clean to
       // distinguish a failed preparation from a lost reply after dispatch.

@@ -18,12 +18,7 @@ inline uint64_t ecHelperOriginBootDeadline(std::chrono::steady_clock::time_point
   return *boot + left;
 }
 
-inline uint64_t ecHelperClockRemainingMicros(uint64_t deadline) {
-  const auto now = ecHelperBootMicros();
-  // The clock sample was rounded down. Reserve that last fractional tick when
-  // promising a whole number of microseconds to a separately clocked receiver.
-  return now && *now < deadline ? deadline - *now - 1 : 0;
-}
+using ::hf3fs::storage::ecHelperClockRemainingMicros;
 
 // Shared across all callers in the process, including Storage forwarding.
 // Forwarders may still own their upstream call and two 64 KiB accumulators.

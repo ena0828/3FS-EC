@@ -459,7 +459,9 @@ CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::E
                                                 EcClientSourceOrder sourceOrder) {
   // This entry is eager. Capture once before enqueueing work or returning a
   // lazy task: a later block may start after the entire system was suspended.
-  if (mode == EcRepairMode::HelperChain && transport && transport->usesHelperClockHandshake()) {
+  // Legacy sends must also charge time suspended before a later block is
+  // launched. They project the remaining interval onto their own wire field.
+  if (mode == EcRepairMode::HelperChain && transport) {
     const auto bootDeadline = storage::client::ecHelperOriginBootDeadline(control.deadline);
     control.helperBootDeadlineMicros = std::min(bootDeadline, control.helperBootDeadlineMicros.value_or(bootDeadline));
   }
