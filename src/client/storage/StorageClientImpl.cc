@@ -4031,7 +4031,7 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::queryEcScopeDrain(const EcScopeC
 CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq request, EcRequestControl control) {
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   const auto check = [&]() -> Result<Void> {
-    if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
     if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
     return Void{};
   };
@@ -4056,10 +4056,14 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq r
   const DebugOptions debug;
   const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, 0);
   if (!budget) co_return makeError(StorageClientCode::kTimeout);
-  const auto remaining = std::min(control.deadline, budget->localDeadline) - std::chrono::steady_clock::now();
+  // Keep the legacy wire limit and any tighter local limit through the
+  // messenger queues. ecControl is borrowed only for the joined invocation.
+  control.deadline = std::min(control.deadline, budget->localDeadline);
+  const auto remaining = ecTimeLeft(control);
   if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
   ClientRequestContext
       context(MethodType::executeEcHelper, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+  context.ecControl = &control;
   auto response = co_await callMessengerMethod<EcHelperHopReq, EcHelperHopRsp,
       &StorageMessenger::executeEcHelper>(
           messenger_, context, *node, request, 0, nullptr, true,
@@ -4072,6 +4076,8 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq r
   if (response->result->packet.blockIndex != request.packet.blockIndex)
     co_return makeError(StatusCode::kDataCorruption);
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(**plan, response->result->packet));
+  CO_RETURN_ON_ERROR(check());
+  if (budget->expired()) co_return makeError(StorageClientCode::kTimeout);
   // Caller has no helper key. The next Storage hop verifies predecessor MAC;
   // clients verify the final target block hashes and require Meta publication.
   co_return std::move(*response->result);
@@ -4084,7 +4090,7 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
   try {
     if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
     const auto check = [&]() -> Result<Void> {
-      if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+      if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
       if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
       return Void{};
     };
@@ -4097,7 +4103,7 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
     CO_RETURN_ON_ERROR(validateEcHelperDirectRequest(**plan, request));
     const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, 0);
     if (!budget) co_return makeError(StorageClientCode::kTimeout);
-    const auto deadline = std::min(control.deadline, budget->localDeadline);
+    control.deadline = std::min(control.deadline, budget->localDeadline);
     if (!ecHelperConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
     auto release = folly::makeGuard([this] { ecHelperConcurrency_.signal(); });
     const auto position = request.packet.nextHelper;
@@ -4108,11 +4114,12 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
     CO_RETURN_ON_ERROR(node);
     if (node->app.nodeId != source.endpoint.nodeId) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
     CO_RETURN_ON_ERROR(check());
-    const auto remaining = deadline - std::chrono::steady_clock::now();
+    const auto remaining = ecTimeLeft(control);
     if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     const DebugOptions debug;
     ClientRequestContext context(MethodType::executeEcHelperDirect, flat::UserInfo(), debug, config_, 1, 0,
                                   Duration(remaining));
+    context.ecControl = &control;
     // callMessengerMethod marks the boundary after endpoint/local-cancel checks.
     // After that point no error proves the last helper did not append a target.
     auto response = co_await folly::coro::co_withCancellation(
@@ -4132,6 +4139,7 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
                          source.endpoint.targetId);
     if (!node || node->app.nodeId != source.endpoint.nodeId) co_return unknown();
     if (!validateEcHelperDirectResult(**plan, request, *response->result)) co_return unknown();
+    if (!check() || budget->expired()) co_return unknown();
     // Public structure/identity checks only: the SDK has no helper MAC key.
     // This is not Seal, Meta publication, or proof that downstream work drained.
     co_return std::move(*response->result);

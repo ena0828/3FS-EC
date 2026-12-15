@@ -259,6 +259,41 @@ TEST_F(TestEcDefaultRepairClock, DefaultHelperTransportDeclinesBothAbsoluteWallD
   EXPECT_EQ(clockDirects_.load(), 0u);
 }
 
+TEST_F(TestEcNativeRepairService, BothHelperProtocolsHonorAnEarlierLocalBootDeadline) {
+  auto value = prepare({0, 11}, 257, 1);
+  ASSERT_OK(value);
+  auto returned = request(*value);
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  armDirect(*value);
+  client::EcRpcObservation observation;
+  auto ctl = control();
+  ctl.observation = &observation;
+  ctl.helperBootDeadlineMicros = ecHelperBootMicros();
+  ASSERT_TRUE(ctl.helperBootDeadlineMicros);
+  ASSERT_GT(*ctl.helperBootDeadlineMicros, 0u);
+  ASSERT_GT(ctl.deadline, std::chrono::steady_clock::now());
+
+  // Both legacy wire deadlines are still in the future. The local limit
+  // must prevent dispatch even with the compatibility protocol enabled.
+  ASSERT_ERROR(blockingWait(client_->executeEcHelper(returned, ctl)), StorageClientCode::kTimeout);
+  ASSERT_ERROR(blockingWait(client_->executeEcHelperDirect(*direct, ctl)), StorageClientCode::kTimeout);
+  returned.deadlineUnixMillis = 0;
+  direct->deadlineUnixMillis = 0;
+  direct->version = kEcHelperClockedDirectVersion;
+  bool sent = true;
+  ASSERT_ERROR(blockingWait(client_->executeClockedEcHelper(std::move(returned), ctl)), StorageClientCode::kTimeout);
+  ASSERT_ERROR(blockingWait(client_->executeClockedEcHelperDirect(*direct, ctl, sent)), StorageClientCode::kTimeout);
+  EXPECT_FALSE(sent);
+  const auto calls = observation.snapshot();
+  for (auto m : {client::EcRpcMethod::Helper, client::EcRpcMethod::HelperDirect, client::EcRpcMethod::HelperClockPrepare})
+    EXPECT_EQ(calls.at(m).messengerInvocations, 0u);
+  EXPECT_EQ(helperDispatches_.load(), 0u);
+  EXPECT_EQ(clockProbes_.load(), 0u);
+  EXPECT_EQ(directTrace().entered, 0u);
+  EXPECT_TRUE(directTrace().appends.empty());
+}
+
 TEST_F(TestEcNativeRepairService, ClockedHelperBothDeliveriesSealAndReadBackTwoShards) {
   using namespace hf3fs::client::ec;
   folly::CPUThreadPoolExecutor executor(2);

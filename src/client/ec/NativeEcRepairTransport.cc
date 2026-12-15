@@ -386,6 +386,7 @@ CoTryTask<void> NativeEcRepairTransport::append(Plan plan,
   const auto &expected = plan_->input().targets[target];
   auto validBlock = verifyEcIntegrityBlock(expected.identity, expected.integrity, block, data);
   if (!validBlock) co_return failure(validBlock.error());
+  if (auto active = check(plan, control); !active) co_return failure(active.error());
   // Never rewrite a sealed allocation or a prefix checked by Reconcile.
   // The pipeline must still seal and verify the original target on disk.
   if (alreadySealed_[target].load() || (!unconfirmed_[target].load() && block < reconciledBlocks_[target].load())) {
@@ -475,6 +476,7 @@ CoTryTask<storage::EcRepairBlock> NativeEcRepairTransport::helperBlock(Plan plan
   if (response->packet.blockIndex != block) co_return makeError(StatusCode::kDataCorruption);
   auto result = repairBlock(std::move(response->packet));
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*plan_, result));
+  CO_RETURN_ON_ERROR(check(plan, control));
   // Clients do not possess the helper MAC key. Actual target block hashes are
   // checked here; upstream Storage verifies finalStamp in every forwarding hop.
   for (size_t target = 0; target != result.targetCount; ++target) metric.validated(result.outputs[target].size());
@@ -565,6 +567,7 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
     if (auto valid = validateEcHelperDirectResult(*plan_, request, *response); !valid)
       co_return makeError(failure(valid.error()));
+    if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
     // This client has no helper MAC key and receives no reconstructed payload.
     // Do not count bytes as client-hash-validated or clear prior uncertainty.
     // True Seal and Meta's full readback/publication barriers remain required.

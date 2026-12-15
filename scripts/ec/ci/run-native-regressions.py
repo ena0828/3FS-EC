@@ -273,6 +273,7 @@ SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.ShortProofBudgetMayCatchUpButNeverExtends",
     "TestEcHelperClockSamples.ProofClockRollbackCancellationAndNewFenceStopAdmission",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
+    "TestEcNativeRepairService.BothHelperProtocolsHonorAnEarlierLocalBootDeadline",
     "TestEcDefaultRepairClock.DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen",
     "TestEcDefaultRepairClock.DirectResumeUsesOnlyConfirmedBlocksPerAllocation",
     "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
