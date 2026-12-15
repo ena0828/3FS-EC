@@ -554,6 +554,75 @@ fn test_immutable_stage_data_without_progress_is_not_promoted() {
 }
 
 #[test]
+fn test_immutable_stage_begin_and_query_agree_after_uncertain_writes_without_reopen() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, config) = root();
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    let bytes = data(4097, 29);
+    let mut mismatches = Vec::new();
+    use StageWritePoint::{Abort, Intent, Progress, Seal};
+    for (index, point) in [Intent, Progress, Seal, Abort].into_iter().enumerate() {
+        for committed in [false, true] {
+            let id = 1 + index as u8 * 2 + u8::from(committed);
+            let key = format!("ec-retry-{id}");
+            let key = key.as_bytes();
+            let writer = spec(&bytes, id);
+            let stage = &writer.stage_id;
+            engine.begin(key, &writer).unwrap();
+            let reserved = position(&engine, key);
+            if point == Seal {
+                append_all(&engine, key, &writer, &bytes);
+            }
+            inject(&engine, point, committed);
+            let outcome = match point {
+                Intent | Progress => engine.append(key, stage, 0, &bytes).map(|_| ()),
+                Seal => engine.seal(key, stage).map(|_| ()),
+                Abort => engine.cancel_after_fence(key, stage).map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert!(matches!(outcome, Err(ImmutableStageError::OutcomeUnknown(_))));
+            let query = engine.query(key, stage).unwrap();
+            assert!(query.needs_reconcile);
+            let expected = match point {
+                Intent | Abort => 1,
+                Progress => 2,
+                Seal => 3,
+                _ => unreachable!(),
+            };
+            assert_eq!(query.revision, expected + u64::from(committed));
+            let mut other = writer.clone();
+            other.last_client_low ^= 1;
+            assert_eq!(engine.begin(key, &other), Err(ImmutableStageError::Conflict));
+            let begin = engine.begin(key, &writer).unwrap();
+            if begin != query {
+                mismatches.push((point, committed, begin.revision, query.revision));
+            }
+            // Observation must not confirm the write or release its holder.
+            assert_eq!(engine.query(key, stage).unwrap(), query);
+            assert_eq!(position(&engine, key), reserved);
+            assert_eq!(engine.0.registry.lock().unwrap().active, 1);
+            let mut expected = query;
+            expected.needs_reconcile = false;
+            assert_eq!(engine.reconcile(key, stage).unwrap(), expected);
+            assert_eq!(engine.begin(key, &writer).unwrap(), expected);
+            if point == Abort {
+                let status = engine.cancel_after_fence(key, stage).unwrap();
+                assert_eq!(status.state, ImmutableStageState::Aborted);
+                assert!(engine.read_sealed_block(key, stage, 0).is_err());
+            } else {
+                if expected.prefix_bytes != writer.length {
+                    append_all(&engine, key, &writer, &bytes);
+                }
+                assert_eq!(engine.seal(key, stage).unwrap().pos, reserved);
+                assert_eq!(engine.read_sealed_block(key, stage, 0).unwrap(), bytes);
+            }
+            assert_eq!(engine.0.registry.lock().unwrap().active, 0);
+        }
+    }
+    assert!(mismatches.is_empty(), "Begin vs Query: {mismatches:?}");
+}
+
+#[test]
 fn test_immutable_stage_progress_confirmation_loss_recovers_exact_prefix() {
     let _serial = ENGINE_TEST.lock().unwrap();
     let (_dir, config) = root();

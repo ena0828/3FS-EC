@@ -720,15 +720,34 @@ impl ImmutableStagingEngine {
     }
 
     fn status(slot: &StageSlot) -> ImmutableStageStatus {
-        let record = slot.record.as_ref().unwrap();
+        Self::record_status(slot.record.as_ref().unwrap(), slot.unknown)
+    }
+
+    fn record_status(record: &StageRecord, needs_reconcile: bool) -> ImmutableStageStatus {
         ImmutableStageStatus {
             stage_id: record.spec.stage_id,
             state: record.state,
             prefix_bytes: record.prefix_bytes(),
             pending_block: record.pending.is_some(),
             revision: record.revision,
-            needs_reconcile: slot.unknown,
+            needs_reconcile,
         }
+    }
+
+    // A write can reach RocksDB before its acknowledgement reaches the slot.
+    // Duplicate Begin and Query must report the same visible revision, without
+    // installing that record, releasing the holder or skipping reconciliation.
+    fn observed_status(
+        &self,
+        key: &[u8],
+        slot: &mut StageSlot,
+    ) -> ImmutableStageResult<ImmutableStageStatus> {
+        let actual = self.actual(key, slot)?;
+        slot.reservation_unseen = false;
+        if Some(&actual) != slot.record.as_ref() {
+            slot.unknown = true;
+        }
+        Ok(Self::record_status(&actual, slot.unknown))
     }
 
     fn reservation_record(
@@ -915,14 +934,7 @@ impl ImmutableStagingEngine {
             if record.spec != *spec {
                 return Err(ImmutableStageError::Conflict);
             }
-            // A durable operation ID with different bytes is rejected even
-            // after Sealed/Aborted. Query remains explicitly unconfirmed.
-            let actual = self.actual(key, &slot_guard)?;
-            if actual != *record {
-                slot_guard.unknown = true;
-            }
-            slot_guard.reservation_unseen = false;
-            return Ok(Self::status(&slot_guard));
+            return self.observed_status(key, &mut slot_guard);
         }
         let allocation = (|| {
             check_ledger()?;
@@ -971,17 +983,7 @@ impl ImmutableStagingEngine {
         let slot = self.slot(key)?;
         let mut slot = self.lock_existing_stage(key, &slot)?;
         Self::record_for(&slot, stage_id)?;
-        let actual = self.actual(key, &slot)?;
-        slot.reservation_unseen = false;
-        if Some(&actual) != slot.record.as_ref() {
-            slot.unknown = true;
-        }
-        let mut status = Self::status(&slot);
-        status.state = actual.state;
-        status.prefix_bytes = actual.prefix_bytes();
-        status.pending_block = actual.pending.is_some();
-        status.revision = actual.revision;
-        Ok(status)
+        self.observed_status(key, &mut slot)
     }
 
     /// Strict sequential blocks with exact-tail sizing. A duplicate block is
