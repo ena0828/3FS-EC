@@ -8,9 +8,10 @@ namespace hf3fs::storage {
 class StorageOperator;
 
 namespace ec_helper_direct_detail {
-// One invocation owns a const request until every child has joined. Only its
-// operator and the synchronous checked entry points may bind this view. Never
-// cache it by plan, source or block: a retry has to authenticate a new frame.
+// One invocation owns the request until every child has joined. After the
+// last authenticate(), only the operator may consume its private packet
+// outputs. All subsequent checks use immutable request metadata and the
+// computed packet or result. A retry must authenticate a new frame.
 class DirectFrame final {
   friend class ::hf3fs::storage::StorageOperator;
   friend Result<EcHelperDirectStamp> stamp(const EcHelperKey &, const EcRepairPlan &, const EcHelperDirectHopReq &,

@@ -759,6 +759,25 @@ TEST_F(TestEcNativeRepairService, DirectSameBlockRetriesRequireTheirOwnContextAn
   ASSERT_OK(verifyEcHelperDirectResult(*helperKey_, *value->plan, *right, *other, 1000));
   EXPECT_TRUE(serde::equals(other->states[0], EcStageStateV2{}));
   EXPECT_EQ(other->appendedTargetMask, 2);
+
+  // Replay from a signed interior hop with both accumulators populated.
+  // Call the Operator directly so the borrowed input isn't hidden by RPC
+  // serialization. The fixture clock and the original allocation are fixed.
+  auto interior = *right;
+  auto computed = EcRepairBlockCore::advance(*value->plan, 0, repairBlock(interior.packet),
+      repair_test::blockBytes(value->data, value->plan->input().sources[0], 0));
+  ASSERT_OK(computed);
+  auto packet = helperPacket(std::move(*computed));
+  auto stamp = ec_helper_direct_detail::stamp(*helperKey_, *value->plan, interior, packet, 1000);
+  ASSERT_OK(stamp);
+  interior.packet = std::move(packet);
+  interior.predecessor = std::move(*stamp);
+  const auto wire = serde::serialize(interior);
+  auto resumed = blockingWait(components_->storageOperator.executeEcHelperDirect(interior, net::Address::TCP));
+  ASSERT_OK(resumed);
+  ASSERT_OK(resumed->result);
+  EXPECT_EQ(serde::serialize(interior), wire);
+  EXPECT_EQ(serde::serialize(*resumed->result), serde::serialize(*other));
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 

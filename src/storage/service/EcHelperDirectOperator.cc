@@ -118,7 +118,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
   bool dispatchedMutation = false;
   // The stored closure and all referenced locals outlive this immediately joined
   // task. No callback, borrowed request, or observer is handed to background work.
-  auto run = [&](const EcHelperDirectHopReq &request) -> CoTryTask<EcHelperDirectHopResult> {
+  auto run = [&]() -> CoTryTask<EcHelperDirectHopResult> {
+    const auto &request = owned;
     auto made = EcRepairPlan::create(request.plan);
     CO_RETURN_ON_ERROR(made);
     auto plan = std::move(*made);
@@ -167,9 +168,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto activation = co_await verifyEcHelperProofWhenActive(
         budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, grantsActive);
     CO_RETURN_ON_ERROR(activation);
-    // The entire incoming frame stays const through stamp/finish and the
-    // final result verification. Recheck every grant and predecessor lifetime
-    // after waits without rehashing the same packet or descriptor.
+    // Recheck every grant and predecessor lifetime after waits without
+    // rehashing the authenticated packet or descriptor.
     const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
       const auto now = sampled ? *sampled : ecAuthorizationNow_();
@@ -227,9 +227,11 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(local);
     CO_RETURN_ON_ERROR(local->result);
     CO_RETURN_ON_ERROR(check());
-    // Preserve the original authenticated packet for later result validation.
-    // The extra bounded accumulator copy is included in the per-call footprint.
-    auto computed = verified->advance(*plan, repairBlock(request.packet), *local->result);
+    // Authentication (including any delayed recheck) has finished. Moving
+    // this aggregate transfers the private accumulators and copies the scalar
+    // blockIndex and nextHelper still used by the frame. Only the computed
+    // packet supplies output bytes for forwarding or completion.
+    auto computed = verified->advance(*plan, repairBlock(std::move(owned.packet)), *local->result);
     CO_RETURN_ON_ERROR(computed);
     std::string{}.swap(local->result->payload.data);
     auto packet = helperPacket(std::move(*computed));
@@ -372,7 +374,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     co_return result;
   };
   try {
-    auto result = co_await run(owned);
+    auto result = co_await run();
     if (!result && dispatchedMutation) co_return directUnknown();
     co_return result;
   } catch (const std::bad_alloc &) {
