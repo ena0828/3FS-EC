@@ -339,7 +339,8 @@ TEST_F(TestEcFileTree, RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBu
   auto corrupt = retirements[11];
   corrupt.completion->observation.claims.bootNonce = Uuid::random();
   ASSERT_OK(f.run([&](Tx &t) { return store(t, key, corrupt); }));
-  ASSERT_ERROR(runTreeRead(f, observed), StatusCode::kDataCorruption);
+  // With a key, the observation MAC fails before the stored digest is compared.
+  ASSERT_ERROR(runTreeRead(f, observed), StatusCode::kAuthenticationFail);
   EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); }), StatusCode::kDataCorruption);
   ASSERT_OK(f.run([&](Tx &t) { return store(t, key, retirements[11]); }));
