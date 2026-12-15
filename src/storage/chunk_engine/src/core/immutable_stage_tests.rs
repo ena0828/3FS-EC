@@ -1032,6 +1032,117 @@ fn test_immutable_stage_legacy_log_is_rejected_before_occupy_or_vacate() {
 }
 
 #[test]
+fn test_immutable_stage_terminal_eviction_during_cold_lookup() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, config) = root();
+    let limits = ImmutableStageLimits {
+        max_cached_records: 1,
+        max_active: 1,
+        max_concurrent_io: 2,
+    };
+    let engine = ImmutableStagingEngine::open(&config, limits).unwrap();
+    let bytes = data(IMMUTABLE_STAGE_BLOCK_BYTES + 17, 83);
+    let (head, tail) = bytes.split_at(IMMUTABLE_STAGE_BLOCK_BYTES);
+    let mut failures = Vec::new();
+    for id in 1..=2 {
+        let key = &[b'e', b'c', id][..];
+        let request = spec(&bytes, id);
+        let stage = &request.stage_id;
+        // Pause one Begin after a complete miss, and a lookup between
+        // its first registry check and its final admission decision.
+        let empty = engine.lookup_slot(key).unwrap();
+        assert!(empty.is_none());
+        let _held = engine.permit().unwrap();
+        engine.begin(key, &request).unwrap();
+        engine.append(key, stage, 0, head).unwrap();
+        inject(&engine, StageWritePoint::Intent, true);
+        assert!(matches!(
+            engine.append(key, stage, 1, tail),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        let store = &engine.0.engine.meta_store;
+        let stale = store.stage_record(key).unwrap().unwrap();
+        assert!(stale.pending.is_some());
+        assert_eq!(stale.completed, 1);
+        // A truly unregistered live record must never acquire a replacement.
+        let key_bytes = Bytes::from(key);
+        let held = engine.lock_registry().unwrap().slots.remove(&key_bytes).unwrap();
+        assert!(matches!(
+            engine.finish_slot_lookup(key, Some(stale.clone())),
+            Err(ImmutableStageError::Corrupt(_))
+        ));
+        assert!(engine.lock_registry().unwrap().slots.insert(key_bytes, held).is_none());
+        engine.reconcile(key, stage).unwrap();
+        if id == 1 {
+            engine.append(key, stage, 1, tail).unwrap();
+            assert_eq!(engine.seal(key, stage).unwrap().pos, stale.pos);
+        } else {
+            engine.cancel_after_fence(key, stage).unwrap();
+        }
+        let terminal = store.stage_record(key).unwrap().unwrap();
+        let evict = |n| {
+            let other = &[b'e', b'c', id, n][..];
+            let pressure = spec(&bytes, id + 10 + n);
+            engine.begin(other, &pressure).unwrap();
+            engine.cancel_after_fence(other, &pressure.stage_id).unwrap();
+            let registry = engine.lock_registry().unwrap();
+            assert_eq!(registry.active, 0);
+            assert_eq!(registry.slots.len(), 1);
+            assert!(!registry.slots.contains_key(&Bytes::from(key)));
+        };
+        evict(1);
+        for change in 0..(if id == 1 { 4 } else { 3 }) {
+            let mut invalid = stale.clone();
+            match change {
+                0 => invalid.spec.last_client_high ^= 1,
+                1 => invalid.revision = terminal.revision,
+                2 => invalid.proofs[0].checksum ^= 1,
+                _ => invalid.pending.as_mut().unwrap().sha256[0] ^= 1,
+            }
+            assert!(matches!(
+                engine.finish_slot_lookup(key, Some(invalid)),
+                Err(ImmutableStageError::Corrupt(_))
+            ));
+        }
+        let expected = ImmutableStagingEngine::record_status(&terminal, true);
+        match engine.finish_slot_lookup(key, Some(stale)) {
+            Ok(Some(slot)) => {
+                assert_eq!(engine.query(key, stage).unwrap(), expected);
+                assert!(Arc::ptr_eq(&slot, &engine.slot(key).unwrap()));
+            }
+            Ok(None) => panic!("lost terminal stage"),
+            Err(error) => failures.push((id, "lookup", error)),
+        }
+        evict(2);
+        let mut wrong = request.clone();
+        wrong.last_client_high ^= 1;
+        assert_eq!(
+            engine.begin_after_lookup(key, &wrong, None),
+            Err(ImmutableStageError::Conflict)
+        );
+        evict(3);
+        match engine.begin_after_lookup(key, &request, empty) {
+            Ok(result) => assert_eq!(result, expected),
+            Err(error) => failures.push((id, "begin", error)),
+        }
+        assert_eq!(engine.lock_registry().unwrap().active, 0);
+        assert_eq!(
+            engine.reconcile(key, stage).unwrap(),
+            ImmutableStagingEngine::record_status(&terminal, false)
+        );
+        assert_eq!(store.stage_record(key).unwrap().unwrap(), terminal);
+        if id == 1 {
+            assert_eq!(engine.read_sealed_block(key, stage, 0).unwrap(), head);
+            assert_eq!(engine.read_sealed_block(key, stage, 1).unwrap(), tail);
+        } else {
+            assert!(engine.read_sealed_block(key, stage, 0).is_err());
+        }
+        assert_eq!(engine.0.engine.used_size().position_count, 1);
+    }
+    assert!(failures.is_empty(), "eviction observations: {failures:?}");
+}
+
+#[test]
 fn test_immutable_stage_terminal_cache_is_not_lifetime_capacity() {
     let _serial = ENGINE_TEST.lock().unwrap();
     let (_dir, mut config) = root();

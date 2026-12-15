@@ -687,13 +687,36 @@ impl ImmutableStagingEngine {
         if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
             return Ok(Some(slot.clone()));
         }
-        let Some(record) = record else {
+        let Some(mut record) = record else {
             return Ok(None);
         };
         if record.state == ImmutableStageState::Active {
-            return Err(ImmutableStageError::Corrupt(
-                "active stage lost its non-evictable holder",
-            ));
+            // Between the two registry checks another writer may have begun,
+            // finished and lost its terminal cache entry. Only a terminal
+            // successor can explain the missing holder. Never load a live
+            // reservation here or wait for RocksDB under the registry lock.
+            drop(registry);
+            let current = self.0.engine.meta_store.stage_record(key)?;
+            registry = self.lock_registry()?;
+            if let Some(slot) = registry.slots.get(&Bytes::from(key)) {
+                return Ok(Some(slot.clone()));
+            }
+            let current = current.ok_or(ImmutableStageError::Corrupt("stage record disappeared"))?;
+            let prefix = record.completed as usize;
+            if current.state == ImmutableStageState::Active
+                || !current.same_reservation(&record)
+                || current.revision <= record.revision
+                || current.completed < record.completed
+                || current.proofs[..prefix] != record.proofs[..prefix]
+                || record.pending.is_some_and(|proof| {
+                    current.completed > record.completed && current.proofs[prefix] != proof
+                })
+            {
+                return Err(ImmutableStageError::Corrupt(
+                    "active stage lost its non-evictable holder",
+                ));
+            }
+            record = current;
         }
         Self::cache_space(&mut registry, self.0.limits.max_cached_records)?;
         let slot = Arc::new(Mutex::new(StageSlot {
@@ -945,35 +968,51 @@ impl ImmutableStagingEngine {
             Some(_) => Err(ImmutableStageError::Conflict),
             None => Ok(()),
         };
-        if !inserted {
-            check_ledger()?;
-            let record = Self::record_for(&slot_guard, &spec.stage_id)?;
+        let resume = |slot: &mut StageSlot| {
+            let record = Self::record_for(slot, &spec.stage_id)?;
             if record.spec != *spec {
                 return Err(ImmutableStageError::Conflict);
             }
-            return self.observed_status(key, &mut slot_guard);
+            self.observed_status(key, slot)
+        };
+        if !inserted {
+            check_ledger()?;
+            return resume(&mut slot_guard);
         }
         let allocation = (|| {
             check_ledger()?;
-            if engine.meta_store.get_chunk_meta(key)?.is_some()
-                || engine.meta_store.stage_record(key)?.is_some()
-            {
+            if let Some(record) = engine.meta_store.stage_record(key)? {
+                if record.state == ImmutableStageState::Active {
+                    return Err(ImmutableStageError::Corrupt(
+                        "active stage lost its non-evictable holder",
+                    ));
+                }
+                // A concurrent Begin may have finished and been evicted since
+                // our empty lookup. Keep this same slot for racing waiters.
+                slot_guard.record = Some(record);
+                return Ok(None);
+            }
+            if engine.meta_store.get_chunk_meta(key)?.is_some() {
                 return Err(ImmutableStageError::Conflict);
             }
-            Ok(engine.allocators.allocate(
+            Ok(Some(engine.allocators.allocate(
                 Size::from(spec.length),
                 engine.allow_to_allocate.load(Ordering::Acquire),
-            )?)
+            )?))
         })();
-        let chunk = match allocation {
-            Ok(chunk) => Arc::new(chunk),
-            Err(error) => {
-                let mut registry = self.lock_registry()?;
+        if !matches!(allocation, Ok(Some(_))) {
+            let mut registry = self.lock_registry()?;
+            registry.active = registry.active.checked_sub(1).ok_or(
+                ImmutableStageError::Corrupt("missing provisional reservation"),
+            )?;
+            if allocation.is_err() {
                 registry.slots.remove(&Bytes::from(key));
-                registry.active -= 1;
-                return Err(error);
             }
+        }
+        let Some(chunk) = allocation? else {
+            return resume(&mut slot_guard);
         };
+        let chunk = Arc::new(chunk);
         let record = StageRecord::new(key, spec.clone(), chunk.meta().pos);
         slot_guard.record = Some(record.clone());
         slot_guard.chunk = Some(chunk.clone());
