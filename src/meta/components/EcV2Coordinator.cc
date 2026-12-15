@@ -7,6 +7,7 @@
 #include <set>
 
 #include "EcDrainExchange.h"
+#include "EcPublicationShard.h"
 #include "EcPublicationWindow.h"
 #include "client/storage/EcGrantActivation.h"
 #include "common/utils/SemaphoreGuard.h"
@@ -447,7 +448,7 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
   auto readShard = [&](size_t i) -> CoTryTask<Void> {
     const auto &allocation = (*snapshot.allocations)[i];
     const auto &fragment = allocation.fragment;
-    bytes[i].reserve(fragment.integrity.wholeLength);
+    EcPublicationShard shard(fragment.identity, fragment.integrity, bytes[i]);
     // A busy read may resume after all peers have joined. Only complete,
     // verified replies advance the cursor.
     for (auto &block = nextBlock[i]; block != fragment.integrity.blockCount; ++block) {
@@ -460,13 +461,9 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
       req.grant = grants[i];
       auto response = co_await storage_->readEcBlockV2Controlled(req, control);
       CO_RETURN_ON_ERROR(response);
-      CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*response, req));
-      bytes[i].append(response->payload.data);
+      CO_RETURN_ON_ERROR(shard.append(req, std::move(*response)));
     }
-    auto actual = storage::computeEcIntegrity(fragment.identity, bytes[i]);
-    CO_RETURN_ON_ERROR(actual);
-    if (*actual != fragment.integrity)
-      co_return makeError(StatusCode::kDataCorruption, "V2 stored bytes differ from fixed descriptor");
+    CO_RETURN_ON_ERROR(shard.finish());
     views[i] = {static_cast<uint16_t>(i), bytes[i]};
     if (i < 10) logical[i] = bytes[i];
     co_return Void{};

@@ -1,6 +1,7 @@
 #include "EcRmwPublicationVerifier.h"
 
 #include "EcDrainExchange.h"
+#include "EcPublicationShard.h"
 #include "EcPublicationWindow.h"
 
 #include <array>
@@ -133,7 +134,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       auto readShard = [&](size_t i) -> CoTryTask<Void> {
         const auto &a = (*observed.record.allocations)[i];
         manifest.fragments[i] = a.fragment;
-        bytes[i].reserve(p.shardBytes);
+        EcPublicationShard shard(a.fragment.identity, a.fragment.integrity, bytes[i]);
         for (uint32_t block = 0; block < a.fragment.integrity.blockCount; ++block) {
           RMW_TRY(ready(control));
           auto route = s->config.route(a.endpoint());
@@ -144,12 +145,9 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
           req.blockIndex = block;
           auto read = co_await s->storage->readEcBlockV2Controlled(req, control);
           RMW_TRY(read);
-          RMW_TRY(validateEcReadBlockV2(*read, req));
-          bytes[i] += read->payload.data;
+          RMW_TRY(shard.append(req, std::move(*read)));
         }
-        auto integrity = computeEcIntegrity(a.fragment.identity, bytes[i]);
-        RMW_TRY(integrity);
-        if (*integrity != a.fragment.integrity) co_return makeError(StatusCode::kDataCorruption);
+        RMW_TRY(shard.finish());
         views[i] = {uint16_t(i), bytes[i]};
         co_return Void{};
       };

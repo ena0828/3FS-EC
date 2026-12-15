@@ -1,7 +1,9 @@
 #include <limits>
+#include <utility>
 
 #include "fbs/storage/EcIntegrity.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "meta/components/EcPublicationShard.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
@@ -26,6 +28,29 @@ std::string pattern(size_t length) {
 }
 
 std::string hex(const EcSha256 &value) { return serde::SerdeMethod<EcSha256>::serdeToReadable(value); }
+
+std::pair<EcReadBlockV2Req, EcReadBlockResultV2> publicationRead(const EcIntegrityDescriptor &descriptor) {
+  EcReadBlockV2Req req;
+  req.request.identity = identity();
+  req.request.operationId = Uuid::random();
+  req.request.vChainId = {ChainId(1), ChainVer(2)};
+  req.request.targetId = TargetId(3);
+  req.request.integrity = descriptor;
+  req.grant.claims.engineUuid = Uuid::random();
+  req.grant.claims.targetIncarnation = Uuid::random();
+  EcReadBlockResultV2 result;
+  auto &receipt = result.receipt;
+  receipt.identity = req.request.identity;
+  receipt.operationId = req.request.operationId;
+  receipt.vChainId = req.request.vChainId;
+  receipt.targetId = req.request.targetId;
+  receipt.engineUuid = req.grant.claims.engineUuid;
+  receipt.targetIncarnation = req.grant.claims.targetIncarnation;
+  receipt.length = descriptor.wholeLength;
+  receipt.crc32c = descriptor.wholeCrc32c;
+  receipt.integrityRoot = descriptor.root;
+  return {std::move(req), std::move(result)};
+}
 
 TEST(TestEcIntegrity, IndependentGoldenVectors) {
   // Generated independently with Python hashlib.sha256, struct.pack big-endian
@@ -92,6 +117,16 @@ TEST(TestEcIntegrity, ReadbackRejectsInconsistentWholeCrcEvenWithMatchingRoot) {
   desc->root = *root;
   ASSERT_OK(verifyEcIntegrityBlock(identity(), *desc, 0, "123456789"));
   ASSERT_ERROR(validateEcReadbackDescriptorV2(identity(), *desc), StatusCode::kDataCorruption);
+  auto [req, read] = publicationRead(*desc);
+  read.payload.data = "123456789";
+  ASSERT_OK(validateEcReadBlockV2(read, req));
+  auto actual = computeEcIntegrity(req.request.identity, read.payload.data);
+  ASSERT_OK(actual);
+  EXPECT_NE(*actual, *desc);
+  std::string bytes;
+  meta::server::EcPublicationShard shard(req.request.identity, *desc, bytes);
+  ASSERT_ERROR(shard.append(req, std::move(read)), StatusCode::kDataCorruption);
+  EXPECT_TRUE(bytes.empty());
 }
 
 TEST(TestEcIntegrity, ReadbackCombinesDistinctBlocksAndShortTails) {
@@ -108,6 +143,38 @@ TEST(TestEcIntegrity, ReadbackCombinesDistinctBlocksAndShortTails) {
       auto desc = computeEcIntegrity(identity(), std::string_view(input).substr(0, length));
       ASSERT_OK(desc);
       ASSERT_OK(validateEcReadbackDescriptorV2(identity(), *desc));
+      const auto id = identity();
+      std::string bytes;
+      meta::server::EcPublicationShard shard(id, *desc, bytes);
+      auto [req, reply] = publicationRead(*desc);
+      for (uint32_t block = 0; block < blocks; ++block) {
+        auto read = reply;
+        req.blockIndex = read.blockIndex = block;
+        read.payload.data.assign(input, block * kEcIntegrityBlockBytes, desc->blocks[block].validLength);
+        if (blocks == 1) {
+          ASSERT_ERROR(shard.finish(), StatusCode::kDataCorruption);
+          auto bad = read;
+          bad.receipt.operationId = Uuid::zero();
+          ASSERT_ERROR(shard.append(req, std::move(bad)), StorageClientCode::kProtocolMismatch);
+          bad = read;
+          bad.payload.data.front() ^= 1;
+          ASSERT_ERROR(shard.append(req, std::move(bad)), StatusCode::kDataCorruption);
+          EXPECT_TRUE(bytes.empty());
+        }
+        ASSERT_OK(shard.append(req, std::move(read)));
+        if (blocks == 1) EXPECT_TRUE(read.payload.data.empty());
+      }
+      ASSERT_OK(shard.finish());
+      EXPECT_EQ(std::string_view(bytes), std::string_view(input).substr(0, length));
+      // The former verifier always recomputed a descriptor over the assembled row.
+      auto actual = computeEcIntegrity(id, bytes);
+      ASSERT_OK(actual);
+      EXPECT_EQ(*actual, *desc);
+      if (blocks > 1) {
+        // A corrupted prefix must still fail even if every RPC passed its own check.
+        bytes.front() ^= 1;
+        ASSERT_ERROR(shard.finish(), StatusCode::kDataCorruption);
+      }
     }
   }
 }
