@@ -255,9 +255,13 @@ CoTryTask<EcTreeRoot> EcFileTreeCatalog::getRoot(EcTreeContext &context) {
   co_return co_await validateContext(context);
 }
 CoTryTask<EcTreeSlot> EcFileTreeCatalog::lookup(EcTreeContext &context, uint64_t stripe) {
+  return lookupSlot(context, stripe, nullptr);
+}
+CoTryTask<EcTreeSlot> EcFileTreeCatalog::lookupSlot(EcTreeContext &context, uint64_t stripe, LookupSource *source) {
   CO_RETURN_ON_ERROR(stripeStart(stripe, context.birth_.shardBytes));
   auto root = co_await validateContext(context);
   CO_RETURN_ON_ERROR(root);
+  if (source) source->root = *root;
   auto id = root->root;
   for (int level = 15; level >= 0; --level) {
     if (id.is_nil()) co_return EcTreeSlot{};
@@ -269,7 +273,7 @@ CoTryTask<EcTreeSlot> EcFileTreeCatalog::lookup(EcTreeContext &context, uint64_t
     if (!level) {
       const auto slot = (*body.slots)[index(stripe, 0)];
       if (slot.kind == EcTreeSlotKind::Data) {
-        auto checked = co_await installed(context, slot, true);
+        auto checked = co_await installed(context, slot, true, source);
         CO_RETURN_ON_ERROR(checked);
         // A manifest can legitimately have no tree holds before installation
         // or after retirement of its last leaf. Neither is a live Data slot.
@@ -432,7 +436,8 @@ Result<EcTreeManifestHolds> EcFileTreeCatalog::commitment(const EcObjectRef &obj
 }
 CoTryTask<EcTreeManifestHolds> EcFileTreeCatalog::installed(EcTreeContext &context,
                                                             const EcTreeSlot &slot,
-                                                            bool verifyPermanent) {
+                                                            bool verifyPermanent,
+                                                            LookupSource *source) {
   const auto &birth = context.birth_;
   auto &txn = *context.txn_;
   CO_RETURN_ON_ERROR(validSlot(slot, birth, slot.stripe));
@@ -456,7 +461,7 @@ CoTryTask<EcTreeManifestHolds> EcFileTreeCatalog::installed(EcTreeContext &conte
   // Positive holds prevent manifest retirement. Full verification is required
   // when first activating its allocations, and on a data lookup. COW copies
   // and final hold release update compact accounting, not descriptor replicas.
-  if (verifyPermanent || !value->treeHolds) {
+  if (verifyPermanent || source || !value->treeHolds) {
     auto permanent = co_await EcCatalog::getManifest(txn, birth.object, slot.stripe, slot.revision);
     CO_RETURN_ON_ERROR(permanent);
     const auto &m = permanent->manifest;
@@ -489,6 +494,10 @@ CoTryTask<EcTreeManifestHolds> EcFileTreeCatalog::installed(EcTreeContext &conte
     CO_RETURN_ON_ERROR(committed);
     if (committed->manifestDigest != value->manifestDigest || committed->bindingsDigest != value->bindingsDigest)
       co_return makeError(StatusCode::kDataCorruption, "EC tree immutable metadata commitment changed");
+    if (source) {
+      source->manifest = std::move(*permanent);
+      source->bindings = std::move(bindings);
+    }
   }
   co_return std::move(*value);
 }

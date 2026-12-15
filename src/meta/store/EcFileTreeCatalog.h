@@ -17,6 +17,7 @@ class EcTreeContext {
 
  private:
   friend class EcFileTreeCatalog;
+  friend class EcTreeSourcePinCatalog;
   EcTreeContext(EcFileTreeTxnBudget &txn, EcTreeBirth birth)
       : txn_(&txn),
         attempt_(txn.attempt()),
@@ -49,6 +50,7 @@ class EcFileTreeCatalog {
   friend class EcFileTruncateCatalog;
   friend class EcFileRepairCatalog;
   friend class EcFileDataInstaller;
+  friend class EcTreeSourcePinCatalog;
   friend class EcTreeGcCatalog;
   friend class EcFileLifecycleCatalog;
   static CoTryTask<EcTreeRoot> detachForRetirement(EcTreeContext &);
@@ -56,7 +58,16 @@ class EcFileTreeCatalog {
   static CoTryTask<EcTreeRoot> cut(EcTreeContext &, const EcTreeCut &);
   static CoTryTask<EcTreeRoot> validateContext(EcTreeContext &);
   static CoTryTask<EcTreeEditResult> replace(EcTreeContext &, const EcTreeEdit &);
-  static CoTryTask<EcTreeManifestHolds> installed(EcTreeContext &, const EcTreeSlot &, bool verifyPermanent = false);
+  // Filled by one lookup and consumed immediately by source pinning. Neither
+  // serialized nor exposed as a way to skip validation on a later attempt.
+  struct LookupSource {
+    EcTreeRoot root;
+    EcManifestRecord manifest;
+    EcV2AllocationBindings bindings;
+  };
+  static CoTryTask<EcTreeSlot> lookupSlot(EcTreeContext &, uint64_t stripe, LookupSource *);
+  static CoTryTask<EcTreeManifestHolds> installed(EcTreeContext &, const EcTreeSlot &, bool verifyPermanent = false,
+                                                LookupSource *source = nullptr);
   static Result<EcTreeManifestHolds> commitment(const EcObjectRef &,
                                                 const EcManifest &,
                                                 const EcV2AllocationBindings &,

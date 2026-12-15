@@ -276,13 +276,14 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinExactSource(Tx &tx
     co_return makeError(StatusCode::kTokenMismatch, "only a registered helper repair can create its source pin");
   co_return co_await pinSource(txn, intent);
 }
-CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinSource(Tx &txn,
-                                                                    const EcTreeSourcePinIntent &intent) {
+
+namespace {
+CoTryTask<Void> requireFreshPin(Tx &txn, const EcTreeSourcePinIntent &intent) {
   CO_RETURN_ON_ERROR(validIntent(intent));
   auto prior = co_await load<EcTreeSourcePinRecord>(txn, pinKey(intent));
   CO_RETURN_ON_ERROR(prior);
   if (*prior) {
-    auto replay = co_await query(txn, intent);
+    auto replay = co_await EcTreeSourcePinCatalog::query(txn, intent);
     CO_RETURN_ON_ERROR(replay);
     if (replay->state != State::Active)
       co_return makeError(StatusCode::kTokenStale, "closed source pin cannot reactivate");
@@ -290,16 +291,51 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinSource(Tx &txn,
     // A new record must acquire its own pin, even for an identical snapshot.
     co_return makeError(StatusCode::kTokenDuplicated, "source pin already belongs to a registered operation");
   }
+  co_return Void{};
+}
+bool matchesRoot(const EcTreeRoot &root, const EcTreeSourcePinIntent &intent) {
+  return root.object == intent.object && root.root == intent.root && root.sequence == intent.sequence &&
+         root.epoch == intent.epoch && root.visibleLength == intent.lengthAtPlan;
+}
+}  // namespace
+
+CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinSource(Tx &txn,
+                                                                    const EcTreeSourcePinIntent &intent) {
+  CO_RETURN_ON_ERROR(co_await requireFreshPin(txn, intent));
   auto context = co_await EcFileTreeCatalog::open(txn, intent.object);
   CO_RETURN_ON_ERROR(context);
   auto root = co_await EcFileTreeCatalog::getRoot(*context);
   CO_RETURN_ON_ERROR(root);
-  if (root->root != intent.root || root->sequence != intent.sequence || root->epoch != intent.epoch ||
-      root->visibleLength != intent.lengthAtPlan)
-    co_return makeError(StatusCode::kTokenStale, "source root CAS changed");
-  auto slot = co_await EcFileTreeCatalog::lookup(*context, intent.slot.stripe);
+  if (!matchesRoot(*root, intent)) co_return makeError(StatusCode::kTokenStale, "source root CAS changed");
+  EcFileTreeCatalog::LookupSource source;
+  auto slot = co_await EcFileTreeCatalog::lookupSlot(*context, intent.slot.stripe, &source);
   CO_RETURN_ON_ERROR(slot);
-  if (!same(*slot, intent.slot)) co_return makeError(StatusCode::kTokenStale, "selected source slot changed");
+  if (!matchesRoot(source.root, intent) || !same(*slot, intent.slot))
+    co_return makeError(StatusCode::kTokenStale, "selected source slot changed");
+  co_return co_await installSource(*context, intent, source);
+}
+
+CoTryTask<std::optional<EcTreeSourcePinEvidence>> EcTreeSourcePinCatalog::pinReadSlot(
+    EcTreeContext &context, uint64_t stripe, EcTreeSourcePinIntent intent) {
+  if (intent.version != kEcFileTreeVersion || context.retiredMaintenance_)
+    co_return makeError(StatusCode::kTokenMismatch, "range pin requires a live read context");
+  EcFileTreeCatalog::LookupSource source;
+  auto slot = co_await EcFileTreeCatalog::lookupSlot(context, stripe, &source);
+  CO_RETURN_ON_ERROR(slot);
+  if (!matchesRoot(source.root, intent)) co_return makeError(StatusCode::kTokenStale, "read range root changed");
+  if (slot->kind == EcTreeSlotKind::Zero) co_return std::optional<EcTreeSourcePinEvidence>{};
+  intent.slot = *slot;
+  CO_RETURN_ON_ERROR(co_await requireFreshPin(*context.txn_, intent));
+  auto pin = co_await installSource(context, intent, source);
+  CO_RETURN_ON_ERROR(pin);
+  co_return std::optional<EcTreeSourcePinEvidence>{std::move(*pin)};
+}
+
+CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::installSource(
+    EcTreeContext &context, const EcTreeSourcePinIntent &intent, EcFileTreeCatalog::LookupSource &source) {
+  auto &txn = *context.txn_;
+  if (context.attempt_ != txn.attempt() || txn.poisoned())
+    co_return makeError(StatusCode::kTokenStale, "source lookup outlived its transaction");
   // Never reinterpret an old flat scope or orphaned issuance as a fresh pin.
   std::vector<std::string> oldKeys{idKey(KeyPrefix::EcPin, intent.object, intent.pin),
                                    idKey(KeyPrefix::EcV2Pin, intent.object, intent.pin),
@@ -314,31 +350,27 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::pinSource(Tx &txn,
     CO_RETURN_ON_ERROR(old);
     if (*old) co_return makeError(StatusCode::kTokenDuplicated, "source pin collides with permanent prior scope");
   }
-  auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);
-  CO_RETURN_ON_ERROR(m);
-  if (m->retired || m->referencesReleased || m->pins == std::numeric_limits<uint64_t>::max())
+  // lookupSlot used ordinary conflict reads for this exact manifest, all
+  // twelve bindings and their permanent references. Only scope checks ran
+  // since then, with no intervening mutation of any of these records.
+  auto &m = source.manifest;
+  if (m.retired || m.referencesReleased || m.pins == std::numeric_limits<uint64_t>::max())
     co_return makeError(StatusCode::kTokenStale, "source manifest cannot acquire a new pin");
   EcTreeSourcePinRecord r;
   r.intent = intent;
-  r.manifest = m->manifest;
-  for (size_t i = 0; i < 12; ++i) {
-    auto key = allocationKey(KeyPrefix::EcV2Allocation, m->manifest.fragments[i].identity);
-    CO_RETURN_ON_ERROR(key);
-    auto binding = co_await require<EcV2AllocationBinding>(txn, *key);
-    CO_RETURN_ON_ERROR(binding);
-    r.allocations[i] = std::move(*binding);
-  }
+  r.manifest = m.manifest;
+  r.allocations = std::move(source.bindings);
   auto set = endpoints(r.allocations);
   CO_RETURN_ON_ERROR(set);
   r.endpoints = *set;
-  CO_RETURN_ON_ERROR(validRecord(r, context->birth()));
+  CO_RETURN_ON_ERROR(validRecord(r, context.birth()));
   for (const auto &allocation : r.allocations)
     CO_RETURN_ON_ERROR(co_await adjust(txn, intent.object, allocation.fragment.identity, true));
-  ++m->pins;
+  ++m.pins;
   CO_RETURN_ON_ERROR(
       co_await store(txn,
                      manifestKey(KeyPrefix::EcManifest, intent.object, intent.slot.stripe, intent.slot.revision),
-                     *m));
+                     m));
   CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), r));
   co_return EcTreeSourcePinEvidence(std::move(r));
 }

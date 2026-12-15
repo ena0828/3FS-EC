@@ -207,14 +207,13 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::acquire(Tx &txn, const EcTree
   const uint64_t size = uint64_t(r.shardBytes) * 10;
   r.stripeCount = r.readableLength ? (s.offset + r.readableLength - 1) / size - s.offset / size + 1 : 0;
   for (size_t n = 0; n < r.stripeCount; ++n) {
-    auto slot = co_await EcFileTreeCatalog::lookup(*context, s.pins[n].stripe);
-    CO_RETURN_ON_ERROR(slot);
-    r.stripes[n].slot = *slot;
-    if (slot->kind == EcTreeSlotKind::Data) {
-      auto pin = co_await EcTreeSourcePinCatalog::pinExactSource(txn, sourceIntent(r, n));
-      CO_RETURN_ON_ERROR(pin);
-      r.stripes[n].snapshot = snapshot(pin->record());
-    } else if (slot->kind == EcTreeSlotKind::Zero) {
+    auto pin = co_await EcTreeSourcePinCatalog::pinReadSlot(*context, s.pins[n].stripe, sourceIntent(r, n));
+    CO_RETURN_ON_ERROR(pin);
+    if (*pin) {
+      const auto &source = (**pin).record();
+      r.stripes[n].slot = source.intent.slot;
+      r.stripes[n].snapshot = snapshot(source);
+    } else {
       r.stripes[n].slot.stripe = s.pins[n].stripe;
     }
   }

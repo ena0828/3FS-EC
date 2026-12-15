@@ -164,11 +164,23 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   auto opening = openTreeRead(f);
   ASSERT_OK(opening);
   auto intent = treeReadIntent(f, *opening, 0, 641);
-  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }));
+  auto original = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
+  ASSERT_OK(original);
+  auto current = f.root();
+  ASSERT_OK(current);
+  ASSERT_OK(f.apply(f.edit(*current)));
+  for (int level = 15; level >= 0; --level) ASSERT_OK(f.reclaim(edit.nodeIds[level]));
+  auto held = f.run([&](Tx &t) {
+    return require<EcTreeManifestHolds>(t, manifestKey(kv::KeyPrefix::EcTreeManifest, f.birth.object, 0, slot->revision));
+  });
+  ASSERT_OK(held);
+  ASSERT_EQ(held->treeHolds, 0u);
   // The prior acquire committed. A repeated business request must recover its
-  // stored snapshot without registering a second source pin or session range.
+  // stored snapshot even after the old leaf has been reclaimed.
   auto recovered = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
   ASSERT_OK(recovered);
+  EXPECT_TRUE(same(*original, *recovered));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
   ASSERT_TRUE(recovered->stripes[0].snapshot);
   EXPECT_EQ(recovered->stripes[0].snapshot->pin, intent.selection.pins[0].pin);
   auto retained = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
@@ -300,6 +312,162 @@ TEST_F(TestEcFileTree, RealFdbLiveDataSlotRequiresTreeHoldEvenWithAnExistingRead
   ASSERT_ERROR(blockingWait(TreeReads::acquire(txn, second)), StatusCode::kDataCorruption);
 }
 
+void recordTreeAck(Fixture &f, SourcePinTargetFixture &target, const EcTreeReadIntent &intent,
+                   const EcV2DrainRecord &drain, size_t stripe, size_t endpoint) {
+  auto request = EcV2DrainCatalog::makeRequest(drain, endpoint, storage::EcScopeControlAction::Revoke,
+                                               *target.key, 1700000000);
+  ASSERT_OK(request);
+  auto ack = blockingWait(
+      target.control->execute(storage::EcScopeControlAction::Revoke, *request, target.physical[endpoint]));
+  ASSERT_OK(ack);
+  auto evidence = EcVerifiedDrainAck::verify(*target.key, drain, endpoint, *request, *ack);
+  ASSERT_OK(evidence);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, stripe, *target.key, *evidence); }));
+}
+
+TEST_F(TestEcFileTree, RealFdbTreeReadFreshAcquireKeepsLastFragmentConflict) {
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  const uint64_t stripeBytes = uint64_t(f.birth.shardBytes) * 10;
+  SourcePinTargetFixture target;
+  // Adjacent Data slots on opposite sides of a leaf boundary.
+  for (uint64_t stripe : {15u, 16u}) {
+    auto metadata = f.metadata(stripe);
+    ASSERT_OK(metadata);
+    if (stripe == 15) {
+      ASSERT_NO_FATAL_FAILURE(target.initialize(*metadata));
+    }
+    auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
+    ASSERT_OK(slot);
+    auto root = f.root();
+    ASSERT_OK(root);
+    auto edit = f.edit(*root, stripe);
+    edit.replacement = *slot;
+    edit.visibleLength = stripe * stripeBytes + slot->logicalLength;
+    ASSERT_OK(f.apply(edit, true));
+  }
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  size_t oneSlotKeys = 0;
+  {
+    auto raw = f.engine->createReadWriteTransaction();
+    Tx single(*raw, TreeReads::transactionProfile());
+    auto first = treeReadIntent(f, *opening, 15 * stripeBytes, 1);
+    auto range = blockingWait(TreeReads::acquire(single, first));
+    ASSERT_OK(range);
+    ASSERT_EQ(range->stripeCount, 1u);
+    ASSERT_TRUE(range->stripes[0].snapshot);
+    oneSlotKeys = single.usage().keyOperations;
+  }
+  const auto intent = treeReadIntent(f, *opening, 15 * stripeBytes, stripeBytes + 1);
+  auto raw = f.engine->createReadWriteTransaction();
+  Tx pending(*raw, TreeReads::transactionProfile());
+  auto range = blockingWait(TreeReads::acquire(pending, intent));
+  ASSERT_OK(range);
+  ASSERT_EQ(range->stripeCount, 2u);
+  ASSERT_TRUE(range->stripes[0].snapshot);
+  ASSERT_TRUE(range->stripes[1].snapshot);
+  const auto twoSlotKeys = pending.usage().keyOperations;
+  const auto pinKey = idKey(kv::KeyPrefix::EcTreeSourcePin, f.birth.object, intent.selection.pins[1].pin);
+  auto source = blockingWait(require<EcTreeSourcePinRecord>(pending, pinKey));
+  ASSERT_OK(source);
+  ASSERT_EQ(source->intent.slot.stripe, 16u);
+  const auto &last = source->manifest.fragments.back().identity;
+  auto refKey = allocationKey(kv::KeyPrefix::EcFragmentRef, last);
+  ASSERT_OK(refKey);
+  // Never read this reference through pending in the test. Only the real
+  // acquisition can add its read conflict. Rewrite identical bytes separately.
+  auto saved = f.run([&](Tx &t) { return EcCatalog::getFragmentRef(t, last); });
+  ASSERT_OK(saved);
+  ASSERT_OK(f.run([&](Tx &t) { return store(t, *refKey, *saved); }));
+  ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+  {
+    // Replay a lookup followed by independent exact pinning. The extra tree
+    // walk is absent from the range path. Neither path rereads the permanent
+    // manifest or the twelve bindings after the lookup has validated them.
+    auto inner = f.engine->createReadWriteTransaction();
+    Tx reference(*inner, TreeReads::transactionProfile());
+    auto context = blockingWait(Tree::open(reference, f.birth.object));
+    ASSERT_OK(context);
+    ASSERT_OK(blockingWait(Tree::getRoot(*context)));
+    const auto sharedKeys = reference.usage().keyOperations;
+    auto slot = blockingWait(Tree::lookup(*context, 16));
+    ASSERT_OK(slot);
+    ASSERT_TRUE(same(*slot, source->intent.slot));
+    const auto duplicateKeys = reference.usage().keyOperations;
+    EXPECT_EQ(duplicateKeys, 83u);
+    ASSERT_OK(blockingWait(EcTreeSourcePinCatalog::pinExactSource(reference, source->intent)));
+    const auto separate = reference.usage().keyOperations - sharedKeys;
+    EXPECT_EQ(twoSlotKeys + duplicateKeys, oneSlotKeys + separate);
+    // 65 conflict reads in the walk, 6 scope lookups, 12 * 4 physical
+    // accounting operations, and 2 writes for the manifest and pin.
+    EXPECT_EQ(twoSlotKeys, oneSlotKeys + 121u);
+    RecordProperty("first_stripe_ops", std::to_string(oneSlotKeys));
+    RecordProperty("two_stripes_ops", std::to_string(twoSlotKeys));
+  }
+  {
+    // A corrupt final reference in this attempt must still prevent acquisition.
+    // No damage, session retention or earlier pin is committed.
+    auto inner = f.engine->createReadWriteTransaction();
+    Tx corrupt(*inner, TreeReads::transactionProfile());
+    auto damaged = *saved;
+    damaged.references = 0;
+    ASSERT_OK(blockingWait(store(corrupt, *refKey, damaged)));
+    ASSERT_ERROR(blockingWait(TreeReads::acquire(corrupt, intent)), StatusCode::kDataCorruption);
+    auto pin = blockingWait(corrupt.get(pinKey));
+    ASSERT_OK(pin);
+    EXPECT_FALSE(*pin);
+  }
+  auto session =
+      f.run([&](Tx &t) { return EcFileSessionCatalog::get(t, f.birth.object, opening->session, opening->owner); });
+  ASSERT_OK(session);
+  ASSERT_EQ(session->activeReadRanges, 0u);
+  // Neither failed transaction committed. The first successful retry must
+  // resolve the current root and must not revive the removed second slot.
+  auto now = f.root();
+  ASSERT_OK(now);
+  ASSERT_OK(f.apply(f.edit(*now, 16)));
+  auto retry = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
+  ASSERT_OK(retry);
+  ASSERT_EQ(retry->stripeCount, 2u);
+  ASSERT_TRUE(retry->stripes[0].snapshot);
+  EXPECT_EQ(retry->stripes[1].slot.kind, EcTreeSlotKind::Zero);
+  EXPECT_EQ(retry->stripes[1].slot.stripe, 16u);
+  EXPECT_FALSE(retry->stripes[1].snapshot);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) -> CoTryTask<Void> {
+    auto unused = co_await t.get(pinKey);
+    CO_RETURN_ON_ERROR(unused);
+    if (*unused) co_return makeError(StatusCode::kDataCorruption);
+    for (const auto &fragment : source->manifest.fragments) {
+      auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, fragment.identity);
+      CO_RETURN_ON_ERROR(key);
+      auto account = co_await t.get(*key);
+      CO_RETURN_ON_ERROR(account);
+      if (*account) co_return makeError(StatusCode::kDataCorruption);
+    }
+    co_return Void{};
+  }));
+  auto pinned = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 15, 1); });
+  ASSERT_OK(pinned);
+  EXPECT_EQ(pinned->pins, 1u);
+  session = f.run([&](Tx &t) { return EcFileSessionCatalog::get(t, f.birth.object, opening->session, opening->owner); });
+  ASSERT_OK(session);
+  EXPECT_EQ(session->activeReadRanges, 1u);
+  std::array<Uuid, 8> revocations{};
+  revocations[0] = Uuid::random();
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
+  auto drain = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); });
+  ASSERT_OK(drain);
+  for (size_t i = 0; i < 12; ++i) ASSERT_NO_FATAL_FAILURE(recordTreeAck(f, target, intent, *drain, 0, i));
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }));
+  auto closed =
+      f.run([&](Tx &t) { return EcFileSessionCatalog::close(t, f.birth.object, opening->session, opening->owner); });
+  ASSERT_OK(closed);
+  EXPECT_EQ(closed->activeReadRanges, 0u);
+  EXPECT_EQ(closed->state, EcFileSessionState::Closed);
+}
+
 TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudget) {
   struct Shape {
     uint32_t shardBytes;
@@ -413,6 +581,12 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
     ASSERT_EQ(acquired->stripeCount, shape.stripes);
     remember();
     EXPECT_GT(f.lastUsage.totalBytes(), 256u << 10);
+    const auto acquirePrefix = "tree_read_" + std::to_string(shape.stripes) + "_acquire_";
+    RecordProperty(acquirePrefix + "keys", std::to_string(f.lastUsage.keyOperations));
+    RecordProperty(acquirePrefix + "read_bytes", std::to_string(f.lastUsage.readBytes));
+    RecordProperty(acquirePrefix + "mutation_bytes", std::to_string(f.lastUsage.mutationBytes));
+    RecordProperty(acquirePrefix + "conflict_bytes", std::to_string(f.lastUsage.conflictBytes));
+    RecordProperty(acquirePrefix + "total_bytes", std::to_string(f.lastUsage.totalBytes()));
     auto replay = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
     ASSERT_OK(replay);
     EXPECT_TRUE(same(*acquired, *replay));
@@ -485,19 +659,7 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
         if (n + 1 == shape.stripes && endpoint == 11)
           ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); }),
                        StatusCode::kTokenStale);
-        auto request = EcV2DrainCatalog::makeRequest(*drain,
-                                                     endpoint,
-                                                     storage::EcScopeControlAction::Revoke,
-                                                     *target.key,
-                                                     1700000000);
-        ASSERT_OK(request);
-        auto ack = blockingWait(
-            target.control->execute(storage::EcScopeControlAction::Revoke, *request, target.physical[endpoint]));
-        ASSERT_OK(ack);
-        auto evidence = EcVerifiedDrainAck::verify(*target.key, *drain, endpoint, *request, *ack);
-        ASSERT_OK(evidence);
-        ASSERT_OK(
-            runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, n, *target.key, *evidence); }));
+        ASSERT_NO_FATAL_FAILURE(recordTreeAck(f, target, intent, *drain, n, endpoint));
         remember();
       }
     }

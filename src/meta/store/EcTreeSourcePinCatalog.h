@@ -102,6 +102,11 @@ class EcTreeSourcePinCatalog {
   // transaction. All mutable pin, manifest and allocation reads still run.
   static CoTryTask<EcTreeSourcePinRecord> queryWithBirth(Tx &, const EcTreeSourcePinIntent &, const EcTreeBirth *);
   static CoTryTask<EcTreeSourcePinEvidence> pinSource(Tx &, const EcTreeSourcePinIntent &);
+  // For a fresh range, derive the slot inside this attempt. Zero needs no pin.
+  static CoTryTask<std::optional<EcTreeSourcePinEvidence>> pinReadSlot(EcTreeContext &, uint64_t stripe,
+                                                                      EcTreeSourcePinIntent);
+  static CoTryTask<EcTreeSourcePinEvidence> installSource(EcTreeContext &, const EcTreeSourcePinIntent &,
+                                                         EcFileTreeCatalog::LookupSource &);
   // Counts all grants using this protected source. Only the shared catalog can
   // reserve a helper pin for its child's WriteOperation capability.
   static CoTryTask<EcTreeSourcePinEvidence> reserveSource(Tx &, const EcTreeSourcePinIntent &);
