@@ -289,6 +289,7 @@ TRANSPORT_REQUIRED = {
         "TestEcNativeTransportPolicy.ParserAndPublicControlRejectImplicitSelection",
         "TestEcNativeTransportPolicy.ReadAdaptersPreservePolicyAndRejectInvalidBeforeDispatch",
         "TestEcNativeTransportPolicy.RepairPolicyReachesRecoveryStagesAndBothHelperModes",
+        "TestEcNativeTransportPolicy.PendingIntentResumesAtTheFirstUnconfirmedBlock",
         "TestEcTransportPolicy.ActualContextRejectsForcedTcpAndNullTransportBeforeEncoding",
         "TestEcTransportPolicy.ExplicitRoutesFilterServiceAndNeverFallBack",
         "TestEcTransportPolicy.LegacyAutomaticAndChunkRoutesKeepTheirOriginalPreference",

@@ -91,9 +91,9 @@ class NativeEcRepairTransport final : public EcRepairTransport {
   const EcStorageTransportPolicy transport_;
   const bool verifiedPadding_;
   const bool reusePrefix_;
-  // Snapshot taken before launching block workers, never advanced by a
-  // helper ACK. A pending write starts at this offset, outside the prefix.
-  std::array<std::atomic<uint32_t>, 2> reconciledBytes_{};
+  // Snapshot taken before launching block workers, never advanced by an ACK.
+  // A pending intent is the next block to replay, never part of this count.
+  std::array<std::atomic<uint32_t>, 2> reconciledBlocks_{};
   std::array<std::atomic<bool>, 2> alreadySealed_{};
   // A failed observer or pre-admission check cannot resolve a previously
   // dispatched mutation. Only a verified Reconcile/Seal clears this state.

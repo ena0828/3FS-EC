@@ -208,10 +208,8 @@ Status NativeEcRepairTransport::preserveOutcome(uint8_t target, Status error) {
 CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepairControl control) {
   EcRepairObservation::Scope metric(observation_, EcRepairPoint::NativeBegin);
   if (target >= plan_->input().targetCount) co_return makeError(StatusCode::kInvalidArg);
-  if (reusePrefix_) {
-    reconciledBytes_[target].store(0);
-    alreadySealed_[target].store(false);
-  }
+  reconciledBlocks_[target].store(0);
+  alreadySealed_[target].store(false);
   const auto failure = [&](Status error) { return makeError(preserveOutcome(target, std::move(error))); };
   if (auto active = check(plan, control); !active) co_return failure(active.error());
   const auto request = bindings_.targets[target];
@@ -300,16 +298,14 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     unconfirmed_[target].store(true);
     co_return failure(active.error());
   }
-  // A reconciled pending intent is deliberately not promoted by Rust. Replay
-  // its original bound block after the confirmed prefix; exact duplicates of
-  // earlier blocks remain checked by Engine::append.
   auto valid = stage(plan_->input().targets[target], *result, progress.prefix, true);
   if (!valid) co_return failure(valid.error());
   alreadySealed_[target].store(result->state == 2);
-  // Direct Begin always goes through Reconcile, which checks the completed
-  // prefix on disk under the original allocation's lock. Never use a Begin
-  // or Query observation by itself, even if it reports the whole fragment.
-  if (reusePrefix_) reconciledBytes_[target].store(result->prefixBytes);
+  // Both direct prefix reuse and pending intents require Reconcile above.
+  // A duplicate Append before a pending intent returns that same intent.
+  // Its ACK cannot pass the strict completion check, so replay must start
+  // at the intent even when optional prefix reuse is disabled.
+  if (reusePrefix_ || result->pendingBlock) reconciledBlocks_[target].store(progress.nextBlock());
   metric.success();
   co_return Void{};
 }
@@ -365,10 +361,9 @@ CoTryTask<void> NativeEcRepairTransport::append(Plan plan,
   const auto &expected = plan_->input().targets[target];
   auto validBlock = verifyEcIntegrityBlock(expected.identity, expected.integrity, block, data);
   if (!validBlock) co_return failure(validBlock.error());
-  // Begin may recover the durable result of an earlier Seal whose ACK was
-  // lost. A sealed allocation cannot accept append; retain its immutable bytes
-  // and require another real Seal barrier below instead of rewriting them.
-  if (alreadySealed_[target].load()) {
+  // Never rewrite a sealed allocation or a prefix checked by Reconcile.
+  // The pipeline must still seal and verify the original target on disk.
+  if (alreadySealed_[target].load() || (!unconfirmed_[target].load() && block < reconciledBlocks_[target].load())) {
     metric.success();
     co_return Void{};
   }
@@ -496,18 +491,15 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (auto ready = check(plan, control); !ready) co_return makeError(failure(ready.error()));
     if (!supportsHelperDirect())
       co_return makeError(failure(Status(StatusCode::kNotImplemented, "native helper direct delegation was not supplied")));
-    if (reusePrefix_ || !activeMask) {
-      auto length = plan_->blockLength(block);
-      if (!length) co_return makeError(failure(length.error()));
-      const auto end = uint64_t(block) * kEcIntegrityBlockBytes + *length;
-      for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
-        if (!unconfirmed_[target].load() && reconciledBytes_[target].load() >= end)
-          activeMask &= ~(uint8_t{1} << target);
-      }
+    for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {
+      if (!unconfirmed_[target].load() && block < reconciledBlocks_[target].load())
+        activeMask &= ~(uint8_t{1} << target);
     }
     if (!activeMask) {
       // No target needs this block. The pipeline still performs a real Seal
       // with trusted-descriptor readback for every original allocation.
+      CO_RETURN_ON_ERROR(plan_->blockLength(block));
+      CO_RETURN_ON_ERROR(validateEcHelperDirectDelegation(*plan_, *direct_, block));
       CO_RETURN_ON_ERROR(check(plan, control));
       metric.success();
       co_return Void{};

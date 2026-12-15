@@ -1,12 +1,30 @@
 // Real Intent WAL write followed by a single test-executable-only data pwrite
-// refusal. During recovery a different reservation loses its first Begin
-// result. No synthetic success, metadata edit, or production hook.
+// refusal. No synthetic success, metadata edit, or production hook.
 TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen) {
+  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 3, 2);
+}
+TEST_F(TestEcFileNativeRepair, CentralPendingTargetResumesAfterEngineReopen) {
+  recoverPendingBlock(EcFileRepairMode::CentralSerial, 1, 0);
+}
+TEST_F(TestEcFileNativeRepair, PipelinePendingTargetResumesAfterEngineReopen) {
+  recoverPendingBlock(EcFileRepairMode::ClientPipeline, 3, 1);
+}
+TEST_F(TestEcFileNativeRepair, HelperReturnPendingTargetResumesAfterEngineReopen) {
+  recoverPendingBlock(EcFileRepairMode::HelperChain, 1, 0);
+}
+TEST_F(TestEcFileNativeRepair, HelperDirectPendingTargetResumesAfterEngineReopen) {
+  recoverPendingBlock(EcFileRepairMode::HelperChainDirect, 3, 1);
+}
+
+void TestEcFileNativeRepair::recoverPendingBlock(EcFileRepairMode mode, uint16_t mask, size_t shard) {
   using namespace hf3fs::client::ec;
   namespace fault = hf3fs::test::ec_pending;
   constexpr uint32_t blockBytes = storage::kEcIntegrityBlockBytes;
   constexpr uint32_t shardBytes = 2 * blockBytes;
-  constexpr size_t healthy = 2;  // The selected erasures are exactly shards 0 and 1.
+  const bool copy = !(mask & (1u << shard));
+  const bool direct = mode == EcFileRepairMode::HelperChainDirect;
+  const auto label = fmt::format("pending-{}-{}-{}", uint8_t(mode), mask, shard);
+  SCOPED_TRACE(label);
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
   const auto classDirectory = std::filesystem::canonical(data_.path().string()) / "engine-ec-v2" / "128KiB";
   static_assert(shardBytes == 128 * 1024);
@@ -14,7 +32,7 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
 
   auto open = request<OpenEcFileSessionReq>();
   open.createNew = true;
-  open.path = PathAt(parent_, "native-repair-pending-healthy-copy");
+  open.path = PathAt(parent_, label);
   open.shardBytes = shardBytes;
   open.session = Uuid::random();
   open.rights = 3;
@@ -33,11 +51,11 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   }
   auto encoded = storage::EcCodec::encode(expected, shardBytes);
   ASSERT_OK(encoded);
-  const auto firstBytes = (*encoded)[healthy].substr(0, blockBytes);
-  const auto pendingBytes = (*encoded)[healthy].substr(blockBytes, blockBytes);
+  const auto firstBytes = (*encoded)[shard].substr(0, blockBytes);
+  const auto pendingBytes = (*encoded)[shard].substr(blockBytes, blockBytes);
   for (size_t n = 0; n < 12; ++n)
     for (size_t b = 0; b < 2; ++b)
-      if (n != healthy || b != 1)
+      if (n != shard || b != 1)
         ASSERT_NE((*encoded)[n].substr(b * blockBytes, blockBytes), pendingBytes);
   AdvanceEcFilePwriteReq written;
   ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, expected, false, written));
@@ -46,10 +64,11 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   ASSERT_EQ(opened->object.shardBytes, shardBytes);
 
   const std::array<uint8_t, 10> selected{2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-  auto run = prepareEcTreeRepair(opened->session, opened->root, "native-pending-copy", 0, 3,
-                                EcFileRepairMode::ClientPipeline, selected);
+  // W=1 forces a replay from zero to encounter the earlier completed
+  // block before a second worker could clear the pending intent.
+  auto run = prepareEcTreeRepair(opened->session, opened->root, label, 0, mask, mode, selected, copy ? 2 : 1);
   ASSERT_OK(run);
-  const auto journalPath = std::filesystem::path(traces_.path().string()) / "repair-pending-copy";
+  const auto journalPath = std::filesystem::path(traces_.path().string()) / label;
   auto made = EcTreeRepairJournal::create(journalPath, *run);
   ASSERT_OK(made);
   auto journal = std::move(*made);
@@ -61,16 +80,31 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   begin.uuid = run->intent.request;
   begin.intent = run->intent;
   ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
-  auto prepare = request<AdvanceEcFileRepairReq>();
-  prepare.uuid = run->prepareRequest;
-  prepare.intent = run->intent;
-  prepare.action = EcFileRepairAdvance::Prepare;
-  auto prepared = blockingWait(metaClient_->advanceEcFileRepair(prepare));
-  ASSERT_OK(prepared);
-  ASSERT_TRUE(prepared->access);
-  const auto fixed = *prepared->access;
+  auto prepare = [&](EcFileRepairAccess &result) {
+    if (direct) {
+      auto req = request<PrepareEcFileRepairDirectReq>();
+      req.uuid = run->prepareRequest;
+      req.intent = run->intent;
+      auto issued = blockingWait(metaClient_->prepareEcFileRepairDirect(req));
+      ASSERT_OK(issued);
+      ASSERT_TRUE(issued->access);
+      result = std::move(issued->access->base);
+    } else {
+      auto req = request<AdvanceEcFileRepairReq>();
+      req.uuid = run->prepareRequest;
+      req.intent = run->intent;
+      req.action = EcFileRepairAdvance::Prepare;
+      auto issued = blockingWait(metaClient_->advanceEcFileRepair(req));
+      ASSERT_OK(issued);
+      ASSERT_TRUE(issued->access);
+      result = std::move(*issued->access);
+    }
+  };
+  EcFileRepairAccess fixed;
+  ASSERT_NO_FATAL_FAILURE(prepare(fixed));
   const auto targetsBytes = serde::serialize(fixed.targets);
-  const auto target = access(fixed.targets[healthy]);
+  const auto target = access(fixed.targets[shard]);
+  const auto &write = fixed.writes[shard];
   ASSERT_EQ(target.integrity.wholeLength, shardBytes);
   ASSERT_EQ(target.integrity.blockCount, 2);
   const auto accounting = [&]() -> Result<uint64_t> {
@@ -83,13 +117,13 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   // First observe one actual, successful write to this very allocation. The
   // wrapper only records its call-site dev/ino/offset; the real Append response
   // below, not the wrapper, proves the completed prefix before arming EIO.
-  ASSERT_OK(blockingWait(storageClient_->beginEcStageV2Controlled({target, fixed.writes[healthy]}, control())));
+  ASSERT_OK(blockingWait(storageClient_->beginEcStageV2Controlled({target, write}, control())));
   fault::captureNext(classDirectory, firstBytes);
-  storage::EcAppendStageV2Req append{target, 0, {}, fixed.writes[healthy]};
+  storage::EcAppendStageV2Req append{target, 0, {}, write};
   append.payload.data = firstBytes;
   auto prefix = blockingWait(storageClient_->appendEcStageV2Controlled(std::move(append), control()));
   ASSERT_OK(prefix);
-  ASSERT_OK(storage::validateEcStageStateV2(*prefix, target, fixed.writes[healthy].claims));
+  ASSERT_OK(storage::validateEcStageStateV2(*prefix, target, write.claims));
   ASSERT_EQ(prefix->prefixBytes, blockBytes);
   ASSERT_FALSE(prefix->pendingBlock);
   ASSERT_FALSE(prefix->needsReconcile);
@@ -112,15 +146,14 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   ASSERT_EQ(refused.device, captured.device);
   ASSERT_EQ(refused.inode, captured.inode);
   ASSERT_EQ(refused.offset, captured.offset + blockBytes);
-  auto pending = blockingWait(storageClient_->queryEcStageV2Controlled({target, fixed.writes[healthy]}, control()));
+  auto pending = blockingWait(storageClient_->queryEcStageV2Controlled({target, write}, control()));
   ASSERT_OK(pending);
-  ASSERT_OK(storage::validateEcStageStateV2(*pending, target, fixed.writes[healthy].claims));
+  ASSERT_OK(storage::validateEcStageStateV2(*pending, target, write.claims));
   ASSERT_EQ(pending->state, 1);
   ASSERT_EQ(pending->prefixBytes, blockBytes);
   ASSERT_TRUE(pending->pendingBlock);
   ASSERT_TRUE(pending->needsReconcile);
-  auto confirmed =
-      blockingWait(storageClient_->reconcileEcStageV2Controlled({target, fixed.writes[healthy]}, control()));
+  auto confirmed = blockingWait(storageClient_->reconcileEcStageV2Controlled({target, write}, control()));
   ASSERT_OK(confirmed);
   ASSERT_FALSE(confirmed->needsReconcile);
   ASSERT_TRUE(confirmed->pendingBlock);  // Reconcile must not invent completed bytes.
@@ -137,7 +170,7 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   const auto sequence = journal->latest()->sequence;
   auto pendingUsed = accounting();
   ASSERT_OK(pendingUsed);
-  EXPECT_EQ(*pendingUsed, *initialUsed);  // This healthy stage has not been sealed.
+  EXPECT_EQ(*pendingUsed, *initialUsed);  // This allocation has not been sealed.
 
   // No client coroutine or Engine/fd lease survives this boundary. The fixture
   // stops/joins the real service and StorageOperator, closes the real Engine,
@@ -152,11 +185,10 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   EXPECT_EQ(serde::serialize(journal->record()), runBytes);
   ASSERT_TRUE(journal->latest());
   EXPECT_EQ(journal->latest()->sequence, sequence);
-  prepared = blockingWait(metaClient_->advanceEcFileRepair(prepare));
-  ASSERT_OK(prepared);
-  ASSERT_TRUE(prepared->access);
-  EXPECT_EQ(serde::serialize(prepared->access->targets), targetsBytes);
-  const auto recoveredWrite = prepared->access->writes[healthy];
+  EcFileRepairAccess renewed;
+  ASSERT_NO_FATAL_FAILURE(prepare(renewed));
+  EXPECT_EQ(serde::serialize(renewed.targets), targetsBytes);
+  const auto &recoveredWrite = renewed.writes[shard];
   auto reopened = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
   ASSERT_OK(reopened);
   ASSERT_EQ(reopened->state, 1);
@@ -171,20 +203,25 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   client = std::move(*connected);
-  {
+  if (copy) {
     std::lock_guard lock(controlFault_.mutex);
-    controlFault_.obscureCopyBegin = fixed.targets[healthy + 1].fragment.identity.allocation;
+    controlFault_.obscureCopyBegin = fixed.targets[shard + 1].fragment.identity.allocation;
   }
   auto completed = client->repair(*journal, ctl(), true);
   ASSERT_FALSE(completed.failure) << completed.failure->describe();
-  {
+  if (copy) {
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_EQ(controlFault_.confirmedCopyBegins, 2u);
+    // One reopened pending slot, one lost Begin, and eight fresh reservations.
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyBegin).apiInvocations, 11u);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyReconcile).succeeded, 2u);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 19u);
+  } else {
+    const auto targets = mask == 1 ? 1u : 2u;
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeSeal).succeeded, targets);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeAppend).apiInvocations, direct ? 0u : 2 * targets - 1);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 2 * (12 - targets));
   }
-  // One reopened pending slot, one lost Begin, and eight fresh reservations.
-  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyBegin).apiInvocations, 11u);
-  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyReconcile).succeeded, 2u);
-  EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 19u);
   const auto replayed = fault::observation();
   ASSERT_EQ(replayed.captures, 1);
   ASSERT_EQ(replayed.failures, 0);
@@ -258,5 +295,5 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
   RecordProperty("pending_fault", "one exact-inode/offset/payload pwrite EIO after actual Intent WAL; not power loss");
   RecordProperty("pending_recovery",
-                 "same journal, allocation UUID, inode/offset and Engine identity; twelve actual reads");
+                 "same journal, allocation UUID, inode/offset and Engine identity; 12 shards, 24 block reads");
 }

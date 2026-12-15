@@ -44,6 +44,9 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
   std::optional<EcStageStateV2> beginReply;
   std::optional<EcStageStateV2> queryReply;
   std::optional<EcStageStateV2> reconcileReply;
+  std::optional<EcStageStateV2> appendReply;
+  uint32_t lastAppend = UINT32_MAX;
+  uint8_t lastDirectMask = 0;
   void note(std::string method, const Control &control) {
     calls.push_back({std::move(method), control.transport, control.deadline, control.helperBootDeadlineMicros});
   }
@@ -76,8 +79,10 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
     if (reconcileReply) co_return *reconcileReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
-  CoTryTask<EcStageStateV2> appendEcStageV2Controlled(EcAppendStageV2Req, Control c) override {
+  CoTryTask<EcStageStateV2> appendEcStageV2Controlled(EcAppendStageV2Req request, Control c) override {
     note("append", c);
+    lastAppend = request.blockIndex;
+    if (appendReply) co_return *appendReply;
     co_return makeError(StorageCode::kEcSealOutcomeUnknown);
   }
   CoTryTask<EcFragmentReceiptV2> sealEcStageV2Controlled(EcSealStageV2Req, Control c) override {
@@ -104,6 +109,7 @@ class CapturingStorage final : public storage::client::StorageClientInMem {
                                                                   Control c,
                                                                   bool &dispatched) override {
     note("clocked-direct", c);
+    lastDirectMask = request.activeTargetMask;
     EXPECT_EQ(request.version, kEcHelperClockedDirectVersion);
     EXPECT_EQ(request.deadlineUnixMillis, 0u);
     EXPECT_FALSE(dispatched);
@@ -485,6 +491,74 @@ TEST(TestEcNativeTransportPolicy, RepairPolicyReachesRecoveryStagesAndBothHelper
   }
 }
 
+TEST(TestEcNativeTransportPolicy, PendingIntentResumesAtTheFirstUnconfirmedBlock) {
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  storage::client::StorageClient::Config config;
+  auto client = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+  auto data = repair_test::makeData(kEcIntegrityBlockBytes + 37, {0});
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  std::array<uint8_t, 32> secret;
+  secret.fill(71);
+  EcCapabilityKey key(secret);
+  EcRepairNativeBindings bindings;
+  for (size_t i = 0; i != data.input.sources.size(); ++i) {
+    const auto &source = data.input.sources[i];
+    auto read = grant(data.input, source, uint16_t(EcGrantRightV2::ReadBlock), key);
+    ASSERT_OK(read);
+    bindings.sources[i].request = access(source);
+    bindings.sources[i].grant = *read;
+  }
+  const auto &target = data.input.targets[0];
+  auto write = grant(data.input, target, kEcSharedRepairTargetRights, key);
+  ASSERT_OK(write);
+  bindings.targets[0] = {access(target), *write};
+  auto repair = NativeEcRepairTransport::create(*plan, client, bindings);
+  ASSERT_OK(repair);
+  EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+  EcStageStateV2 pending;
+  pending.receipt = repair_test::receipt(target);
+  pending.state = 1;
+  pending.revision = 4;
+  pending.prefixBytes = kEcIntegrityBlockBytes;
+  pending.pendingBlock = true;
+  pending.needsReconcile = true;
+  client->beginReply = client->queryReply = pending;
+  pending.needsReconcile = false;
+  client->reconcileReply = pending;
+  ASSERT_OK(blockingWait((*repair)->begin(*plan, 0, control)));
+  ASSERT_EQ(client->calls.size(), 3u);
+  EXPECT_EQ(client->calls[1].method, "query");
+  EXPECT_EQ(client->calls[2].method, "reconcile");
+  client->calls.clear();
+
+  // A duplicate would return the unchanged pending status. The client must
+  // still validate the reconstructed bytes before omitting this append.
+  client->appendReply = pending;
+  auto first = repair_test::blockBytes(data, target, 0);
+  ASSERT_OK(blockingWait((*repair)->append(*plan, 0, 0, first, control)));
+  first[0] ^= 1;
+  EXPECT_FALSE(blockingWait((*repair)->append(*plan, 0, 0, first, control)));
+  ASSERT_TRUE(client->calls.empty());
+  client->appendReply->pendingBlock = false;
+  client->appendReply->revision = 5;
+  client->appendReply->prefixBytes = target.integrity.wholeLength;
+  const auto tail = repair_test::blockBytes(data, target, 1);
+  ASSERT_OK(blockingWait((*repair)->append(*plan, 0, 1, tail, control)));
+  ASSERT_EQ(client->calls.size(), 1u);
+  EXPECT_EQ(client->lastAppend, 1u);
+
+  // Starting over invalidates this attempt's snapshot before any RPC.
+  client->reconcileReply->receipt.identity.allocation = Uuid::random();
+  ASSERT_ERROR(blockingWait((*repair)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+  client->calls.clear();
+  client->appendReply = pending;
+  ASSERT_ERROR(blockingWait((*repair)->append(*plan, 0, 0, repair_test::blockBytes(data, target, 0), control)),
+               StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_EQ(client->lastAppend, 0u);
+  ASSERT_EQ(client->calls.size(), 1u);
+}
+
 TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplacementOutputs) {
   auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
   storage::client::StorageClient::Config config;
@@ -587,6 +661,38 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
     }
     ASSERT_OK(blockingWait((*suffix)->helperDirectBlock(*plan, 0, control)));
     EXPECT_TRUE(client->calls.empty());
+
+    // Without optional prefix reuse, omit duplicates only for the allocation
+    // with an outstanding intent. Its intent itself must always be replayed.
+    auto retry = bind(*direct);
+    ASSERT_OK(retry);
+    for (uint8_t i = 0; i < p.targetCount; ++i) {
+      auto next = partial;
+      next.receipt = repair_test::receipt(p.targets[i]);
+      next.pendingBlock = i == 0;
+      if (next.pendingBlock) ++next.revision;
+      next.needsReconcile = true;
+      client->beginReply = client->queryReply = next;
+      next.needsReconcile = false;
+      client->reconcileReply = next;
+      ASSERT_OK(blockingWait((*retry)->begin(*plan, i, control)));
+      ASSERT_EQ(client->calls.size(), 3u);
+      client->calls.clear();
+    }
+    if (p.targetCount == 1) {
+      ASSERT_OK(blockingWait((*retry)->helperDirectBlock(*plan, 0, control)));
+      EXPECT_TRUE(client->calls.empty());
+    } else {
+      ASSERT_ERROR(blockingWait((*retry)->helperDirectBlock(*plan, 0, control)), StatusCode::kIOError);
+      ASSERT_EQ(client->calls.size(), 1u);
+      EXPECT_EQ(client->lastDirectMask, 2u);
+      client->calls.clear();
+    }
+    ASSERT_ERROR(blockingWait((*retry)->helperDirectBlock(*plan, 1, control)), StatusCode::kIOError);
+    ASSERT_EQ(client->calls.size(), 1u);
+    EXPECT_EQ(client->lastDirectMask, (1u << p.targetCount) - 1);
+    client->calls.clear();
+    client->queryReply.reset();
 
     partial.receipt = repair_test::receipt(p.targets[0]);
     for (int fault : {0, 1, 2, 3, 4}) {

@@ -13,6 +13,7 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
                                  std::optional<ReadbackFault> fault = std::nullopt);
   void rejectMissingReplacement();
+  void recoverPendingBlock(EcFileRepairMode mode, uint16_t mask, size_t shard);
 };
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
   using namespace hf3fs::client::ec;
