@@ -260,6 +260,46 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   EXPECT_EQ(history->pins, 0u);
 }
 
+TEST_F(TestEcFileTree, RealFdbLiveDataSlotRequiresTreeHoldEvenWithAnExistingReader) {
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
+  ASSERT_OK(slot);
+  const auto key = manifestKey(kv::KeyPrefix::EcTreeManifest, f.birth.object, 0, slot->revision);
+  auto fresh = f.run([&](Tx &t) { return require<EcTreeManifestHolds>(t, key); });
+  ASSERT_OK(fresh);
+  ASSERT_EQ(fresh->treeHolds, 0u);
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto edit = f.edit(*root);
+  edit.replacement = *slot;
+  edit.visibleLength = slot->logicalLength;
+  ASSERT_OK(f.apply(edit, true));
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  const auto first = treeReadIntent(f, *opening, 0, 1);
+  const auto second = treeReadIntent(f, *opening, 0, 1);
+  auto raw = f.engine->createReadWriteTransaction();
+  Tx txn(*raw, TreeReads::transactionProfile());
+  auto retained = blockingWait(TreeReads::acquire(txn, first));
+  ASSERT_OK(retained);
+  ASSERT_TRUE(retained->stripes[0].snapshot);
+  auto live = blockingWait(require<EcTreeManifestHolds>(txn, key));
+  ASSERT_OK(live);
+  ASSERT_EQ(live->treeHolds, 1u);
+  // Model a lost leaf reference without changing the descriptor, allocation
+  // bindings, fragment references, or the read pin. Discard the transaction.
+  live->treeHolds = 0;
+  ASSERT_OK(blockingWait(store(txn, key, *live)));
+  auto replay = blockingWait(TreeReads::acquire(txn, first));
+  ASSERT_OK(replay);
+  EXPECT_TRUE(same(*retained, *replay));
+  ASSERT_ERROR(blockingWait(TreeReads::acquire(txn, second)), StatusCode::kDataCorruption);
+}
+
 TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudget) {
   struct Shape {
     uint32_t shardBytes;

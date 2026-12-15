@@ -271,6 +271,10 @@ CoTryTask<EcTreeSlot> EcFileTreeCatalog::lookup(EcTreeContext &context, uint64_t
       if (slot.kind == EcTreeSlotKind::Data) {
         auto checked = co_await installed(context, slot, true);
         CO_RETURN_ON_ERROR(checked);
+        // A manifest can legitimately have no tree holds before installation
+        // or after retirement of its last leaf. Neither is a live Data slot.
+        if (!checked->treeHolds)
+          co_return makeError(StatusCode::kDataCorruption, "live EC tree slot has no manifest hold");
       }
       co_return slot;
     }
