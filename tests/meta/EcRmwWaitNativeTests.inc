@@ -71,15 +71,21 @@ class TestEcRmwCompletion : public TestEcMountedTruncateRecovery {
 TEST_F(TestEcRmwCompletion, BusyObserverFallsBackToReadOnlyQuery) { exercise(Mode::BusyOnce); }
 TEST_F(TestEcRmwCompletion, LostCompletionCannotPublishData) { exercise(Mode::LoseCompletion); }
 TEST_F(TestEcRmwCompletion, DifferentPlanCannotPublishData) { exercise(Mode::WrongCompletion); }
+TEST_F(TestEcRmwCompletion, ReceivingAfterSubmitCannotRestartAnUpload) { exercise(Mode::RegressedCompletion); }
+TEST_F(TestEcRmwCompletion, MissingPatchBlocksCannotPublishData) { exercise(Mode::WrongCoverage); }
 
 class TestEcTruncateCompletion : public TestEcMountedTruncateRecovery {
  protected:
   using Mode = RmwActionTrace::Mode;
 
+  static bool targetsCompletion(Mode mode) {
+    return mode == Mode::LoseCompletion || mode == Mode::WrongCompletion || mode == Mode::WrongCoverage;
+  }
+
   void arm(Mode mode) {
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.rmwActions = RmwActionTrace{mode};
-    controlFault_.rmwActions->delaySubmitReply = mode == Mode::LoseCompletion || mode == Mode::WrongCompletion;
+    controlFault_.rmwActions->delaySubmitReply = targetsCompletion(mode);
   }
 
   RmwActionTrace actions() {
@@ -104,7 +110,7 @@ class TestEcTruncateCompletion : public TestEcMountedTruncateRecovery {
     EXPECT_GE(trace.waited, 1u);
     EXPECT_LE(trace.waited, trace.submitted);
     EXPECT_EQ(trace.injected, mode == Mode::Observe ? 0u : 1u);
-    const bool targeted = mode == Mode::LoseCompletion || mode == Mode::WrongCompletion;
+    const bool targeted = targetsCompletion(mode);
     EXPECT_EQ(trace.delayed, targeted ? 1u : 0u);
     if (targeted) {
       EXPECT_EQ(trace.submitted, 1u);
@@ -169,6 +175,7 @@ TEST_F(TestEcTruncateCompletion, PublishedConflictKeepsTheOriginalTail) { exerci
 TEST_F(TestEcTruncateCompletion, BusyObserverKeepsTheOriginalTail) { exercise(Mode::BusyOnce); }
 TEST_F(TestEcTruncateCompletion, LostCompletionFencesTheTail) { exercise(Mode::LoseCompletion); }
 TEST_F(TestEcTruncateCompletion, DifferentPlanFencesTheTail) { exercise(Mode::WrongCompletion); }
+TEST_F(TestEcTruncateCompletion, PatchBlocksCannotPublishATruncation) { exercise(Mode::WrongCoverage); }
 
 TEST_F(TestEcTruncateCompletion, ExtendingAHoleDoesNotStartAWorker) {
   metaConfig_.set_ec_truncate_completion_wait(true);

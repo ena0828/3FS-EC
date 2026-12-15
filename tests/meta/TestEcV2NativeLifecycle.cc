@@ -656,7 +656,7 @@ struct SharedReadTrace {
 };
 
 struct RmwActionTrace {
-  enum class Mode { Observe, BusyOnce, LoseCompletion, WrongCompletion };
+  enum class Mode { Observe, BusyOnce, LoseCompletion, WrongCompletion, RegressedCompletion, WrongCoverage };
   Mode mode = Mode::Observe;
   size_t submitted = 0, queried = 0, waited = 0, completed = 0, injected = 0;
   bool delaySubmitReply = false;
@@ -924,6 +924,16 @@ class ControlFailureStorageService : public storage::StorageService {
         if (record->mode == Mode::WrongCompletion) {
           ++record->injected;
           response->result->planDigest[0] ^= 1;
+        }
+        // Keep the actual plan, digest and successful worker execution.
+        if (!record->injected && !response->result->executionError) {
+          if (record->mode == Mode::RegressedCompletion) {
+            ++record->injected;
+            response->result->state = 1;
+          } else if (record->mode == Mode::WrongCoverage) {
+            ++record->injected;
+            response->result->receivedBlocks ^= 1;
+          }
         }
       }
     }

@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "MetaOperator.h"
+#include "client/storage/EcRmwProgress.h"
 #include "client/storage/EcRmwTransport.h"
 #include "meta/components/EcMutationSourceDrain.h"
 #include "meta/components/EcRmwPlanIssuer.h"
@@ -308,8 +309,12 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
       install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
       auto installed = co_await ecRmwTransport_->install(*address, std::move(install), control);
       CO_RETURN_ON_ERROR(installed);
-      if (installed->planId != i.plan || installed->planDigest != issued->observed.plan->digest())
-        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      const auto validProgress = [&](const storage::EcRmwStatus &reply, uint8_t minimumState) {
+        return reply.planId == i.plan && reply.planDigest == issued->observed.plan->digest() &&
+               storage::client::validEcRmwProgress(reply, 0, minimumState);
+      };
+      if (!validProgress(*installed, 1)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      if (installed->executionError) co_return makeError(Status(installed->executionError));
       CO_RETURN_ON_ERROR(ready(control));
       storage::EcRmwActionReq submit;
       submit.planId = i.plan;
@@ -317,11 +322,8 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
       submit.action = storage::EcRmwActionRequest::Submit;
       auto status = co_await ecRmwTransport_->action(*address, std::move(submit), control);
       CO_RETURN_ON_ERROR(status);
-      const auto samePlan = [&](const storage::EcRmwStatus &reply) {
-        return reply.planId == i.plan && reply.planDigest == issued->observed.plan->digest() &&
-               reply.state >= 1 && reply.state <= 4;
-      };
-      if (!samePlan(*status)) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      if (!validProgress(*status, std::max<uint8_t>(2, installed->state)))
+        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
       if (status->executionError) co_return makeError(Status(status->executionError));
       // One read-only observation per advance. The caller still owns the
       // original journal, deadline and retry budget, including on Busy.
@@ -339,7 +341,7 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
           if (observed.error().code() != StorageClientCode::kResourceBusy)
             co_return makeError(StorageCode::kEcSealOutcomeUnknown);
         } else {
-          if (!samePlan(*observed) || observed->state < status->state)
+          if (!validProgress(*observed, status->state))
             co_return makeError(StorageCode::kEcSealOutcomeUnknown);
           if (observed->executionError) co_return makeError(Status(observed->executionError));
           status = std::move(observed);

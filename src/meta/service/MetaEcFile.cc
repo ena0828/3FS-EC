@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "MetaOperator.h"
+#include "client/storage/EcRmwProgress.h"
 #include "client/storage/EcRmwTransport.h"
 #include "meta/components/EcMutationSourceDrain.h"
 #include "meta/components/EcRmwPlanIssuer.h"
@@ -358,8 +359,9 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
     auto installed = co_await ecRmwTransport_->install(*address, std::move(install), control);
     CO_RETURN_ON_ERROR(installed);
-    if (installed->planId != p.planId || installed->planDigest != issued->observed.plan->digest())
-      co_return makeError(StorageCode::kEcSealOutcomeUnknown, "RMW install response changed its fixed plan");
+    if (installed->planId != p.planId || installed->planDigest != issued->observed.plan->digest() ||
+        !storage::client::validEcRmwProgress(*installed, issued->observed.plan->patchBlocks(), 1))
+      co_return makeError(StorageCode::kEcSealOutcomeUnknown, "inconsistent RMW install response");
     auto result =
         co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
     CO_RETURN_ON_ERROR(result);

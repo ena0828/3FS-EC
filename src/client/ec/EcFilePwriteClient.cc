@@ -5,6 +5,7 @@
 #include <folly/synchronization/Baton.h>
 #include <thread>
 
+#include "client/storage/EcRmwProgress.h"
 #include "detail/EcFileValidation.h"
 #include "detail/EcPwritePoll.h"
 
@@ -339,19 +340,27 @@ Result<Void> EcFilePwriteClient::upload(EcFilePwriteJournal &j,
   req.action = storage::EcRmwActionRequest::Query;
   auto status = blockingWait(transport_->action(destination, req, rpcControl()));
   if (!status) return makeError(std::move(status.error()));
+  constexpr size_t blockBytes = storage::kEcRmwPatchBlockBytes;
+  const size_t blocks = input.size() / blockBytes + (input.size() % blockBytes != 0);
   if (status->state == 1) {
+    if (!storage::client::validEcRmwProgress(*status, blocks, 1))
+      return makeError(StorageCode::kEcSealOutcomeUnknown);
     // Plan replay may reset Receiving; therefore upload the COMPLETE original
     // child patch on every explicit resume, never trust volatile receivedBlocks.
-    for (size_t offset = 0; offset < input.size(); offset += 64u * 1024) {
+    for (size_t offset = 0; offset < input.size(); offset += blockBytes) {
       RETURN_ON_ERROR(active(control));
       storage::EcRmwPutReq req;
       req.planId = c.intent.plan;
       req.grant = worker.grant;
-      req.blockIndex = uint32_t(offset / (64u * 1024));
-      const auto bytes = input.subspan(offset, std::min<size_t>(64u * 1024, input.size() - offset));
+      req.blockIndex = uint32_t(offset / blockBytes);
+      const auto bytes = input.subspan(offset, std::min(blockBytes, input.size() - offset));
       req.payload.data.assign(bytes.begin(), bytes.end());
       auto sent = blockingWait(transport_->put(destination, std::move(req), rpcControl()));
       if (!sent) return makeError(std::move(sent.error()));
+      if (!storage::client::validEcRmwProgress(*sent, blocks, 1))
+        return makeError(StorageCode::kEcSealOutcomeUnknown);
+      if (sent->executionError) return makeError(Status(sent->executionError));
+      if (sent->state != 1 || !sent->receivedBlocks) return makeError(StorageCode::kEcSealOutcomeUnknown);
     }
     RETURN_ON_ERROR(active(control));
     req.action = storage::EcRmwActionRequest::Submit;
@@ -359,8 +368,12 @@ Result<Void> EcFilePwriteClient::upload(EcFilePwriteJournal &j,
     status = blockingWait(transport_->action(destination, req, rpcControl()));
     if (!status) return makeError(std::move(status.error()));
   }
-  while (status->state != 4) {
-    if (status->state < 1 || status->state > 4) return makeError(StatusCode::kDataCorruption);
+  uint8_t minimumState = 2;
+  for (;;) {
+    if (!storage::client::validEcRmwProgress(*status, blocks, minimumState))
+      return makeError(StorageCode::kEcSealOutcomeUnknown);
+    if (status->state == 4) break;
+    minimumState = status->state;
     const auto now = std::chrono::steady_clock::now();
     if (detail::useEcRmwWait(control, status->state, now)) {
       req.action = storage::EcRmwActionRequest::Wait;

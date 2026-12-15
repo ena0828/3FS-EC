@@ -238,6 +238,7 @@ CLIENT_MANDATORY |= {
     "EcHealthyCopy.OnlyAnAdjacentUnconfirmedBeginMayReachTheBarrier",
     "TestEcReadSpool.ReopensNamespaceWithMaximumEscapedCluster",
     "TestEcFilePwritePoll.WaitRequiresAnOptedInRunningJobAndTimeForTheReply",
+    "TestEcFilePwritePoll.CompleteCoverageIsRequiredOnlyAfterAcceptedExecution",
     "TestEcBlockRead.VerifiedPaddingHedgesTwoStalledRowsAndKeepsTheExistingLease",
     "TestEcBlockRead.VerifiedZeroColumnHasNoSyntheticReceiptsAndCannotSkipAdmission",
 } | {

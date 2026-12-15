@@ -7,6 +7,7 @@
 
 #include "client/ec/EcFilePwriteClient.h"
 #include "client/ec/detail/EcPwritePoll.h"
+#include "client/storage/EcRmwProgress.h"
 #include "client/storage/StorageClientInMem.h"
 #include "fbs/meta/MockService.h"
 #include "tests/FakeMgmtdClient.h"
@@ -16,6 +17,35 @@ namespace hf3fs::client::ec {
 namespace {
 using namespace std::chrono_literals;
 using PollClock = std::chrono::steady_clock;
+
+TEST(TestEcFilePwritePoll, CompleteCoverageIsRequiredOnlyAfterAcceptedExecution) {
+  using storage::client::validEcRmwProgress;
+  storage::EcRmwStatus reply;
+  for (auto blocks : {0u, 1u, storage::kEcRmwMaxPatchBlocks}) {
+    for (unsigned state = 0; state < 256; ++state) {
+      reply.state = uint8_t(state);
+      reply.executionError = 0;
+      reply.receivedBlocks = blocks;
+      for (unsigned minimum = 0; minimum <= 5; ++minimum)
+        EXPECT_EQ(validEcRmwProgress(reply, blocks, uint8_t(minimum)), minimum >= 1 && minimum <= state && state <= 4);
+      reply.receivedBlocks = blocks + 1;
+      EXPECT_FALSE(validEcRmwProgress(reply, blocks, 1));
+      if (blocks) {
+        reply.receivedBlocks = blocks - 1;
+        EXPECT_EQ(validEcRmwProgress(reply, blocks, 1), state == 1);
+      }
+      reply.receivedBlocks = 0;
+      reply.executionError = StorageClientCode::kResourceBusy;
+      EXPECT_EQ(validEcRmwProgress(reply, blocks, 1), state == 4);
+      reply.receivedBlocks = blocks + 1;
+      EXPECT_FALSE(validEcRmwProgress(reply, blocks, 1));
+    }
+  }
+  reply.state = 1;
+  reply.executionError = 0;
+  reply.receivedBlocks = 0;
+  EXPECT_FALSE(validEcRmwProgress(reply, storage::kEcRmwMaxPatchBlocks + 1, 1));
+}
 
 TEST(TestEcFilePwritePoll, WaitRequiresAnOptedInRunningJobAndTimeForTheReply) {
   const auto now = PollClock::now();
