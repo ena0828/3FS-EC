@@ -673,6 +673,14 @@ impl ImmutableStagingEngine {
             return Ok(Some(slot));
         }
         let record = self.0.engine.meta_store.stage_record(key)?;
+        self.finish_slot_lookup(key, record)
+    }
+
+    fn finish_slot_lookup(
+        &self,
+        key: &[u8],
+        record: Option<StageRecord>,
+    ) -> ImmutableStageResult<Option<Arc<Mutex<StageSlot>>>> {
         let mut registry = self.lock_registry()?;
         // A concurrent Begin may have installed its holder while the lookup
         // was reading RocksDB. Always prefer that serialized runtime slot.
@@ -899,6 +907,15 @@ impl ImmutableStagingEngine {
         let _permit = self.permit()?;
         before_lookup();
         let existing = self.lookup_slot(key)?;
+        self.begin_after_lookup(key, spec, existing)
+    }
+
+    fn begin_after_lookup(
+        &self,
+        key: &[u8],
+        spec: &ImmutableStageSpec,
+        existing: Option<Arc<Mutex<StageSlot>>>,
+    ) -> ImmutableStageResult<ImmutableStageStatus> {
         let (slot, inserted) = if let Some(slot) = existing {
             (slot, false)
         } else {
