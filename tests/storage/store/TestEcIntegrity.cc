@@ -4,6 +4,7 @@
 #include "fbs/storage/EcIntegrity.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "meta/components/EcPublicationShard.h"
+#include "tests/EcRepairTestData.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
@@ -116,6 +117,7 @@ TEST(TestEcIntegrity, ReadbackRejectsInconsistentWholeCrcEvenWithMatchingRoot) {
   ASSERT_OK(root);
   desc->root = *root;
   ASSERT_OK(verifyEcIntegrityBlock(identity(), *desc, 0, "123456789"));
+  ASSERT_ERROR(validateEcCombinedCrc32c(*desc), StatusCode::kDataCorruption);
   ASSERT_ERROR(validateEcReadbackDescriptorV2(identity(), *desc), StatusCode::kDataCorruption);
   auto [req, read] = publicationRead(*desc);
   read.payload.data = "123456789";
@@ -127,9 +129,38 @@ TEST(TestEcIntegrity, ReadbackRejectsInconsistentWholeCrcEvenWithMatchingRoot) {
   meta::server::EcPublicationShard shard(req.request.identity, *desc, bytes);
   ASSERT_ERROR(shard.append(req, std::move(read)), StatusCode::kDataCorruption);
   EXPECT_TRUE(bytes.empty());
+
+  // The same committed contradiction is unacceptable on either side of
+  // a repair. Rebind the entire fixture to the golden vector's coordinates.
+  for (bool source : {false, true}) {
+    auto data = repair_test::makeData(9, {uint16_t(source ? 0 : 10)});
+    auto &plan = data.input;
+    EcRepairFragment *row = nullptr;
+    auto rebind = [&](EcRepairFragment &f) {
+      auto &id = f.identity;
+      id.object = identity().object;
+      id.stripe = identity().stripe;
+      id.generation = identity().generation;
+      if (id.shard == 10) row = &f;
+      auto valid = computeEcIntegrity(id, data.shards[id.shard]);
+      ASSERT_OK(valid);
+      f.integrity = *valid;
+    };
+    for (auto &f : plan.sources) ASSERT_NO_FATAL_FAILURE(rebind(f));
+    ASSERT_NO_FATAL_FAILURE(rebind(plan.targets[0]));
+    ASSERT_NE(row, nullptr);
+    ASSERT_OK(EcRepairPlan::create(plan));
+    row->integrity = *desc;
+    ASSERT_OK(validateEcIntegrity(row->identity, row->integrity));
+    ASSERT_ERROR(EcRepairPlan::create(plan), StatusCode::kDataCorruption);
+  }
 }
 
 TEST(TestEcIntegrity, ReadbackCombinesDistinctBlocksAndShortTails) {
+  EcIntegrityDescriptor empty;
+  ASSERT_OK(validateEcCombinedCrc32c(empty));
+  empty.blockCount = kEcIntegrityMaxBlocks + 1;
+  ASSERT_ERROR(validateEcCombinedCrc32c(empty), StatusCode::kInvalidArg);
   std::string input(kEcFragmentRpcMaxBytes, '\0');
   uint32_t word = 17;
   for (char &byte : input) {

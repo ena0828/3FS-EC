@@ -41,10 +41,15 @@ Result<Void> validateEcReadBlockV2(const EcReadBlockResultV2 &result, const EcRe
 Result<Void> validateEcReadbackDescriptorV2(const EcFragmentIdentity &identity,
                                             const EcIntegrityDescriptor &descriptor) {
   RETURN_ON_ERROR(validateEcIntegrity(identity, descriptor));
-  // Format 1 stores finalized Castagnoli CRCs. The concatenation identity
-  // uses those values directly, starting with the finalized CRC of empty input.
-  uint32_t whole = 0;
-  for (size_t i = 0; i < descriptor.blockCount; ++i) {
+  return validateEcCombinedCrc32c(descriptor);
+}
+
+Result<Void> validateEcCombinedCrc32c(const EcIntegrityDescriptor &descriptor) {
+  if (descriptor.blockCount > descriptor.blocks.size()) return makeError(StatusCode::kInvalidArg);
+  // Format 1 stores finalized Castagnoli CRCs. A one-block fragment needs
+  // just one comparison. The finalized CRC of empty input is zero.
+  uint32_t whole = descriptor.blockCount ? descriptor.blocks[0].crc32c : 0;
+  for (size_t i = 1; i < descriptor.blockCount; ++i) {
     const auto &block = descriptor.blocks[i];
     whole = folly::crc32c_combine(whole, block.crc32c, block.validLength);
   }

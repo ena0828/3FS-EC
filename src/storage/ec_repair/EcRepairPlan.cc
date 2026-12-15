@@ -10,6 +10,7 @@
 #include "EcClientBlock.h"
 #include "EcClientBlockSlot.h"
 #include "fbs/storage/EcHelper.h"
+#include "fbs/storage/EcStageValidationV2.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -47,6 +48,7 @@ Result<Void> fragment(std::string &out,
                       std::span<const EcScopeEndpoint> endpoints) {
   // The digest builder validates the identity, layout and descriptor root.
   CHECK_RESULT(descriptorDigest, digestEcIntegrityV2(value.identity, value.integrity));
+  RETURN_ON_ERROR(validateEcCombinedCrc32c(value.integrity));
   if (value.operationId.is_nil() || value.writerNamespace.is_nil() || value.identity.shard >= 12 ||
       value.integrity.wholeLength == 0 || value.integrity.wholeLength > EcCodec::kMaxShardBytes ||
       std::none_of(endpoints.begin(), endpoints.end(), [&](const auto &item) {

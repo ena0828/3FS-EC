@@ -358,10 +358,11 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
     if (rows == 0 || (shard < 10 && shard >= rows)) {
       const auto zeros = detail::ecZeroBlock(*length);
       CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(expected.identity, expected.integrity, block, zeros));
+      std::string payload(zeros);
       CO_RETURN_ON_ERROR(check(plan, control));
       // No storage API invocation or returned payload can be attributed to this row.
       metric.success();
-      co_return std::string(zeros);
+      co_return std::move(payload);
     }
   }
   // Use the same repair controls as Begin and Append. A foreground read's
@@ -371,8 +372,8 @@ CoTryTask<std::string> NativeEcRepairTransport::read(Plan plan,
   CO_RETURN_ON_ERROR(result);
   // The request above binds the plan's allocation, exact route and block.
   CO_RETURN_ON_ERROR(validateEcReadBlockV2(*result, *request));
-  CO_RETURN_ON_ERROR(check(plan, control));
   CO_RETURN_ON_ERROR(receipt(expected, result->receipt));
+  CO_RETURN_ON_ERROR(check(plan, control));
   metric.validated(result->payload.data.size());
   metric.success();
   co_return std::move(result->payload.data);

@@ -8,6 +8,7 @@
 #include "detail/EcStripeReadAssembly.h"
 #include "detail/EcVerifiedPadding.h"
 #include "fbs/meta/EcRequestDigest.h"
+#include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::client::ec::detail {
@@ -365,6 +366,10 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   // logical output. Individual route failures are delivered only at attempts.
   auto initial = makeEcBlockReadInput(pinned, grants, routes, 0);
   CO_RETURN_ON_ERROR(initial);
+  // A root can commit to inconsistent per-block and whole CRCs. Check the
+  // relation once per pin, even for a direct read of just one byte.
+  for (const auto &fragment : pinned.manifest.fragments)
+    CO_RETURN_ON_ERROR(storage::validateEcCombinedCrc32c(fragment.integrity));
   const auto blocks = pinned.manifest.fragments[0].integrity.blockCount;
   EcBlockRead::Limits bounds;
   bounds.maxOperations = storage::kEcIntegrityMaxBlocks;
