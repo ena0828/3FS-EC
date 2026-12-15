@@ -76,6 +76,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
     if (fuseConfig.enable_writeback_cache())
       return makeError(StatusCode::kInvalidArg, "EC mount read requires writeback cache disabled");
     const auto &ec = fuseConfig.ec_read();
+    ecFlatRangeRead = ec.range_read();
     client::ec::EcReadSpool::Limits limits{ec.retained_runs(), ec.outstanding_runs(), ec.logical_spool_bytes()};
     auto opened = ec.create_state() ? client::ec::EcReadSpool::create(ec.state_directory(), appInfo.clusterId, limits)
                                     : client::ec::EcReadSpool::open(ec.state_directory(), appInfo.clusterId, limits);
@@ -377,8 +378,10 @@ Result<Void> FuseClients::stop() noexcept {
 }
 
 client::ec::EcStripeControl FuseClients::ecControl() const {
-  return {std::chrono::steady_clock::now() + ecOperationTime, cancelIos.getToken(), ecStorageTransport,
-          ecReadQuorumFirst};
+  client::ec::EcStripeControl control{std::chrono::steady_clock::now() + ecOperationTime, cancelIos.getToken(),
+                                      ecStorageTransport, ecReadQuorumFirst};
+  control.flatRangeRead = ecFlatRangeRead;
+  return control;
 }
 CoTask<void> FuseClients::retireDeliveredEcRead(client::ec::EcReadReceipt receipt, flat::UserInfo user, bool allT2) {
   if (!ecRetireCompleted || !allT2 || !ecDispatcher) co_return;

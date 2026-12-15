@@ -1,5 +1,6 @@
 #include "EcStripeClient.h"
 
+#include "EcFilePlanning.h"
 #include "detail/EcStripeClientCore.h"
 #include "storage/ec_codec/EcCodec.h"
 
@@ -45,6 +46,7 @@ EcStripeReadOutput &EcStripeReadOutput::operator=(EcStripeReadOutput &&other) no
     pinned = std::move(other.pinned);
     contentSha256 = other.contentSha256;
     readyElapsed = other.readyElapsed;
+    verifiedWholeStripe = other.verifiedWholeStripe;
   }
   return *this;
 }
@@ -174,6 +176,26 @@ CoTask<EcStripeMutationOutcome> EcStripeClient::repair(EcStripeRepair request, E
 }
 Result<EcStripeReadSession> EcStripeClient::startRead(EcStripePinIds request, EcStripeControl control) {
   return core_->startRead(std::move(request), control);
+}
+Result<EcStripeReadSession> EcStripeClient::startFlatRead(EcStripePinIds request,
+                                                          EcStripeControl control,
+                                                          const meta::EcRangeStripe &fixed,
+                                                          uint32_t shardBytes,
+                                                          const EcFileSlice &slice) {
+  if (!control.flatRangeRead || control.verifyWholeStripe || slice.stripe != request.stripe ||
+      !slice.length || slice.length >= fixed.logicalLength || slice.offsetInStripe > fixed.logicalLength - slice.length)
+    return makeError(StatusCode::kInvalidArg);
+  try {
+    auto range = std::make_shared<detail::EcPinnedReadRange>();
+    range->offset = slice.offsetInStripe;
+    range->length = slice.length;
+    range->flat = std::make_unique<const meta::EcRangeStripe>(fixed);
+    range->flatShardBytes = shardBytes;
+    control.recoverReadBlocks = false;  // A failed flat direct read requires the whole logical SHA.
+    return core_->startRead(std::move(request), control, std::nullopt, std::move(range));
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  }
 }
 Result<EcStripeReadSession> EcStripeClient::startPinnedRead(EcStripePinIds request,
                                                             meta::AcquireEcReadV2Rsp read,

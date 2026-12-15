@@ -13,7 +13,7 @@ struct EcStripeControl {
   CancellationToken cancellation;
   EcStorageTransportPolicy transport = EcStorageTransportPolicy::TcpOnly;
   bool readQuorumFirst = false;
-  // Verify the whole logical SHA even when a tree read requests only a subrange.
+  // Verify the whole logical SHA even when a file read requests only a subrange.
   bool verifyWholeStripe = false;
   // Pwrite only. Enable after all potential workers support read-only Wait.
   bool waitRmwCompletion = false;
@@ -23,7 +23,12 @@ struct EcStripeControl {
   // Ordinary reads and pinned client repairs only. Admit deterministic
   // padding after checking the original per-block content commitment.
   bool verifiedPadding = false;
+  // Flat file reads only. Trust the pinned publication and verify intersecting
+  // blocks instead of recomputing the full SHA. verifyWholeStripe takes priority.
+  bool flatRangeRead = false;
 };
+
+struct EcFileSlice;
 
 // All IDs are supplied and persisted by the caller. Request UUIDs are separate
 // from the durable operation/pin UUID and are never replaced on a retry.
@@ -111,6 +116,8 @@ class EcStripeReadOutput {
   storage::EcSha256 contentSha256{};
   std::string logicalData;
   std::chrono::steady_clock::duration readyElapsed{};
+  // The pinned contentSha256 is present even when only blocks were verified.
+  bool verifiedWholeStripe = false;
 };
 
 class EcStripeReadSession {
@@ -183,7 +190,10 @@ class EcStripeClient {
 
  private:
   friend struct detail::EcFileClientCore;
-  // Data transport only for an already acquired tree-range pin. No Meta34 or
+  // The flat range already owns the pin but still needs Meta35 for its grants.
+  Result<EcStripeReadSession> startFlatRead(EcStripePinIds, EcStripeControl, const meta::EcRangeStripe &,
+                                            uint32_t shardBytes, const EcFileSlice &);
+  // Data transport only for an already acquired tree-range pin. No Meta35 or
   // Meta36 call belongs to this session; its range owner uses Meta55 for T2.
   Result<EcStripeReadSession> startPinnedRead(EcStripePinIds, meta::AcquireEcReadV2Rsp, EcStripeControl,
                                              std::shared_ptr<detail::EcPinnedReadRange>);

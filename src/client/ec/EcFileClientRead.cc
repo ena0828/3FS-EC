@@ -50,8 +50,12 @@ CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRu
       break;
     }
     const auto &slot = j->record().slots[i];
-    auto session =
-        stripe->startRead({j->record().object, slot.stripe, slot.pin, slot.acquireRequest, slot.releaseRequest}, c);
+    const auto &entry = output.snapshot.stripes[i];
+    const auto &slice = clipped->slices[i];
+    const bool partial = c.flatRangeRead && !c.verifyWholeStripe && slice.length < entry.logicalLength;
+    EcStripePinIds pin{j->record().object, slot.stripe, slot.pin, slot.acquireRequest, slot.releaseRequest};
+    auto session = partial ? stripe->startFlatRead(pin, c, entry, j->record().shardBytes, slice)
+                           : stripe->startRead(pin, c);
     if (!session) {
       error = std::move(session.error());
       break;
@@ -61,20 +65,24 @@ CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRu
       if (!part)
         error = std::move(part.error());
       else {
-        check = validateFileStripe(output.snapshot.stripes[i], *part);
+        check = validateFileStripe(entry, *part, partial ? &slice : nullptr);
         if (!check)
           error = std::move(check.error());
         else {
-          const auto &slice = clipped->slices[i];
-          if (slice.offsetInStripe > part->logicalData.size() ||
-              slice.length > part->logicalData.size() - slice.offsetInStripe ||
+          // Even a full-SHA fallback returns the exact requested subrange.
+          const auto begin = partial ? 0u : slice.offsetInStripe;
+          if (begin > part->logicalData.size() || slice.length > part->logicalData.size() - begin ||
               slice.length > output.data.size() - copied)
             error.emplace(StatusCode::kDataCorruption);
           else {
-            std::memcpy(output.data.bytes().data() + copied,
-                        part->logicalData.data() + slice.offsetInStripe,
-                        slice.length);
+            std::memcpy(output.data.bytes().data() + copied, part->logicalData.data() + begin, slice.length);
             copied += slice.length;
+            if (part->verifiedWholeStripe) {
+              ++output.wholeStripesVerified;
+              if (partial) ++output.wholeReadFallbacks;
+            } else {
+              ++output.partialStripesVerified;
+            }
           }
         }
       }

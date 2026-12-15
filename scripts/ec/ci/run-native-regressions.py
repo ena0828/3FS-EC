@@ -240,6 +240,15 @@ CLIENT_MANDATORY |= {
         "LargeRangeFallbackRejectsIncorrectWholeDigest",
     )
 } | {
+    "TestEcFlatReadClient." + name for name in (
+        "OnlyIntersectingBlocksAndNoChangeToWholeReadDefaults",
+        "ClipsEofAndResumesCrossStripeReadsOnOriginalPins",
+        "RejectsSnapshotWidthAndGrantDriftBeforeStorage",
+        "RequiresWholeStripeAfterCorruptionOrTimeout",
+        "NeverPublishesPartialDataOrRecoversAuthorizationErrors",
+        "JoinsCancelledReadBeforeRetryAndRelease",
+    )
+} | {
     "TestEcTreeRepairJournal." + name for name in (
         "FailedInitialWriteDoesNotOccupyTheReservedPath",
         "NeverReplacesAnExistingDirectoryOrAnUnlockedRecord",

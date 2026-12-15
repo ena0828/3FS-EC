@@ -111,6 +111,9 @@ TEST_F(TestEcFileClientNative, CrossStripeClippedReadVerifiesBytesShaAndEveryAct
   ASSERT_EQ(*actualSha, *expectedSha);
   ASSERT_EQ(read->snapshot.stripeCount, 3);
   ASSERT_EQ(read->snapshot.readableLength, kStripeBytes + 168);
+  ASSERT_EQ(read->wholeStripesVerified, 3u);
+  ASSERT_EQ(read->partialStripesVerified, 0u);
+  ASSERT_EQ(read->wholeReadFallbacks, 0u);
   ASSERT_TRUE(journal->latest()->dataReady);
   ASSERT_TRUE(journal->latest()->localComplete);
   ASSERT_FALSE(journal->latest()->allPinsReleased());
@@ -124,6 +127,22 @@ TEST_F(TestEcFileClientNative, CrossStripeClippedReadVerifiesBytesShaAndEveryAct
   ASSERT_TRUE(input.is_open());
   const std::string persisted((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
   ASSERT_EQ(persisted, expected);
+  {
+    // Reuse all three active pins. Only the last 31 bytes of the first
+    // stripe are partial. The 137-byte final stripe is read in full.
+    auto control = fileControl();
+    control.flatRangeRead = true;
+    auto clipped = blockingWait(fileClient_->read(journal, control));
+    ASSERT_OK(clipped);
+    ASSERT_TRUE(serde::equals(clipped->snapshot, read->snapshot));
+    ASSERT_EQ(clipped->wholeStripesVerified, 2u);
+    ASSERT_EQ(clipped->partialStripesVerified, 1u);
+    ASSERT_EQ(clipped->wholeReadFallbacks, 0u);
+    const auto data = clipped->data.bytes();
+    ASSERT_EQ(std::string_view(reinterpret_cast<const char *>(data.data()), data.size()), expected);
+    ASSERT_EQ(fileClient_->payloadBytes(), 2 * expected.size());
+  }
+  ASSERT_EQ(fileClient_->payloadBytes(), expected.size());
   auto released = blockingWait(fileClient_->releaseRead(journal, fileControl()));
   ASSERT_FALSE(released.failure);
   ASSERT_TRUE(released.allReleased);

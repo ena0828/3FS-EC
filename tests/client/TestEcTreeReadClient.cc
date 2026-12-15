@@ -3,15 +3,20 @@
 #include <bit>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
+#include <utility>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
+#include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
 #include "client/ec/EcFileClient.h"
 #include "client/ec/EcAllocationExport.h"
+#include "client/ec/EcFileRunFactory.h"
+#include "client/ec/detail/EcFileValidation.h"
 #include "client/storage/StorageClientInMem.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/meta/MockService.h"
@@ -278,6 +283,11 @@ TEST(TestEcTreeReadJournal, SnapshotExportBoundsZeroEofAndEightDistinctRevisions
   EXPECT_FALSE(std::filesystem::exists(parent / "duplicate.json"));
 }
 
+struct FlatRange {
+  meta::EcRangeSnapshot fixed;
+  std::vector<meta::AcquireEcReadV2Rsp> reads;
+  std::vector<Uuid> grantRequests, releaseRequests;
+};
 struct TreeCalls {
   meta::EcTreeReadRecord record;
   std::optional<meta::AcquireEcReadV2Rsp> data;
@@ -286,6 +296,7 @@ struct TreeCalls {
   std::vector<meta::AcquireEcTreeReadReq> acquisitions;
   std::vector<meta::QueryEcTreeReadReq> queries;
   std::vector<meta::ReleaseEcTreeReadReq> releases;
+  std::unique_ptr<FlatRange> flat;
 };
 class TreeService final : public meta::MockMetaService {
  public:
@@ -338,16 +349,59 @@ class TreeService final : public meta::MockMetaService {
     rsp.record = calls_->record;
     co_return rsp;
   }
-  CoTryTask<meta::AcquireEcReadV2Rsp> acquireEcReadV2(serde::CallContext &, const meta::AcquireEcReadV2Req &) override {
-    ++calls_->oldAcquire;
-    co_return makeError(StatusCode::kFoundBug, "tree read must never use flat34");
+  CoTryTask<meta::EcRangeRsp> acquireEcRangeV2(serde::CallContext &, const meta::AcquireEcRangeV2Req &req) override {
+    ++calls_->acquire;
+    co_return flatRange(req);
   }
-  CoTryTask<meta::ReleaseEcReadV2Rsp> releaseEcReadV2(serde::CallContext &, const meta::ReleaseEcReadV2Req &) override {
+  CoTryTask<meta::EcRangeRsp> queryEcRangeV2(serde::CallContext &, const meta::QueryEcRangeV2Req &req) override {
+    ++calls_->query;
+    co_return flatRange(req);
+  }
+  CoTryTask<meta::AcquireEcReadV2Rsp> acquireEcReadV2(serde::CallContext &,
+                                                      const meta::AcquireEcReadV2Req &req) override {
+    ++calls_->oldAcquire;
+    if (!calls_->flat) co_return makeError(StatusCode::kFoundBug, "tree read must never use flat35");
+    auto &flat = *calls_->flat;
+    flat.grantRequests.push_back(req.uuid);
+    for (size_t i = 0; i < flat.fixed.stripeCount; ++i) {
+      const auto &s = flat.fixed.stripes[i].snapshot;
+      if (req.object == s.object && req.stripe == s.stripe && req.pin == s.pin && req.client.uuid == s.owner.client)
+        co_return flat.reads.at(i);
+    }
+    co_return makeError(StatusCode::kTokenMismatch);
+  }
+  CoTryTask<meta::ReleaseEcReadV2Rsp> releaseEcReadV2(serde::CallContext &,
+                                                      const meta::ReleaseEcReadV2Req &req) override {
     ++calls_->oldRelease;
-    co_return makeError(StatusCode::kFoundBug, "tree release must never use flat36");
+    if (!calls_->flat) co_return makeError(StatusCode::kFoundBug, "tree release must never use flat36");
+    auto &flat = *calls_->flat;
+    flat.releaseRequests.push_back(req.uuid);
+    for (auto &entry : flat.fixed.stripes) {
+      const auto &s = entry.snapshot;
+      if (req.object != s.object || req.stripe != s.stripe || req.pin != s.pin || req.client.uuid != s.owner.client)
+        continue;
+      entry.state = meta::EcRangePinState::Released;
+      meta::ReleaseEcReadV2Rsp rsp;
+      rsp.pin = req.pin;
+      rsp.drain.revocation = Uuid::random();
+      rsp.drain.expectedEndpoints = rsp.drain.acknowledgedEndpoints = 12;
+      rsp.drain.state = meta::EcV2DrainState::ReadReleased;
+      co_return rsp;
+    }
+    co_return makeError(StatusCode::kTokenMismatch);
   }
 
  private:
+  Result<meta::EcRangeRsp> flatRange(const meta::EcRangeReq &req) const {
+    if (!calls_->flat) return makeError(StatusCode::kFoundBug, "tree read must never use flat ranges");
+    const auto &fixed = calls_->flat->fixed;
+    if (req.uuid != fixed.requestId || req.rangeId != fixed.rangeId || req.client.uuid != fixed.owner.client ||
+        !sameBytes(req.selection, fixed.selection))
+      return makeError(StatusCode::kTokenMismatch);
+    meta::EcRangeRsp rsp;
+    rsp.snapshot = fixed;
+    return rsp;
+  }
   std::shared_ptr<TreeCalls> calls_;
 };
 // Only this native StorageClient transport boundary is scripted. MetaClient,
@@ -357,6 +411,9 @@ class TreeStorage final : public storage::client::StorageClientInMem {
  public:
   using StorageClientInMem::StorageClientInMem;
   storage::EcCodec::Shards shards;
+  std::map<uint64_t, storage::EcCodec::Shards> flatShards;
+  std::shared_ptr<folly::coro::Baton> hold;
+  std::promise<void> entered;
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
   std::atomic<unsigned> transportMask{0}, payloadBytes{0}, columns{0};
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
@@ -368,7 +425,10 @@ class TreeStorage final : public storage::client::StorageClientInMem {
                            control.transport == EcStorageTransportPolicy::RdmaOnly ? 2u : 4u);
     ++active;
     SCOPE_EXIT { --active; };
-    ++calls;
+    if (++calls == 1 && hold) {
+      entered.set_value();
+      co_await *hold;
+    }
     const auto &req = wire.request;
     mask.fetch_or(1u << req.identity.shard);
     columns.fetch_or(1u << wire.blockIndex);
@@ -390,8 +450,9 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     rsp.receipt.crc32c = req.integrity.wholeCrc32c;
     rsp.receipt.integrityRoot = req.integrity.root;
     rsp.blockIndex = wire.blockIndex;
-    rsp.payload.data = shards[req.identity.shard].substr(size_t(wire.blockIndex) * storage::kEcIntegrityBlockBytes,
-                                                         req.integrity.blocks[wire.blockIndex].validLength);
+    const auto &rows = flatShards.empty() ? shards : std::as_const(flatShards).at(req.identity.stripe);
+    rsp.payload.data = rows[req.identity.shard].substr(size_t(wire.blockIndex) * storage::kEcIntegrityBlockBytes,
+                                                      req.integrity.blocks[wire.blockIndex].validLength);
     if (corruptMask & bit) rsp.payload.data[0] ^= 1;
     payloadBytes.fetch_add(rsp.payload.data.size());
     co_return rsp;
@@ -446,17 +507,28 @@ class TestEcTreeReadClient : public ::testing::Test {
   }
   void installData(std::string logical = "0123456789abcdefXYZ", size_t index = 0) {
     ASSERT_LT(index, calls_->record.stripeCount);
-    const auto width = calls_->record.shardBytes;
-    auto encoded = storage::EcCodec::encode(logical, width);
-    ASSERT_OK(encoded);
-    storage_->shards = std::move(*encoded);
     auto &r = calls_->record;
     r.root.root = Uuid::random();
     calls_->data.emplace();
     auto &read = *calls_->data;
+    auto &slot = r.stripes[index].slot;
+    ASSERT_NO_FATAL_FAILURE(
+        makeRead(read, slot.stripe, journal_->record().intent.selection.pins[index].pin, logical, r.shardBytes));
+    slot.kind = meta::EcTreeSlotKind::Data;
+    slot.revision = read.manifest.revision;
+    slot.generation = read.manifest.generation;
+    slot.logicalLength = read.manifest.logicalLength;
+    slot.contentSha256 = read.contentSha256;
+    r.stripes[index].snapshot = read.snapshot;
+    ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), r));
+  }
+  void makeRead(meta::AcquireEcReadV2Rsp &read, uint64_t stripe, Uuid pin, std::string_view logical, uint32_t width) {
+    auto encoded = storage::EcCodec::encode(logical, width);
+    ASSERT_OK(encoded);
+    storage_->shards = std::move(*encoded);
     auto &m = read.manifest;
     m.object = session_.intent.object;
-    m.stripe = r.stripes[index].slot.stripe;
+    m.stripe = stripe;
     m.revision = 3;
     m.generation = 4;
     m.logicalLength = logical.size();
@@ -468,7 +540,7 @@ class TestEcTreeReadClient : public ::testing::Test {
     auto &s = read.snapshot;
     s.object = m.object;
     s.owner = session_.intent.owner;
-    s.pin = journal_->record().intent.selection.pins[index].pin;
+    s.pin = pin;
     s.stripe = m.stripe;
     s.revision = m.revision;
     s.generation = m.generation;
@@ -538,14 +610,6 @@ class TestEcTreeReadClient : public ::testing::Test {
     ASSERT_OK(digest);
     s.endpointSetDigest = *digest;
     mgmtd_->setRoutingInfo(routing);
-    auto &slot = r.stripes[index].slot;
-    slot.kind = meta::EcTreeSlotKind::Data;
-    slot.revision = m.revision;
-    slot.generation = m.generation;
-    slot.logicalLength = m.logicalLength;
-    slot.contentSha256 = *hash;
-    r.stripes[index].snapshot = s;
-    ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), r));
   }
   void setHeartbeat(flat::RoutingInfo &routing, size_t shard, bool connected) {
     const auto &p = calls_->data->manifest.fragments[shard].placement;
@@ -571,6 +635,269 @@ class TestEcTreeReadClient : public ::testing::Test {
   std::filesystem::path path_;
   std::shared_ptr<EcTreeReadJournal> journal_;
 };
+
+// Exercise the flat file client with the same codec, route table and scripted
+// native block transport. It must use its own durable range and pin protocol.
+class TestEcFlatReadClient : public TestEcTreeReadClient {
+ protected:
+  void prepare(std::string_view contents, uint32_t width, uint64_t offset, uint64_t length) {
+    calls_->flat = std::make_unique<FlatRange>();
+    auto &flat = *calls_->flat;
+    auto &s = flat.fixed;
+    s.file.object = session_.intent.object;
+    s.file.layout.incarnation = s.file.object.incarnation;
+    s.file.layout.shardBytes = width;
+    s.file.epoch = 1;
+    s.file.length = contents.size();
+    s.owner = session_.intent.owner;
+    auto r = prepareEcFileRead(s.file, s.owner, "flat-client-test", offset, length, Uuid::random());
+    ASSERT_OK(r);
+    path_ = std::filesystem::path(temporary_.path().string()) / r->rangeId.toHexString();
+    auto opened = EcFileRunJournal::create(path_, *r);
+    ASSERT_OK(opened);
+    run_ = std::shared_ptr<EcFileRunJournal>(std::move(*opened));
+    s.requestId = r->rangeRequest;
+    s.rangeId = r->rangeId;
+    s.selection = detail::fileSelection(*r);
+    auto plan = planEcFileRead(width, offset, length);
+    ASSERT_OK(plan);
+    auto clipped = clipEcFileRead(*plan, contents.size());
+    ASSERT_OK(clipped);
+    s.readableLength = clipped->length;
+    s.stripeCount = clipped->count;
+    storage_->missingMask = 0;
+    storage_->flatShards.clear();
+    for (size_t i = 0; i < clipped->count; ++i) {
+      const auto &slot = r->slots[i];
+      auto &read = flat.reads.emplace_back();
+      const auto logical = contents.substr(slot.stripe * 10 * width, 10 * width);
+      ASSERT_NO_FATAL_FAILURE(makeRead(read, slot.stripe, slot.pin, logical, width));
+      storage_->flatShards.emplace(slot.stripe, std::move(storage_->shards));
+      auto &entry = s.stripes[i];
+      entry.state = meta::EcRangePinState::Active;
+      entry.logicalLength = read.manifest.logicalLength;
+      entry.snapshot = read.snapshot;
+      entry.contentSha256 = read.contentSha256;
+    }
+    ASSERT_OK(detail::validateFileSnapshot(*r, s));
+  }
+  EcStripeControl direct() {
+    auto c = control();
+    c.flatRangeRead = true;
+    return c;
+  }
+  static std::string_view bytes(const EcFileReadOutput &result) {
+    return {reinterpret_cast<const char *>(result.data.bytes().data()), result.data.size()};
+  }
+  std::shared_ptr<EcFileRunJournal> run_;
+};
+
+TEST_F(TestEcFlatReadClient, OnlyIntersectingBlocksAndNoChangeToWholeReadDefaults) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes, width = block + 13;
+  std::string contents(10 * width, '\0');
+  for (size_t i = 0; i < contents.size(); ++i) contents[i] = char((i * 17 + i / 97) % 251);
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, width, width - 4, 10));
+  auto selected = blockingWait(client_->read(run_, direct()));
+  ASSERT_OK(selected);
+  EXPECT_EQ(selected->wholeStripesVerified, 0u);
+  EXPECT_EQ(selected->partialStripesVerified, 1u);
+  EXPECT_EQ(selected->wholeReadFallbacks, 0u);
+  EXPECT_EQ(bytes(*selected), contents.substr(width - 4, 10));
+  EXPECT_EQ(storage_->mask.load(), 3u);
+  EXPECT_EQ(storage_->columns.load(), 3u);
+  EXPECT_EQ(storage_->calls.load(), 2u);
+  EXPECT_EQ(storage_->payloadBytes.load(), block + 13);
+  auto forced = direct();
+  forced.verifyWholeStripe = true;
+  for (const auto &options : {control(), forced}) {
+    auto before = storage_->payloadBytes.load();
+    auto full = blockingWait(client_->read(run_, options));
+    ASSERT_OK(full);
+    EXPECT_EQ(full->wholeStripesVerified, 1u);
+    EXPECT_EQ(full->partialStripesVerified, 0u);
+    EXPECT_EQ(bytes(*full), bytes(*selected));
+    EXPECT_GE(storage_->payloadBytes.load() - before, 10 * width);
+  }
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->query, 2u);
+  EXPECT_EQ(calls_->oldAcquire, 3u);
+  EXPECT_EQ(calls_->oldRelease, 0u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
+
+TEST_F(TestEcFlatReadClient, ClipsEofAndResumesCrossStripeReadsOnOriginalPins) {
+  std::string contents(91, '\0');
+  contents[77] = 'a';
+  contents[81] = 'b';
+  contents.back() = 'c';
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, 8, 77, 40));
+  for (size_t attempt = 0; attempt < 2; ++attempt) {
+    if (attempt) {
+      run_.reset();
+      auto resumed = EcFileRunJournal::resume(path_);
+      ASSERT_OK(resumed);
+      run_ = std::shared_ptr<EcFileRunJournal>(std::move(*resumed));
+    }
+    auto read = blockingWait(client_->read(run_, direct()));
+    ASSERT_OK(read);
+    EXPECT_EQ(bytes(*read), contents.substr(77));
+    EXPECT_EQ(read->snapshot.stripeCount, 2);
+    EXPECT_EQ(read->wholeStripesVerified, 1u);
+    EXPECT_EQ(read->partialStripesVerified, 1u);
+    EXPECT_TRUE(run_->latest()->dataReady);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  const auto &slots = run_->record().slots;
+  const auto &flat = *calls_->flat;
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->query, 1u);
+  EXPECT_EQ(flat.grantRequests, (std::vector<Uuid>{slots[0].acquireRequest, slots[1].acquireRequest,
+                                                 slots[0].acquireRequest, slots[1].acquireRequest}));
+  EXPECT_TRUE(flat.releaseRequests.empty());
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+  EXPECT_EQ(flat.releaseRequests, (std::vector<Uuid>{slots[0].releaseRequest, slots[1].releaseRequest}));
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kTokenStale);
+  EXPECT_EQ(calls_->oldAcquire, 4u);
+
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, 8, contents.size(), 3));
+  auto eof = blockingWait(client_->read(run_, direct()));
+  ASSERT_OK(eof);
+  EXPECT_EQ(eof->data.size(), 0u);
+  EXPECT_EQ(eof->wholeStripesVerified, 0u);
+  EXPECT_EQ(eof->partialStripesVerified, 0u);
+  EXPECT_EQ(calls_->oldAcquire, 4u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+  EXPECT_EQ(calls_->oldRelease, 2u);
+}
+
+TEST_F(TestEcFlatReadClient, RejectsSnapshotWidthAndGrantDriftBeforeStorage) {
+  ASSERT_NO_FATAL_FAILURE(prepare("0123456789abcdefXYZ", 8, 7, 4));
+  auto &flat = *calls_->flat;
+  auto &fixed = flat.fixed.stripes[0];
+  // Flat stripes have no sparse Data tail. A short manifest cannot create a hole.
+  --fixed.logicalLength;
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kDataCorruption);
+  ++fixed.logicalLength;
+  EXPECT_EQ(calls_->oldAcquire, 0u);
+  auto &read = flat.reads[0];
+  const auto original = read;
+  read.contentSha256[0] ^= 1;
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kDataCorruption);
+  read = original;
+  ++read.snapshot.revision;
+  ++read.manifest.revision;
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kDataCorruption);
+  read = original;
+  // All twelve fragments and claims are internally consistent at width
+  // nine. Only the layout already pinned at width eight disagrees.
+  auto recoded = storage::EcCodec::encode("0123456789abcdefXYZ", 9);
+  ASSERT_OK(recoded);
+  for (size_t i = 0; i != 12; ++i) {
+    auto &fragment = read.manifest.fragments[i];
+    auto integrity = storage::computeEcIntegrity(fragment.identity, (*recoded)[i]);
+    ASSERT_OK(integrity);
+    fragment.integrity = *integrity;
+    auto digest = storage::digestEcIntegrityV2(fragment.identity, fragment.integrity);
+    ASSERT_OK(digest);
+    auto &claims = read.readGrants[i]->claims;
+    claims.expectedLength = 9;
+    claims.expectedCrc32c = integrity->wholeCrc32c;
+    claims.integrityDigest = *digest;
+  }
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kDataCorruption);
+  read = original;
+  read.readGrants[11].reset();
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kDataCorruption);
+  EXPECT_EQ(calls_->oldAcquire, 4u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+  EXPECT_FALSE(run_->latest()->dataReady);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
+
+TEST_F(TestEcFlatReadClient, RequiresWholeStripeAfterCorruptionOrTimeout) {
+  constexpr uint32_t width = storage::kEcIntegrityBlockBytes + 13;
+  std::string contents(10 * width, 'x');
+  contents[5] = 'y';
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, width, 4, 3));
+  auto c = direct();
+  c.recoverReadBlocks = true;  // This applies only to tree reads.
+  storage_->corruptMask = 1;
+  auto recovered = blockingWait(client_->read(run_, c));
+  ASSERT_OK(recovered);
+  EXPECT_EQ(recovered->wholeStripesVerified, 1u);
+  EXPECT_EQ(recovered->partialStripesVerified, 0u);
+  EXPECT_EQ(recovered->wholeReadFallbacks, 1u);
+  EXPECT_EQ(bytes(*recovered), "xyx");
+  EXPECT_GE(storage_->calls.load(), 21u);
+  EXPECT_EQ(storage_->columns.load(), 3u);
+  EXPECT_EQ(calls_->oldAcquire, 1u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+
+  // A simulated slow direct read must leave the original deadline for recovery.
+  // Even mutually consistent Meta replies cannot hide a bad whole-stripe SHA.
+  ASSERT_NO_FATAL_FAILURE(prepare(contents, width, 4, 3));
+  auto &flat = *calls_->flat;
+  flat.fixed.stripes[0].contentSha256[0] ^= 1;
+  flat.reads[0].contentSha256 = flat.fixed.stripes[0].contentSha256;
+  storage_->corruptMask = 0;
+  storage_->columns = 0;
+  storage_->calls = 0;
+  storage_->requireFullDeadline = c.deadline;
+  ASSERT_ERROR(blockingWait(client_->read(run_, c)), StatusCode::kDataCorruption);
+  EXPECT_EQ(storage_->columns.load(), 3u);
+  EXPECT_GE(storage_->calls.load(), 21u);
+  EXPECT_FALSE(run_->latest()->dataReady);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
+
+TEST_F(TestEcFlatReadClient, NeverPublishesPartialDataOrRecoversAuthorizationErrors) {
+  ASSERT_NO_FATAL_FAILURE(prepare("0123456789abcdefXYZ", 8, 7, 4));
+  storage_->staleMask = 2;
+  ASSERT_ERROR(blockingWait(client_->read(run_, direct())), StatusCode::kTokenStale);
+  EXPECT_EQ(storage_->calls.load(), 2u);
+  EXPECT_FALSE(run_->latest()->dataReady);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  storage_->staleMask = 0;
+  storage_->missingMask = 7;
+  ASSERT_FALSE(blockingWait(client_->read(run_, direct())));
+  EXPECT_FALSE(run_->latest()->dataReady);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
+
+TEST_F(TestEcFlatReadClient, JoinsCancelledReadBeforeRetryAndRelease) {
+  ASSERT_NO_FATAL_FAILURE(prepare("0123456789abcdefXYZ", 8, 9, 3));
+  auto expired = direct();
+  expired.deadline = std::chrono::steady_clock::now();
+  ASSERT_ERROR(blockingWait(client_->read(run_, expired)), StorageClientCode::kTimeout);
+  EXPECT_EQ(calls_->acquire, 0u);
+  storage_->hold = std::make_shared<folly::coro::Baton>();
+  auto entered = storage_->entered.get_future();
+  CancellationSource stop;
+  auto c = direct();
+  c.cancellation = stop.getToken();
+  auto first = client_->read(run_, c);
+  EXPECT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  auto overlap = client_->read(run_, direct());
+  stop.requestCancellation();
+  storage_->hold->post();
+  ASSERT_ERROR(blockingWait(std::move(overlap)), StorageClientCode::kResourceBusy);
+  ASSERT_ERROR(blockingWait(std::move(first)), StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  EXPECT_FALSE(run_->latest()->dataReady);
+  EXPECT_TRUE(run_->latest()->localComplete);
+  EXPECT_EQ(calls_->oldRelease, 0u);
+  auto retry = blockingWait(client_->read(run_, direct()));
+  ASSERT_OK(retry);
+  EXPECT_EQ(bytes(*retry), "9ab");
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->oldAcquire, 2u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+}
 
 TEST_F(TestEcTreeReadClient, ZeroRangeClipsEofAndReleasesThrough55Only) {
   create(85, 90, 160);

@@ -34,6 +34,9 @@ class EcDispatchedRead {
   EcDispatchedRead &operator=(const EcDispatchedRead &) = delete;
   std::span<const uint8_t> bytes() const { return output_.data.bytes(); }
   const meta::EcRangeSnapshot &snapshot() const { return output_.snapshot; }
+  uint16_t wholeStripesVerified() const { return output_.wholeStripesVerified; }
+  uint16_t partialStripesVerified() const { return output_.partialStripesVerified; }
+  uint16_t wholeReadFallbacks() const { return output_.wholeReadFallbacks; }
 
  private:
   friend struct detail::EcReadDispatcherCore;

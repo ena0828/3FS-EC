@@ -184,10 +184,12 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       auto part = co_await session->takeReady();
       if (!part)
         error = std::move(part.error());
-      else if (!same(part->pinned.snapshot, *entry.snapshot) || part->logicalData.size() != range->length ||
+      else if ((control.verifyWholeStripe && !part->verifiedWholeStripe) ||
+               !same(part->pinned.snapshot, *entry.snapshot) || part->logicalData.size() != range->length ||
                part->contentSha256 != entry.slot.contentSha256)
         error.emplace(StatusCode::kDataCorruption, "decoded stripe differs from fixed tree slot");
       else {
+        output.wholeStripesVerified += part->verifiedWholeStripe;
         if (range->length) {
           std::memcpy(output.data.bytes().data() + copied, part->logicalData.data(), range->length);
           if (output.contiguousDataBytes == copied)
@@ -207,7 +209,6 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     co_await folly::coro::co_withCancellation(CancellationToken{}, session->waitLocalCleanup());
     output.storageBlockCalls += range->storageCalls.load(std::memory_order_relaxed);
     output.verifiedPayloadBytes += range->verifiedPayloadBytes.load(std::memory_order_relaxed);
-    output.wholeStripesVerified += range->verifiedWholeStripe;
     output.fallbackStripes += range->fellBack;
     output.rangeQuorumColumns += range->rangeQuorumColumns;
   }

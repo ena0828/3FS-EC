@@ -331,6 +331,13 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       acquired->manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10) {
     co_return makeError(StatusCode::kDataCorruption, "Acquire differs from fixed read pin or bounded stripe shape");
   }
+  if (state->range && !state->externalRange) {
+    const auto &fixed = state->range->flat;
+    if (!fixed || !serde::equals(fixed->snapshot, acquired->snapshot) ||
+        fixed->logicalLength != acquired->manifest.logicalLength || fixed->contentSha256 != acquired->contentSha256 ||
+        state->range->flatShardBytes != acquired->manifest.fragments[0].integrity.wholeLength)
+      co_return makeError(StatusCode::kDataCorruption, "flat read grant differs from the fixed range");
+  }
   std::array<storage::EcCapabilityV2, 12> grants;
   std::array<storage::VersionedChainId, 12> routes;
   std::array<std::optional<Status>, 12> failures;
@@ -365,8 +372,9 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       (2 * storage::kEcIntegrityMaxBlocks + 12 * core->limits.readBlocks) * storage::kEcIntegrityBlockBytes;
   bounds.maxOperationTime = core->limits.maxOperationTime;
   auto options = foregroundEcReadOptions(failures, state->control.deadline, state->control.readQuorumFirst);
+  // Only the tree reader consumes per-RPC counters.
   auto transport = std::make_shared<RoutedReadTransport>(core->storage, std::move(failures), state->control.transport,
-                                                        state->range);
+                                                        state->externalRange ? state->range : nullptr);
   EcStripeReadOutput output;
   output.pinned = pinned;
   output.contentSha256 = acquired->contentSha256;
@@ -416,8 +424,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   CO_RETURN_ON_ERROR(actual);
   if (*actual != acquired->contentSha256)
     co_return makeError(StatusCode::kDataCorruption, "logical content SHA mismatch");
+  output.verifiedWholeStripe = true;
   if (state->range) {
-    state->range->verifiedWholeStripe = true;
     // A zero-length interval can start in the logical hole beyond the stored data.
     if (state->range->offset && state->range->length)
       std::memmove(output.logicalData.data(), output.logicalData.data() + state->range->offset, state->range->length);

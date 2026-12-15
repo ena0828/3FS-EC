@@ -54,6 +54,9 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_ITEM(ec_usrbio_merge_block_gaps, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
+    // Flat V2 only. Verify the intersecting blocks against the pinned
+    // publication. A degraded read still verifies the full logical SHA.
+    CONFIG_ITEM(range_read, false);
     CONFIG_ITEM(state_directory, "");
     CONFIG_ITEM(create_state, false);
     CONFIG_ITEM(maximum_operation_seconds, 300u);

@@ -223,6 +223,7 @@ struct FuseClients {
   std::filesystem::path ecArchiveDirectory;
   bool ecRetireCompleted = false;
   bool ecReadQuorumFirst = false;
+  bool ecFlatRangeRead = false;
   std::chrono::seconds ecOperationTime{300};
   storage::client::EcRequestControl::TransportPolicy ecStorageTransport =
       storage::client::EcRequestControl::TransportPolicy::TcpOnly;

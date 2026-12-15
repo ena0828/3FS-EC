@@ -70,13 +70,20 @@ Result<Void> validateSameFileSnapshot(const meta::EcRangeSnapshot &a, const meta
   if (!serde::equals(left, right)) return corrupt();
   return Void{};
 }
-Result<Void> validateFileStripe(const meta::EcRangeStripe &fixed, const EcStripeReadOutput &read) {
+Result<Void> validateFileStripe(const meta::EcRangeStripe &fixed,
+                                const EcStripeReadOutput &read,
+                                const EcFileSlice *partial) {
   const auto &manifest = read.pinned.manifest;
-  if (!serde::equals(fixed.snapshot, read.pinned.snapshot) || fixed.contentSha256 != read.contentSha256 ||
+  if (partial && (partial->stripe != fixed.snapshot.stripe || !partial->length ||
+                  partial->length >= fixed.logicalLength ||
+                  partial->offsetInStripe > fixed.logicalLength - partial->length))
+    return corrupt();
+  if ((!partial && !read.verifiedWholeStripe) || !serde::equals(fixed.snapshot, read.pinned.snapshot) ||
+      fixed.contentSha256 != read.contentSha256 ||
       manifest.version != meta::kEcCatalogVersion || manifest.object != fixed.snapshot.object ||
       manifest.stripe != fixed.snapshot.stripe || manifest.revision != fixed.snapshot.revision ||
       manifest.generation != fixed.snapshot.generation || manifest.logicalLength != fixed.logicalLength ||
-      read.logicalData.size() != fixed.logicalLength)
+      read.logicalData.size() != (partial ? partial->length : fixed.logicalLength))
     return corrupt();
   for (size_t j = 0; j != 12; ++j) {
     const auto &f = manifest.fragments[j];

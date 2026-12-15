@@ -16,6 +16,11 @@ struct EcFileCompletionTestAccess;
 struct EcFileReadOutput {
   meta::EcRangeSnapshot snapshot;
   EcFilePayload data;
+  // Count actual verification, including any full-SHA fallback. The sum is
+  // snapshot.stripeCount, zero for a request clipped entirely at EOF.
+  uint16_t wholeStripesVerified = 0, partialStripesVerified = 0;
+  // Subset of wholeStripesVerified for which a partial attempt did not suffice.
+  uint16_t wholeReadFallbacks = 0;
 };
 struct EcFileTreeReadOutput {
   meta::EcTreeReadRecord snapshot;
