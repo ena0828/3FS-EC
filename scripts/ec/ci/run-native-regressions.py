@@ -32,6 +32,7 @@ MANDATORY = {
 } | {
     "TestEcRmw." + name for name in (
         "ExactPlanRightsPatchAndSparseTail",
+        "ReconstructedDataMustMatchThePinnedRowEvenOutsideTheRetainedExtent",
         "DataRecoveryUsesParityAndKeepsReadOomDistinctFromMutationUnknown",
         "ShortSubmitAndStopJoinTheActualOwnedTask",
         "CompletionNotificationNeverSubstitutesForAValidatedObservation",

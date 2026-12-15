@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "storage/ec_codec/EcCodec.h"
+#include "tests/EcRepairTestData.h"
 #include "tests/GtestHelpers.h"
 #include "tests/storage/EcRmwTestAccess.h"
 
@@ -64,6 +65,68 @@ Result<VerifiedEcRmwPlan> execution(const EcRmwKey &key, std::shared_ptr<const E
   CHECK_RESULT(grant, AuthorizationTestAccess::grant(key, *plan));
   return EcRmwAuthorization::verify(key, grant, plan, plan->worker(), Uuid::from(91, 92), EcRmwRight::Execute, 1000);
 }
+Result<EcRmwPlanInput> rmwDataInput(const repair_test::Data &old, std::string_view patch, uint32_t offset) {
+  auto p = zeroPlan(patch, old.shards[0].size());
+  p.patchOffset = offset;
+  p.sourceKind = EcRmwSourceKind::Data;
+  p.sourceRoot = Uuid::from(20, 1);
+  p.sourcePin = Uuid::from(21, 1);
+  p.sourceRevision = p.sourceGeneration = 1;
+  p.sourceLogicalLength = old.logical.size();
+  p.sourceLogicalSha256 = old.input.logicalSha256;
+  p.lengthAtPlan = p.sourceLogicalLength;
+  p.targetLogicalLength = std::max(p.sourceLogicalLength, offset + p.patchLength);
+  p.targetRevision = p.targetGeneration = 2;
+  for (size_t i = 0; i < p.sources.size(); ++i) {
+    auto &f = p.sources[i];
+    f.identity = p.targets[i].identity;
+    f.endpoint = p.targets[i].endpoint;
+    f.operationId = Uuid::from(22, 1);
+    f.writerNamespace = p.clientNamespace;
+    CHECK_RESULT(descriptor, computeEcIntegrity(f.identity, old.shards[i]));
+    f.integrity = *descriptor;
+    p.targets[i].identity.generation = 2;
+    p.targets[i].identity.allocation = Uuid::from(500 + i, 1);
+  }
+  return p;
+}
+
+TEST(TestEcRmw, ReconstructedDataMustMatchThePinnedRowEvenOutsideTheRetainedExtent) {
+  constexpr uint32_t width = 73;
+  const auto old = repair_test::makeData(width, {0, 11}, 2, 2 * width + 5);
+  const auto key = AuthorizationTestAccess::key();
+  for (size_t index : {0u, 2u, 9u}) {
+    SCOPED_TRACE(index);
+    // A full overwrite, a discarded truncate suffix, and a pure padding row.
+    const std::string patch(index == 0 ? 10 * width : (index == 2 ? 0 : 1), 'x');
+    auto input = rmwDataInput(old, patch, 0);
+    ASSERT_OK(input);
+    if (index == 2) {
+      input->action = EcRmwAction::TruncateTail;
+      input->targetLogicalLength = width - 1;
+    }
+    // Structurally valid, but inconsistent with both surviving parity rows
+    // and the source bytes. The stripe SHA still matches the recovered data.
+    auto different = old.shards[index];
+    different[0] ^= 1;
+    auto &source = input->sources[index];
+    auto descriptor = computeEcIntegrity(source.identity, different);
+    ASSERT_OK(descriptor);
+    source.integrity = *descriptor;
+    auto plan = EcRmwPlan::create(*input);
+    ASSERT_OK(plan);
+    auto auth = execution(*key, *plan);
+    ASSERT_OK(auth);
+    auto io = std::make_shared<MemoryIo>(*plan);
+    io->sources = old.shards;
+    if (index == 0) io->missing = 1;  // Otherwise the read fails its source check.
+    ASSERT_ERROR(blockingWait(EcRmwExecution::run(*auth, patch, io)), StatusCode::kDataCorruption);
+    EXPECT_EQ(io->reads, 11u);
+    EXPECT_EQ(io->binds, 0u);
+    EXPECT_EQ(io->writes, 0u);
+  }
+}
+
 TEST(TestEcRmw, ExactPlanRightsPatchAndSparseTail) {
   const std::string patch = "replacement";
   auto p = zeroPlan(patch);

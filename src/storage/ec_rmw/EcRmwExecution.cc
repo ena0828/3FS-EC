@@ -1,7 +1,9 @@
 #include "EcRmwExecution.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 #include "storage/ec_codec/EcCodec.h"
@@ -73,11 +75,27 @@ CoTryTask<EcRmwSealedCandidate> EcRmwExecution::run(VerifiedEcRmwPlan authority,
       CO_RETURN_ON_ERROR(io->check());
       auto recovered = EcCodec::recover(selected, p.sourceLogicalLength, p.shardBytes);
       CO_RETURN_ON_ERROR(recovered);
+      // Ten consistent inputs determine a codeword. A missing data row must
+      // also match its own pinned descriptor, including padding and any bytes
+      // that this write or truncate will discard before encoding.
+      std::array<std::string_view, 10> rows{};
+      for (const auto &view : selected) {
+        if (view.index < rows.size()) rows[view.index] = view.data;
+      }
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i].empty()) continue;  // Valid plans require a nonzero shard size.
+        const auto &expected = p.sources[i];
+        auto actual = computeEcIntegrity(expected.identity, (*recovered)[i]);
+        CO_RETURN_ON_ERROR(actual);
+        if (*actual != expected.integrity)
+          co_return makeError(StatusCode::kDataCorruption, "RMW recovered data differs from pinned source");
+        rows[i] = (*recovered)[i];
+      }
       std::string original(p.sourceLogicalLength, '\0');
       size_t copied = 0;
       for (size_t i = 0; i < 10 && copied < p.sourceLogicalLength; ++i) {
         const size_t length = std::min<size_t>(p.shardBytes, p.sourceLogicalLength - copied);
-        std::memcpy(original.data() + copied, (*recovered)[i].data(), length);
+        std::memcpy(original.data() + copied, rows[i].data(), length);
         copied += length;
       }
       auto oldHash = ec_rmw_detail::sha256(original);
