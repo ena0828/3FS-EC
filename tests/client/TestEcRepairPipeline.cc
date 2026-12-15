@@ -5,6 +5,7 @@
 #include <folly/experimental/coro/CurrentExecutor.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include "common/utils/SemaphoreGuard.h"
 #include "fbs/storage/Common.h"
 #include "storage/ec_repair/EcClientBlock.h"
+#include "storage/ec_repair/EcClientBlockSlot.h"
 #include "tests/EcRepairTestData.h"
 
 namespace hf3fs::client::ec {
@@ -512,6 +514,32 @@ TEST(TestEcRepairPipeline, BlockFirstAllErasureSetsAndWindowsMatchIndependentCod
     }
   }
   EXPECT_EQ(cases, 312u);
+
+  // Exercise the final window and a short last block in the largest table.
+  for (const auto &missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    for (uint8_t width : {1, 4}) {
+      SCOPED_TRACE(::testing::Message() << "targets=" << missing.size() << " W=" << int(width));
+      auto data = repair_test::makeData(15 * kEcIntegrityBlockBytes + 17, missing, width);
+      auto plan = EcRepairPlan::create(data.input);
+      ASSERT_OK(plan);
+      auto transport = std::make_shared<TestTransport>(data);
+      EcRepairObservation observation;
+      auto result = folly::coro::blockingWait(
+          EcRepairPipeline::run(*plan, transport, EcRepairMode::ClientPipeline, control(), executor, &observation,
+                                EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst));
+      ASSERT_OK(result);
+      for (size_t i = 0; i != missing.size(); ++i) EXPECT_EQ(transport->written[i], data.shards[missing[i]]);
+      EXPECT_EQ(transport->reads.load(), 160u);
+      EXPECT_EQ(transport->appends.load(), 16 * missing.size());
+      EXPECT_EQ(transport->active.load(), 0u);
+      const auto sample = observation.snapshot();
+      EXPECT_LE(sample.at(EcRepairPoint::BlockActor).peakActive, width);
+      EXPECT_EQ(sample.at(EcRepairPoint::ClientBlockAdvance).succeeded, 160u);
+      uint64_t first = 0;
+      for (auto n : sample.clientFirstValidatedSource) first += n;
+      EXPECT_EQ(first, 16u);
+    }
+  }
 }
 
 TEST(TestEcRepairPipeline, BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding) {
@@ -564,6 +592,74 @@ TEST(TestEcRepairPipeline, LocalCompletionOrderCannotWeakenHelperPrefixChecks) {
   ASSERT_OK(EcRepairBlockCore::validateComplete(**plan, *next));
   EXPECT_EQ(next->outputs[0], data.shards[0]);
   EXPECT_EQ(next->outputs[1], data.shards[11]);
+
+  // A valid read ticket alone cannot authorize an update to another block
+  // or plan, even with identical source bytes and matching block lengths.
+  auto pair = repair_test::makeData(2 * kEcIntegrityBlockBytes);
+  auto original = EcRepairPlan::create(pair.input);
+  ASSERT_OK(original);
+  ++pair.input.baseRevision;
+  auto changed = EcRepairPlan::create(pair.input);
+  ASSERT_OK(changed);
+  ec_client_detail::BlockSlot slot;
+  slot.block = EcRepairBlockCore::begin(**original, 0);
+  ASSERT_OK(slot.block);
+  const auto source = [&](uint8_t pos, uint32_t index) {
+    return repair_test::blockBytes(pair, (*original)->input().sources[pos], index);
+  };
+  const auto bytes = source(9, 0);
+  ASSERT_ERROR(slot.accumulate(**original, 0, 10, bytes), StatusCode::kInvalidArg);
+  ASSERT_ERROR(slot.accumulate(**original, 1, 9, source(9, 1)), StatusCode::kInvalidArg);
+  ASSERT_ERROR(slot.accumulate(**changed, 0, 9, bytes), StatusCode::kInvalidArg);
+  ASSERT_ERROR(slot.accumulate(**original, 0, 9, source(9, 1)), StatusCode::kDataCorruption);
+  ASSERT_ERROR(slot.accumulate(**original, 0, 9, std::string_view(bytes).substr(1)), StatusCode::kInvalidArg);
+  ASSERT_RESULT_EQ(1, slot.accumulate(**original, 0, 9, bytes));
+  ASSERT_ERROR(slot.accumulate(**original, 0, 9, bytes), StatusCode::kInvalidArg);
+  ASSERT_ERROR(EcRepairBlockCore::validate(**original, *slot.block, 1), StatusCode::kInvalidArg);
+  for (uint8_t i = 0; i != 9; ++i) {
+    ASSERT_RESULT_EQ(i + 2, slot.accumulate(**original, 0, i, source(i, 0)));
+  }
+  ASSERT_OK(EcRepairBlockCore::validateComplete(**original, *slot.block));
+  EXPECT_EQ(slot.block->outputs[0], pair.shards[0].substr(0, kEcIntegrityBlockBytes));
+  EXPECT_EQ(slot.block->outputs[1], pair.shards[11].substr(0, kEcIntegrityBlockBytes));
+
+  // Release ten readers together. A corrupt contribution cannot change
+  // either accumulator, even with other valid contributions in flight.
+  ec_client_detail::BlockSlot concurrent;
+  concurrent.block = EcRepairBlockCore::begin(**original, 1);
+  ASSERT_OK(concurrent.block);
+  std::promise<void> start;
+  auto begin = start.get_future().share();
+  std::array<std::future<Result<uint8_t>>, 10> workers;
+  constexpr uint8_t corruptSource = 4;
+  for (uint8_t i = 0; i != workers.size(); ++i) {
+    workers[i] = std::async(std::launch::async, [&, i, begin]() -> Result<uint8_t> {
+      std::string block = source(i, 1);
+      if (i == corruptSource) block.back() ^= 1;
+      if (begin.wait_for(5s) != std::future_status::ready) return makeError(StorageClientCode::kTimeout);
+      return concurrent.accumulate(**original, 1, i, block);
+    });
+  }
+  start.set_value();
+  uint16_t counts = 0;
+  for (uint8_t i = 0; i != workers.size(); ++i) {
+    auto count = workers[i].get();
+    if (i == corruptSource) {
+      ASSERT_ERROR(count, StatusCode::kDataCorruption);
+    } else {
+      ASSERT_OK(count);
+      ASSERT_GE(*count, 1u);
+      ASSERT_LT(*count, 10u);
+      counts |= uint16_t{1} << *count;
+    }
+  }
+  ASSERT_EQ(counts, 0x3feu);
+  ASSERT_OK(concurrent.block);
+  ASSERT_EQ(concurrent.block->contributorMask, 0x3ffu ^ (1u << corruptSource));
+  ASSERT_RESULT_EQ(10, concurrent.accumulate(**original, 1, corruptSource, source(corruptSource, 1)));
+  ASSERT_OK(EcRepairBlockCore::validateComplete(**original, *concurrent.block));
+  EXPECT_EQ(concurrent.block->outputs[0], pair.shards[0].substr(kEcIntegrityBlockBytes));
+  EXPECT_EQ(concurrent.block->outputs[1], pair.shards[11].substr(kEcIntegrityBlockBytes));
 }
 
 TEST(TestEcRepairPipeline, BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends) {

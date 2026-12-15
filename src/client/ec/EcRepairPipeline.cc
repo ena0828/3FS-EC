@@ -9,6 +9,7 @@
 
 #include "client/storage/EcHelperClockExchange.h"
 #include "storage/ec_repair/EcClientBlock.h"
+#include "storage/ec_repair/EcClientBlockSlot.h"
 
 namespace hf3fs::client::ec {
 namespace {
@@ -145,10 +146,8 @@ CoTryTask<std::string> readBatchSource(Window &state, uint8_t source, uint32_t b
 // A completed block stays in its slot until its predecessor commits. No
 // additional worker or source buffer is reserved for an out-of-order finish.
 struct SourceQueue {
-  struct Slot {
-    std::mutex mutex;
+  struct Slot : ec_client_detail::BlockSlot {
     std::optional<EcRepairObservation::Scope> actor, waiting;
-    Result<EcRepairBlock> block = makeError(StorageClientCode::kNotInitialized);
     std::atomic<bool> firstArrival{false};
   };
   std::array<Slot, kEcIntegrityMaxBlocks> slots;
@@ -183,17 +182,14 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
       CO_RETURN_ON_ERROR(bytes);
       if (state->stopped()) break;
       CO_RETURN_ON_ERROR(active(state->control));
-      // No lock spans an RPC or a suspension. Each plan position contributes
-      // at most once. Only the final contributor can publish this block.
-      std::lock_guard lock(slot.mutex);
-      if (!slot.block) co_return makeError(slot.block.error());
+      // The advance spans source verification and the serialized update.
+      // Use its count snapshot: a later worker can already own the block.
       EcRepairObservation::Scope compute(state->observation, EcRepairPoint::ClientBlockAdvance);
-      slot.block = accumulateClientSource(*state->plan, source, std::move(*slot.block), *bytes);
-      if (!slot.block) co_return makeError(slot.block.error());
+      auto count = slot.accumulate(*state->plan, index, source, *bytes);
+      CO_RETURN_ON_ERROR(count);
       compute.success();
-      if (slot.block->nextHelper == 1 && state->observation)
-        state->observation->noteClientFirstValidatedSource(source);
-      complete = slot.block->nextHelper == sources;
+      if (*count == 1 && state->observation) state->observation->noteClientFirstValidatedSource(source);
+      complete = *count == sources;
     }
     if (!complete) continue;
     slot.waiting.emplace(state->observation, EcRepairPoint::OrderedAppendWait);

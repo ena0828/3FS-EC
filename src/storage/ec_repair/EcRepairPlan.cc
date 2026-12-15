@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 
 #include "EcClientBlock.h"
+#include "EcClientBlockSlot.h"
 #include "fbs/storage/EcHelper.h"
 
 namespace hf3fs::storage {
@@ -269,24 +270,43 @@ Result<EcRepairBlock> EcRepairBlockCore::advance(const EcRepairPlan &plan,
 }
 
 namespace {
+Result<EcRepairBlock> addVerifiedContribution(const EcRepairPlan &plan,
+                                              uint8_t position,
+                                              EcRepairBlock incoming,
+                                              std::string_view localBlock) {
+  try {
+    const auto &source = plan.input().sources[position];
+    const auto &format = source.integrity;
+    RETURN_ON_ERROR(EcCodec::accumulateContribution(
+        plan.healthy(),
+        plan.targets(),
+        source.identity.shard,
+        localBlock,
+        std::span(incoming.outputs).first(incoming.targetCount),
+        {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
+    ++incoming.nextHelper;
+    incoming.contributorMask |= uint16_t{1} << position;
+    if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
+    return incoming;
+  } catch (const std::bad_alloc &) {
+    // A slot which transferred its outputs must receive an error on failure.
+    return makeError(StatusCode::kNotEnoughMemory);
+  }
+}
+
 Result<EcRepairBlock> addContribution(const EcRepairPlan &plan,
                                       uint8_t position,
-                                      EcRepairBlock incoming,
+                                      EcRepairBlock &&incoming,
                                       std::string_view localBlock) {
   const auto &source = plan.input().sources[position];
   RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, incoming.blockIndex, localBlock));
-  const auto &format = source.integrity;
-  RETURN_ON_ERROR(EcCodec::accumulateContribution(
-      plan.healthy(),
-      plan.targets(),
-      source.identity.shard,
-      localBlock,
-      std::span(incoming.outputs).first(incoming.targetCount),
-      {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
-  ++incoming.nextHelper;
-  incoming.contributorMask |= uint16_t{1} << position;
-  if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
-  return incoming;
+  return addVerifiedContribution(plan, position, std::move(incoming), localBlock);
+}
+
+Result<Void> validateLocalSource(const EcRepairPlan &plan, uint8_t position, const EcRepairBlock &incoming) {
+  if (position >= 10 || (incoming.contributorMask & (uint16_t{1} << position)))
+    return makeError(StatusCode::kInvalidArg, "invalid or repeated local repair source");
+  return validateAccumulator(plan, view(incoming));
 }
 
 }  // namespace
@@ -310,10 +330,31 @@ Result<EcRepairBlock> accumulateClientSource(const EcRepairPlan &plan,
                                              EcRepairBlock incoming,
                                              std::string_view localBlock) {
   try {
-    if (position >= 10 || (incoming.contributorMask & (uint16_t{1} << position)))
-      return makeError(StatusCode::kInvalidArg, "invalid or repeated local repair source");
-    RETURN_ON_ERROR(validateAccumulator(plan, view(incoming)));
+    RETURN_ON_ERROR(validateLocalSource(plan, position, incoming));
     return addContribution(plan, position, std::move(incoming), localBlock);
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  }
+}
+
+Result<uint8_t> ec_client_detail::BlockSlot::accumulate(const EcRepairPlan &plan,
+                                                        uint32_t index,
+                                                        uint8_t position,
+                                                        std::string_view bytes) {
+  try {
+    // The ticket and immutable plan identify the source independently of the
+    // shared accumulator. No source bytes escape this validation and update.
+    if (position >= plan.input().sources.size()) return makeError(StatusCode::kInvalidArg);
+    const auto &source = plan.input().sources[position];
+    RETURN_ON_ERROR(verifyEcIntegrityBlock(source.identity, source.integrity, index, bytes));
+
+    std::lock_guard lock(mutex);
+    if (!block) return makeError(block.error());
+    if (block->blockIndex != index) return makeError(StatusCode::kInvalidArg, "wrong client repair block");
+    RETURN_ON_ERROR(validateLocalSource(plan, position, *block));
+    block = addVerifiedContribution(plan, position, std::move(*block), bytes);
+    if (!block) return makeError(block.error());
+    return block->nextHelper;
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);
   }
