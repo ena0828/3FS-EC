@@ -83,6 +83,9 @@ class VerifiedEcGrantV2 {
   VerifiedEcGrantV2 &operator=(const VerifiedEcGrantV2 &) = default;
   const EcGrantClaimsV2 &claims() const { return claims_; }
   EcGrantRightV2 right() const { return right_; }
+  // Only a lifetime check on the original, immutable claims. A queued job
+  // must independently recheck its key, local route, target and admission.
+  Result<Void> checkLifetime(uint64_t nowSeconds) const;
 
  private:
   friend Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &,

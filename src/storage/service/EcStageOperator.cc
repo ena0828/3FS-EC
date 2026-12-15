@@ -57,13 +57,6 @@ EcFragmentReceiptV2 receipt(const EcFragmentAccessV2 &request, const EcScopeTarg
   result.integrityRoot = request.integrity.root;
   return result;
 }
-EcReadBlockResultV2 blockResult(const EcReadBlockV2Req &wire, const EcScopeTargetIdentity &target, std::string data) {
-  EcReadBlockResultV2 result;
-  result.receipt = receipt(wire.request, target);
-  result.blockIndex = wire.blockIndex;
-  result.payload.data = std::move(data);
-  return result;
-}
 }  // namespace
 
 EcScopeBinding StorageOperator::helperBinding(const EcHelperSource &source, const EcScopeTargetIdentity &target) {
@@ -104,7 +97,7 @@ CoTryTask<EcReadBlockResultV2> StorageOperator::readEcHelperSource(const EcHelpe
     co_await folly::coro::co_withCancellation(folly::CancellationToken{}, job.complete());
     auto result = job.takeResult();
     CO_RETURN_ON_ERROR(result);
-    co_return blockResult(wire, scope->second, std::move(result->data));
+    co_return EcReadBlockResultV2{receipt(wire.request, scope->second), wire.blockIndex, {std::move(result->data)}};
   } catch (...) {
     co_return makeError(StatusCode::kNotEnoughMemory);
   }
@@ -125,12 +118,12 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   if (!target->storageTarget->usesEcStagingEngine()) {
     co_return makeError(StorageCode::kTargetStateInvalid, "V2 data methods require a fully restored staging target");
   }
-  const auto *key = components_.getEcCapabilityKey();
+  const auto key = components_.sharedEcCapabilityKey();
   if (!key) co_return makeError(StatusCode::kAuthenticationFail, "V2 data capability key is not configured");
   auto scope = target->storageTarget->ecScopeState();
   CO_RETURN_ON_ERROR(scope);
   const auto identity = scope->second;
-  const auto validateAt = [&, target, identity](uint64_t now) -> Result<VerifiedEcGrantV2> {
+  const auto liveTarget = [&, target, identity]() -> Result<EcLocalTargetV2> {
     if (changesContent && config_.read_only()) return makeError(StatusCode::kReadOnlyMode);
     RETURN_ON_ERROR(validateEcTarget(target, allocates));
     if (!target->storageTarget->usesEcStagingEngine()) {
@@ -143,6 +136,10 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     local.vChainId = target->vChainId;
     local.targetId = target->targetId;
     local.nodeId = components_.appInfo.nodeId;
+    return local;
+  };
+  const auto validateAt = [&](uint64_t now) -> Result<VerifiedEcGrantV2> {
+    CHECK_RESULT(local, liveTarget());
     return verifyEcRequestV2(*key, wire, local, now);
   };
   const auto now = ecAuthorizationNow_();
@@ -155,7 +152,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());
     // A malformed block or changed route retains the original check order.
   }
-  auto verified = validateAt(now);
+  const auto verified = validateAt(now);
   CO_RETURN_ON_ERROR(verified);
   // Reject instead of waiting with additional owned payloads. The generic
   // receiver and the disk queue retain independent bounded-resource limits.
@@ -163,12 +160,33 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   auto releaseBudget = folly::makeGuard([this] { ecFragmentSemaphore_.signal(); });
   auto session = updateWorker_.acquireEcSession();
   CO_RETURN_ON_ERROR(session);
-  const auto validateAccess = [&]() -> Result<Void> {
-    auto current = validateAt(ecAuthorizationNow_());
-    if (!current) return makeError(current.error());
-    return Void{};
-  };
   try {
+    // Snapshot precisely the authenticated fields before the first suspension.
+    // Only the bounded job owns a payload copy. Never consult the borrowed wire
+    // again, even when returning a receipt after the worker has finished.
+    const auto confirmed = receipt(request, identity);
+    auto input = stageInput(request, operation);
+    if constexpr (std::is_same_v<Request, EcBeginStageV2Req>) {
+      auto derived = deriveEcStageSpecV2(*verified);
+      CO_RETURN_ON_ERROR(derived);
+      input.writerNamespace = verified->claims().clientNamespace;
+    }
+    if constexpr (std::is_same_v<Request, EcReadBlockV2Req> || std::is_same_v<Request, EcAppendStageV2Req>) {
+      // verifyEcRequestV2 rejected blockIndex >= the fixed sixteen-slot bound.
+      input.blockIndex = static_cast<uint8_t>(wire.blockIndex);
+    }
+    if constexpr (std::is_same_v<Request, EcAppendStageV2Req>) input.payload = wire.payload.data;
+    const auto blockIndex = input.blockIndex;
+    // Only immutable request validation is reusable. The route version is
+    // matched separately because the grant binds the chain ID, not its version.
+    // Also recheck both time bounds at every admission, execution and reply.
+    const auto validateAccess = [&]() -> Result<Void> {
+      const auto sampled = ecAuthorizationNow_();
+      CHECK_RESULT(local, liveTarget());
+      if (components_.getEcCapabilityKey() != key.get())
+        return makeError(StatusCode::kAuthenticationFail, "V2 EC capability key changed during admission");
+      return recheckEcPlacementV2(*verified, confirmed.vChainId, local, sampled);
+    };
     EcAdmissionJob admission(scopeBinding(verified->claims(), identity),
                              scope->first,
                              *session,
@@ -187,23 +205,12 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     auto ticket = admission.takeTicket();
     CO_RETURN_ON_ERROR(ticket);
     CO_RETURN_ON_ERROR(validateAccess());
-    auto input = stageInput(request, operation);
-    if constexpr (std::is_same_v<Request, EcBeginStageV2Req>) {
-      auto derived = deriveEcStageSpecV2(*verified);
-      CO_RETURN_ON_ERROR(derived);
-      input.writerNamespace = verified->claims().clientNamespace;
-    }
-    if constexpr (std::is_same_v<Request, EcReadBlockV2Req> || std::is_same_v<Request, EcAppendStageV2Req>) {
-      // verifyEcRequestV2 rejected blockIndex >= the fixed sixteen-slot bound.
-      input.blockIndex = static_cast<uint8_t>(wire.blockIndex);
-    }
-    if constexpr (std::is_same_v<Request, EcAppendStageV2Req>) input.payload = wire.payload.data;
     EcStageJob job(std::move(*ticket), *session, std::move(input), target->storageTarget, validateAccess);
     co_await folly::coro::co_withCancellation(folly::CancellationToken{}, updateWorker_.enqueue(&job));
     co_await folly::coro::co_withCancellation(folly::CancellationToken{}, job.complete());
     auto result = job.takeResult();
     CO_RETURN_ON_ERROR(result);
-    co_return EcStageExecution{std::move(*result), identity};
+    co_return EcStageExecution{std::move(*result), confirmed, blockIndex};
   } catch (...) {
     // Borrowed jobs retain their owning frame, ticket and payload until the
     // actual worker completes, even if creating complete() itself throws.
@@ -220,7 +227,8 @@ CoTryTask<EcReadBlockV2Rsp> StorageOperator::readEcBlockV2(const EcReadBlockV2Re
     response.result = makeError(executed.error());
     co_return response;
   }
-  response.result = blockResult(request, executed->second, std::move(executed->first.data));
+  response.result =
+      EcReadBlockResultV2{executed->receipt, executed->blockIndex, {std::move(executed->result.data)}};
   co_return response;
 }
 
@@ -242,9 +250,9 @@ CoTryTask<EcReadbackV2Rsp> StorageOperator::readbackEcReplacementV2(const EcRead
       if (i && !executed && executed.error().code() == StorageCode::kEcGrantAwaitingActivation)
         co_return makeError(StatusCode::kAuthenticationFail);
       CO_RETURN_ON_ERROR(executed);
-      result.receipt = receipt(read.request, executed->second);
+      result.receipt = executed->receipt;
       CO_RETURN_ON_ERROR(validateEcReceiptV2(result.receipt, read.request, read.grant.claims));
-      auto block = measureEcIntegrityBlock(read.request.identity, read.request.integrity, i, executed->first.data);
+      auto block = measureEcIntegrityBlock(read.request.identity, read.request.integrity, i, executed->result.data);
       CO_RETURN_ON_ERROR(block);
       result.blocks[i] = *block;
     }
@@ -263,14 +271,14 @@ CoTryTask<EcStageV2Rsp> StorageOperator::stageStateV2(const Request &request, Ec
     response.result = makeError(executed.error());
     co_return response;
   }
-  if (!executed->first.state || executed->first.sealed || !executed->first.data.empty()) {
+  if (!executed->result.state || executed->result.sealed || !executed->result.data.empty()) {
     response.result =
         makeError(StorageCode::kEcSealOutcomeUnknown, "stage worker returned an unexpected response kind");
     co_return response;
   }
-  const auto &state = *executed->first.state;
+  const auto &state = *executed->result.state;
   EcStageStateV2 result;
-  result.receipt = receipt(request.request, executed->second);
+  result.receipt = executed->receipt;
   result.state = state.state;
   result.prefixBytes = state.prefix_bytes;
   result.pendingBlock = state.pending_block;
@@ -299,11 +307,11 @@ CoTryTask<EcSealStageV2Rsp> StorageOperator::sealEcStageV2(const EcSealStageV2Re
     response.result = makeError(executed.error());
     co_return response;
   }
-  if (!executed->first.sealed || executed->first.state || !executed->first.data.empty()) {
+  if (!executed->result.sealed || executed->result.state || !executed->result.data.empty()) {
     response.result = makeError(StorageCode::kEcSealOutcomeUnknown, "seal worker returned no confirmed receipt");
     co_return response;
   }
-  response.result = receipt(request.request, executed->second);
+  response.result = executed->receipt;
   co_return response;
 }
 }  // namespace hf3fs::storage

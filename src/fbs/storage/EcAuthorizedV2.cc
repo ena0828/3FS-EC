@@ -4,6 +4,15 @@
 
 namespace hf3fs::storage {
 namespace {
+Result<Void> checkLocalRoute(const VersionedChainId &route, TargetId target, const EcLocalTargetV2 &local) {
+  if (local.engineUuid.is_nil() || local.targetIncarnation.is_nil() || local.nodeId == NodeId{} ||
+      local.targetId == TargetId{} || local.vChainId.chainId == ChainId{} || local.vChainId.chainVer == ChainVer{})
+    return makeError(StatusCode::kInvalidArg, "V2 EC request requires an actual local instance and current route");
+  if (route != local.vChainId || target != local.targetId)
+    return makeError(StorageClientCode::kRoutingVersionMismatch, "V2 EC request differs from current local placement");
+  return Void{};
+}
+
 Result<VerifiedEcGrantV2> verify(const EcCapabilityKey &key,
                                  const EcFragmentAccessV2 &request,
                                  const EcCapabilityV2 &grant,
@@ -12,14 +21,10 @@ Result<VerifiedEcGrantV2> verify(const EcCapabilityKey &key,
                                  uint64_t nowSeconds,
                                  uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(request.identity.validate());
-  if (request.version != kEcGrantVersionV2 || request.operationId.is_nil() || local.engineUuid.is_nil() ||
-      local.targetIncarnation.is_nil() || local.nodeId == NodeId{} || local.targetId == TargetId{} ||
-      local.vChainId.chainId == ChainId{} || local.vChainId.chainVer == ChainVer{}) {
+  if (request.version != kEcGrantVersionV2 || request.operationId.is_nil()) {
     return makeError(StatusCode::kInvalidArg, "V2 EC request requires an actual local instance and current route");
   }
-  if (request.vChainId != local.vChainId || request.targetId != local.targetId) {
-    return makeError(StorageClientCode::kRoutingVersionMismatch, "V2 EC request differs from current local placement");
-  }
+  RETURN_ON_ERROR(checkLocalRoute(request.vChainId, request.targetId, local));
   CHECK_RESULT(digest, digestEcIntegrityV2(request.identity, request.integrity));
   EcGrantBindingV2 expected;
   expected.engineUuid = local.engineUuid;
@@ -42,6 +47,16 @@ Result<VerifiedEcGrantV2> verify(const EcCapabilityKey &key,
   return verifyEcGrantV2(key, grant, expected, right, nowSeconds, maxTtlSeconds);
 }
 }  // namespace
+
+Result<Void> recheckEcPlacementV2(const VerifiedEcGrantV2 &verified, const VersionedChainId &original,
+                                  const EcLocalTargetV2 &local, uint64_t nowSeconds) {
+  const auto &claims = verified.claims();
+  RETURN_ON_ERROR(checkLocalRoute(original, claims.targetId, local));
+  if (claims.chainId != original.chainId || local.nodeId != claims.nodeId || local.engineUuid != claims.engineUuid ||
+      local.targetIncarnation != claims.targetIncarnation)
+    return makeError(StatusCode::kAuthenticationFail, "V2 EC capability does not authorize this request");
+  return verified.checkLifetime(nowSeconds);
+}
 
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcReadBlockV2Req &req,

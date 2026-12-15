@@ -1163,6 +1163,70 @@ TEST_F(TestEcStageService, LostSealReplyIsUnknownAndRetryDoesNotDoubleAccount) {
   EXPECT_EQ((*physical)->storageTarget->usedSize(), before);
 }
 
+TEST_F(TestEcStageService, AdmissionUsesOneAuthenticatedAppendAndReceipt) {
+  std::string data, otherData;
+  const auto a = access(kEcIntegrityBlockBytes, 61, data);
+  const auto b = access(4097, 62, otherData);
+  const auto ga = grant(a);
+  const auto gb = grant(b);
+  ASSERT_OK(blockingWait(client_->beginEcStageV2({a, ga})));
+  ASSERT_OK(blockingWait(client_->beginEcStageV2({b, gb})));
+  auto &op = components_->storageOperator;
+  EcAppendStageV2Req wire{a, 0, EcSlicePayloadV2{data}, ga};
+  // The local operator borrows its input. Replace it synchronously at
+  // admission, after the original check but before the disk job is built.
+  // Both inputs are valid and authorized for this same target and scope.
+  {
+    std::atomic<unsigned> samples{0};
+    StorageEcStageAuthorizationTestAccess::clock(op, [&] {
+      if (++samples == 2) wire = EcAppendStageV2Req{b, 0, EcSlicePayloadV2{otherData}, gb};
+      return uint64_t{1000};
+    });
+    SCOPE_EXIT { StorageEcStageAuthorizationTestAccess::clock(op, [] { return uint64_t{1000}; }); };
+    auto appended = blockingWait(op.appendEcStageV2(wire));
+    ASSERT_OK(appended);
+    ASSERT_OK(appended->result);
+    ASSERT_EQ(wire.request.operationId, b.operationId);
+    EXPECT_TRUE(serde::equals(appended->tag, a.tag));
+    EXPECT_TRUE(serde::equals(appended->result->receipt.identity, a.identity));
+    EXPECT_EQ(appended->result->receipt.operationId, a.operationId);
+    EXPECT_EQ(appended->result->prefixBytes, data.size());
+  }
+  auto untouched = blockingWait(client_->queryEcStageV2({b, gb}));
+  ASSERT_OK(untouched);
+  EXPECT_EQ(untouched->prefixBytes, 0u);
+  EXPECT_FALSE(untouched->pendingBlock);
+  ASSERT_OK(blockingWait(client_->sealEcStageV2({a, ga})));
+  auto read = blockingWait(client_->readEcBlockV2({a, 0, ga}));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->payload.data, data);
+}
+
+TEST_F(TestEcStageService, ReplacingBorrowedGrantCannotRenewAnInFlightRequest) {
+  std::string data;
+  const auto request = access(4097, 63, data);
+  const auto replacement = grant(request);
+  auto &op = components_->storageOperator;
+  for (const auto changed : {uint64_t{999}, uint64_t{1001}}) {
+    SCOPED_TRACE(changed);
+    EcBeginStageV2Req wire{request, grant(request, kEcGrantAllRightsV2, false, 1001)};
+    {
+      std::atomic<unsigned> samples{0};
+      StorageEcStageAuthorizationTestAccess::clock(op, [&] {
+        const auto count = ++samples;
+        if (count == 2) wire.grant = replacement;
+        return count == 1 ? uint64_t{1000} : changed;
+      });
+      SCOPE_EXIT { StorageEcStageAuthorizationTestAccess::clock(op, [] { return uint64_t{1000}; }); };
+      auto rejected = blockingWait(op.beginEcStageV2(wire));
+      ASSERT_OK(rejected);
+      ASSERT_EQ(wire.grant.claims.grantId, replacement.claims.grantId);
+      ASSERT_ERROR(rejected->result, StatusCode::kAuthenticationFail);
+    }
+    ASSERT_ERROR(blockingWait(client_->queryEcStageV2({request, replacement})), StorageCode::kChunkMetadataNotFound);
+  }
+}
+
 TEST_F(TestEcStageService, ExpiryAtWorkerAndAfterSealUseDistinctOutcomes) {
   std::string original;
   auto request = access(4097, 60, original);

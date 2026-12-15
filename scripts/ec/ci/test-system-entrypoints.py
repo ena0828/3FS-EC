@@ -212,10 +212,12 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
                 "TestEcTreeRepairJournal.FailedInitialWrite", "TestEcTreeRepairJournal.NeverReplaces",
                 "TestEcTreeRepairJournal.UnpublishedDirectory", "TestEcTreeRepairJournal.OnlyCanonical")),
-            "storage/store": (regression.MANDATORY, 5, (
+            "storage/store": (regression.MANDATORY, 6, (
+                "TestEcAuthorizationV2.OwnedStageRechecks",
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 11, (
+            "storage/service": (regression.SERVICE_MANDATORY, 13, (
+                "TestEcStageService.AdmissionUsesOne", "TestEcStageService.ReplacingBorrowedGrant",
                 "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefix",
                 "TestEcNativeRepairService.HelperReadsRespectDeadline", "TestEcRmwNative.ReceivingRenewal",
                 "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",

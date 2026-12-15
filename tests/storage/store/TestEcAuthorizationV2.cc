@@ -329,6 +329,40 @@ TEST_F(TestEcAuthorizationV2, SixActualRequestTypesBindLocalInstanceDescriptorAn
   ASSERT_ERROR(verifyEcRequestV2(key, append, local, kIssued), StatusCode::kInvalidArg);
 }
 
+TEST_F(TestEcAuthorizationV2, OwnedStageRechecksMatchFullVerificationOfTheOriginalRequest) {
+  auto grant = signEcGrantV2(key, claims, kIssued);
+  ASSERT_OK(grant);
+  const EcBeginStageV2Req begin{access, *grant};
+  const auto verified = verifyEcRequestV2(key, begin, local, kIssued);
+  ASSERT_OK(verified);
+  for (size_t change = 0; change < 13; ++change) {
+    SCOPED_TRACE(change);
+    auto current = local;
+    switch (change) {
+      case 1: current.engineUuid.data[0] ^= 1; break;
+      case 2: current.targetIncarnation.data[0] ^= 1; break;
+      case 3: current.nodeId = NodeId(7); break;
+      case 4: current.targetId = TargetId(7); break;
+      case 5: current.vChainId.chainId = ChainId(7); break;
+      case 6: ++current.vChainId.chainVer; break;
+      case 7: current.engineUuid = Uuid::zero(); break;
+      case 8: current.targetIncarnation = Uuid::zero(); break;
+      case 9: current.nodeId = NodeId{}; break;
+      case 10: current.targetId = TargetId{}; break;
+      case 11: current.vChainId.chainId = ChainId{}; break;
+      case 12: current.vChainId.chainVer = ChainVer{}; break;
+    }
+    for (uint64_t now : {kIssued - 1, kIssued, claims.expiresAtSeconds - 1, claims.expiresAtSeconds, UINT64_MAX}) {
+      SCOPED_TRACE(now);
+      auto full = verifyEcRequestV2(key, begin, current, now);
+      auto again = recheckEcPlacementV2(*verified, access.vChainId, current, now);
+      ASSERT_EQ(bool(again), bool(full));
+      EXPECT_EQ(bool(again), change == 0 && now >= kIssued && now < claims.expiresAtSeconds);
+      if (!again) EXPECT_EQ(again.error().code(), full.error().code());
+    }
+  }
+}
+
 TEST_F(TestEcAuthorizationV2, StableBeginMetadataExcludesRetryTagsAndActualRouteVersion) {
   static_assert(!std::is_default_constructible_v<VerifiedEcGrantV2>);
   static_assert(!serde::SerdeType<VerifiedEcGrantV2>);

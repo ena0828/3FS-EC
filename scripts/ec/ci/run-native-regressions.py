@@ -36,7 +36,10 @@ MANDATORY = {
         "ShortSubmitAndStopJoinTheActualOwnedTask",
         "CompletionNotificationNeverSubstitutesForAValidatedObservation",
     )
-} | {"TestChunkEngine.ReadWrite", "TestStorageTarget.ReadWrite", "TestStorageTarget.Uncommitted"}
+} | {
+    "TestEcAuthorizationV2.OwnedStageRechecksMatchFullVerificationOfTheOriginalRequest",
+    "TestChunkEngine.ReadWrite", "TestStorageTarget.ReadWrite", "TestStorageTarget.Uncommitted",
+}
 
 CLIENT_MANDATORY = {
     "TestEcTargetRetirementCommands." + name for name in (
@@ -189,6 +192,8 @@ SERVICE_MANDATORY = {
     "TestEcStageService.AutomaticTransportAdmitsOnlyAfterGrantActivation",
     "TestEcStageService.ShortGrantDelayRechecksTheReceiverClockOnTheSecondBegin",
     "TestEcStageService.LostSealReplyIsUnknownAndRetryDoesNotDoubleAccount",
+    "TestEcStageService.AdmissionUsesOneAuthenticatedAppendAndReceipt",
+    "TestEcStageService.ReplacingBorrowedGrantCannotRenewAnInFlightRequest",
     "TestEcNativeRepairService.UnknownSealSurvivesCancellationUntilSameStageIsReconciled",
     "TestEcNativeRepairService.ThreeStrategiesRecoverLostAppendReplyOnOriginalStages",
     "TestEcNativeRepairService.ThreeStrategiesRecoverLostSealReplyAfterEngineReopen",

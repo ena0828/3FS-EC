@@ -270,7 +270,11 @@ class StorageOperator {
   std::unique_ptr<EcScopeControlExecutor> ecScopeControl_;
   std::unique_ptr<EcTargetDiscoveryExecutor> ecDiscovery_;
 
-  using EcStageExecution = std::pair<EcStageResult, EcScopeTargetIdentity>;
+  struct EcStageExecution {
+    EcStageResult result;
+    EcFragmentReceiptV2 receipt;
+    uint32_t blockIndex;
+  };
   template <typename Request>
   CoTryTask<EcStageExecution> executeEcStageV2(const Request &, EcStageOperation);
   template <typename Request>

@@ -225,6 +225,10 @@ Result<EcCapabilityV2> signEcGrantV2(const EcCapabilityKey &key,
   return grant;
 }
 
+Result<Void> VerifiedEcGrantV2::checkLifetime(uint64_t nowSeconds) const {
+  return checkTime(claims_, nowSeconds);
+}
+
 Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
                                           const EcCapabilityV2 &grant,
                                           const EcGrantBindingV2 &expected,

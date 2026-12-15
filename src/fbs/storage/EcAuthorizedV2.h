@@ -79,6 +79,11 @@ struct EcLocalTargetV2 {
   NodeId nodeId{};
 };
 
+// Only for a job that owns the exact input already accepted by
+// verifyEcRequestV2. Use the original route version and a fresh local sample.
+Result<Void> recheckEcPlacementV2(const VerifiedEcGrantV2 &, const VersionedChainId &original,
+                                  const EcLocalTargetV2 &, uint64_t nowSeconds);
+
 // Every overload binds the actual request fields, verified descriptor digest,
 // local instance and exact method right. Read/Append address one complete
 // integrity block (the final block can be short), never an arbitrary byte range.
