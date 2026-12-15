@@ -139,7 +139,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   if (loseSeal) {
     // With one healthy copy at a time, slot 11 is the last of the twelve fixed outputs.
     std::lock_guard lock(controlFault_.mutex);
-    auto &loss = controlFault_.healthySealLoss.emplace();
+    auto &loss = controlFault_.healthySealLoss.emplace(ControlFailure::HealthySealLoss{});
     loss.source = fixed.sources[shard].fragment.identity.allocation;
     loss.target = target.identity.allocation;
     ASSERT_NE(loss.source, loss.target);
