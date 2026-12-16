@@ -239,14 +239,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       // or window mutex. Missing lower blocks fail instead of creating new IDs.
       uint8_t lagging = 0;
       EcHelperPrefixWait waitForPrefix;
-      const auto bootRemaining = [&]() -> std::optional<uint64_t> {
-        if (!budget.bootDeadlineMicros) return std::nullopt;
-        return client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
-      };
-      uint32_t round = 0;
-      while (round < 64) {
+      for (uint32_t round = 0; round != 64; ++round) {
         bool allReady = true;
-        bool behindPredecessor = false;
         const auto first = lagging;
         const auto count = plan->input().targetCount;
         for (uint8_t n = 0; n != count; ++n) {
@@ -272,10 +266,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           // prefix vetoes the round. Probe that target first next time. No
           // positive observation carries over to the round allowing Append.
           if (observed->result->prefixBytes < start) {
-            if (allReady) {
-              lagging = i;
-              behindPredecessor = start - observed->result->prefixBytes > kEcIntegrityBlockBytes;
-            }
+            if (allReady) lagging = i;
             allReady = false;
             if (round != 0) break;
           }
@@ -290,21 +281,13 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         // token across retries until consumed, then watch the other target.
         if (plan->input().maxBlocksInFlight > 1 && waitForPrefix.needsWatch())
           waitForPrefix.wake = ecHelpers_->watchPredecessor(windowKey, block, request.activeTargetMask);
-        // When the gap spans at least two blocks, the predecessor may also
-        // be waiting on this target. Keep its successor subscribed across
-        // early timer ticks. A notice still forces a fresh remote probe.
-        do {
-          const auto slot = round++;
-          if (!waitForPrefix.shouldSleep()) break;
-          const auto delay = ecHelperPrefixDelay(slot, deadline - EcHelperDeadline::Clock::now(), bootRemaining());
+        if (waitForPrefix.shouldSleep()) {
+          std::optional<uint64_t> bootLeft;
+          if (budget.bootDeadlineMicros) bootLeft = client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros);
+          const auto delay = ecHelperPrefixDelay(round, deadline - EcHelperDeadline::Clock::now(), bootLeft);
           if (delay <= delay.zero()) co_return makeError(StorageClientCode::kTimeout);
           co_await folly::coro::co_withCancellation(*waitForPrefix.wake, folly::coro::sleepReturnEarlyOnCancel(delay));
-          if (!behindPredecessor ||
-              !waitForPrefix.canDeferProbe(round, deadline - EcHelperDeadline::Clock::now(), bootRemaining()) ||
-              !ecHelpers_->adjacentPrefixWaiters(windowKey, block, uint8_t(1u << lagging)))
-            break;
-          CO_RETURN_ON_ERROR(check());
-        } while (true);
+        }
         waitForPrefix.finishRound();
         CO_RETURN_ON_ERROR(check());
       }
