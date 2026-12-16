@@ -3,6 +3,7 @@
 #include <new>
 #include <utility>
 
+#include "EcContribution.h"
 #include "chunk_engine/src/cxx.rs.h"
 
 namespace hf3fs::storage {
@@ -187,12 +188,15 @@ Result<std::vector<std::string>> EcCodec::contribute(std::span<const uint16_t> h
   }
 }
 
-Result<Void> EcCodec::accumulateContribution(std::span<const uint16_t> healthy,
-                                            std::span<const uint16_t> targets,
-                                            uint16_t helper,
-                                            std::string_view slice,
-                                            std::span<std::string> accumulators,
-                                            const EcCodecFormat &format) {
+namespace {
+
+template <typename Destination>
+Result<Void> accumulateRanges(std::span<const uint16_t> healthy,
+                              std::span<const uint16_t> targets,
+                              uint16_t helper,
+                              std::string_view slice,
+                              std::span<Destination> accumulators,
+                              const EcCodecFormat &format) {
   try {
     if (accumulators.size() != targets.size())
       return makeError(StatusCode::kInvalidArg, "EC accumulator count differs from target count");
@@ -212,6 +216,26 @@ Result<Void> EcCodec::accumulateContribution(std::span<const uint16_t> healthy,
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);
   }
+}
+
+}  // namespace
+
+Result<Void> EcCodec::accumulateContribution(std::span<const uint16_t> healthy,
+                                            std::span<const uint16_t> targets,
+                                            uint16_t helper,
+                                            std::string_view slice,
+                                            std::span<std::string> accumulators,
+                                            const EcCodecFormat &format) {
+  return accumulateRanges(healthy, targets, helper, slice, accumulators, format);
+}
+
+Result<Void> ec_codec_detail::accumulate(std::span<const uint16_t> healthy,
+                                         std::span<const uint16_t> targets,
+                                         uint16_t helper,
+                                         std::string_view input,
+                                         std::span<const std::span<char>> destinations,
+                                         const EcCodecFormat &format) {
+  return accumulateRanges(healthy, targets, helper, input, destinations, format);
 }
 
 }  // namespace hf3fs::storage

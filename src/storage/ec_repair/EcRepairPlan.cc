@@ -11,6 +11,7 @@
 #include "EcClientBlockSlot.h"
 #include "fbs/storage/EcHelper.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "storage/ec_codec/EcContribution.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -207,24 +208,26 @@ Result<Void> validateBlock(const EcRepairPlan &plan, const BlockView &block, uin
 
 // Apply the logical boundary to the actual source or completed target.
 // A partial accumulator can still have nonzero bytes which cancel later.
-Result<Void> verifyRepairBytes(const EcRepairPlan &plan,
-                              const EcRepairFragment &fragment,
-                              uint32_t index,
-                              std::string_view bytes) {
+// Return the arithmetic extent only after authenticating all physical
+// bytes and checking every byte of the logically absent suffix.
+Result<size_t> verifyRepairBytes(const EcRepairPlan &plan,
+                                const EcRepairFragment &fragment,
+                                uint32_t index,
+                                std::string_view bytes) {
   RETURN_ON_ERROR(verifyEcIntegrityBlock(fragment.identity, fragment.integrity, index, bytes));
   const auto logical = plan.input().logicalLength;
-  if (!logical) return Void{};  // A missing logical length cannot establish padding.
+  if (!logical) return bytes.size();  // A missing logical length cannot establish padding.
   const auto shard = fragment.identity.shard;
   // Parity combines equal offsets. Only offsets past the end of data
   // row 0 are padding across every input to a parity row.
   const uint64_t start = uint64_t(index) * kEcIntegrityBlockBytes +
                          (shard < 10 ? uint64_t(shard) * plan.shardBytes() : 0);
-  if (start + bytes.size() <= logical) return Void{};
+  if (start + bytes.size() <= logical) return bytes.size();
   const size_t valid = start < logical ? logical - start : 0;
   static constexpr std::array<char, kEcIntegrityBlockBytes> zeros{};
   if (std::memcmp(bytes.data() + valid, zeros.data(), bytes.size() - valid) != 0)
     return makeError(StatusCode::kDataCorruption, "repair block has nonzero logical padding");
-  return Void{};
+  return valid;
 }
 
 Result<Void> validateCompleteBlock(const EcRepairPlan &plan, const BlockView &block) {
@@ -297,17 +300,34 @@ namespace {
 Result<EcRepairBlock> addVerifiedContribution(const EcRepairPlan &plan,
                                               uint8_t position,
                                               EcRepairBlock incoming,
-                                              std::string_view localBlock) {
+                                              std::string_view localBlock,
+                                              size_t valid) {
   try {
     const auto &source = plan.input().sources[position];
     const auto &format = source.integrity;
-    RETURN_ON_ERROR(EcCodec::accumulateContribution(
-        plan.healthy(),
-        plan.targets(),
-        source.identity.shard,
-        localBlock,
-        std::span(incoming.outputs).first(incoming.targetCount),
-        {format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial}));
+    const EcCodecFormat codec{
+        format.codecId, format.matrixVersion, format.dataShards, format.parityShards, format.fieldPolynomial};
+    auto outputs = std::span(incoming.outputs).first(incoming.targetCount);
+    if (valid == localBlock.size()) {
+      RETURN_ON_ERROR(EcCodec::accumulateContribution(
+          plan.healthy(), plan.targets(), source.identity.shard, localBlock, outputs, codec));
+    } else {
+      if (valid > localBlock.size()) return makeError(StatusCode::kFoundBug, "invalid source extent");
+      std::array<std::span<char>, 2> ranges{};
+      for (size_t row = 0; row < outputs.size(); ++row) {
+        if (outputs[row].size() != localBlock.size())
+          return makeError(StatusCode::kInvalidArg, "invalid full output extent");
+        ranges[row] = std::span<char>(outputs[row].data(), valid);
+      }
+      // Even zero-length arithmetic goes through the original plan, helper,
+      // backend and row checks. No suffix byte is ever reset in a partial sum.
+      RETURN_ON_ERROR(ec_codec_detail::accumulate(plan.healthy(),
+                                                 plan.targets(),
+                                                 source.identity.shard,
+                                                 localBlock.substr(0, valid),
+                                                 std::span(ranges).first(outputs.size()),
+                                                 codec));
+    }
     ++incoming.nextHelper;
     incoming.contributorMask |= uint16_t{1} << position;
     if (incoming.nextHelper == 10) RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(plan, incoming));
@@ -323,8 +343,8 @@ Result<EcRepairBlock> addContribution(const EcRepairPlan &plan,
                                       EcRepairBlock &&incoming,
                                       std::string_view localBlock) {
   const auto &source = plan.input().sources[position];
-  RETURN_ON_ERROR(verifyRepairBytes(plan, source, incoming.blockIndex, localBlock));
-  return addVerifiedContribution(plan, position, std::move(incoming), localBlock);
+  CHECK_RESULT(valid, verifyRepairBytes(plan, source, incoming.blockIndex, localBlock));
+  return addVerifiedContribution(plan, position, std::move(incoming), localBlock, valid);
 }
 
 Result<Void> validateLocalSource(const EcRepairPlan &plan, uint8_t position, const EcRepairBlock &incoming) {
@@ -370,13 +390,13 @@ Result<uint8_t> ec_client_detail::BlockSlot::accumulate(const EcRepairPlan &plan
     // shared accumulator. No source bytes escape this validation and update.
     if (position >= plan.input().sources.size()) return makeError(StatusCode::kInvalidArg);
     const auto &source = plan.input().sources[position];
-    RETURN_ON_ERROR(verifyRepairBytes(plan, source, index, bytes));
+    CHECK_RESULT(valid, verifyRepairBytes(plan, source, index, bytes));
 
     std::lock_guard lock(mutex);
     if (!block) return makeError(block.error());
     if (block->blockIndex != index) return makeError(StatusCode::kInvalidArg, "wrong client repair block");
     RETURN_ON_ERROR(validateLocalSource(plan, position, *block));
-    block = addVerifiedContribution(plan, position, std::move(*block), bytes);
+    block = addVerifiedContribution(plan, position, std::move(*block), bytes, valid);
     if (!block) return makeError(block.error());
     return block->nextHelper;
   } catch (const std::bad_alloc &) {
