@@ -344,6 +344,582 @@ TEST(TestEcRepairPipeline, RegularStripeReadsEachBoundSourceOnceInStaggeredOrder
   }
 }
 
+// Check the admitted operations independently of the scheduler's own counters.
+// Keep the old transport's independent codeword, per-target offset and Seal
+// checks. In particular, a returned write is not the same as a submitted write.
+struct WriteFirstProbe final : EcRepairTransport {
+  explicit WriteFirstProbe(const repair_test::Data &data, uint32_t first = 0)
+      : io(data) {
+    io.resumeBlock = first;
+    for (uint8_t i = 0; i < data.input.targetCount; ++i)
+      io.written[i] = data.shards[data.input.targets[i].identity.shard].substr(0, size_t(first) * kEcIntegrityBlockBytes);
+  }
+
+  TestTransport io;
+  std::function<void(bool, uint8_t, uint32_t)> atFactory;
+  std::function<CoTryTask<void>(uint8_t, uint32_t)> beforeAppend;
+  std::atomic<unsigned> reads{}, writes{}, active{}, peak{}, violations{};
+  std::array<std::atomic<unsigned>, kEcIntegrityMaxBlocks> issued{}, confirmed{};
+
+  uint32_t clientResumeBlock() const override { return io.resumeBlock; }
+  CoTryTask<void> begin(Plan plan, uint8_t t, EcRepairControl c) override { return io.begin(plan, t, c); }
+  CoTryTask<EcFragmentReceiptV2> seal(Plan plan, uint8_t t, EcRepairControl c) override {
+    if (active || (plan->blockCount() > io.resumeBlock &&
+                   confirmed.at(plan->blockCount() - 1) != ((1u << plan->input().targetCount) - 1)))
+      ++violations;
+    return io.seal(plan, t, c);
+  }
+  CoTryTask<EcRepairBlock> helperBlock(Plan plan, uint32_t b, EcRepairControl c) override {
+    return io.helperBlock(plan, b, c);
+  }
+
+  void admit(bool write, uint8_t index, uint32_t block) {
+    const auto distance = write ? 1u : unsigned(io.data.input.maxBlocksInFlight);
+    const auto all = (1u << io.data.input.targetCount) - 1;
+    if (block < io.resumeBlock || (block >= io.resumeBlock + distance && confirmed.at(block - distance) != all))
+      ++violations;
+    const auto bit = 1u << (write ? 10 + index : index);
+    if (issued.at(block).fetch_or(bit) & bit) ++violations;
+    if (atFactory) atFactory(write, index, block);
+  }
+  void enter() {
+    const auto n = ++active;
+    auto high = peak.load();
+    while (n > high && !peak.compare_exchange_weak(high, n)) {}
+  }
+
+  // These two virtual functions intentionally are not coroutines. The test can
+  // throw while making the task, before the first suspension point exists.
+  CoTryTask<std::string> read(Plan plan, uint8_t s, uint32_t b, EcRepairControl c) override {
+    ++reads;
+    admit(false, s, b);
+    return readTask(plan, s, b, c);
+  }
+  CoTryTask<void> append(Plan plan, uint8_t t, uint32_t b, std::string data, EcRepairControl c) override {
+    ++writes;
+    admit(true, t, b);
+    return appendTask(plan, t, b, std::move(data), c);
+  }
+  CoTryTask<std::string> readTask(Plan plan, uint8_t s, uint32_t b, EcRepairControl c) {
+    enter();
+    SCOPE_EXIT { --active; };
+    co_return co_await io.read(plan, s, b, c);
+  }
+  CoTryTask<void> appendTask(Plan plan, uint8_t t, uint32_t b, std::string data, EcRepairControl c) {
+    enter();
+    SCOPE_EXIT { --active; };
+    if (beforeAppend) {
+      auto allowed = co_await beforeAppend(t, b);
+      CO_RETURN_ON_ERROR(allowed);
+    }
+    auto result = co_await io.append(plan, t, b, std::move(data), c);
+    CO_RETURN_ON_ERROR(result);
+    confirmed.at(b).fetch_or(1u << t);
+    co_return Void{};
+  }
+
+  void checkJoined() const {
+    EXPECT_EQ(active.load(), 0u);
+    EXPECT_EQ(io.active.load(), 0u);
+    EXPECT_EQ(violations.load(), 0u);
+    EXPECT_LE(peak.load(), io.data.input.maxBlocksInFlight);
+  }
+  void checkSuccess(uint32_t blocks) const {
+    checkJoined();
+    const auto targets = io.data.input.targetCount;
+    EXPECT_EQ(io.begun.load(), targets);
+    EXPECT_EQ(io.seals.load(), targets);
+    EXPECT_EQ(reads.load(), 10u * (blocks - io.resumeBlock));
+    EXPECT_EQ(writes.load(), targets * (blocks - io.resumeBlock));
+    for (uint32_t b = io.resumeBlock; b < blocks; ++b) {
+      EXPECT_EQ(issued[b].load(), (1u << (10 + targets)) - 1);
+      EXPECT_EQ(confirmed[b].load(), (1u << targets) - 1);
+    }
+    for (uint8_t i = 0; i < targets; ++i)
+      EXPECT_EQ(io.written[i], io.data.shards[io.data.input.targets[i].identity.shard]);
+  }
+};
+
+auto runWriteFirst(const EcRepairTransport::Plan &plan,
+                   const std::shared_ptr<WriteFirstProbe> &probe,
+                   folly::CPUThreadPoolExecutor &executor,
+                   EcRepairControl options = control(),
+                   EcRepairObservation *observation = nullptr) {
+  return folly::coro::blockingWait(EcRepairPipeline::run(
+      plan, probe, EcRepairMode::ClientPipeline, options, executor, observation, EcRepairDelivery::ClientAppend,
+      EcClientSourceOrder::BlockFirst, EcClientAppendPolicy::WriteFirst));
+}
+
+TEST(TestEcRepairPipeline, WriteFirstRejectsIncompatibleStrategiesBeforeBegin) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(17);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto peer = std::make_shared<TestTransport>(data);
+  peer->allowDirect = true;
+  const auto reject = [&](EcRepairMode mode, EcRepairDelivery delivery, EcClientSourceOrder order,
+                          EcClientAppendPolicy policy = EcClientAppendPolicy::WriteFirst) {
+    auto result = folly::coro::blockingWait(
+        EcRepairPipeline::run(*plan, peer, mode, control(), executor, nullptr, delivery, order, policy));
+    ASSERT_ERROR(result, StatusCode::kInvalidArg);
+  };
+  reject(EcRepairMode::ClientPipeline, EcRepairDelivery::ClientAppend, EcClientSourceOrder::Plan);
+  reject(EcRepairMode::ClientPipeline, EcRepairDelivery::ClientAppend, EcClientSourceOrder::Staggered);
+  reject(EcRepairMode::ClientPipeline, EcRepairDelivery::HelperDirect, EcClientSourceOrder::BlockFirst);
+  reject(EcRepairMode::CentralSerial, EcRepairDelivery::ClientAppend, EcClientSourceOrder::Plan);
+  reject(EcRepairMode::HelperChain, EcRepairDelivery::ClientAppend, EcClientSourceOrder::Plan);
+  reject(EcRepairMode::HelperChain, EcRepairDelivery::HelperDirect, EcClientSourceOrder::Plan);
+  reject(EcRepairMode::ClientPipeline, EcRepairDelivery::ClientAppend, EcClientSourceOrder::BlockFirst,
+         static_cast<EcClientAppendPolicy>(77));
+  EXPECT_EQ(peer->begun.load(), 0u);
+  EXPECT_EQ(peer->directCalls.load(), 0u);
+}
+
+TEST(TestEcRepairPipeline, WriteFirstRespectsEverySuffixAndSingleTargetFallback) {
+  folly::CPUThreadPoolExecutor executor(4);
+  for (auto missing : {std::vector<uint16_t>{10}, std::vector<uint16_t>{1, 6}, std::vector<uint16_t>{11, 10}}) {
+    auto data = repair_test::makeData(2 * kEcIntegrityBlockBytes + 1, missing);
+    for (uint8_t width : {1, 2, 3, 4}) {
+      data.input.maxBlocksInFlight = width;
+      auto plan = EcRepairPlan::create(data.input);
+      ASSERT_OK(plan);
+      const auto blocks = (*plan)->blockCount();
+      for (uint32_t first = 0; first <= blocks; ++first) {
+        SCOPED_TRACE(::testing::Message() << "targets=" << missing.size() << " W=" << int(width) << " first=" << first);
+        auto probe = std::make_shared<WriteFirstProbe>(data, first);
+        EcRepairObservation observation;
+        auto result = runWriteFirst(*plan, probe, executor, control(), &observation);
+        ASSERT_OK(result);
+        EXPECT_EQ(result->blocks, blocks);
+        probe->checkSuccess(blocks);
+        const auto sample = observation.snapshot();
+        EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, blocks - first);
+        EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).succeeded, blocks - first);
+        EXPECT_EQ(sample.at(EcRepairPoint::ClientBlockAdvance).succeeded, (blocks - first) * 10u);
+        for (const auto &point : sample.points) {
+          EXPECT_EQ(point.entered, point.finished);
+          EXPECT_EQ(point.active, 0u);
+        }
+      }
+    }
+  }
+}
+
+// Two independent gates let the test release exactly one of the W=2 readers
+// while preserving a ready next column and an available next read.
+struct WriteFirstGates {
+  folly::coro::Baton head, future;
+  std::array<folly::coro::Baton, 2> write;
+  std::atomic<unsigned> entered{}, waiting{};
+
+  void install(WriteFirstProbe &probe, uint32_t first = 0) {
+    probe.io.beforeRead = [this, first](uint8_t s, uint32_t b) -> CoTryTask<void> {
+      if (s == 0 && b == first) {
+        waiting.fetch_or(1);
+        co_await head;
+      }
+      if (s == 0 && b == first + 1) {
+        waiting.fetch_or(2);
+        co_await future;
+      }
+      co_return Void{};
+    };
+    probe.beforeAppend = [this, first](uint8_t t, uint32_t b) -> CoTryTask<void> {
+      if (b == first) {
+        entered.fetch_or(1u << t);
+        co_await write.at(t);
+      }
+      co_return Void{};
+    };
+  }
+  void release() {
+    head.post();
+    future.post();
+    for (auto &gate : write) gate.post();
+  }
+};
+
+TEST(TestEcRepairPipeline, WriteFirstTakesTheNextFreeReaderBeforeRefillingAndWaitsForBothTargets) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(4 * kEcIntegrityBlockBytes + 13, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (unsigned slow : {0u, 1u}) {
+    SCOPED_TRACE(slow);
+    auto probe = std::make_shared<WriteFirstProbe>(data, 1);
+    WriteFirstGates gates;
+    gates.install(*probe, 1);
+    auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, probe, executor); });
+    SCOPE_EXIT { gates.release(); };
+    ASSERT_TRUE(waitFor([&] { return gates.waiting == 3; }));
+    EXPECT_EQ(probe->reads.load(), 11u);
+    EXPECT_EQ(probe->writes.load(), 0u);
+    gates.head.post();
+    ASSERT_TRUE(waitFor([&] { return gates.entered != 0; }));
+    EXPECT_NE(gates.entered.load(), 3u);
+    EXPECT_EQ(probe->active.load(), 2u);
+    gates.future.post();
+    ASSERT_TRUE(waitFor([&] { return gates.entered == 3; }));
+    // Sequential, read-until-exhausted and speculative W+1 scheduling each
+    // violate at least one of these admission or occupancy checks.
+    EXPECT_EQ(probe->reads.load(), 11u);
+    EXPECT_EQ(probe->peak.load(), 2u);
+    EXPECT_EQ(probe->active.load(), 2u);
+    gates.write[1 - slow].post();
+    ASSERT_TRUE(waitFor([&] { return probe->reads == 20 && probe->active == 1; }));
+    EXPECT_EQ(probe->confirmed[1].load(), 1u << (1 - slow));
+    EXPECT_EQ(probe->writes.load(), 2u);
+    EXPECT_EQ(probe->issued[3].load(), 0u);
+    EXPECT_EQ(probe->io.seals.load(), 0u);
+    EXPECT_EQ(task.wait_for(0ms), std::future_status::timeout);
+    gates.write[slow].post();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_OK(result);
+    probe->checkSuccess((*plan)->blockCount());
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstWakesParkedWorkersAndJoinsConcurrentReplies) {
+  auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 7, {10, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (unsigned threads : {1u, 4u}) {
+    SCOPED_TRACE(threads);
+    folly::CPUThreadPoolExecutor executor(threads);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    WriteFirstGates gates;
+    gates.install(*probe);
+    gates.future.post();
+    EcRepairObservation observation;
+    auto task = std::async(std::launch::async, [&] {
+      return runWriteFirst(*plan, probe, executor, control(), &observation);
+    });
+    SCOPE_EXIT { gates.release(); };
+    // Three workers have no more admissible reads. The last returning reader
+    // must also wake a second writer, even on the one-thread executor.
+    ASSERT_TRUE(waitFor([&] {
+      return gates.waiting == 3 && probe->active == 1 &&
+             observation.snapshot().at(EcRepairPoint::ClientBlockAdvance).succeeded == 39;
+    }));
+    EXPECT_EQ(probe->reads.load(), 40u);
+    EXPECT_EQ(probe->writes.load(), 0u);
+    gates.head.post();
+    ASSERT_TRUE(waitFor([&] { return gates.entered == 3; }));
+    EXPECT_EQ(probe->active.load(), 2u);
+    EXPECT_EQ(probe->reads.load(), 40u);
+    std::promise<void> go;
+    auto start = go.get_future().share();
+    std::thread other([&] {
+      start.wait();
+      gates.write[0].post();
+    });
+    go.set_value();
+    gates.write[1].post();
+    other.join();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_OK(result);
+    probe->checkSuccess((*plan)->blockCount());
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstRejectsNewWorkAfterCancellationOrExpiryButJoinsTheWriter) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(2 * kEcIntegrityBlockBytes + 3, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (bool expired : {false, true}) {
+    SCOPED_TRACE(expired);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    WriteFirstGates gates;
+    gates.install(*probe);
+    CancellationSource stop;
+    auto options = control();
+    options.cancellation = stop.getToken();
+    if (expired) options.deadline = Clock::now() + 1s;
+    auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, probe, executor, options); });
+    SCOPE_EXIT { gates.release(); };
+    ASSERT_TRUE(waitFor([&] { return gates.waiting == 3; }));
+    gates.head.post();
+    ASSERT_TRUE(waitFor([&] { return gates.entered != 0; }));
+    ASSERT_LT(Clock::now(), options.deadline);
+    if (expired)
+      std::this_thread::sleep_until(options.deadline);
+    else
+      stop.requestCancellation();
+    gates.future.post();
+    ASSERT_TRUE(waitFor([&] { return probe->active == 1; }));
+    EXPECT_EQ(task.wait_for(0ms), std::future_status::timeout);
+    gates.release();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_ERROR(result, expired ? StorageClientCode::kTimeout : StorageClientCode::kRequestCanceled);
+    EXPECT_EQ(probe->reads.load(), 11u);
+    EXPECT_EQ(probe->writes.load(), 1u);
+    EXPECT_EQ(probe->io.appends.load(), 1u);
+    EXPECT_EQ(probe->io.seals.load(), 0u);
+    probe->checkJoined();
+  }
+}
+
+// Once a gated operation exits its task, drain its current executor callback
+// before releasing the last outstanding operation. No sleep establishes order.
+bool writeFirstFence(folly::CPUThreadPoolExecutor &executor) {
+  auto marker = std::make_shared<std::promise<void>>();
+  auto reached = marker->get_future();
+  executor.add([marker] { marker->set_value(); });
+  return reached.wait_for(2s) == std::future_status::ready;
+}
+
+TEST(TestEcRepairPipeline, WriteFirstLaterMutatingExceptionOutranksReadOrWriteFailure) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(2 * kEcIntegrityBlockBytes + 3, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (bool readFails : {true, false}) {
+    SCOPED_TRACE(readFails);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    probe->io.faultAt = TestTransport::FaultAt::Append;
+    probe->io.faultAppendBlock = 0;
+    WriteFirstGates gates;
+    gates.install(*probe);
+    if (readFails) {
+      probe->io.beforeRead = [&](uint8_t s, uint32_t b) -> CoTryTask<void> {
+        if (b == 0 && s == 0) {
+          gates.waiting.fetch_or(1);
+          co_await gates.head;
+        }
+        if (b == 1 && s == 0) {
+          gates.waiting.fetch_or(2);
+          co_await gates.future;
+          co_return makeError(StatusCode::kDataCorruption);
+        }
+        co_return Void{};
+      };
+    } else {
+      probe->beforeAppend = [&](uint8_t t, uint32_t b) -> CoTryTask<void> {
+        if (b == 0) {
+          gates.entered.fetch_or(1u << t);
+          co_await gates.write.at(t);
+          if (t == 0) co_return makeError(StatusCode::kDataCorruption);
+        }
+        co_return Void{};
+      };
+    }
+    auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, probe, executor); });
+    SCOPE_EXIT { gates.release(); };
+    ASSERT_TRUE(waitFor([&] { return gates.waiting == 3; }));
+    gates.head.post();
+    ASSERT_TRUE(waitFor([&] { return gates.entered != 0; }));
+    gates.future.post();
+    if (!readFails) {
+      ASSERT_TRUE(waitFor([&] { return gates.entered == 3; }));
+      gates.write[0].post();
+    }
+    ASSERT_TRUE(waitFor([&] { return probe->active == 1; }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(task.wait_for(0ms), std::future_status::timeout);
+    // The surviving Append changes the fixture's bytes and then throws.
+    gates.release();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_TRUE(result.error().hasPayload());
+    const auto cause = result.error().payload<Status>();
+    ASSERT_NE(cause, nullptr);
+    EXPECT_EQ(cause->code(), StatusCode::kNotEnoughMemory);
+    EXPECT_EQ(probe->io.faults.load(), 1u);
+    EXPECT_EQ(probe->io.appends.load(), 1u);
+    EXPECT_EQ(probe->writes.load(), readFails ? 1u : 2u);
+    EXPECT_EQ(probe->reads.load(), 11u);
+    EXPECT_EQ(probe->io.seals.load(), 0u);
+    probe->checkJoined();
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstFactoryThrowStillJoinsAnEnteredPeer) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(17, {3, 7}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (bool mutation : {false, true}) {
+    SCOPED_TRACE(mutation);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    folly::coro::Baton release;
+    std::atomic<bool> held{}, thrown{};
+    auto pause = [&](uint8_t, uint32_t) -> CoTryTask<void> {
+      held = true;
+      co_await release;
+      co_return Void{};
+    };
+    if (mutation)
+      probe->beforeAppend = pause;
+    else
+      probe->io.beforeRead = pause;
+    probe->atFactory = [&](bool write, uint8_t, uint32_t) {
+      if (write == mutation && (write ? probe->writes.load() : probe->reads.load()) == 2) {
+        thrown = true;
+        throw std::bad_alloc();
+      }
+    };
+    auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, probe, executor); });
+    SCOPE_EXIT { release.post(); };
+    ASSERT_TRUE(waitFor([&] { return held && thrown; }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(task.wait_for(0ms), std::future_status::timeout);
+    EXPECT_EQ(probe->active.load(), 1u);
+    release.post();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    if (mutation) {
+      ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_TRUE(result.error().hasPayload());
+      const auto cause = result.error().payload<Status>();
+      ASSERT_NE(cause, nullptr);
+      EXPECT_EQ(cause->code(), StatusCode::kNotEnoughMemory);
+    } else {
+      ASSERT_ERROR(result, StatusCode::kNotEnoughMemory);
+    }
+    EXPECT_EQ(probe->reads.load(), mutation ? 10u : 2u);
+    EXPECT_EQ(probe->writes.load(), mutation ? 2u : 0u);
+    EXPECT_EQ(probe->io.appends.load(), mutation ? 1u : 0u);
+    EXPECT_EQ(probe->io.seals.load(), 0u);
+    probe->checkJoined();
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstCanReenterOnTheSameSingleThreadExecutor) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(37, {1, 10}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto outer = std::make_shared<WriteFirstProbe>(data);
+  auto inner = std::make_shared<WriteFirstProbe>(data);
+  folly::coro::Baton peerEntered;
+  outer->beforeAppend = [&](uint8_t t, uint32_t) -> CoTryTask<void> {
+    if (t == 0) {
+      co_await peerEntered;
+      auto result = co_await EcRepairPipeline::run(
+          *plan, inner, EcRepairMode::ClientPipeline, control(), executor, nullptr, EcRepairDelivery::ClientAppend,
+          EcClientSourceOrder::BlockFirst, EcClientAppendPolicy::WriteFirst);
+      CO_RETURN_ON_ERROR(result);
+    } else {
+      peerEntered.post();
+    }
+    co_return Void{};
+  };
+  auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, outer, executor); });
+  SCOPE_EXIT { peerEntered.post(); };
+  ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+  auto result = task.get();
+  ASSERT_OK(result);
+  outer->checkSuccess(1);
+  inner->checkSuccess(1);
+}
+
+TEST(TestEcRepairPipeline, WriteFirstFailedSecondColumnWakesIdleWorkersWithoutAdvancing) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 9, {8, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto probe = std::make_shared<WriteFirstProbe>(data);
+  folly::coro::Baton reply;
+  probe->beforeAppend = [&](uint8_t t, uint32_t b) -> CoTryTask<void> {
+    if (b == 1 && t == 0) {
+      co_await reply;
+      co_return makeError(StatusCode::kDataCorruption);
+    }
+    co_return Void{};
+  };
+  EcRepairObservation observation;
+  auto task = std::async(std::launch::async, [&] {
+    return runWriteFirst(*plan, probe, executor, control(), &observation);
+  });
+  SCOPE_EXIT { reply.post(); };
+  ASSERT_TRUE(waitFor([&] {
+    return probe->confirmed[1] == 2 && probe->active == 1 &&
+           observation.snapshot().at(EcRepairPoint::ClientBlockAdvance).succeeded == 50;
+  }));
+  ASSERT_TRUE(writeFirstFence(executor));
+  EXPECT_EQ(probe->reads.load(), 50u);
+  EXPECT_EQ(probe->writes.load(), 4u);
+  EXPECT_EQ(probe->issued[5].load(), 0u);
+  reply.post();
+  ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+  auto result = task.get();
+  ASSERT_ERROR(result, StatusCode::kDataCorruption);
+  EXPECT_EQ(probe->reads.load(), 50u);
+  EXPECT_EQ(probe->writes.load(), 4u);
+  EXPECT_EQ(probe->io.appends.load(), 3u);
+  EXPECT_EQ(probe->io.seals.load(), 0u);
+  probe->checkJoined();
+  const auto sample = observation.snapshot();
+  EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 1u);
+  for (const auto &point : sample.points) {
+    EXPECT_EQ(point.entered, point.finished);
+    EXPECT_EQ(point.active, 0u);
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstKeepsBothSequentialEntryPointsOrdered) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(17, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (bool explicitPolicy : {false, true}) {
+    SCOPED_TRACE(explicitPolicy);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    folly::coro::Baton reply;
+    std::atomic<bool> entered{};
+    probe->beforeAppend = [&](uint8_t t, uint32_t) -> CoTryTask<void> {
+      if (t == 0) {
+        entered = true;
+        co_await reply;
+      }
+      co_return Void{};
+    };
+    auto task = std::async(std::launch::async, [&] {
+      const auto mode = EcRepairMode::ClientPipeline;
+      const auto delivery = EcRepairDelivery::ClientAppend;
+      const auto order = EcClientSourceOrder::BlockFirst;
+      if (explicitPolicy) {
+        return folly::coro::blockingWait(EcRepairPipeline::run(
+            *plan, probe, mode, control(), executor, nullptr, delivery, order, EcClientAppendPolicy::Sequential));
+      }
+      return folly::coro::blockingWait(
+          EcRepairPipeline::run(*plan, probe, mode, control(), executor, nullptr, delivery, order));
+    });
+    SCOPE_EXIT { reply.post(); };
+    ASSERT_TRUE(waitFor([&] { return entered.load(); }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(probe->writes.load(), 1u);
+    EXPECT_EQ(probe->io.appends.load(), 0u);
+    reply.post();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_OK(result);
+    probe->checkSuccess(1);
+  }
+}
+
+TEST(TestEcRepairPipeline, WriteFirstReschedulesAcrossTheFullBlockTableAndOneByteTail) {
+  folly::CPUThreadPoolExecutor executor(4);
+  auto data = repair_test::makeData(15 * kEcIntegrityBlockBytes + 1, {9, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto probe = std::make_shared<WriteFirstProbe>(data);
+  auto yield = [](uint8_t slot, uint32_t b) -> CoTryTask<void> {
+    if ((slot + b) % 2) co_await folly::coro::co_reschedule_on_current_executor;
+    co_return Void{};
+  };
+  probe->io.beforeRead = yield;
+  probe->beforeAppend = yield;
+  auto result = runWriteFirst(*plan, probe, executor);
+  ASSERT_OK(result);
+  probe->checkSuccess(16);
+}
+
 TEST(TestEcRepairPipeline, BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWindowBounded) {
   folly::CPUThreadPoolExecutor executor(4);
   auto data = repair_test::makeData(5 * kEcIntegrityBlockBytes + 17, {0, 11}, 4);
@@ -391,6 +967,71 @@ TEST(TestEcRepairPipeline, BlockFirstConsumesAvailableSourcesAndKeepsTheAppendWi
   EXPECT_EQ(transport->written[1], data.shards[11]);
   for (auto &block : seen)
     for (auto &count : block) EXPECT_EQ(count.load(), 1u);
+}
+
+TEST(TestEcRepairPipeline, WriteFirstConservesTheWholeBudgetAcrossMixedOperations) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(4 * kEcIntegrityBlockBytes + 17, {0, 11}, 4);
+  for (uint8_t width : {2, 3, 4}) {
+    SCOPED_TRACE(int(width));
+    data.input.maxBlocksInFlight = width;
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    BatchReadGate reads{{width, uint8_t(width - 1)}};
+    WriteFirstGates writes;
+    writes.install(*probe);
+    probe->io.beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+      if (block < 2) co_await reads.wait(source, block);
+      co_return Void{};
+    };
+    auto task = std::async(std::launch::async, [&] { return runWriteFirst(*plan, probe, executor); });
+    SCOPE_EXIT {
+      reads.releaseAll();
+      writes.release();
+    };
+    ASSERT_TRUE(waitFor([&] { return reads.entered[0] == (1u << width) - 1; }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(probe->reads.load(), width);
+    EXPECT_EQ(probe->active.load(), width);
+    EXPECT_EQ(probe->writes.load(), 0u);
+
+    // Retain one read of column zero. Every other worker must refill into
+    // column one. Its first W-1 reads stay suspended, leaving no spare worker.
+    for (unsigned s = 1; s < width; ++s) reads.release[0][s].post();
+    ASSERT_TRUE(waitFor([&] { return reads.full(); }));
+    EXPECT_EQ(probe->reads.load(), 9u + width);
+    EXPECT_EQ(reads.inFlight.load(), width);
+    reads.release[0][0].post();
+    ASSERT_TRUE(waitFor([&] { return writes.entered != 0; }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(probe->writes.load(), 1u);
+    EXPECT_EQ(reads.inFlight.load(), width - 1u);
+    EXPECT_EQ(probe->active.load(), width);
+
+    // The very next free worker is the second writer. There must be both
+    // W-2 outstanding reads and two independent writes, consuming W in total.
+    reads.release[1][0].post();
+    ASSERT_TRUE(waitFor([&] { return writes.entered == 3; }));
+    ASSERT_TRUE(writeFirstFence(executor));
+    EXPECT_EQ(reads.inFlight.load(), width - 2u);
+    EXPECT_EQ(probe->active.load(), width);
+    EXPECT_EQ(probe->peak.load(), width);
+    EXPECT_EQ(probe->reads.load(), 9u + width);
+    EXPECT_EQ(probe->writes.load(), 2u);
+    reads.releaseAll();
+    if (width > 2) {
+      ASSERT_TRUE(waitFor([&] { return probe->reads == 10u * width && probe->active == 2; }));
+      ASSERT_TRUE(writeFirstFence(executor));
+      EXPECT_EQ(probe->issued[width].load(), 0u);
+      EXPECT_EQ(probe->writes.load(), 2u);
+    }
+    writes.release();
+    ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+    auto result = task.get();
+    ASSERT_OK(result);
+    probe->checkSuccess((*plan)->blockCount());
+  }
 }
 
 TEST(TestEcRepairPipeline, BlockFirstRefillsReadersBehindCompletedBlocks) {
