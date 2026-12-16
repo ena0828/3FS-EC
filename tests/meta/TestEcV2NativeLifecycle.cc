@@ -630,6 +630,9 @@ struct ReplacementReadbackTrace {
   uint16_t readyAtSeal = 0;
   size_t replyBytes = 0;
   std::optional<storage::EcReadbackV2Req> request;
+  bool refuseOnce = false;
+  Uuid refusedGrant = Uuid::zero();
+  Uuid resumedGrant = Uuid::zero();
 };
 
 // Protected by ControlFailure::mutex. The gates hold real Storage responses
@@ -647,7 +650,9 @@ struct SharedReadTrace {
   size_t workerSeals = 0;
   std::vector<uint8_t> verifierSeals;
   size_t returningAtFirstSeal = 0;
-  // Flat V2 publication only. Inject a refusal after a successful Storage read.
+  // Inject a refusal after a successful Storage read.
+  std::array<Uuid, 12> grants{};
+  bool changedGrant = false;
   uint16_t busyMask = 0;
   uint32_t busyBlock = 0;
   size_t refusalsLeft = 0;
@@ -761,6 +766,14 @@ class ControlFailureStorageService : public storage::StorageService {
         const auto shard = req.request.identity.shard;
         t->request = req;
         ++t->calls;
+        if (t->refuseOnce && t->faultShard == shard) {
+          if (t->refusedGrant.is_nil()) {
+            t->refusedGrant = req.grant.claims.grantId;
+            response->result = makeError(StorageClientCode::kResourceBusy);
+            co_return response;
+          }
+          t->resumedGrant = req.grant.claims.grantId;
+        }
         t->readMask |= uint16_t{1} << shard;
         t->replyBytes += serde::serialize(*response).size();
         if (t->faultShard == shard) {
@@ -806,7 +819,14 @@ class ControlFailureStorageService : public storage::StorageService {
         trace->requests.emplace_back(shard, req.blockIndex);
         const auto returned = trace->returning + trace->busy.size();
         trace->peak = std::max(trace->peak, trace->reads - returned);
-        if (trace->child == fault_.publicationChild) trace->returnedAtRead.push_back(returned);
+        if (trace->child == fault_.publicationChild) {
+          trace->returnedAtRead.push_back(returned);
+          if (shard < trace->grants.size()) {
+            auto &first = trace->grants[shard];
+            if (first.is_nil()) first = req.grant.claims.grantId;
+            if (first != req.grant.claims.grantId) trace->changedGrant = true;
+          }
+        }
         if (shard < 12 && req.blockIndex < trace->blocks.size())
           trace->blocks[req.blockIndex] |= uint16_t(1u << shard);
       }

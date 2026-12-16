@@ -9,6 +9,7 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
     uint16_t window;
     bool expectBatch;
     LocalFault local = LocalFault::None;
+    bool refuseOnce = false;
   };
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
                                  std::optional<ReadbackFault> fault = std::nullopt);

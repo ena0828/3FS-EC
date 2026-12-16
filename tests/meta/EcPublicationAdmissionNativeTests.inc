@@ -118,3 +118,108 @@ class TestEcFourPublicationSlots : public TestEcPublicationAdmission {
 TEST_F(TestEcFourPublicationSlots, FourFilesOverlapAndFifthKeepsIdentity) { checkAdmission(); }
 TEST_F(TestEcPublicationAdmission, OneFileAtATimeByDefault) { checkAdmission(); }
 TEST_F(TestEcTwoPublicationSlots, DifferentFilesOverlapWithBoundedAdmission) { checkAdmission(); }
+
+TEST_F(TestEcPublicationAdmission, ResumesRefusedTailWithoutReplayingVerifiedBlocks) {
+  constexpr uint32_t width = storage::kEcIntegrityBlockBytes + 4096;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "busy-publication");
+  open.shardBytes = width;
+  open.session = Uuid::random();
+  open.rights = kEcSessionRead | kEcSessionWrite;
+  open.perm = Permission{0600};
+  auto created = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(created);
+  AdvanceEcFilePwriteReq publish;
+  const auto payload = bytes(3 * width - 37, 154);
+  ASSERT_NO_FATAL_FAILURE(writePatch(*created, 0, payload, false, publish, true));
+  publish.action = EcFileAdvanceAction::Publish;
+  const EcOwner owner{user_.uid, metaClientId_.uuid};
+  auto observe = [&] {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+    return blockingWait(EcFileExecutionCatalog::get(tx, owner, publish.object, publish.child));
+  };
+  auto original = observe();
+  ASSERT_OK(original);
+  ASSERT_EQ(original->record.state, EcFileExecutionState::Bound);
+  ASSERT_TRUE(original->record.allocations);
+  const auto allocations = serde::serialize(*original->record.allocations);
+  enum class Fault { AllBusy, Mixed, Repeated, Once };
+  for (auto fault : {Fault::AllBusy, Fault::Mixed, Fault::Repeated, Fault::Once}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    const bool all = fault == Fault::AllBusy;
+    const bool mixed = fault == Fault::Mixed;
+    const bool ok = fault == Fault::Once;
+    const size_t refusals = all ? 4 : fault == Fault::Repeated ? 2 : 1;
+    auto trace = std::make_shared<SharedReadTrace>();
+    trace->child = publish.child;
+    trace->busyMask = all ? 0xf : 1;
+    trace->busyBlock = all ? 0 : 1;
+    trace->refusalsLeft = refusals;
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      controlFault_.sharedReads = trace;
+      controlFault_.publicationChild = publish.child;
+      controlFault_.damageReadReply = mixed;
+    }
+    // Invoke the actual operator once, without client retries. All Storage
+    // reads, including the refused ones, have gone through TCP and the Engine.
+    auto result = blockingWait(meta_->advanceEcFilePwrite(publish));
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      controlFault_.sharedReads.reset();
+      controlFault_.publicationChild = Uuid::zero();
+      controlFault_.damageReadReply = false;
+      ASSERT_EQ(trace->busy.size(), refusals);
+      ASSERT_FALSE(trace->changedGrant);
+      const size_t total = all ? 4 : mixed ? 7 : ok ? 25 : 9;
+      ASSERT_EQ(trace->requests.size(), total);
+      ASSERT_EQ(trace->returnedAtRead.size(), total);
+      EXPECT_EQ(trace->returning, total - refusals);
+      if (total > 8) {
+        EXPECT_EQ(trace->requests[8], trace->busy.front());
+        for (size_t n = 8; n < total; ++n) EXPECT_EQ(trace->returnedAtRead[n], n);
+      }
+      if (ok) {
+        EXPECT_EQ(trace->returningAtFirstSeal, 24u);
+        EXPECT_EQ(trace->blocks[0], 0xfff);
+        EXPECT_EQ(trace->blocks[1], 0xfff);
+      }
+      EXPECT_EQ(trace->workerSeals, ok ? 12u : 0u);
+      EXPECT_TRUE(trace->verifierSeals.empty());
+    }
+    auto state = observe();
+    ASSERT_OK(state);
+    ASSERT_TRUE(state->record.allocations);
+    EXPECT_EQ(serde::serialize(*state->record.allocations), allocations);
+    if (!ok) {
+      ASSERT_ERROR(result, mixed ? StorageClientCode::kProtocolMismatch : StorageClientCode::kResourceBusy);
+      EXPECT_EQ(state->record.state, EcFileExecutionState::Bound);
+      EXPECT_FALSE(state->record.drain);
+    } else {
+      ASSERT_OK(result);
+      ASSERT_TRUE(result->progress.parent && result->progress.child);
+      EXPECT_EQ(result->progress.parent->confirmedPrefix, payload.size());
+      EXPECT_EQ(result->progress.child->state, EcFileChildState::Published);
+      EXPECT_EQ(state->record.state, EcFileExecutionState::Published);
+    }
+  }
+  auto replay = blockingWait(metaClient_->advanceEcFilePwrite(publish));
+  ASSERT_OK(replay);
+  ASSERT_TRUE(replay->progress.parent);
+  EXPECT_EQ(replay->progress.parent->confirmedPrefix, payload.size());
+  auto latest = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(latest);
+  EXPECT_EQ(latest->root.sequence, created->root.sequence + 1);
+  publish.action = EcFileAdvanceAction::CleanupChild;
+  publish.outputRevocation = Uuid::random();
+  publish.sourceRevocation = Uuid::random();
+  auto cleaned = blockingWait(metaClient_->advanceEcFilePwrite(publish));
+  ASSERT_OK(cleaned);
+  EXPECT_TRUE(cleaned->progress.outputDrained && cleaned->progress.sourceReleased);
+  auto close = request<CloseEcFileSessionReq>();
+  close.object = publish.object;
+  close.session = publish.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(close)));
+}
