@@ -561,7 +561,11 @@ impl Engine {
         // Do not call get/update_chunk/commit_chunk while this lock is held:
         // those public entry points acquire the same non-reentrant key lock.
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
-        if self.get_with_entry(chunk_id, &mut entry)?.is_some() {
+        self.check_removal_status(chunk_id)?;
+        // A lost final write acknowledgement can leave a committed record
+        // and a writing holder for the same position. An existence check
+        // needs no allocator reference, in particular no first reference.
+        if entry.get().is_some() || self.meta_store.get_chunk_meta(chunk_id)?.is_some() {
             return Err(Error::ChunkAlreadyExists);
         }
         let mut req = UpdateReq {
