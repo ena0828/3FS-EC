@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct EngineConfig {
@@ -56,6 +56,10 @@ pub struct Engine {
     // Failed log replacements may leave any earlier candidate on disk. Keep
     // their positions referenced until a later synchronous replacement wins.
     retained_writing: Arc<Mutex<RetainedWriting>>,
+    // An uncertain delete must retain cache references without allowing a
+    // stale reader or background relocation to republish them. Reopening
+    // the engine rebuilds ownership from the actual committed records.
+    uncertain_removals: Arc<OnceLock<dashmap::DashSet<Bytes>>>,
     immutable_namespace: Arc<ImmutableNamespace>,
     pub(crate) ec_scope_bootstrap: Arc<crate::ec_scope::EcScopeBootstrap>,
 }
@@ -177,6 +181,7 @@ impl Engine {
             prefix_len: config.prefix_len,
             writing_list: Default::default(),
             retained_writing: Default::default(),
+            uncertain_removals: Default::default(),
             ec_scope_bootstrap: Arc::new(match staging_provision {
                 Some(provision) => crate::ec_scope::EcScopeBootstrap::for_staging(provision),
                 None => crate::ec_scope::EcScopeBootstrap::new(ec_scope_create),
@@ -364,6 +369,7 @@ impl Engine {
         chunk_id: &[u8],
         entry: &mut EntryByRef<Bytes, [u8], ChunkArc>,
     ) -> Result<Option<ChunkArc>> {
+        self.check_removal_status(chunk_id)?;
         match entry.get() {
             Some(chunk) => Ok(Some(chunk.clone())),
             None => {
@@ -412,6 +418,17 @@ impl Engine {
             .is_some_and(|pending| pending.contains_key(chunk_id))
     }
 
+    fn check_removal_status(&self, id: &[u8]) -> Result<()> {
+        if let Some(prefixes) = self.uncertain_removals.get() {
+            if id.len() < self.prefix_len || prefixes.contains(&id[..self.prefix_len]) {
+                return Err(Error::MetaError(
+                    "uncertain batch removal; reopen engine before reusing prefix".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn move_chunk(&self, chunk_id: &[u8]) -> Result<Option<ChunkArc>> {
         self.validate_prefix(chunk_id)?;
         // 1. get chunk and keep reference.
@@ -440,6 +457,7 @@ impl Engine {
         // new prepare during the copy leaves the committed Arc unchanged
         // but owns the log that move_chunk would otherwise clear.
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
+        self.check_removal_status(chunk_id)?;
         match entry.get() {
             Some(chunk) if Arc::ptr_eq(chunk, old_chunk) && !self.has_pending_write(chunk_id) => {
                 self.meta_store
@@ -1254,6 +1272,7 @@ impl Engine {
         if prefix.len() != self.prefix_len {
             return Err(Error::InvalidArg("wrong recovery prefix length".into()));
         }
+        self.check_removal_status(prefix)?;
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
         // Bind the recovery owners to one healthy snapshot. Replacement
         // takes these locks in the same order.
@@ -1379,12 +1398,139 @@ impl Engine {
         Ok(chunks)
     }
 
+    pub(crate) fn check_retiring_prefix(&self, prefix: &[u8]) -> Result<()> {
+        if prefix.is_empty() || prefix.len() != self.prefix_len {
+            return Err(Error::InvalidArg("expected a complete target prefix".into()));
+        }
+        self.check_removal_status(prefix)?;
+        // The active target has been retired before this check. Do not
+        // acquire a cache key or touch RocksDB under the writing-list lock.
+        if self
+            .writing_list
+            .get(prefix)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return Err(Error::InvalidArg("prefix has pending writes".into()));
+        }
+        if self
+            .lock_retained_writing()?
+            .keys()
+            .any(|id| id.starts_with(prefix))
+        {
+            return Err(Error::MetaError(
+                "prefix has unresolved writing-log replacements".into(),
+            ));
+        }
+        // A failed or interrupted write can leave only the persistent log.
+        // Log keys are in natural order. Do not scan or decode a neighbour.
+        let first = MetaKey::writing_chunk_key(prefix);
+        let mut it = self.meta_store.iterator();
+        it.seek(&first)?;
+        if it.key().is_some_and(|key| key.starts_with(first.as_ref())) {
+            return Err(Error::MetaError("prefix has a persistent writing log".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_fresh_prefix(&self, prefix: &[u8]) -> Result<()> {
+        self.check_retiring_prefix(prefix)?;
+        let first = MetaKey::chunk_meta_key(prefix);
+        let mut it = self.meta_store.iterator();
+        it.seek(&first)?;
+        if it.key().is_some_and(|key| key.starts_with(first.as_ref()))
+            || self.meta_store.query_used_size(prefix)? != 0
+        {
+            return Err(Error::MetaError("prefix has committed data or a nonzero charge".into()));
+        }
+        self.meta_store.sync_wal()
+    }
+
+    // Called on a quiescent target while the service still owns its directory
+    // and prefix. Background relocation may finish; it locks the same cache
+    // key and installs only if its original Arc is still current.
+    fn retire_prefix(&self, prefix: &[u8]) -> Result<u64> {
+        self.check_retiring_prefix(prefix)?;
+        let first = MetaKey::chunk_meta_key(prefix);
+        let mut it = self.meta_store.scan_iterator();
+        it.seek(&first)?;
+        let mut count = 0;
+        let mut ids = Vec::with_capacity(Self::REMOVE_BATCH_SIZE);
+        while let Some(key) = it.key().filter(|key| key.starts_with(first.as_ref())) {
+            ids.push(MetaKey::parse_chunk_meta_key(key));
+            it.next();
+            if ids.len() == Self::REMOVE_BATCH_SIZE {
+                it.status()?;
+                self.remove_batch(&mut ids)?;
+                count += ids.len() as u64;
+                ids.clear();
+            }
+        }
+        it.status()?;
+        drop(it);
+        if !ids.is_empty() {
+            self.remove_batch(&mut ids)?;
+            count += ids.len() as u64;
+        }
+        // A no-op retry may still need the WAL barrier before reuse.
+        self.check_fresh_prefix(prefix)?;
+        Ok(count)
+    }
+
+    const REMOVE_BATCH_SIZE: usize = 4096;
+
+    fn remove_batch(&self, ids: &mut [Bytes]) -> Result<()> {
+        self.remove_batch_with(ids, |batch| self.meta_store.write(batch, true))
+    }
+
+    fn remove_batch_with(
+        &self,
+        ids: &mut [Bytes],
+        commit: impl FnOnce(rocksdb::WriteBatch) -> Result<()>,
+    ) -> Result<()> {
+        ids.sort();
+        let mut write_batch = RocksDB::new_write_batch();
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in ids.iter() {
+            self.validate_prefix(id)?;
+            let mut entry = self.meta_cache.entry_by_ref(id);
+            if self.has_pending_write(id) {
+                return Err(Error::InvalidArg("cannot delete a pending write".into()));
+            }
+            if let Some(chunk) = self.get_with_entry(id, &mut entry)? {
+                self.meta_store
+                    .remove_mut(id, chunk.meta(), &mut write_batch)?;
+            }
+            entries.push(entry);
+        }
+        if let Err(error) = commit(write_batch) {
+            // Publish the fence before releasing any affected key. An old
+            // copy may already be waiting in install_relocation.
+            let prefixes = self.uncertain_removals.get_or_init(Default::default);
+            for id in ids.iter() {
+                prefixes.insert(Bytes::from(&id[..self.prefix_len]));
+            }
+            return Err(error);
+        }
+        for mut entry in entries {
+            entry.remove();
+        }
+        Ok(())
+    }
+
     pub fn batch_remove(
         &self,
         begin: impl AsRef<[u8]>,
         end: impl AsRef<[u8]>,
         max_count: u64,
     ) -> Result<u64> {
+        let (begin, end) = (begin.as_ref(), end.as_ref());
+        if !begin.is_empty()
+            && begin.len() == self.prefix_len
+            && begin == end
+            && max_count == u64::MAX
+        {
+            return self.retire_prefix(begin);
+        }
         let mut chunk_ids = self
             .meta_store
             .query_chunks(begin, end, max_count)?
@@ -1392,31 +1538,8 @@ impl Engine {
             .map(|(chunk_id, _)| chunk_id)
             .collect::<Vec<Bytes>>();
 
-        const BATCH_SIZE: usize = 4096;
-        for batch in chunk_ids.chunks_mut(BATCH_SIZE) {
-            batch.sort(); // acquire locks in sequence to avoid deadlocks.
-
-            let mut write_batch = RocksDB::new_write_batch();
-            let mut entries = Vec::with_capacity(batch.len());
-            for chunk_id in batch.iter() {
-                let mut entry = self.meta_cache.entry_by_ref(chunk_id);
-                match self.get_with_entry(chunk_id, &mut entry)? {
-                    Some(chunk) => {
-                        self.meta_store
-                            .remove_mut(chunk_id, chunk.meta(), &mut write_batch)?;
-                    }
-                    None => {
-                        // The chunk has been deleted by another thread. Still count it as a successfully deleted one.
-                    }
-                }
-                entries.push(entry);
-            }
-
-            self.meta_store.write(write_batch, true)?;
-
-            for mut entry in entries {
-                entry.remove();
-            }
+        for batch in chunk_ids.chunks_mut(Self::REMOVE_BATCH_SIZE) {
+            self.remove_batch(batch)?;
         }
 
         Ok(chunk_ids.len() as _)

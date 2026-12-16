@@ -442,6 +442,23 @@ impl Engine {
         }
     }
 
+    fn check_retiring_raw_prefix(&self, prefix: &[u8], error: Pin<&mut CxxString>) {
+        // Make the absence of a previous asynchronous write log durable
+        // before publishing the retirement marker.
+        if let Err(e) = self
+            .check_retiring_prefix(prefix)
+            .and_then(|()| self.meta_store.sync_wal())
+        {
+            error.push_str(&e.to_string());
+        }
+    }
+
+    fn check_fresh_raw_prefix(&self, prefix: &[u8], error: Pin<&mut CxxString>) {
+        if let Err(e) = self.check_fresh_prefix(prefix) {
+            error.push_str(&e.to_string());
+        }
+    }
+
     fn raw_batch_remove(
         &self,
         begin: &[u8],
@@ -1120,6 +1137,10 @@ pub mod ffi {
             max_count: u64,
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
+
+        fn check_retiring_raw_prefix(&self, prefix: &[u8], error: Pin<&mut CxxString>);
+
+        fn check_fresh_raw_prefix(&self, prefix: &[u8], error: Pin<&mut CxxString>);
 
         fn raw_batch_remove(
             &self,
