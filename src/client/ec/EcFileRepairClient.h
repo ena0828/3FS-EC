@@ -34,6 +34,10 @@ class EcFileRepairClient final {
   // healthy copies after a lost response. No journal or plan format change.
   EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow,
                              EcClientSourceOrder sourceOrder, bool reusePrefix = false);
+  // Scheduling is local to this invocation. Reopening the same journal may
+  // select another policy without changing any persisted or signed field.
+  EcTreeRepairOutcome repair(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics, uint32_t healthyCopyWindow,
+                             EcClientSourceOrder sourceOrder, bool reusePrefix, EcClientAppendPolicy appendPolicy);
   EcTreeRepairOutcome query(EcTreeRepairJournal &, EcStripeControl, bool collectMetrics = false);
   // Explicit close aborts a still-Planned operation. Published repair remains
   // published even if an unreachable original source keeps real T2 debt open.
@@ -53,15 +57,18 @@ class EcFileRepairClient final {
   void request(meta::EcFileRepairReq &, const EcTreeRepairRun &, Uuid) const;
   EcTreeRepairOutcome execute(EcTreeRepairJournal &, EcStripeControl, uint8_t action, bool collectMetrics,
                               uint32_t healthyCopyWindow = 1, EcClientSourceOrder sourceOrder = EcClientSourceOrder::Plan,
-                              bool reusePrefix = false);
+                              bool reusePrefix = false,
+                              EcClientAppendPolicy appendPolicy = EcClientAppendPolicy::Sequential);
   CoTryTask<Void> transfer(meta::EcFileRepairAccess, std::shared_ptr<const storage::EcRepairPlan>,
                           const EcTreeRepairRun &, EcStripeControl, EcRepairObservation *,
                           uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
-                          std::optional<storage::EcHelperDirectDelegation> direct, bool reusePrefix);
+                          std::optional<storage::EcHelperDirectDelegation> direct, bool reusePrefix,
+                          EcClientAppendPolicy appendPolicy);
   CoTryTask<EcRepairSealed> transferShared(meta::EcSharedFileRepairAccess, const meta::EcFileRepairRecord &,
                                            EcStripeControl, EcRepairObservation *, EcClientSourceOrder,
                                            std::optional<std::array<storage::EcHelperCapability, 10>>,
-                                           std::optional<storage::EcHelperDirectDelegation>, bool reusePrefix);
+                                           std::optional<storage::EcHelperDirectDelegation>, bool reusePrefix,
+                                           EcClientAppendPolicy appendPolicy);
   CoTryTask<Void> copyOne(const meta::EcV2AllocationBinding &,
                           const meta::EcV2AllocationBinding &,
                           storage::EcCapabilityV2,
