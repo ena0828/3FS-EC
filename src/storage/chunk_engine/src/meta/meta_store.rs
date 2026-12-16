@@ -436,8 +436,27 @@ impl MetaStore {
         })
     }
 
+    // A single removal of a missing key deletes its prepare log directly.
+    // Keep this fault distinct from WriteBatch so the test must hit DB::delete.
+    #[cfg(test)]
+    thread_local! {
+        static LOST_WRITING_DELETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_next_writing_delete_for_test(applied: bool) {
+        Self::LOST_WRITING_DELETE.with(|slot| assert!(slot.replace(Some(applied)).is_none()));
+    }
+
     pub fn remove_writing_chunk(&self, chunk_id: &[u8], sync: bool) -> Result<()> {
         let chunk_meta_key = MetaKey::writing_chunk_key(chunk_id);
+        #[cfg(test)]
+        if let Some(applied) = Self::LOST_WRITING_DELETE.with(|slot| slot.take()) {
+            if applied {
+                self.rocksdb.delete(chunk_meta_key, sync)?;
+            }
+            return Err(Error::RocksDBError("injected lost writing delete status".into()));
+        }
         self.rocksdb.delete(chunk_meta_key, sync)
     }
 
