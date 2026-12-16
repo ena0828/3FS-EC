@@ -196,7 +196,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
   EcSharedRepairObservation o;
   o.repair = std::move(repair);
   o.selection_ = std::move(r.selection);
-  EcFileRepairCatalog::SharedExecution execution{o.sources, r.issuance, issue};
+  EcFileRepairCatalog::SharedExecution execution{o.sources, o.sourceReleased, r.issuance, issue};
   auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &execution);
   CO_RETURN_ON_ERROR(layout);
   o.layout = std::move(*layout);
@@ -241,7 +241,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     for (const auto shard : out.plan->targets())
       CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, out.layout.allocations[shard].endpoint()));
   } else {
-    EcFileRepairCatalog::SharedExecution execution{out.sources, 0, &issue};
+    EcFileRepairCatalog::SharedExecution execution{out.sources, out.sourceReleased, 0, &issue};
     auto layout = co_await EcFileRepairCatalog::composeSharedLayout(t, *repair, *birth, proposals, false, &execution);
     CO_RETURN_ON_ERROR(layout);
     out.layout = std::move(*layout);

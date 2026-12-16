@@ -10,6 +10,7 @@ struct EcSharedRepairObservation {
   EcFileRepairRecord repair;
   EcFileRepairLayout layout;
   EcV2AllocationBindings sources;
+  bool sourceReleased = false;  // Observed with the exact source bindings, never a release authority.
   EcManifest manifest;
   EcSharedRepairState state = EcSharedRepairState::Issued;
   uint64_t issuanceSequence = 0;

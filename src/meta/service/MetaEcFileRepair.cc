@@ -69,11 +69,16 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   const auto &i = req.intent;
   auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
   CO_RETURN_ON_ERROR(raw);
-  if (*raw && EcSharedRepairCatalog::hasTag(**raw)) {
+  const bool sharedExecution = *raw && EcSharedRepairCatalog::hasTag(**raw);
+  if (sharedExecution) {
     auto shared = co_await EcSharedRepairCatalog::get(tx, ownerOf(req), i.object, i.child);
     CO_RETURN_ON_ERROR(shared);
-    if (((**r).state == EcFileRepairState::Published) != (shared->state == EcSharedRepairState::Published))
+    // get() already checked this exact source, manifest and all active
+    // allocation accounts in this attempt, with no intervening mutation.
+    if (!same(shared->repair, **r) ||
+        (((**r).state == EcFileRepairState::Published) != (shared->state == EcSharedRepairState::Published)))
       co_return makeError(StatusCode::kDataCorruption);
+    out.progress.sourceReleased = shared->sourceReleased;
     out.progress.outputClosing = shared->state == EcSharedRepairState::Closing || shared->state == EcSharedRepairState::Drained;
     out.progress.outputDrained = shared->state == EcSharedRepairState::Drained ||
                                  shared->state == EcSharedRepairState::Published || shared->state == EcSharedRepairState::Aborted;
@@ -96,11 +101,13 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
     if ((**r).state == EcFileRepairState::Published) co_return makeError(StatusCode::kDataCorruption);
     out.progress.outputDrained = (**r).state == EcFileRepairState::Aborted;
   }
-  auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
-  CO_RETURN_ON_ERROR(source);
-  if (!*raw && source->issuanceSequence)
-    co_return makeError(StatusCode::kDataCorruption, "issued repair lost its execution");
-  out.progress.sourceReleased = source->state == EcTreeSourcePinState::Released;
+  if (!sharedExecution) {
+    auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
+    CO_RETURN_ON_ERROR(source);
+    if (!*raw && source->issuanceSequence)
+      co_return makeError(StatusCode::kDataCorruption, "issued repair lost its execution");
+    out.progress.sourceReleased = source->state == EcTreeSourcePinState::Released;
+  }
   if (!out.progress.validPhase()) co_return makeError(StatusCode::kDataCorruption);
   co_return out;
 }

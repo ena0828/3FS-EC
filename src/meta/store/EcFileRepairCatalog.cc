@@ -409,6 +409,7 @@ struct EcSharedRepairCatalog::Issuance {
 };
 struct EcFileRepairCatalog::SharedExecution {
   EcV2AllocationBindings &sources;
+  bool &sourceReleased;
   uint64_t sequence;
   EcSharedRepairCatalog::Issuance *issue;
 };
@@ -511,7 +512,10 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   auto digest = storage::ec_rmw_detail::sha256(encoded);
   CO_RETURN_ON_ERROR(digest);
   layout.digest = *digest;
-  if (execution) execution->sources = source->allocations;
+  if (execution) {
+    execution->sources = source->allocations;
+    execution->sourceReleased = source->state == EcTreeSourcePinState::Released;
+  }
   if (issue) issue->pin.emplace(std::move(*source));
   co_return layout;
 }
