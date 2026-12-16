@@ -57,6 +57,243 @@ fn committed_bytes(engine: &Engine, key: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn retirement_log(engine: &Engine, id: &[u8]) -> Option<Vec<u8>> {
+    let key = MetaKey::writing_chunk_key(id);
+    let mut it = engine.meta_store.iterator();
+    it.seek(&key).unwrap();
+    (it.key() == Some(key.as_ref())).then(|| it.value().unwrap().to_vec())
+}
+
+fn retire(engine: &Engine, prefix: &[u8]) -> Result<u64> {
+    engine.batch_remove(prefix, prefix, u64::MAX)
+}
+
+fn seed_retirement(engine: &Engine, key: &[u8], data: &[u8]) {
+    engine
+        .write(key, data, 0, crc32c::crc32c(data))
+        .unwrap();
+}
+
+#[test]
+fn retire_pending_new_chunk_never_crosses_prefix_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let id = b"rp-only";
+    let log;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        drop(prepare(&engine, id, b"unpublished").unwrap());
+        log = retirement_log(&engine, id).unwrap();
+        let outcome = retire(&engine, b"rp");
+        if outcome.is_ok() {
+            // Old code reported zero removed. A later grant on the same
+            // engine could then publish the previous target's new chunk.
+            engine.handle_uncommitted_chunks(b"rp", 19).unwrap();
+            assert!(
+                engine.get(id).unwrap().is_none(),
+                "a reported-success retirement allowed publication on the reused prefix"
+            );
+        }
+        assert!(outcome.is_err());
+        assert_eq!(retirement_log(&engine, id).as_ref(), Some(&log));
+    }
+    cfg.create = false;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        assert!(retire(&engine, b"rp").is_err());
+        assert_eq!(retirement_log(&engine, id).as_ref(), Some(&log));
+        assert!(engine.get(id).unwrap().is_none());
+        assert_eq!(engine.handle_uncommitted_chunks(b"rp", 20).unwrap().len(), 1);
+        assert_eq!(committed_bytes(&engine, id), b"unpublished");
+        assert_eq!(retire(&engine, b"rp").unwrap(), 1);
+        assert_eq!(retire(&engine, b"rp").unwrap(), 0);
+    }
+    let engine = Engine::open(&cfg).unwrap();
+    assert!(engine.handle_uncommitted_chunks(b"rp", 21).unwrap().is_empty());
+    assert!(engine.get(id).unwrap().is_none());
+    assert!(retirement_log(&engine, id).is_none());
+    assert_eq!(engine.meta_store.query_used_size(b"rp").unwrap(), 0);
+}
+
+#[test]
+fn retire_live_owner_can_still_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let id = b"rp-held";
+    let owner = prepare(&engine, id, b"written").unwrap();
+    let before = retirement_log(&engine, id).unwrap();
+    assert!(retire(&engine, b"rp").is_err());
+    assert_eq!(retirement_log(&engine, id), Some(before));
+    engine.commit_chunk(owner, true).unwrap();
+    assert_eq!(committed_bytes(&engine, id), b"written");
+    assert_eq!(retire(&engine, b"rp").unwrap(), 1);
+}
+
+#[test]
+fn retire_abandoned_overwrite_preserves_prefix_before_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let id = b"rp-key";
+    let peer = b"rp-neighbour";
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        seed_retirement(&engine, id, b"old");
+        seed_retirement(&engine, peer, b"keep");
+        drop(prepare(&engine, id, b"new").unwrap());
+        let before = retirement_log(&engine, id).unwrap();
+        let size = engine.meta_store.query_used_size(b"rp").unwrap();
+        let outcome = retire(&engine, b"rp");
+        assert_eq!(retirement_log(&engine, id), Some(before));
+        assert_eq!(committed_bytes(&engine, id), b"old");
+        assert_eq!(committed_bytes(&engine, peer), b"keep");
+        assert_eq!(engine.meta_store.query_used_size(b"rp").unwrap(), size);
+        assert!(outcome.is_err());
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(committed_bytes(&engine, id), b"old");
+    assert_eq!(engine.handle_uncommitted_chunks(b"rp", 3).unwrap().len(), 1);
+    assert_eq!(committed_bytes(&engine, id), b"new");
+    assert_eq!(committed_bytes(&engine, peer), b"keep");
+    assert_eq!(retire(&engine, b"rp").unwrap(), 2);
+}
+
+#[test]
+fn retire_checks_persistent_log_independently_of_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let id: &[u8] = b"rp-detached";
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        seed_retirement(&engine, b"rp-other", b"keep");
+        drop(prepare(&engine, id, b"survive").unwrap());
+        let before = retirement_log(&engine, id).unwrap();
+        // Simulate an inconsistent in-memory table without releasing the
+        // physical position that is still named by the persistent record.
+        let held = engine
+            .writing_list
+            .get_mut(&id[..2])
+            .unwrap()
+            .remove(id)
+            .unwrap();
+        assert!(engine.query_uncommitted_chunks(b"rp").unwrap().is_empty());
+        let outcome = retire(&engine, b"rp");
+        assert!(outcome.is_err());
+        assert_eq!(retirement_log(&engine, id), Some(before));
+        assert_eq!(committed_bytes(&engine, b"rp-other"), b"keep");
+        drop(held);
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(engine.handle_uncommitted_chunks(b"rp", 3).unwrap().len(), 1);
+    assert_eq!(committed_bytes(&engine, id), b"survive");
+}
+
+#[test]
+fn retire_checks_memory_when_the_persistent_log_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let id = b"rp-missing";
+    seed_retirement(&engine, b"rp-other", b"keep");
+    drop(prepare(&engine, id, b"abandoned").unwrap());
+    engine.meta_store.remove_writing_chunk(id, true).unwrap();
+    assert!(retirement_log(&engine, id).is_none());
+    assert!(retire(&engine, b"rp").is_err());
+    assert_eq!(committed_bytes(&engine, b"rp-other"), b"keep");
+    assert_eq!(engine.query_uncommitted_chunks(b"rp").unwrap().len(), 1);
+}
+
+#[test]
+fn retire_all_suffixes_preserves_lower_and_higher_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let prefix = b"\x00\xff";
+    let lower = b"\x00\xfek";
+    let upper = b"\x01\x00k";
+    let ids: [&[u8]; 3] = [prefix, b"\x00\xff\x00", b"\x00\xff\xff\xff"];
+    let log;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        for id in ids {
+            seed_retirement(&engine, id, b"old");
+        }
+        seed_retirement(&engine, lower, b"low");
+        seed_retirement(&engine, upper, b"old");
+        drop(prepare(&engine, upper, b"new").unwrap());
+        log = retirement_log(&engine, upper).unwrap();
+        assert_eq!(retire(&engine, prefix).unwrap(), 3);
+        assert_eq!(engine.meta_store.query_used_size(prefix).unwrap(), 0);
+        for id in ids {
+            assert!(engine.get(id).unwrap().is_none());
+        }
+        assert_eq!(committed_bytes(&engine, lower), b"low");
+        assert_eq!(committed_bytes(&engine, upper), b"old");
+        assert_eq!(retirement_log(&engine, upper).as_ref(), Some(&log));
+        seed_retirement(&engine, ids[1], b"recreated");
+        engine.meta_store.sync_wal().unwrap();
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert!(engine.get(ids[0]).unwrap().is_none());
+    assert_eq!(committed_bytes(&engine, ids[1]), b"recreated");
+    assert!(engine.get(ids[2]).unwrap().is_none());
+    assert_eq!(committed_bytes(&engine, lower), b"low");
+    assert_eq!(retirement_log(&engine, upper), Some(log));
+    assert_eq!(
+        engine
+            .handle_uncommitted_chunks(&upper[..2], 4)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(committed_bytes(&engine, upper), b"new");
+}
+
+#[test]
+fn retire_pending_overwrite_before_first_batch_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let id = |n: u32| [b'r', b'p', (n >> 8) as u8, n as u8];
+    for n in 0..=4096 {
+        seed_retirement(&engine, &id(n), &n.to_be_bytes());
+    }
+    // The chunk index sorts these ids in descending order. The only
+    // pending overwrite sorts after every key in the first batch.
+    drop(prepare(&engine, &id(0), b"last").unwrap());
+    let size = engine.meta_store.query_used_size(b"rp").unwrap();
+    let outcome = retire(&engine, b"rp");
+    assert_eq!(engine.meta_store.query_used_size(b"rp").unwrap(), size);
+    for n in [0, 1, 2048, 4096] {
+        assert_eq!(committed_bytes(&engine, &id(n)), n.to_be_bytes());
+    }
+    assert!(outcome.is_err());
+    assert_eq!(engine.handle_uncommitted_chunks(b"rp", 3).unwrap().len(), 1);
+    assert_eq!(committed_bytes(&engine, &id(0)), b"last");
+    assert_eq!(retire(&engine, b"rp").unwrap(), 4097);
+    assert_eq!(engine.meta_store.query_used_size(b"rp").unwrap(), 0);
+    assert!(engine.query_all_chunks(b"rp").unwrap().is_empty());
+    for n in 0..=4096 {
+        assert!(engine.get(&id(n)).unwrap().is_none());
+    }
+}
+
+#[test]
+fn retire_empty_prefix_after_last_unsynced_removal_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        seed_retirement(&engine, b"rp-key", b"old");
+        engine.remove(b"rp-key").unwrap();
+        assert_eq!(retire(&engine, b"rp").unwrap(), 0);
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(retire(&engine, b"rp").unwrap(), 0);
+    assert!(engine.get(b"rp-key").unwrap().is_none());
+    assert!(retirement_log(&engine, b"rp-key").is_none());
+}
+
 #[test]
 fn poisoned_namespace_repeats_real_barrier_before_acknowledging() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,6 +384,62 @@ fn poisoned_retention_keeps_the_position_named_in_the_durable_writing_log() {
     engine.handle_uncommitted_chunks(b"ec", 1).unwrap();
     assert_eq!(committed_bytes(&engine, key), bytes);
     assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
+}
+
+#[test]
+fn retire_checks_retained_positions_independently_and_per_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let id: &[u8] = b"rp-hidden";
+    for key in [b"rp-keep".as_slice(), b"rq-erase"] {
+        engine
+            .write(key, b"data", 0, crc32c::crc32c(b"data"))
+            .unwrap();
+    }
+    let prepared = prepare(&engine, id, b"old").unwrap();
+    let position = prepared.meta().pos;
+    drop(prepared);
+    // Isolate exactly one source of uncertainty. A real failed replacement
+    // can leave additional evidence in the log and the writing list.
+    let held = engine
+        .writing_list
+        .get_mut(&id[..2])
+        .unwrap()
+        .remove(id)
+        .unwrap();
+    assert!(engine
+        .retained_writing
+        .lock()
+        .unwrap()
+        .insert(id.into(), vec![held.chunk])
+        .is_none());
+    engine.meta_store.remove_writing_chunk(id, true).unwrap();
+    assert!(engine.query_uncommitted_chunks(b"rp").unwrap().is_empty());
+    assert!(engine.batch_remove(b"rp", b"rp", u64::MAX).is_err());
+    assert_eq!(committed_bytes(&engine, b"rp-keep"), b"data");
+    assert_eq!(engine.batch_remove(b"rq", b"rq", u64::MAX).unwrap(), 1);
+    assert!(engine.get(b"rq-erase").unwrap().is_none());
+    let retained = engine.retained_writing.lock().unwrap();
+    assert_eq!(retained.get(id).unwrap()[0].meta().pos, position);
+}
+
+#[test]
+fn retire_requires_a_healthy_retention_lock_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        engine
+            .write(b"rp-keep", b"old", 0, crc32c::crc32c(b"old"))
+            .unwrap();
+        poison(&engine.retained_writing);
+        assert!(engine.batch_remove(b"rp", b"rp", u64::MAX).is_err());
+        assert_eq!(committed_bytes(&engine, b"rp-keep"), b"old");
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(committed_bytes(&engine, b"rp-keep"), b"old");
+    assert_eq!(engine.batch_remove(b"rp", b"rp", u64::MAX).unwrap(), 1);
 }
 
 #[test]

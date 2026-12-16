@@ -616,6 +616,130 @@ TEST_F(TestLastSrvRecovery, FirstBindingChecksUnroutedAndReservedPrefixesBeforeW
   ASSERT_NO_FATAL_FAILURE(check(kChainB));
 }
 
+TEST_F(TestLastSrvRecovery, EngineRemovalRequiresQuiescentAndSettledPrefix) {
+  const auto path = store_->path();
+  ASSERT_OK(map_.offlineTarget(kA));
+  store_.reset();
+  {
+    auto retired = map_.getByTargetId(kA);
+    ASSERT_OK(retired);
+    ASSERT_TRUE((*retired)->weakStorageTarget.expired());
+    ASSERT_TRUE((*retired)->unrecoverableOffline());
+  }
+  ASSERT_NE(owner_.chunk(), nullptr);
+  ASSERT_ERROR(targets_->removeChunkEngineTarget(kChainA, 0), StorageCode::kChunkMetadataSetError);
+  owner_.reset();
+  ASSERT_ERROR(targets_->removeChunkEngineTarget(kChainA, 0), StorageCode::kChunkMetadataSetError);
+  ASSERT_TRUE(boost::filesystem::exists(path / kPhysicalConfigFileName));
+
+  map_.release().reset();
+  targets_.reset();
+  AtomicallyTargetMap reopenedMap;
+  StorageTargets reopened(config_, reopenedMap);
+  ASSERT_OK(reopened.load(executor_));
+  auto restored = reopenedMap.getByTargetId(kA);
+  ASSERT_OK(restored);
+  auto pending = (*restored)->storageTarget->uncommitted();
+  ASSERT_OK(pending);
+  ASSERT_EQ(pending->size(), ids_.size());
+  ASSERT_OK(reopenedMap.updateRouting(recoveryRoute(PS::LASTSRV, 9)));
+  ASSERT_OK(reopenedMap.updateRouting(recoveryRoute(PS::SERVING, 10)));
+  ASSERT_NO_FATAL_FAILURE(checkCommitted((*restored)->storageTarget, 10));
+}
+
+TEST_F(TestLastSrvRecovery, RecreateRejectsOrphanLogButAllowsReopeningItsOwner) {
+  const auto path = store_->path();
+  const auto marker = path / kPhysicalConfigFileName;
+  const auto parked = directory_.path() / "saved-replica-config";
+  CreateTargetReq request;
+  request.targetId = kA;
+  request.chainId = kChainA;
+  request.onlyChunkEngine = true;
+  request.allowExistingTarget = true;
+  ASSERT_OK(targets_->create(request));
+  ASSERT_NO_FATAL_FAILURE(checkPending());
+  owner_.reset();
+  ASSERT_OK(map_.offlineTarget(kA));
+  store_.reset();
+  // Simulate a pre-upgrade deletion that forgot the pending engine record.
+  ASSERT_OK(map_.removeTarget(kA));
+  boost::filesystem::rename(marker, parked);
+  ASSERT_ERROR(targets_->create(request), StorageCode::kStorageInitFailed);
+  ASSERT_FALSE(boost::filesystem::exists(marker));
+  ASSERT_FALSE(map_.getByTargetId(kA));
+
+  boost::filesystem::rename(parked, marker);
+  ASSERT_OK(targets_->create(request));
+  auto restored = map_.getByTargetId(kA);
+  ASSERT_OK(restored);
+  store_ = (*restored)->storageTarget;
+  ASSERT_NO_FATAL_FAILURE(checkPending());
+}
+
+TEST_F(TestLastSrvRecovery, FreshReplicaCannotInheritUnownedCommittedChunks) {
+  owner_.reset();
+  ASSERT_OK(store_->resetUncommitted(ChainVer{10}));
+  ASSERT_NO_FATAL_FAILURE(checkCommitted(store_, 10));
+  const auto marker = store_->path() / kPhysicalConfigFileName;
+  const auto parked = directory_.path() / "saved-replica-config";
+  ASSERT_OK(map_.offlineTarget(kA));
+  store_.reset();
+  ASSERT_OK(map_.removeTarget(kA));
+  boost::filesystem::rename(marker, parked);
+  CreateTargetReq other;
+  other.targetId = TargetId{73};
+  other.chainId = kChainA;
+  other.onlyChunkEngine = true;
+  other.allowExistingTarget = false;
+  ASSERT_ERROR(targets_->create(other), StorageCode::kStorageInitFailed);
+  ASSERT_FALSE(boost::filesystem::exists(directory_.path() / "73"));
+  boost::filesystem::rename(parked, marker);
+  ASSERT_OK(targets_->loadTarget(marker.parent_path()));
+  auto restored = map_.getByTargetId(kA);
+  ASSERT_OK(restored);
+  ASSERT_NO_FATAL_FAILURE(checkCommitted((*restored)->storageTarget, 10));
+}
+
+TEST_F(TestLastSrvRecovery, FirstBindingRejectsAnOrphanedPrefixAfterEngineReopen) {
+  const auto path = store_->path();
+  owner_.reset();
+  store_.reset();
+  map_.release().reset();
+  targets_.reset();
+  boost::filesystem::rename(path / kPhysicalConfigFileName, directory_.path() / "saved-replica-config");
+
+  config_.set_target_num_per_path(1);
+  StorageTargets::CreateConfig batch;
+  batch.set_target_ids({kA});
+  batch.set_only_chunk_engine(true);
+  batch.set_allow_disk_without_uuid(true);
+  AtomicallyTargetMap reopenedMap;
+  StorageTargets reopened(config_, reopenedMap);
+  ASSERT_OK(reopened.create(batch));
+  auto before = reopenedMap.snapshot();
+  auto unbound = reopenedMap.getByTargetId(kA);
+  ASSERT_OK(unbound);
+  ASSERT_EQ((*unbound)->storageTarget->chainId(), ChainId{});
+  ASSERT_ERROR(reopenedMap.updateRouting(recoveryRoute(PS::SERVING, 1)), StorageCode::kStorageInitFailed);
+  ASSERT_EQ(before.get(), reopenedMap.snapshot().get());
+  auto config = StorageTarget::readPhysicalConfig(path);
+  ASSERT_OK(config);
+  ASSERT_EQ(config->chain_id, 0u);
+  ASSERT_EQ((*unbound)->storageTarget->chainId(), ChainId{});
+}
+
+TEST_F(TestLastSrvRecovery, PrepareCannotUseAnotherPhysicalPrefixOnTheSameDisk) {
+  auto neighbour = map_.getByTargetId(kB);
+  ASSERT_OK(neighbour);
+  auto original = std::exchange(store_, (*neighbour)->storageTarget);
+  ChunkEngineUpdateJob owner;
+  const auto result = preparePage(ChunkId{7, 3}, 8, owner);
+  store_ = std::move(original);
+  ASSERT_ERROR(result, StorageCode::kTargetStateInvalid);
+  ASSERT_EQ(owner.chunk(), nullptr);
+  ASSERT_NO_FATAL_FAILURE(checkPending());
+}
+
 TEST_F(TestLastSrvRecovery, StartupPreviewCannotPauseOrCommitTheSharedEngine) {
   auto probe = map_.snapshot()->clone();
   ASSERT_OK(probe->updateRouting(recoveryRoute(PS::LASTSRV, 9), TargetMap::RoutingMode::Preview));
