@@ -113,11 +113,18 @@ class EcFileExecutionCatalog {
 
  private:
   friend class EcRmwPublicationVerifier;
+  // Local to a single issuance call. No pin is returned with an observation
+  // or carried over to a new transaction attempt.
+  struct Issuance;
   static CoTryTask<EcFileExecutionObservation> getWithAllocationReads(
-      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch);
+      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, Issuance *issue = nullptr);
   friend class EcGcExecutionReader;
   static CoTryTask<EcFileExecutionObservation> decodeStoredExecution(
-      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, std::string_view bytes);
+      Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, std::string_view bytes,
+      Issuance *issue = nullptr);
+  static CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(
+      Tx &, const EcFileExecutionRecord &, const std::array<uint8_t, 10> &helpers, EcV2OperationEndpoints &,
+      Issuance *issue = nullptr);
   friend class EcFileDataInstaller;
   friend class EcFileTruncateCatalog;
   friend class EcFileRepairCatalog;

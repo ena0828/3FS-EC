@@ -56,10 +56,6 @@ class EcFileRepairCatalog {
   static CoTryTask<EcFileRepairLayout> getSharedLayout(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
   static bool hasSharedLayoutTag(std::string_view);
 
-  // Complete authorized operation set, including selected healthy helpers.
-  // Source metadata protection still includes all twelve original fragments
-  // in its independent exact pin; unreachable originals are not fake-ACKed.
-  static CoTryTask<Void> addHelperEndpoints(Tx &, const EcFileChildRecord &, EcV2OperationEndpoints &);
   static CoTryTask<std::shared_ptr<const storage::EcRepairPlan>> repairPlan(Tx &,
                                                                             const EcOwner &,
                                                                             const EcObjectRef &,

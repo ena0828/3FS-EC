@@ -565,17 +565,6 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::chooseSharedLayout(
   co_return layout;
 }
 
-CoTryTask<Void> EcFileRepairCatalog::addHelperEndpoints(Tx &t,
-                                                        const EcFileChildRecord &c,
-                                                        EcV2OperationEndpoints &set) {
-  auto r = co_await byChild(t, c.owner, c.intent.object, c.intent.child);
-  CO_RETURN_ON_ERROR(r);
-  auto source = co_await EcTreeSourcePinCatalog::query(t, sourceIntent(*r));
-  CO_RETURN_ON_ERROR(source);
-  for (auto index : r->intent.selection.sourceOrder)
-    CO_RETURN_ON_ERROR(ec_v2_lifecycle::addEndpoint(set, source->allocations[index].endpoint()));
-  co_return Void{};
-}
 CoTryTask<std::shared_ptr<const storage::EcRepairPlan>> EcFileRepairCatalog::repairPlan(Tx &t,
                                                                                         const EcOwner &o,
                                                                                         const EcObjectRef &f,

@@ -44,9 +44,16 @@ CoTryTask<EcFileChildRecord> loadChild(Tx &txn,
                                        const EcOwner &owner,
                                        const EcObjectRef &object,
                                        const Uuid &id,
-                                       EcFileExecutionOwner kind) {
-  if (kind == EcFileExecutionOwner::Repair)
-    co_return co_await EcFileRepairCatalog::executionChild(txn, owner, object, id);
+                                       EcFileExecutionOwner kind,
+                                       std::array<uint8_t, 10> *helpers = nullptr) {
+  if (kind == EcFileExecutionOwner::Repair) {
+    auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, id);
+    CO_RETURN_ON_ERROR(repair);
+    if (repair->intent.version != 1)
+      co_return makeError(StatusCode::kDataCorruption, "full repair execution has a shared parent");
+    if (helpers) *helpers = repair->intent.selection.sourceOrder;
+    co_return std::move(repair->child);
+  }
   if (kind == EcFileExecutionOwner::TruncateTail)
     co_return co_await EcFileTruncateCatalog::executionChild(txn, owner, object, id);
   if (kind != EcFileExecutionOwner::Pwrite)
@@ -82,7 +89,44 @@ CoTryTask<Void> fence(Tx &txn, const EcFileExecutionRecord &r) {
 std::string key(const EcObjectRef &object, const Uuid &child) {
   return idKey(KeyPrefix::EcFileExecution, object, child);
 }
-CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcFileExecutionRecord &r) {
+}  // namespace
+
+// The caller performs the full read and the increment under this very
+// transaction, with no external callbacks. Between them it may only bind the
+// new outputs. The original pin and all physical holds remain conflict reads.
+struct EcFileExecutionCatalog::Issuance {
+  explicit Issuance(Tx &txn)
+      : txn(txn), attempt(txn.attempt()) {}
+
+  CoTryTask<Void> save(EcFileExecutionRecord &r) {
+    if (attempt != txn.attempt() || consumed ||
+        (r.child.source.kind == EcTreeSlotKind::Data) != source.has_value())
+      co_return makeError(StatusCode::kDataCorruption, "invalid execution issuance context");
+    consumed = true;
+    if (r.issuanceSequence == std::numeric_limits<uint64_t>::max())
+      co_return makeError(StorageClientCode::kResourceBusy);
+    if (source) {
+      if (!same(source->intent, EcTreeSourcePinCatalog::forChild(r.child)))
+        co_return makeError(StatusCode::kDataCorruption, "issuance source differs from the execution");
+      auto reserved = co_await EcTreeSourcePinCatalog::recordIssuance(txn, std::move(*source));
+      CO_RETURN_ON_ERROR(reserved);
+    }
+    ++r.issuanceSequence;
+    CO_RETURN_ON_ERROR(co_await store(txn, key(r.child.intent.object, r.child.intent.child), r));
+    co_return Void{};
+  }
+
+  Tx &txn;
+  const uint64_t attempt;
+  std::optional<EcTreeSourcePinRecord> source;
+  bool consumed = false;
+};
+
+CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> EcFileExecutionCatalog::makePlan(
+    Tx &txn, const EcFileExecutionRecord &r, const std::array<uint8_t, 10> &helpers, EcV2OperationEndpoints &endpoints,
+    Issuance *issue) {
+  if (issue && (&issue->txn != &txn || issue->attempt != txn.attempt() || issue->source || issue->consumed))
+    co_return makeError(StatusCode::kDataCorruption, "stale execution issuance context");
   const auto &c = r.child;
   auto birth = co_await EcFileTreeCatalog::getBirth(txn, c.intent.object);
   CO_RETURN_ON_ERROR(birth);
@@ -106,12 +150,18 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcF
   p.stripe = c.stripe;
   p.shardBytes = birth->shardBytes;
   if (c.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
+    auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(txn, EcTreeSourcePinCatalog::forChild(c), &*birth);
     CO_RETURN_ON_ERROR(source);
     // Each repair issue (including a rebind) advances ECFE and the exact
     // source pin in one transaction. A new reservation starts at zero.
     if (r.ownerKind == EcFileExecutionOwner::Repair && source->issuanceSequence != r.issuanceSequence)
       co_return makeError(StatusCode::kDataCorruption, "repair source and output issuance sequences diverged");
+    // The operation drain covers the selected helpers. The source pin
+    // separately protects all twelve originals, including unselected ones.
+    if (r.ownerKind == EcFileExecutionOwner::Repair) {
+      for (auto index : helpers)
+        CO_RETURN_ON_ERROR(life::addEndpoint(endpoints, source->allocations[index].endpoint()));
+    }
     p.sourceKind = storage::EcRmwSourceKind::Data;
     p.sourcePin = c.intent.sourcePin;
     p.sourceRevision = c.source.revision;
@@ -127,6 +177,7 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcF
       s.endpoint = a.endpoint().controlEndpoint();
       s.integrity = a.fragment.integrity;
     }
+    if (issue) issue->source.emplace(std::move(*source));
   } else if (c.source.kind != EcTreeSlotKind::Zero)
     co_return makeError(StatusCode::kDataCorruption);
   // Zero plans deliberately contain no pin, old binding, or read credential.
@@ -143,6 +194,7 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcF
   }
   co_return storage::EcRmwPlan::create(std::move(p));
 }
+namespace {
 Result<Void> validAllocation(const EcFileExecutionAllocation &a,
                              const EcObjectRef &o,
                              const EcV2ReservedAllocation &expected) {
@@ -210,12 +262,11 @@ CoTryTask<Void> admissible(Tx &txn, const EcFileExecutionObservation &o) {
 CoTryTask<EcFileOutputObservation> EcFileExecutionCatalog::observeOutput(Tx &txn,
                                                                         const EcFileOutputIdentity &identity) {
   CO_RETURN_ON_ERROR(identity.valid());
-  // Keep this read in the same transaction as get(), including all candidate,
-  // binding, typed-owner and historical retirement-reference checks.
+  // Digest the very bytes that pass the full execution and binding checks.
   auto raw = co_await txn.get(key(identity.object, identity.child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound, "file output execution has not been observed");
-  auto observed = co_await get(txn, identity.owner, identity.object, identity.child);
+  auto observed = co_await decodeStoredExecution(txn, identity.owner, identity.object, identity.child, false, **raw);
   CO_RETURN_ON_ERROR(observed);
   const auto &r = observed->record;
   if (r.child.intent.parent != identity.parent ||
@@ -275,15 +326,16 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::get(Tx &txn,
 }
 
 CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationReads(
-    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch) {
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, Issuance *issue) {
   auto raw = co_await txn.get(key(object, child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(StatusCode::kDataCorruption, "missing execution record");
-  co_return co_await decodeStoredExecution(txn, owner, object, child, prefetch, **raw);
+  co_return co_await decodeStoredExecution(txn, owner, object, child, prefetch, **raw, issue);
 }
 
 CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecution(
-    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, std::string_view bytes) {
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, std::string_view bytes,
+    Issuance *issue) {
   if (EcFileRepairCatalog::hasSharedLayoutTag(bytes) || EcSharedRepairCatalog::hasTag(bytes)) {
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
@@ -291,7 +343,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
   }
   auto r = decodeTreeRecord<EcFileExecutionRecord>(bytes);
   CO_RETURN_ON_ERROR(r);
-  auto current = co_await loadChild(txn, owner, object, child, r->ownerKind);
+  std::array<uint8_t, 10> helpers{};
+  auto current = co_await loadChild(txn, owner, object, child, r->ownerKind, &helpers);
   CO_RETURN_ON_ERROR(current);
   auto frozen = *current;
   frozen.state = EcFileChildState::Planned;
@@ -357,8 +410,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
       if (!same(*bound, binding)) co_return makeError(StatusCode::kDataCorruption, "execution lost permanent binding");
     }
   }
-  if (r->ownerKind == EcFileExecutionOwner::Repair)
-    CO_RETURN_ON_ERROR(co_await EcFileRepairCatalog::addHelperEndpoints(txn, r->child, actual));
+  auto plan = co_await makePlan(txn, *r, helpers, actual, issue);
+  CO_RETURN_ON_ERROR(plan);
   auto digest = life::setDigest(actual);
   CO_RETURN_ON_ERROR(digest);
   actual.digest = *digest;
@@ -392,8 +445,6 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
         if (!ecTerminalAt(*r->drain, i))
           co_return makeError(StatusCode::kDataCorruption, "terminal execution lost an ACK");
   }
-  auto plan = co_await makePlan(txn, *r);
-  CO_RETURN_ON_ERROR(plan);
   if ((*plan)->digest() != r->planDigest)
     co_return makeError(StatusCode::kDataCorruption, "execution plan digest changed");
   co_return EcFileExecutionObservation{std::move(*r), std::move(*plan)};
@@ -415,7 +466,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveExecution(T
     co_return old;
   }
   CO_RETURN_ON_ERROR(co_await requireExecutable(txn, owner, object, child, kind));
-  auto accepted = co_await loadChild(txn, owner, object, child, kind);
+  std::array<uint8_t, 10> helpers{};
+  auto accepted = co_await loadChild(txn, owner, object, child, kind, &helpers);
   CO_RETURN_ON_ERROR(accepted);
   if (workerIndex >= 12) co_return makeError(StatusCode::kInvalidArg);
   auto context = co_await EcFileTreeCatalog::open(txn, object);
@@ -447,15 +499,13 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveExecution(T
     CO_RETURN_ON_ERROR(co_await store(txn, *k, a));
     CO_RETURN_ON_ERROR(life::addEndpoint(r.endpoints, ep));
   }
-  if (kind == EcFileExecutionOwner::Repair)
-    CO_RETURN_ON_ERROR(co_await EcFileRepairCatalog::addHelperEndpoints(txn, r.child, r.endpoints));
+  auto plan = co_await makePlan(txn, r, helpers, r.endpoints);
+  CO_RETURN_ON_ERROR(plan);
   for (size_t n = 0; n < r.endpoints.count; ++n)
     CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, r.endpoints.endpoints[n]));
   auto digest = life::setDigest(r.endpoints);
   CO_RETURN_ON_ERROR(digest);
   r.endpoints.digest = *digest;
-  auto plan = co_await makePlan(txn, r);
-  CO_RETURN_ON_ERROR(plan);
   r.planDigest = (*plan)->digest();
   CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), r));
   co_return EcFileExecutionObservation{std::move(r), std::move(*plan)};
@@ -465,18 +515,11 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveIssuance(Tx
                                                                               const EcOwner &owner,
                                                                               const EcObjectRef &object,
                                                                               const Uuid &child) {
-  auto o = co_await get(txn, owner, object, child);
+  Issuance issue(txn);
+  auto o = co_await getWithAllocationReads(txn, owner, object, child, false, &issue);
   CO_RETURN_ON_ERROR(o);
   CO_RETURN_ON_ERROR(co_await admissible(txn, *o));
-  if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
-    co_return makeError(StorageClientCode::kResourceBusy);
-  if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source =
-        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
-    CO_RETURN_ON_ERROR(source);
-  }
-  ++o->record.issuanceSequence;
-  CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), o->record));
+  CO_RETURN_ON_ERROR(co_await issue.save(o->record));
   co_return o;
 }
 
@@ -486,7 +529,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindOutput(
     const EcObjectRef &object,
     const Uuid &child,
     const storage::VerifiedEcRmwComputation &verified) {
-  auto o = co_await get(txn, owner, object, child);
+  Issuance issue(txn);
+  auto o = co_await getWithAllocationReads(txn, owner, object, child, false, &issue);
   CO_RETURN_ON_ERROR(o);
   CO_RETURN_ON_ERROR(co_await admissible(txn, *o));
   if (o->record.ownerKind == EcFileExecutionOwner::Repair)
@@ -524,18 +568,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindOutput(
   o->record.allocations = std::move(bindings);
   o->record.contentSha256 = output.logicalSha256;
   o->record.state = State::Bound;
-  // The same transaction already performed get + admissible above. Do not
-  // reread the full twelve-descriptor record merely to increment it again:
-  // those repeated bytes would consume the bounded publication transaction.
-  if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
-    co_return makeError(StorageClientCode::kResourceBusy);
-  if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source =
-        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
-    CO_RETURN_ON_ERROR(source);
-  }
-  ++o->record.issuanceSequence;
-  CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), o->record));
+  CO_RETURN_ON_ERROR(co_await issue.save(o->record));
   co_return o;
 }
 
@@ -543,7 +576,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindRepairOutput(T
                                                                                const EcOwner &owner,
                                                                                const EcObjectRef &object,
                                                                                const Uuid &child) {
-  auto o = co_await get(txn, owner, object, child);
+  Issuance issue(txn);
+  auto o = co_await getWithAllocationReads(txn, owner, object, child, false, &issue);
   CO_RETURN_ON_ERROR(o);
   CO_RETURN_ON_ERROR(co_await admissible(txn, *o));
   if (o->record.ownerKind != EcFileExecutionOwner::Repair || o->plan->input().action != storage::EcRmwAction::Repair)
@@ -579,18 +613,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindRepairOutput(T
   o->record.allocations = std::move(bindings);
   o->record.contentSha256 = output.logicalSha256;
   o->record.state = State::Bound;
-  // The same transaction already performed get + admissible above. Do not
-  // reread the full twelve-descriptor record merely to increment it again:
-  // those repeated bytes would consume the bounded publication transaction.
-  if (o->record.issuanceSequence == std::numeric_limits<uint64_t>::max())
-    co_return makeError(StorageClientCode::kResourceBusy);
-  if (o->record.child.source.kind == EcTreeSlotKind::Data) {
-    auto source =
-        co_await EcTreeSourcePinCatalog::reserveIssuance(txn, EcTreeSourcePinCatalog::forChild(o->record.child));
-    CO_RETURN_ON_ERROR(source);
-  }
-  ++o->record.issuanceSequence;
-  CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), o->record));
+  CO_RETURN_ON_ERROR(co_await issue.save(o->record));
   co_return o;
 }
 

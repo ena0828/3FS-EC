@@ -98,10 +98,11 @@ class EcTreeSourcePinCatalog {
                                        const storage::EcFragmentIdentity &);
 
  private:
+  friend class EcFileExecutionCatalog;
   friend class EcFileRepairCatalog;
   friend class EcFileTreeReadCatalog;
   friend class EcSharedRepairCatalog;
-  // A shared layout may reuse the birth it just validated in this same
+  // An execution may reuse the birth it just validated in this same
   // transaction. All mutable pin, manifest and allocation reads still run.
   struct ReleaseObservation {
     const storage::EcScopeControlKey &key;
