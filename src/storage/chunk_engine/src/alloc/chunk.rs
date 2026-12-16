@@ -79,7 +79,7 @@ impl Chunk {
         // 2. copy meta.
         new_chunk.meta = ChunkMeta {
             pos: new_chunk.meta.pos,
-            etag: Default::default(),
+            etag: self.meta.etag.clone(),
             ..self.meta
         };
 

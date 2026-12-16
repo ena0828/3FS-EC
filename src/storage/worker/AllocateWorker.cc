@@ -52,8 +52,8 @@ void AllocateWorker::loop() {
     for (auto &engine : components_.storageTargets.engines()) {
       engine->allocate_groups(minRemainGroups, maxRemainGroups, 128);
       engine->allocate_ultra_groups(minRemainUltraGroups, maxRemainUltraGroups, 32);
-      // The legacy move path resets the operation etag and does not establish
-      // the EC relocation durability contract. Preallocation remains enabled.
+      // Legacy compaction does not establish EC relocation durability.
+      // Preallocation remains enabled.
       if (!components_.storageTargets.ecOnly()) engine->compact_groups(maxReserved);
     }
     if (!stopping_ && config_.ec_empty_group_trim() && RelativeTime::now() >= nextTrim) {

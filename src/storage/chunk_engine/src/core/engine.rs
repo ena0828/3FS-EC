@@ -377,20 +377,52 @@ impl Engine {
         Ok(chunks)
     }
 
+    fn validate_prefix(&self, chunk_id: &[u8]) -> Result<()> {
+        if chunk_id.len() < self.prefix_len {
+            return Err(Error::InvalidArg(format!(
+                "chunk id {:?} is too short for prefix {}",
+                chunk_id, self.prefix_len
+            )));
+        }
+        Ok(())
+    }
+
+    fn has_pending_write(&self, chunk_id: &[u8]) -> bool {
+        self.writing_list
+            .get(&chunk_id[..self.prefix_len])
+            .is_some_and(|pending| pending.contains_key(chunk_id))
+    }
+
     pub fn move_chunk(&self, chunk_id: &[u8]) -> Result<Option<ChunkArc>> {
+        self.validate_prefix(chunk_id)?;
         // 1. get chunk and keep reference.
         let old_chunk = match self.get(chunk_id)? {
             Some(chunk) => chunk,
             None => return Ok(None),
         };
 
+        // Avoid copying an in-flight append or a recoverable abandoned write.
+        if self.has_pending_write(chunk_id) {
+            return Ok(None);
+        }
+
         // 2. allocate new chunk.
         let new_chunk = old_chunk.copy_chunk()?;
+        self.install_relocation(chunk_id, &old_chunk, new_chunk)
+    }
 
-        // 3. replace chunk.
+    fn install_relocation(
+        &self,
+        chunk_id: &[u8],
+        old_chunk: &ChunkArc,
+        new_chunk: Chunk,
+    ) -> Result<Option<ChunkArc>> {
+        // Preparation holds this key through writing-list registration. A
+        // new prepare during the copy leaves the committed Arc unchanged
+        // but owns the log that move_chunk would otherwise clear.
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
         match entry.get() {
-            Some(chunk) if Arc::ptr_eq(chunk, &old_chunk) => {
+            Some(chunk) if Arc::ptr_eq(chunk, old_chunk) && !self.has_pending_write(chunk_id) => {
                 self.meta_store
                     .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)?;
                 let new_chunk = Arc::new(new_chunk);
@@ -755,12 +787,7 @@ impl Engine {
     }
 
     pub fn update_chunk(&self, chunk_id: &[u8], req: &mut UpdateReq) -> Result<WritingChunk> {
-        if chunk_id.len() < self.prefix_len {
-            return Err(Error::InvalidArg(format!(
-                "chunk id {:?} is too short for prefix {}",
-                chunk_id, self.prefix_len
-            )));
-        }
+        self.validate_prefix(chunk_id)?;
 
         // 1. prepare update info.
         let data = if req.length != 0 {

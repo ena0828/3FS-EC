@@ -276,14 +276,17 @@ impl MetaStore {
             )?;
         }
 
-        // 5. update timestamp->chunk map.
+        // 5. Physical relocation keeps the timestamp. Deleting after
+        // inserting the same key would make the chunk invisible to scans.
         self.check_chunk_id(chunk_id)?;
+        if old_meta.timestamp != new_meta.timestamp {
+            let old_key =
+                MetaKey::timestamp_key(old_meta.timestamp, chunk_id, self.config.prefix_len);
+            write_batch.delete(old_key);
+        }
         let timestamp_key =
             MetaKey::timestamp_key(new_meta.timestamp, chunk_id, self.config.prefix_len);
         write_batch.put(timestamp_key, []);
-        let timestamp_key =
-            MetaKey::timestamp_key(old_meta.timestamp, chunk_id, self.config.prefix_len);
-        write_batch.delete(timestamp_key);
 
         // 6. remove writing chunk log.
         self.remove_writing_chunk_mut(chunk_id, write_batch);
