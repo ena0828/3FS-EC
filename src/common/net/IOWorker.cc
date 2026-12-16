@@ -73,7 +73,14 @@ void IOWorker::retryAsync(Address addr, WriteList list) {
   if (flags & kStopFlag) {
     flags_ -= kCountInc;
   } else {
-    waitAndRetry(addr, std::move(list)).scheduleOn(&connExecutor_).start();
+    try {
+      waitAndRetry(addr, std::move(list)).scheduleOn(&connExecutor_).start();
+    } catch (...) {
+      // The coroutine did not start. Destruction of the list or its unstarted
+      // frame fails each remaining UUID. Let the retiring writer reach its
+      // completion signal even when a retry could not be launched.
+      flags_ -= kCountInc;
+    }
   }
 }
 
@@ -85,7 +92,15 @@ TransportPtr IOWorker::getTransport(Address addr) {
     if (flags & kStopFlag) {
       flags_ -= kCountInc;
     } else {
-      startConnect(transport, addr).scheduleOn(&connExecutor_).start();
+      try {
+        startConnect(transport, addr).scheduleOn(&connExecutor_).start();
+      } catch (...) {
+        // The pool already published this transport. Retire it, including
+        // frames queued by other callers, before releasing our activity.
+        auto rollback = folly::makeGuard([this] { flags_ -= kCountInc; });
+        transport->invalidate(false);
+        throw;
+      }
     }
   }
   return transport;
