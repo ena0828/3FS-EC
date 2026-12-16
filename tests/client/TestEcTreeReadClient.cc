@@ -5,6 +5,8 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <mutex>
+#include <set>
 #include <utility>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
@@ -416,6 +418,8 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   std::promise<void> entered;
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
   std::atomic<unsigned> transportMask{0}, payloadBytes{0}, columns{0};
+  std::mutex tagMutex;
+  std::optional<std::set<Uuid>> provisionalTags;
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
   status_code_t missingCode = StorageClientCode::kChunkNotFound;
   std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
@@ -430,6 +434,10 @@ class TreeStorage final : public storage::client::StorageClientInMem {
       co_await *hold;
     }
     const auto &req = wire.request;
+    if (provisionalTags) {
+      std::lock_guard lock(tagMutex);
+      provisionalTags->insert(req.tag.clientId.uuid);
+    }
     mask.fetch_or(1u << req.identity.shard);
     columns.fetch_or(1u << wire.blockIndex);
     // Two actual candidate errors require parity, rather than returning ten
@@ -1120,6 +1128,11 @@ TEST_F(TestEcTreeReadClient, CorruptIntersectingPayloadFallsBackOnSamePinBeforeP
   EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), "9ab");
   EXPECT_EQ(read->wholeStripesVerified, 1u);
   EXPECT_EQ(read->fallbackStripes, 1u);
+  // The direct and quorum attempts at shard 1 both return corrupt payloads.
+  // Neither may count as a verified block, even after a successful fallback.
+  EXPECT_EQ(read->storageBlockCalls, 13u);
+  EXPECT_EQ(storage_->payloadBytes.load(), 12u * 8);
+  EXPECT_EQ(read->verifiedPayloadBytes, 10u * 8);
   EXPECT_EQ(calls_->acquire, 1u);
   EXPECT_EQ(calls_->refresh, 1u);
   EXPECT_EQ(calls_->oldAcquire, 0u);
@@ -1626,6 +1639,7 @@ TEST_F(TestEcTreeReadClient, RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded) 
   const auto input = rangeInput(2 * width);
   create(block - 8, 20, input.size(), width);
   installData(input);
+  storage_->provisionalTags.emplace();
   auto options = control();
   options.recoverReadBlocks = true;
   auto read = blockingWait(client_->readTree(journal_, options));
@@ -1636,6 +1650,14 @@ TEST_F(TestEcTreeReadClient, RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded) 
   EXPECT_EQ(read->wholeStripesVerified, 1u);
   EXPECT_EQ(read->rangeQuorumColumns, 0u);
   EXPECT_EQ(read->verifiedPayloadBytes, 10u * width);
+  // Two direct misses, then all twelve candidates in each column. These are
+  // per-call placeholders before the native client assigns its wire tags.
+  EXPECT_EQ(read->storageBlockCalls, 26u);
+  {
+    std::lock_guard lock(storage_->tagMutex);
+    EXPECT_EQ(storage_->provisionalTags->size(), read->storageBlockCalls);
+    EXPECT_FALSE(storage_->provisionalTags->contains(Uuid::zero()));
+  }
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
 }
 
