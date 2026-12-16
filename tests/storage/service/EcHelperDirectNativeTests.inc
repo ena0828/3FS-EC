@@ -201,7 +201,7 @@ void TestEcNativeRepairService::checkHelperDispatch(bool fillBudget) {
     // chain. This keeps the two data permits out of the experiment.
     ASSERT_TRUE(hold->waitFor([expected = i + 1](const auto &state) { return state.held == expected; }));
   }
-  ASSERT_TRUE(hold->waitFor([](const auto &state) { return state.held == heldPlans; }));
+  ASSERT_TRUE(hold->waitFor([heldPlans](const auto &state) { return state.held == heldPlans; }));
   const auto expectHeld = [&] {
     const auto snapshot = hold->snapshot();
     ASSERT_EQ(snapshot.held, heldPlans);
