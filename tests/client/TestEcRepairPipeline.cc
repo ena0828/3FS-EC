@@ -679,6 +679,109 @@ repair_test::Data nonzeroRepairTail(uint32_t width, std::vector<uint16_t> missin
   return data;
 }
 
+void checkRepairPrefix(uint32_t width, const std::vector<uint16_t> &missing, uint32_t logical) {
+  SCOPED_TRACE(::testing::Message() << width << "/" << logical << "/" << missing[0] << "/" << missing.back());
+  auto data = repair_test::makeData(width, missing, 4, logical ? logical : uint64_t{10} * width);
+  // The zero field denotes an unknown boundary. Keep the full nonzero input.
+  if (!logical) data.input.logicalLength = 0;
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (uint32_t b = 0; b < (*plan)->blockCount(); ++b) {
+    auto step = EcRepairBlockCore::begin(**plan, b);
+    ASSERT_OK(step);
+    auto expected = *step;
+    ec_client_detail::BlockSlot slot;
+    slot.block = EcRepairBlockCore::begin(**plan, b);
+    ASSERT_OK(slot.block);
+    for (uint8_t p = 0; p < 10; ++p) {
+      const auto &source = data.input.sources[p];
+      const auto full = repair_test::blockBytes(data, source, b);
+      // This public arithmetic route always runs on the full original block.
+      auto delta = EcCodec::contribute((*plan)->healthy(), (*plan)->targets(), source.identity.shard, full);
+      ASSERT_OK(delta);
+      ASSERT_EQ(delta->size(), missing.size());
+      for (size_t row = 0; row < missing.size(); ++row) {
+        ASSERT_EQ((*delta)[row].size(), full.size());
+        for (size_t j = 0; j < full.size(); ++j) expected.outputs[row][j] ^= (*delta)[row][j];
+      }
+      expected.contributorMask |= uint16_t{1} << p;
+      ++expected.nextHelper;
+      step = EcRepairBlockCore::advance(**plan, p, std::move(*step), full);
+      ASSERT_OK(step);
+      ASSERT_EQ(step->outputs, expected.outputs);
+      ASSERT_EQ(step->contributorMask, expected.contributorMask);
+      ASSERT_EQ(step->nextHelper, expected.nextHelper);
+      auto digest = EcRepairBlockCore::digestPacket(**plan, *step);
+      auto gold = EcRepairBlockCore::digestPacket(**plan, expected);
+      ASSERT_OK(digest);
+      ASSERT_OK(gold);
+      ASSERT_EQ(*digest, *gold);
+      const uint8_t other = 9 - p;
+      const auto reversed = repair_test::blockBytes(data, data.input.sources[other], b);
+      ASSERT_RESULT_EQ(p + 1, slot.accumulate(**plan, b, other, reversed));
+    }
+    ASSERT_OK(EcRepairBlockCore::validateComplete(**plan, *step));
+    ASSERT_OK(slot.block);
+    ASSERT_OK(EcRepairBlockCore::validateComplete(**plan, *slot.block));
+    ASSERT_EQ(step->outputs, slot.block->outputs);
+    for (size_t row = 0; row < missing.size(); ++row) {
+      // makeData uses independent polynomial reduction for the reference codeword.
+      const auto bytes = repair_test::blockBytes(data, data.input.targets[row], b);
+      ASSERT_EQ(bytes, step->outputs[row]);
+    }
+  }
+}
+
+TEST(TestEcRepairPipeline, VerifiedPrefixPreservesEveryPartialSumAndPacketDigest) {
+  for (uint16_t a = 0; a < 12; ++a) {
+    for (uint16_t b = a; b < 12; ++b) {
+      const auto missing = a == b ? std::vector<uint16_t>{a} : std::vector<uint16_t>{b, a};
+      for (uint32_t logical : {0u, 1u, 63u, 64u, 65u, 128u, 129u, 130u, 193u, 1225u, 1290u}) {
+        ASSERT_NO_FATAL_FAILURE(checkRepairPrefix(129, missing, logical));
+      }
+    }
+  }
+  constexpr uint32_t B = kEcIntegrityBlockBytes;
+  for (const auto &missing : std::vector<std::vector<uint16_t>>{{0, 11}, {10, 11}, {0, 9}, {11}}) {
+    for (uint32_t length : {B, B + 1, B + 63, B + 64, B + 65, 2 * B + 65, 9 * (B + 65) + B + 1}) {
+      ASSERT_NO_FATAL_FAILURE(checkRepairPrefix(B + 65, missing, length));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(checkRepairPrefix(16 * B, {0, 11}, 2 * B));
+}
+
+TEST(TestEcRepairPipeline, VerifiedPrefixStillChecksFirstExcludedByteOfSecondBlock) {
+  constexpr uint32_t B = kEcIntegrityBlockBytes;
+  for (uint32_t logical : {B, B + 1, B + 63, B + 64}) {
+    for (uint16_t shard : {0, 10}) {
+      SCOPED_TRACE(::testing::Message() << logical << "/" << shard);
+      auto data = nonzeroRepairTail(B + 65, {9, 11}, logical);
+      auto &sources = data.input.sources;
+      auto which = std::find_if(sources.begin(), sources.end(), [shard](const auto &s) {
+        return s.identity.shard == shard;
+      });
+      ASSERT_NE(which, sources.end());
+      if (which != sources.begin()) std::iter_swap(which, sources.begin());
+      auto plan = EcRepairPlan::create(data.input);
+      ASSERT_OK(plan);
+      const auto &selected = sources.front();
+      const auto bytes = repair_test::blockBytes(data, selected, 1);
+      ASSERT_OK(verifyEcIntegrityBlock(selected.identity, selected.integrity, 1, bytes));
+      ASSERT_NE(bytes[logical - B], 0);
+      ec_client_detail::BlockSlot slot;
+      slot.block = EcRepairBlockCore::begin(**plan, 1);
+      ASSERT_OK(slot.block);
+      const auto before = *slot.block;
+      ASSERT_ERROR(EcRepairBlockCore::advance(**plan, 0, before, bytes), StatusCode::kDataCorruption);
+      ASSERT_ERROR(slot.accumulate(**plan, 1, 0, bytes), StatusCode::kDataCorruption);
+      ASSERT_OK(slot.block);
+      ASSERT_EQ(slot.block->outputs, before.outputs);
+      ASSERT_EQ(slot.block->contributorMask, 0u);
+      ASSERT_EQ(slot.block->nextHelper, 0u);
+    }
+  }
+}
+
 TEST(TestEcRepairPipeline, RejectsNonzeroRepairSourceTailsBeforeAppend) {
   using Mode = EcRepairMode;
   using Order = EcClientSourceOrder;
