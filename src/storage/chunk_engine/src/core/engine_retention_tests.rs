@@ -201,14 +201,21 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
     ));
     drop(active);
 
-    let record = engine.meta_store.get_writing_chunk_meta(left).unwrap().unwrap();
+    let record = engine
+        .meta_store
+        .get_writing_chunk_meta(left)
+        .unwrap()
+        .unwrap();
     for absent in [false, true] {
         if absent {
             engine.meta_store.remove_writing_chunk(left, true).unwrap();
         } else {
             let mut changed = record.clone();
             changed.chain_ver += 1;
-            engine.meta_store.persist_writing_chunk(left, &changed).unwrap();
+            engine
+                .meta_store
+                .persist_writing_chunk(left, &changed)
+                .unwrap();
         }
         assert!(matches!(
             engine.handle_uncommitted_chunks(b"ec", 7),
@@ -218,13 +225,19 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
         assert!(engine.get(left).unwrap().is_none());
         assert!(engine.get(right).unwrap().is_none());
     }
-    engine.meta_store.persist_writing_chunk(left, &record).unwrap();
+    engine
+        .meta_store
+        .persist_writing_chunk(left, &record)
+        .unwrap();
     let recovered = engine.handle_uncommitted_chunks(b"ec", 7).unwrap();
     assert_eq!(recovered.len(), 2);
     assert!(recovered.iter().all(|(_, meta)| meta.chain_ver == 7));
     assert_eq!(committed_bytes(&engine, left), b"first");
     assert_eq!(committed_bytes(&engine, right), b"second");
-    assert!(engine.handle_uncommitted_chunks(b"ec", 8).unwrap().is_empty());
+    assert!(engine
+        .handle_uncommitted_chunks(b"ec", 8)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -245,7 +258,11 @@ fn interrupted_reference_acquisition_leaves_the_entire_prefix_retryable() {
         let refs = good.counter.position_rc.load(Ordering::Acquire);
         // Select the last key in this exact map. An earlier acquired
         // reference must unwind without trying to relock the prefix.
-        engine.allocators.select_by_pos(last.pos).unwrap().poison_for_stage_test();
+        engine
+            .allocators
+            .select_by_pos(last.pos)
+            .unwrap()
+            .poison_for_stage_test();
         for _ in 0..2 {
             assert!(matches!(
                 engine.handle_uncommitted_chunks(b"ec", 19),
@@ -255,13 +272,23 @@ fn interrupted_reference_acquisition_leaves_the_entire_prefix_retryable() {
             assert_eq!(good.counter.position_rc.load(Ordering::Acquire), refs);
             for (id, meta) in &before {
                 assert!(engine.meta_store.get_chunk_meta(id).unwrap().is_none());
-                assert_eq!(engine.meta_store.get_writing_chunk_meta(id).unwrap().as_ref(), Some(meta));
+                assert_eq!(
+                    engine
+                        .meta_store
+                        .get_writing_chunk_meta(id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(meta)
+                );
             }
         }
     }
     cfg.create = false;
     let engine = Engine::open(&cfg).unwrap();
-    assert_eq!(engine.handle_uncommitted_chunks(b"ec", 19).unwrap().len(), 2);
+    assert_eq!(
+        engine.handle_uncommitted_chunks(b"ec", 19).unwrap().len(),
+        2
+    );
     assert_eq!(committed_bytes(&engine, b"ec-small"), b"small");
     assert_eq!(committed_bytes(&engine, b"ec-large"), large);
     assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
@@ -275,33 +302,57 @@ fn interrupted_cache_reference_precedes_single_and_batch_publication() {
     {
         let engine = Engine::open(&cfg).unwrap();
         let single = prepare(&engine, b"ec-single", &large).unwrap();
-        let missing = engine.update_chunk(
-            b"ec-missing",
-            &mut UpdateReq { is_remove: true, ..Default::default() },
-        ).unwrap();
+        let missing = engine
+            .update_chunk(
+                b"ec-missing",
+                &mut UpdateReq {
+                    is_remove: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let first = prepare(&engine, b"ec-first", b"first").unwrap();
         let last = prepare(&engine, b"ec-last", &large).unwrap();
         assert_ne!(first.meta().pos.chunk_size(), last.meta().pos.chunk_size());
         let before = engine.query_uncommitted_chunks(b"ec").unwrap();
         assert_eq!(before.len(), 4);
-        engine.allocators.select_by_pos(last.meta().pos).unwrap().poison_for_stage_test();
-        assert!(matches!(engine.commit_chunk(single, true), Err(Error::MetaError(_))));
+        engine
+            .allocators
+            .select_by_pos(last.meta().pos)
+            .unwrap()
+            .poison_for_stage_test();
+        assert!(matches!(
+            engine.commit_chunk(single, true),
+            Err(Error::MetaError(_))
+        ));
         assert!(matches!(
             engine.commit_chunks(vec![missing, first, last], true),
             Err(Error::MetaError(_))
         ));
         for (id, meta) in &before {
             assert!(engine.meta_store.get_chunk_meta(id).unwrap().is_none());
-            assert_eq!(engine.meta_store.get_writing_chunk_meta(id).unwrap().as_ref(), Some(meta));
+            assert_eq!(
+                engine
+                    .meta_store
+                    .get_writing_chunk_meta(id)
+                    .unwrap()
+                    .as_ref(),
+                Some(meta)
+            );
         }
     }
     cfg.create = false;
     let engine = Engine::open(&cfg).unwrap();
     assert_eq!(engine.query_uncommitted_chunks(b"ec").unwrap().len(), 4);
-    let remove = engine.update_chunk(
-        b"ec-missing",
-        &mut UpdateReq { is_remove: true, ..Default::default() },
-    ).unwrap();
+    let remove = engine
+        .update_chunk(
+            b"ec-missing",
+            &mut UpdateReq {
+                is_remove: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     engine.commit_chunks(vec![remove], true).unwrap();
     assert_eq!(engine.handle_uncommitted_chunks(b"ec", 9).unwrap().len(), 3);
     assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
@@ -355,7 +406,10 @@ fn failed_replacement_preserves_the_exact_logged_append_across_reopen() {
         let original = prepare_at(&engine, key, &tail, head.len() as u32).unwrap();
         assert_eq!(original.meta().pos, position);
         drop(original);
-        let store = std::mem::replace(&mut engine.meta_store, readonly_store(dir.path(), cfg.prefix_len));
+        let store = std::mem::replace(
+            &mut engine.meta_store,
+            readonly_store(dir.path(), cfg.prefix_len),
+        );
         let result = prepare_at(&engine, key, &[0xb2; 4097], head.len() as u32);
         engine.meta_store = store;
         assert!(matches!(result, Err(Error::RocksDBError(_))));

@@ -871,12 +871,16 @@ impl Engine {
         // is durable. The final reservation still checks the owner under
         // the prefix lock in case recovery claimed it during data I/O.
         let may_write_tail = !req.is_remove
-            && old_chunk.as_ref().is_some_and(|old| !data.is_empty() || req.offset > old.meta().len);
+            && old_chunk
+                .as_ref()
+                .is_some_and(|old| !data.is_empty() || req.offset > old.meta().len);
         let retry = if may_write_tail {
             let list = self.writing_list.get(&chunk_id[..self.prefix_len]);
             match list.as_ref().and_then(|map| map.get(chunk_id)) {
                 Some(holder) if !holder.abort => {
-                    return Err(Error::InvalidArg(format!("chunk {chunk_id:?} is in writing")));
+                    return Err(Error::InvalidArg(format!(
+                        "chunk {chunk_id:?} is in writing"
+                    )));
                 }
                 Some(_) => true,
                 None => false,
@@ -1018,10 +1022,7 @@ impl Engine {
         drop(replaced);
     }
 
-    fn check_retained_writing_capacity(
-        retained: &RetainedWriting,
-        chunk_id: &[u8],
-    ) -> Result<()> {
+    fn check_retained_writing_capacity(retained: &RetainedWriting, chunk_id: &[u8]) -> Result<()> {
         if retained.get(chunk_id).map_or(0, Vec::len) >= MAX_RETAINED_WRITING_PER_KEY
             || retained.values().map(Vec::len).sum::<usize>() >= MAX_RETAINED_WRITING_CHUNKS
         {
