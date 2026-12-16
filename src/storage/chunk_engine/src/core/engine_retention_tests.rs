@@ -195,6 +195,10 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
     let active = prepare(&engine, right, b"second").unwrap();
     let before = engine.query_uncommitted_chunks(b"ec").unwrap();
     assert_eq!(before.len(), 2);
+    for grant in [None, Some(7)] {
+        assert!(engine.recover_prefix(b"ec", grant).unwrap().is_none());
+        assert_eq!(engine.query_uncommitted_chunks(b"ec").unwrap(), before);
+    }
     assert!(matches!(
         engine.handle_uncommitted_chunks(b"ec", 7),
         Err(Error::InvalidArg(_))
@@ -217,6 +221,12 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
                 .persist_writing_chunk(left, &changed)
                 .unwrap();
         }
+        for grant in [None, Some(7)] {
+            assert!(matches!(
+                engine.recover_prefix(b"ec", grant),
+                Err(Error::MetaError(_))
+            ));
+        }
         assert!(matches!(
             engine.handle_uncommitted_chunks(b"ec", 7),
             Err(Error::MetaError(_))
@@ -229,6 +239,17 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
         .meta_store
         .persist_writing_chunk(left, &record)
         .unwrap();
+    for _ in 0..2 {
+        assert_eq!(engine.recover_prefix(b"ec", None).unwrap(), Some(vec![]));
+        assert_eq!(engine.query_uncommitted_chunks(b"ec").unwrap(), before);
+        for (key, meta) in &before {
+            assert_eq!(
+                engine.meta_store.get_writing_chunk_meta(key).unwrap(),
+                Some(meta.clone())
+            );
+            assert!(engine.get(key).unwrap().is_none());
+        }
+    }
     let recovered = engine.handle_uncommitted_chunks(b"ec", 7).unwrap();
     assert_eq!(recovered.len(), 2);
     assert!(recovered.iter().all(|(_, meta)| meta.chain_ver == 7));

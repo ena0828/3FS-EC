@@ -486,14 +486,21 @@ impl Engine {
         }
     }
 
-    fn handle_uncommitted_raw_chunks(
+    fn recover_raw_prefix(
         &self,
         prefix: &[u8],
         chain_ver: u32,
+        commit: bool,
+        busy: &mut bool,
         error: Pin<&mut CxxString>,
     ) -> Box<RawChunks> {
-        match self.handle_uncommitted_chunks(prefix, chain_ver) {
-            Ok(chunks) => Box::new(RawChunks { vec: chunks }),
+        *busy = false;
+        match self.recover_prefix(prefix, commit.then_some(chain_ver)) {
+            Ok(Some(chunks)) => Box::new(RawChunks { vec: chunks }),
+            Ok(None) => {
+                *busy = true;
+                Box::default()
+            }
             Err(e) => {
                 error.push_str(&e.to_string());
                 Box::default()
@@ -1107,10 +1114,12 @@ pub mod ffi {
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
 
-        fn handle_uncommitted_raw_chunks(
+        fn recover_raw_prefix(
             &self,
             prefix: &[u8],
             chain_ver: u32,
+            commit: bool,
+            busy: &mut bool,
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
     }

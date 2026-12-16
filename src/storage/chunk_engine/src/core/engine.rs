@@ -1198,6 +1198,18 @@ impl Engine {
         prefix: &[u8],
         chain_ver: u32,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
+        self.recover_prefix(prefix, Some(chain_ver))?
+            .ok_or_else(|| Error::InvalidArg("prefix still has active writers".into()))
+    }
+
+    // None in the result means an existing writer must finish first.
+    // Without a serving grant, validate only. A sync receiver must report
+    // the original pending writes to its predecessor, never publish them.
+    pub(crate) fn recover_prefix(
+        &self,
+        prefix: &[u8],
+        grant: Option<u32>,
+    ) -> Result<Option<Vec<(Bytes, ChunkMeta)>>> {
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
         // Bind the recovery owners to one healthy snapshot. Replacement
         // takes these locks in the same order.
@@ -1206,7 +1218,7 @@ impl Engine {
         // A live writer (including another recovery) still owns its entry.
         // Do not assign a second owner that could erase it on Drop.
         if writing_list.values().any(|holder| !holder.abort) {
-            return Err(Error::InvalidArg("prefix still has active writers".into()));
+            return Ok(None);
         }
         let mut references = Vec::with_capacity(writing_list.len());
         // WritingChunk::drop locks this same prefix. Until all fallible
@@ -1234,19 +1246,26 @@ impl Engine {
         // A failed synchronous put may have kept the old log or no log at
         // all. Only a matching durable record can be completed in place.
         // Do the RocksDB reads outside the prefix and retention locks.
-        let mut uncommitted_chunks = Vec::with_capacity(chunks.len());
-        for chunk in &mut chunks {
+        for chunk in &chunks {
             let persisted = self.meta_store.get_writing_chunk_meta(&chunk.chunk_id)?;
             if persisted.as_ref() != Some(chunk.meta()) {
                 return Err(Error::MetaError(
                     "writing log differs from the pending owner; reopen for recovery".into(),
                 ));
             }
+        }
+        let Some(chain_ver) = grant else {
+            // Drop returns each entry to the abandoned state without
+            // changing its metadata or its persistent record.
+            return Ok(Some(vec![]));
+        };
+        let mut uncommitted_chunks = Vec::with_capacity(chunks.len());
+        for chunk in &mut chunks {
             chunk.chunk.set_chain_ver(chain_ver);
             uncommitted_chunks.push((chunk.chunk_id.clone(), chunk.meta().clone()));
         }
         self.commit_chunks(chunks, true)?;
-        Ok(uncommitted_chunks)
+        Ok(Some(uncommitted_chunks))
     }
 
     pub fn query_chunks(
