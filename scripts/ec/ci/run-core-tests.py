@@ -188,6 +188,7 @@ RECOVERY_CASES = (
     "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
     "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
     "TestEcFileTree.RealFdbEmptyAndZeroRangesReleaseOnceAcrossSessionCloseConflict",
+    "TestEcFileTree.RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcquireReply",
     "TestEcFileTree.RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActualStorageAcks",
     "TestEcFileTree.RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery",
     "TestEcTreeReadBatch.ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersReceipts",

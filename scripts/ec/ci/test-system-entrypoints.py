@@ -233,7 +233,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcAuthorizationV2.OwnedStageRechecks",
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 47, (
+            "storage/service": (regression.SERVICE_MANDATORY, 48, (
+                "TestEcAuthorizedService.LegacyDurableReceipts",
                 "TestEcDefaultRepairClock.DirectEmptyBegin", "TestEcDefaultRepairClock.DirectPeerSeal",
                 "TestEcSendQueue.", "TestEcHelperDeadline.Queued",
                 "TestEcNativeRepairService.DirectRejectsMalformedRetries",

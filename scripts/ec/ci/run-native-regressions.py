@@ -258,6 +258,7 @@ SERVICE_MANDATORY = {
     "TestEcGcDiscoveryService.NeitherFrozenNorDistantTimeCanAuthorizeObservation",
     "TestEcGcAbsentDiscoveryService.AdjacentSecondsRevalidateTheOriginalAbsenceQuery",
     "TestEcAuthorizedService.LegacyFragmentDeadlinesIncludeBothAdmissionQueues",
+    "TestEcAuthorizedService.LegacyDurableReceiptsCannotOutliveTheCallerBudget",
     "TestEcAuthorizedService.AdjacentGrantRetriesCreationReadAndReconciliationBeforeAdmissionOnly",
     "TestEcAuthorizedService.ClockRegressionAfterAdmissionNeverStartsAnotherLegacyCreate",
     "TestEcAuthorizedService.AdjacentRefusalRequiresValidPayloadAndNeverOverridesExpiry",

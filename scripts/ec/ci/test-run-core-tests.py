@@ -254,12 +254,13 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
             "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
             "TestEcFileTree.RealFdbEmptyAndZeroRangesReleaseOnceAcrossSessionCloseConflict",
+            "TestEcFileTree.RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcquireReply",
             "TestEcFileTree.RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActualStorageAcks",
             "TestEcFileTree.RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery",
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 79)
+        self.assertEqual(len(cases), 80)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
