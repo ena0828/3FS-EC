@@ -2,7 +2,11 @@
 #include <chrono>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Sleep.h>
+#include <type_traits>
 
+#include "client/storage/EcGrantActivation.h"
+#include "client/storage/EcHelperClockExchange.h"
+#include "common/utils/SemaphoreGuard.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperPrefixWait.h"
@@ -234,6 +238,52 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     } else {
       CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*plan, packet));
       const auto start = uint64_t(block) * kEcIntegrityBlockBytes;
+      // A target may still be on the preceding tick even after every helper
+      // has admitted this block. Retry only a matching refusal that precedes
+      // target admission. Keep the original deadline, route and request bytes.
+      const auto exchange = [&]<class Wire>(uint8_t i, const Wire &wire, bool &retried) -> CoTryTask<EcStageStateV2> {
+        const auto &targetEndpoint = plan->input().targets[i].endpoint;
+        const auto version = request.targetRouteVersions[i];
+        auto initial = address(targetEndpoint, version);
+        CO_RETURN_ON_ERROR(initial);
+        for (;;) {
+          auto opts = options();
+          CO_RETURN_ON_ERROR(opts);
+          const auto send = [&] {
+            if constexpr (std::is_same_v<Wire, EcAppendStageV2Req>) {
+              dispatchedMutation = true;
+              return ecHelpers_->messenger.appendEcStageV2(*initial, wire, &*opts);
+            } else {
+              static_assert(std::is_same_v<Wire, EcQueryStageV2Req>);
+              return ecHelpers_->messenger.queryEcStageV2(*initial, wire, &*opts);
+            }
+          };
+          auto response = co_await send();
+          CO_RETURN_ON_ERROR(response);
+          if (!serde::equals(response->tag, wire.request.tag)) co_return directUnknown();
+          if (response->result) {
+            CO_RETURN_ON_ERROR(validateEcStageStateV2(*response->result, wire.request, wire.grant.claims));
+            CO_RETURN_ON_ERROR(check());
+            CO_RETURN_ON_ERROR(address(targetEndpoint, version));
+            co_return std::move(*response->result);
+          }
+          const auto delay = ecGrantDelay(response->result.error());
+          if (!delay || retried || !budget.bootDeadlineMicros) co_return makeError(response->result.error());
+          retried = true;
+          CO_RETURN_ON_ERROR(check());
+          if (client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros) <= uint64_t(delay->count()) * 1000)
+            co_return makeError(StorageClientCode::kTimeout);
+          SemaphoreGuard slot(client::ecHelperClockActivationWaiters());
+          if (!slot.tryWait()) co_return makeError(StorageClientCode::kResourceBusy);
+          const client::EcRequestControl control{deadline, {}};
+          CO_RETURN_ON_ERROR(co_await client::waitOneGrantTick(control, *delay));
+          auto current = address(targetEndpoint, version);
+          CO_RETURN_ON_ERROR(current);
+          if (*current != *initial) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
+        }
+      };
+      // One Query retry per allocation across all prefix rounds.
+      std::array<bool, 2> retriedQuery{};
       bool ready = false;
       // Query is only a hint for ordering. Every selected target still receives
       // the actual original Append, including when its prefix is already ahead.
@@ -252,22 +302,13 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           EcQueryStageV2Req query;
           query.request = directAccess(fragment, request.targetRouteVersions[i]);
           query.grant = request.delegation.queryGrants[i];
-          auto endpoint = address(fragment.endpoint, request.targetRouteVersions[i]);
-          CO_RETURN_ON_ERROR(endpoint);
-          auto opts = options();
-          CO_RETURN_ON_ERROR(opts);
-          auto observed = co_await ecHelpers_->messenger.queryEcStageV2(*endpoint, query, &*opts);
+          auto observed = co_await exchange(i, query, retriedQuery[i]);
           CO_RETURN_ON_ERROR(observed);
-          CO_RETURN_ON_ERROR(observed->result);
-          if (!serde::equals(observed->tag, query.request.tag)) co_return directUnknown();
-          CO_RETURN_ON_ERROR(validateEcStageStateV2(*observed->result, query.request, query.grant.claims));
-          CO_RETURN_ON_ERROR(check());
-          CO_RETURN_ON_ERROR(address(fragment.endpoint, request.targetRouteVersions[i]));
-          if (observed->result->state != 1 || observed->result->needsReconcile) co_return directUnknown();
+          if (observed->state != 1 || observed->needsReconcile) co_return directUnknown();
           // Probe all active allocations once. On retries, a single lagging
           // prefix vetoes the round. Probe that target first next time. No
           // positive observation carries over to the round allowing Append.
-          if (observed->result->prefixBytes < start) {
+          if (observed->prefixBytes < start) {
             if (allReady) lagging = i;
             allReady = false;
             if (round != 0) break;
@@ -303,19 +344,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         append.grant = request.delegation.appendGrants[i];
         append.blockIndex = block;
         append.payload.data = std::move(packet.outputs[i].data);
-        auto endpoint = address(fragment.endpoint, request.targetRouteVersions[i]);
-        CO_RETURN_ON_ERROR(endpoint);
-        auto opts = options();
-        CO_RETURN_ON_ERROR(opts);
-        dispatchedMutation = true;
-        auto response = co_await ecHelpers_->messenger.appendEcStageV2(*endpoint, append, &*opts);
+        bool retried = false;
+        auto response = co_await exchange(i, append, retried);
         CO_RETURN_ON_ERROR(response);
-        CO_RETURN_ON_ERROR(response->result);
-        if (!serde::equals(response->tag, append.request.tag)) co_return directUnknown();
-        CO_RETURN_ON_ERROR(validateEcStageStateV2(*response->result, append.request, append.grant.claims));
-        CO_RETURN_ON_ERROR(check());
-        CO_RETURN_ON_ERROR(address(fragment.endpoint, request.targetRouteVersions[i]));
-        appended[i] = std::move(*response->result);
+        appended[i] = std::move(*response);
         // Keep the authenticated complete packet for finish's hash validation.
         packet.outputs[i].data = std::move(append.payload.data);
       }
