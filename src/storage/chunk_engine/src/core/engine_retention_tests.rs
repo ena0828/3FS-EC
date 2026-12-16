@@ -601,6 +601,33 @@ fn relocation_preserves_identity_and_conditional_updates() {
 }
 
 #[test]
+fn preparation_after_copy_prevents_relocation_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    assert!(matches!(engine.move_chunk(b"e"), Err(Error::InvalidArg(_))));
+    let key = b"ec-interleave";
+    let first = prepare(&engine, key, b"original").unwrap();
+    let old = engine.commit_chunk(first, true).unwrap();
+    let copy = old.copy_chunk().unwrap();
+    let next = prepare(&engine, key, b"replacement").unwrap();
+    assert!(engine
+        .install_relocation(key, &old, copy)
+        .unwrap()
+        .is_none());
+    assert_relocation_log(&engine, key, next.meta());
+    assert_eq!(committed_bytes(&engine, key), b"original");
+    let copy = old.copy_chunk().unwrap();
+    engine.commit_chunk(next, true).unwrap();
+    assert!(engine
+        .install_relocation(key, &old, copy)
+        .unwrap()
+        .is_none());
+    assert_eq!(committed_bytes(&engine, key), b"replacement");
+    assert!(engine.move_chunk(key).unwrap().is_some());
+    assert_eq!(committed_bytes(&engine, key), b"replacement");
+}
+
+#[test]
 fn relocation_keeps_the_exact_timestamp_index_entry() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(&config(dir.path())).unwrap();
