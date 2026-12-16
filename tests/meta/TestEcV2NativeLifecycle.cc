@@ -692,6 +692,14 @@ struct ControlFailure {
     std::optional<EcV2DrainObservation> withheld;
   };
   std::shared_ptr<SourceBatchProbe> sourceBatch;
+  struct PublicationAckProbe {
+    Uuid child{};
+    std::shared_ptr<PublicationReadGate> first;
+    std::optional<storage::TargetId> withhold;
+    size_t calls = 0;
+    size_t repeated = 0;
+  };
+  std::shared_ptr<PublicationAckProbe> publicationAck;
   Uuid observedRepair = Uuid::zero();
   struct HealthySealLoss {
     Uuid source = Uuid::zero();
@@ -1017,6 +1025,15 @@ class ControlFailureStorageService : public storage::StorageService {
         std::lock_guard lock(fault_.mutex);
         if (fault_.sourceBatch && fault_.sourceBatch->pin.pin == req.claims.scopeId)
           probe = fault_.sourceBatch;
+        if (auto &pub = fault_.publicationAck; pub && pub->child == req.claims.scopeId &&
+                                                req.claims.scopeKind == storage::EcGrantScope::WriteOperation) {
+          ++pub->calls;
+          if (pub->withhold == req.claims.targetId) {
+            ++pub->repeated;
+            co_return makeError(StatusCode::kNotImplemented, "withholding duplicate publication reply");
+          }
+          delayed = std::exchange(pub->first, nullptr);
+        }
       }
       if (probe) {
         // The real Storage revoke has returned. Inspect only the already

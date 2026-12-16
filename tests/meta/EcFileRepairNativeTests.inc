@@ -13,6 +13,8 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
                                  std::optional<ReadbackFault> fault = std::nullopt);
   void rejectMissingReplacement();
+  enum class PeerRepair { Full, Shared, SharedDirect };
+  void publishWithPeerReceipt(PeerRepair layout);
   enum class StopAfter { PendingWrite, LastCopySeal, LastCopySealWithLegacyBegin };
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
@@ -200,6 +202,159 @@ TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSou
   end.session = open.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
   RecordProperty("source_receipt_prefixes", "batch 4: pending at 5, lost ACK at 10, reopened to 12, replay 12");
+}
+
+// Hold the reply for endpoint 0. A peer records the first endpoint of
+// the following batch. Its subsequent replies will not be delivered.
+void TestEcFileNativeRepair::publishWithPeerReceipt(PeerRepair layout) {
+  using namespace hf3fs::client::ec;
+  using Tx = EcFileTreeTxnBudget;
+  using LayoutKind = hf3fs::client::ec::EcFileRepairLayout;
+  const bool shared = layout != PeerRepair::Full;
+  const bool direct = layout == PeerRepair::SharedDirect;
+  const size_t peerIndex = direct ? 4 : 1;
+  ASSERT_EQ(metaConfig_.ec_publication_ack_batch(), peerIndex);
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "peer-receipt");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 17, 79), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  const auto mode = direct ? EcFileRepairMode::HelperChainDirect : EcFileRepairMode::ClientPipeline;
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "peer-receipt", 0, 3, mode,
+                                 {2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, 2,
+                                 shared ? LayoutKind::Shared : LayoutKind::Full);
+  ASSERT_OK(run);
+  const auto &i = run->intent;
+  auto journal = EcTreeRepairJournal::create(std::filesystem::path(traces_.path().string()) / "publication", *run);
+  ASSERT_OK(journal);
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(key);
+  const auto profile = shared ? Tx::Profile::Repair : Tx::Profile::Rmw;
+  auto load = [&](EcV2DrainRecord &d) {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx tx(*raw, profile);
+    if (shared) {
+      auto o = blockingWait(EcSharedRepairCatalog::get(tx, i.owner, i.object, i.child));
+      ASSERT_OK(o);
+      ASSERT_TRUE(o->drain);
+      d = *o->drain;
+    } else {
+      auto o = blockingWait(EcFileExecutionCatalog::get(tx, i.owner, i.object, i.child));
+      ASSERT_OK(o);
+      ASSERT_TRUE(o->record.drain);
+      d = *o->record.drain;
+    }
+  };
+  auto gate = std::make_shared<PublicationReadGate>();
+  auto probe = std::make_shared<ControlFailure::PublicationAckProbe>();
+  probe->child = i.child;
+  probe->first = gate;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.publicationAck = probe;
+  }
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + 120_s, {}}; };
+  auto slow = std::async(std::launch::async, [&] { return (*client)->repair(**journal, ctl()); });
+  auto unblock = folly::makeGuard([&] { gate->release.post(); });
+  {
+    std::unique_lock lock(gate->mutex);
+    ASSERT_TRUE(gate->changed.wait_for(lock, std::chrono::seconds(60), [&] { return gate->entered; }));
+  }
+  EcV2DrainRecord d;
+  ASSERT_NO_FATAL_FAILURE(load(d));
+  ASSERT_EQ(d.state, EcV2DrainState::Closing);
+  ASSERT_EQ(d.identity.scopeId, i.child);
+  const size_t count = d.identity.endpoints.count;
+  if (shared) {
+    ASSERT_EQ(count, direct ? 12u : 2u);
+  } else {
+    ASSERT_GE(count, 12u);
+  }
+  ASSERT_LE(count, d.observations.size());
+  for (const auto &ack : d.observations) ASSERT_FALSE(ack);
+  auto peer = blockingWait(exchangeEcDrain(*storageClient_, d, peerIndex, **key, detail::EcRmwClockFault::wall, control()));
+  ASSERT_OK(peer);
+  ASSERT_OK(EcVerifiedDrainAck::verify(**key, d, peerIndex, peer->request, peer->ack));
+  {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx tx(*raw, profile);
+    auto saved = shared ? blockingWait(EcSharedRepairCatalog::recordAck(
+                              tx, i.owner, i.object, i.child, peerIndex, **key, peer->request, peer->ack))
+                        : blockingWait(EcFileExecutionCatalog::recordAck(
+                              tx, i.owner, i.object, i.child, peerIndex, **key, peer->request, peer->ack));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(saved->observations[peerIndex]);
+    ASSERT_FALSE(saved->observations[0]);
+    ASSERT_OK(blockingWait(tx.commit()));
+  }
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    ASSERT_EQ(probe->calls, 2u);
+    probe->withhold = d.identity.endpoints.endpoints[peerIndex].placement.target;
+  }
+  gate->release.post();
+  unblock.dismiss();
+  auto completed = slow.get();
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(probe->repeated, 0u);
+    EXPECT_EQ(probe->calls, count);
+    controlFault_.publicationAck.reset();
+  }
+  ASSERT_FALSE(completed.failure) << (completed.failure ? completed.failure->describe() : "");
+  ASSERT_TRUE(completed.progress.record);
+  ASSERT_EQ(completed.progress.record->state, EcFileRepairState::Published);
+  ASSERT_TRUE(completed.progress.outputDrained);
+  const auto identity = serde::serialize(d.identity);
+  ASSERT_NO_FATAL_FAILURE(load(d));
+  ASSERT_EQ(d.state, EcV2DrainState::Published);
+  ASSERT_EQ(serde::serialize(d.identity), identity);
+  for (size_t n = 0; n < count; ++n) {
+    ASSERT_TRUE(d.observations[n]);
+    const auto &ack = *d.observations[n];
+    ASSERT_OK(EcVerifiedDrainAck::verify(**key, d, n, ack.request, ack.ack));
+  }
+  EXPECT_EQ(serde::serialize(*d.observations[peerIndex]), serde::serialize(*peer));
+  auto closed = (*client)->closeDebt(**journal, ctl());
+  ASSERT_FALSE(closed.failure);
+  ASSERT_TRUE(closed.progress.sourceReleased);
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = i.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
+
+TEST_F(TestEcFileNativeRepair, FullPublicationSkipsThePeersCommittedReceipt) {
+  publishWithPeerReceipt(PeerRepair::Full);
+}
+
+TEST_F(TestEcFileNativeRepair, SharedPublicationSkipsThePeersCommittedReceipt) {
+  publishWithPeerReceipt(PeerRepair::Shared);
+}
+
+class TestEcPublicationAckBatch : public TestEcFileNativeRepair {
+ protected:
+  void SetUp() override {
+    metaConfig_.set_ec_publication_ack_batch(4);
+    TestEcFileNativeRepair::SetUp();
+  }
+};
+
+TEST_F(TestEcPublicationAckBatch, SharedDirectSkipsAnAlreadyCommittedSourceInTheNextBatch) {
+  publishWithPeerReceipt(PeerRepair::SharedDirect);
 }
 
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
