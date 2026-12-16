@@ -12,6 +12,7 @@
 #include <folly/experimental/TestUtil.h>
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <folly/experimental/coro/Sleep.h>
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
@@ -420,6 +421,8 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   std::atomic<unsigned> transportMask{0}, payloadBytes{0}, columns{0};
   std::mutex tagMutex;
   std::optional<std::set<Uuid>> provisionalTags;
+  std::optional<std::chrono::steady_clock::time_point> faultDeadline;
+  std::array<std::atomic<unsigned>, 2> faultArrivals{};
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
   status_code_t missingCode = StorageClientCode::kChunkNotFound;
   std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
@@ -437,6 +440,20 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     if (provisionalTags) {
       std::lock_guard lock(tagMutex);
       provisionalTags->insert(req.tag.clientId.uuid);
+    }
+    if (faultDeadline && control.deadline == *faultDeadline) {
+      // The two counting tests need both failing candidates to have run.
+      // A hedge could otherwise finish before an earlier task is scheduled.
+      if (wire.blockIndex >= faultArrivals.size()) co_return makeError(StatusCode::kInvalidArg);
+      auto &arrived = faultArrivals[wire.blockIndex];
+      if (req.identity.shard < 2) arrived.fetch_or(1u << req.identity.shard);
+      if (req.identity.shard == 11) {
+        while (arrived.load() != 3) {
+          if (control.cancellation.isCancellationRequested() || std::chrono::steady_clock::now() >= *faultDeadline)
+            co_return makeError(StorageClientCode::kTimeout);
+          co_await folly::coro::sleep(std::chrono::milliseconds(1));
+        }
+      }
     }
     mask.fetch_or(1u << req.identity.shard);
     columns.fetch_or(1u << wire.blockIndex);
@@ -1123,7 +1140,9 @@ TEST_F(TestEcTreeReadClient, CorruptIntersectingPayloadFallsBackOnSamePinBeforeP
   installData();
   storage_->missingMask = 1;
   storage_->corruptMask = 2;
-  auto read = blockingWait(client_->readTree(journal_, control()));
+  auto options = control();
+  storage_->faultDeadline = options.deadline;
+  auto read = blockingWait(client_->readTree(journal_, options));
   ASSERT_OK(read);
   EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), "9ab");
   EXPECT_EQ(read->wholeStripesVerified, 1u);
@@ -1641,6 +1660,7 @@ TEST_F(TestEcTreeReadClient, RangeQuorumKeepsFullDigestWhenEveryColumnIsNeeded) 
   installData(input);
   storage_->provisionalTags.emplace();
   auto options = control();
+  storage_->faultDeadline = options.deadline;
   options.recoverReadBlocks = true;
   auto read = blockingWait(client_->readTree(journal_, options));
   ASSERT_OK(read);
