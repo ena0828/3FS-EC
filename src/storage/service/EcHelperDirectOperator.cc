@@ -236,7 +236,11 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       CO_RETURN_ON_ERROR(response->result);
       result = std::move(*response->result);
     } else {
-      CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*plan, packet));
+      // advance() verified every completed target, including masked ones.
+      // Only the owning string moves in helperPacket() intervene. Check the
+      // converted header and extents now and the full bytes again in complete()
+      // after the target calls have returned the buffers.
+      CO_RETURN_ON_ERROR(EcRepairBlockCore::validate(*plan, packet, 10));
       const auto start = uint64_t(block) * kEcIntegrityBlockBytes;
       // A target may still be on the preceding tick even after every helper
       // has admitted this block. Retry only a matching refusal that precedes
