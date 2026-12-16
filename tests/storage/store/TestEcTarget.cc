@@ -460,6 +460,61 @@ TEST(TestEcTarget, EcRootRejectsLegacyRestoreAndUnsafeMarkersBeforeEngineOpen) {
   }
 }
 
+TEST(TestEcTarget, LastSrvGrantPreservesImmutableOperations) {
+  folly::test::TemporaryDirectory directory;
+  StorageTargets::Config config;
+  config.set_target_paths({directory.path()});
+  config.set_allow_disk_without_uuid(true);
+  config.set_ec_only(true);
+  CPUExecutorGroup executor(1, "EcLastSrv");
+  AtomicallyTargetMap map;
+  StorageTargets targets(config, map);
+  ASSERT_OK(targets.load(executor));
+  ASSERT_OK(targets.create(targetRequest(), true));
+
+  auto request = fragmentRequest();
+  const auto chain = request.vChainId.chainId;
+  const auto id = request.targetId;
+  const auto route = [&](flat::PublicTargetState state, uint32_t version) {
+    auto raw = std::make_shared<flat::RoutingInfo>();
+    raw->routingInfoVersion = flat::RoutingInfoVersion{version};
+    auto &local = raw->targets[id];
+    local.targetId = id;
+    local.chainId = chain;
+    local.publicState = state;
+    auto &info = raw->chains[chain];
+    info.chainId = chain;
+    info.chainVersion = ChainVer{version};
+    info.targets.push_back(flat::ChainTargetInfo::create(id, state));
+    return std::make_shared<client::RoutingInfo>(raw, SteadyClock::now());
+  };
+
+  auto physical = map.getByTargetId(id);
+  ASSERT_OK(physical);
+  auto store = (*physical)->storageTarget;
+  ASSERT_OK(store->createEcFragment(request));
+  ASSERT_ERROR(store->resetUncommitted(ChainVer{3}), StatusCode::kInvalidArg);
+  ASSERT_OK(map.updateRouting(route(flat::PublicTargetState::LASTSRV, 2)));
+  ASSERT_OK(map.updateRouting(route(flat::PublicTargetState::SERVING, 3)));
+
+  request.vChainId.chainVer = ChainVer{3};
+  auto current = map.getByChainId(request.vChainId);
+  ASSERT_OK(current);
+  ASSERT_TRUE((*current)->ecOnly && (*current)->upToDate() && (*current)->isHead && (*current)->isTail);
+  ASSERT_TRUE(map.snapshot()->syncingChains().empty());
+  ASSERT_FALSE(map.syncReceiveDone(request.vChainId));
+  auto old = (*current)->storageTarget->readEcFragment(readRequest(request));
+  ASSERT_OK(old);
+  ASSERT_EQ(old->payload.data, request.payload.data);
+  ASSERT_OK((*current)->storageTarget->reconcileEcFragment(reconcileRequest(request)));
+  request.identity.allocation = Uuid::from(44, 45);
+  request.operationId = Uuid::from(46, 47);
+  ASSERT_OK((*current)->storageTarget->createEcFragment(request));
+  auto added = (*current)->storageTarget->readEcFragment(readRequest(request));
+  ASSERT_OK(added);
+  ASSERT_EQ(added->payload.data, request.payload.data);
+}
+
 TEST(TestEcTarget, RejectsMultipleMembersEvenWhenOnlyOneIsServing) {
   folly::test::TemporaryDirectory directory;
   StorageTargets::Config config;

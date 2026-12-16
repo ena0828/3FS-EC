@@ -42,7 +42,28 @@ MANDATORY = {
     )
 } | {
     "TestEcAuthorizationV2.OwnedStageRechecksMatchFullVerificationOfTheOriginalRequest",
+    "TestEcTarget.LastSrvGrantPreservesImmutableOperations",
     "TestChunkEngine.ReadWrite", "TestStorageTarget.ReadWrite", "TestStorageTarget.Uncommitted",
+} | {
+    "TestLastSrvRecovery." + name for name in (
+        "ActiveWriterBlocksOnlyItsChainUntilSameVersionRetry",
+        "UserOfflineTakesPrecedenceOverRetry",
+        "LosingTheServingRoleCancelsLocalRetry",
+        "DiskOfflineTakesPrecedenceOverRetry",
+        "ReelectionRequiresANewServingGrant",
+        "SyncReceiverReportsPendingWritesToItsPredecessor",
+        "WaitingDoesNotPublishPendingWrites",
+        "GrantMustAdvanceTheLastServerVersion",
+        "ASecondServingReplicaPreventsAutonomousCommit",
+        "ConflictingSuccessorRolesCannotGrantRecovery",
+        "AQueuedPrepareCannotCrossRecovery",
+        "ElectionSurvivesRetirementAndGrantBeforeReload",
+        "ReplicaMustFinishBothReplacementsBeforeItCanServe",
+        "ANewPredecessorMayReconcileAfterTheBusyWriterDrains",
+        "AnOfflinePrefixCannotAcquireASecondPhysicalOwner",
+        "ShutdownAllowsTheSecondCandidateToWinWithoutPublishingTheFirst",
+        "StartupPreviewCannotPauseOrCommitTheSharedEngine",
+    )
 }
 
 CLIENT_MANDATORY = {

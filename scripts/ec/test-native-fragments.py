@@ -39,7 +39,7 @@ CLIENT_FILTER += ":TestEcNamespaceJournal.*:TestEcNamespaceClient.*"
 CLIENT_FILTER += ":TestEcFileOutputIdentity.*"
 CLIENT_FILTER += ":TestEcAbsentCommands.*"
 CLIENT_FILTER += ":TestEcFlatReadClient.*"
-LEGACY_FILTER = "TestChunkEngine.ReadWrite:TestStorageTarget.ReadWrite:TestStorageTarget.Uncommitted"
+LEGACY_FILTER = "TestChunkEngine.ReadWrite:TestStorageTarget.ReadWrite:TestStorageTarget.Uncommitted:TestLastSrvRecovery.*"
 # TestChunkEngine.ReadWrite retains default 4 MiB/64 MiB buffers and 32 AIO
 # workers: (4 * 4 + 64) * 32 = 2560 MiB of repeated ring registration accounting.
 # 3 GiB leaves bounded headroom; it does not allocate 3 GiB of physical buffers.
