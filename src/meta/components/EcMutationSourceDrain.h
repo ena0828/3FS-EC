@@ -1,6 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <exception>
+#include <folly/small_vector.h>
+#include <new>
+#include <optional>
+#include <span>
 #include <utility>
 
 #include "meta/components/EcDrainExchange.h"
@@ -21,8 +26,11 @@ inline CoTryTask<Void> drainMutationSource(kv::IKVEngine &db,
                                           const EcTreeSourcePinIntent &pin,
                                           EcV2DrainRecord source,
                                           uint64_t (*clock)(),
-                                          const storage::client::EcRequestControl &control) {
+                                          const storage::client::EcRequestControl &control,
+                                          uint32_t batch) {
   using Tx = EcFileTreeTxnBudget;
+  if (!batch || batch > EcIndexedDrainAck::kMaxBatch) co_return makeError(StatusCode::kInvalidConfig);
+  if (source.identity.endpoints.count > source.observations.size()) co_return makeError(StatusCode::kDataCorruption);
   SourceEvidenceTransaction receipts(db, profile);
   if (!ecAllTerminal(source)) {
     auto retired = co_await receipts.record([&](Tx &tx) {
@@ -31,20 +39,65 @@ inline CoTryTask<Void> drainMutationSource(kv::IKVEngine &db,
     CO_RETURN_ON_ERROR(retired);
     source = std::move(*retired);
   }
+  if (ecAllTerminal(source)) co_return Void{};
+  folly::small_vector<EcIndexedDrainAck, 1> pending;
+  try {
+    pending.reserve(batch);
+  } catch (const std::bad_alloc &) {
+    co_return makeError(StatusCode::kNotEnoughMemory);
+  }
+  auto flush = [&]() -> CoTryTask<Void> {
+    const std::span<const EcIndexedDrainAck> replies(pending.data(), pending.size());
+    // Keep the same signed replies alive through a possible point-read retry.
+    // A commit failure leaves the original Closing record for the next caller.
+    auto saved = co_await folly::coro::co_withCancellation(
+        {}, receipts.record([&, replies](Tx &tx) { return recordSourceAcks(tx, pin, key, replies, nullptr); }));
+    CO_RETURN_ON_ERROR(saved);
+    // A concurrent closer may already have supplied later evidence.
+    // Skip only entries confirmed in the same committed source record.
+    source = std::move(*saved);
+    pending.clear();
+    co_return Void{};
+  };
   EcDrainRound round;
+  std::optional<Status> stopped;
+  std::exception_ptr exception;
   for (size_t n = 0; n < source.identity.endpoints.count; ++n) {
     if (ecTerminalAt(source, n)) continue;
-    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-    if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
-    auto observation = co_await round.revoke(client, source, n, key, clock, control);
-    CO_RETURN_ON_ERROR(observation);
-    if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
-      co_return makeError(StorageClientCode::kResourceBusy, "source drain pending; retain the original revocations");
-    auto stored = co_await receipts.record([&](Tx &tx) {
-      return EcTreeSourcePinCatalog::recordAck(tx, pin, n, key, observation->request, observation->ack);
-    });
-    CO_RETURN_ON_ERROR(stored);
+    // Finish the verified prefix even if the next exchange cannot start.
+    try {
+      if (control.cancellation.isCancellationRequested()) {
+        stopped.emplace(StorageClientCode::kRequestCanceled);
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= control.deadline) {
+        stopped.emplace(StorageClientCode::kTimeout);
+        break;
+      }
+      auto observation = co_await round.revoke(client, source, n, key, clock, control);
+      if (!observation) {
+        stopped.emplace(std::move(observation.error()));
+        break;
+      }
+      if (observation->ack.claims.state != storage::EcScopeControlState::Drained) {
+        stopped.emplace(StorageClientCode::kResourceBusy, "source drain pending; retain the original revocations");
+        break;
+      }
+      pending.push_back({n, std::move(*observation)});
+    } catch (...) {
+      exception = std::current_exception();
+      break;
+    }
+    if (pending.size() == batch) {
+      CO_RETURN_ON_ERROR(co_await flush());
+    }
   }
+  // Never issue a second commit to resolve an ambiguous or failed first one.
+  if (!pending.empty()) {
+    CO_RETURN_ON_ERROR(co_await flush());
+  }
+  if (exception) std::rethrow_exception(exception);
+  if (stopped) co_return makeError(std::move(*stopped));
   co_return Void{};
 }
 

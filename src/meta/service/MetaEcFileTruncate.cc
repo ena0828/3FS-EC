@@ -126,7 +126,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
                           storage::client::StorageClient &storage,
                           const EcV2Coordinator &coordinator,
                           const CloseEcFileTruncateDebtReq &req,
-                          const Control &control) {
+                          const Control &control,
+                          uint32_t sourceBatch) {
   const auto owner = ownerOf(req);
   const auto &i = req.intent;
   // Logical fencing and missing-execution observation share the transaction.
@@ -218,7 +219,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   });
   CO_RETURN_ON_ERROR(source);
   CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
-      db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*source), wallSeconds, control));
+      db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*source), wallSeconds, control,
+      sourceBatch));
   CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
     auto released = co_await EcTreeSourcePinCatalog::finishRelease(tx, pin, coordinator.controlKey());
     CO_RETURN_ON_ERROR(released);
@@ -365,7 +367,8 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::closeEcFileTruncateDebt(CloseEcFileTr
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   req.intent.owner = ownerOf(req);
   CO_RETURN_ON_ERROR(req.valid());
-  CO_RETURN_ON_ERROR(co_await closeDebt(*kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_)));
+  CO_RETURN_ON_ERROR(co_await closeDebt(
+      *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_), config_.ec_mutation_source_ack_batch()));
   co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
 }
 }  // namespace hf3fs::meta::server

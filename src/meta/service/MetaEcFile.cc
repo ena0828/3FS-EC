@@ -139,7 +139,8 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
                         storage::client::StorageClient &storage,
                         const EcV2Coordinator &coordinator,
                         const AdvanceEcFilePwriteReq &req,
-                        const Control &control) {
+                        const Control &control,
+                        uint32_t sourceBatch) {
   const auto owner = ownerOf(req);
   auto c = co_await transaction<EcFileChildRecord>(db, [&](Tx &txn) -> CoTryTask<EcFileChildRecord> {
     auto progress = co_await observe(txn, req, req.child);
@@ -229,7 +230,8 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
     });
     CO_RETURN_ON_ERROR(closing);
     CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
-        db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*closing), wallSeconds, control));
+        db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*closing), wallSeconds, control,
+        sourceBatch));
     CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
       auto released = co_await EcTreeSourcePinCatalog::finishRelease(txn, pin, coordinator.controlKey());
       CO_RETURN_ON_ERROR(released);
@@ -388,7 +390,8 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
       co_return Void{};
     }));
   } else {
-    CO_RETURN_ON_ERROR(co_await cleanup(*kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, control));
+    CO_RETURN_ON_ERROR(co_await cleanup(
+        *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, control, config_.ec_mutation_source_ack_batch()));
   }
   co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
 }
