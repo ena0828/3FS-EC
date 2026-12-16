@@ -125,10 +125,7 @@ enum IterationFault {
     Failed,
 }
 
-pub struct RocksDBIterator<'a>(
-    rocksdb::DBRawIterator<'a>,
-    #[cfg(test)] IterationFault,
-);
+pub struct RocksDBIterator<'a>(rocksdb::DBRawIterator<'a>, #[cfg(test)] IterationFault);
 
 impl RocksDBIterator<'_> {
     #[cfg(test)]

@@ -794,9 +794,14 @@ pub mod ffi {
     }
     #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
     struct RawEcStageAbsentReceipt {
-        claim_id: [u8; 16], ledger_sha256: [u8; 32], record_revision: u64,
+        claim_id: [u8; 16],
+        ledger_sha256: [u8; 32],
+        record_revision: u64,
     }
-    struct RawEcStageAbsentResult { status: RawEcScopeStatus, receipt: RawEcStageAbsentReceipt }
+    struct RawEcStageAbsentResult {
+        status: RawEcScopeStatus,
+        receipt: RawEcStageAbsentReceipt,
+    }
     struct RawEcStageFormatResult {
         status: RawEcScopeStatus,
         disk_format: u16,
@@ -868,8 +873,16 @@ pub mod ffi {
             prefix_len: u32,
             limits: &RawEcStageLimits,
         ) -> RawEcStageOpenResult;
-        fn stage_absent_confirm(handle: &EcStageHandle, key: &[u8], claim: &RawEcStageAbsentClaim) -> RawEcStageAbsentResult;
-        fn stage_absent_query(handle: &EcStageHandle, key: &[u8], claim: &RawEcStageAbsentClaim) -> RawEcStageAbsentResult;
+        fn stage_absent_confirm(
+            handle: &EcStageHandle,
+            key: &[u8],
+            claim: &RawEcStageAbsentClaim,
+        ) -> RawEcStageAbsentResult;
+        fn stage_absent_query(
+            handle: &EcStageHandle,
+            key: &[u8],
+            claim: &RawEcStageAbsentClaim,
+        ) -> RawEcStageAbsentResult;
         fn stage_gc_collect(
             handle: &EcStageHandle,
             key: &[u8],
@@ -918,8 +931,10 @@ pub mod ffi {
         ) -> RawEcStageReadResult;
         fn stage_used_size(handle: &EcStageHandle, prefix: &[u8]) -> RawEcStageUsedResult;
         fn stage_physical_used_size(handle: &EcStageHandle) -> RawEcStagePhysicalSizeResult;
-        fn stage_trim_empty_groups(handle: &EcStageHandle,
-                                   limits: &RawEcStageTrimLimits) -> RawEcStageTrimResult;
+        fn stage_trim_empty_groups(
+            handle: &EcStageHandle,
+            limits: &RawEcStageTrimLimits,
+        ) -> RawEcStageTrimResult;
         fn stage_sample_metrics(handle: &EcStageHandle) -> RawEcStageMetricsResult;
         fn stage_set_allow_to_allocate(handle: &EcStageHandle, allow: bool) -> RawEcScopeStatus;
     }

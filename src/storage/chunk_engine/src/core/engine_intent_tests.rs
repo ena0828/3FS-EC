@@ -49,7 +49,10 @@ fn absent(engine: &Engine, original: Option<&ChunkMeta>, candidate: &ChunkMeta) 
     no_key(engine, MetaKey::writing_chunk_key(KEY));
     for m in original.into_iter().chain(std::iter::once(candidate)) {
         no_key(engine, MetaKey::pos_to_chunk_key(m.pos));
-        no_key(engine, MetaKey::timestamp_key(m.timestamp, KEY, PREFIX.len()));
+        no_key(
+            engine,
+            MetaKey::timestamp_key(m.timestamp, KEY, PREFIX.len()),
+        );
     }
 }
 
@@ -93,7 +96,10 @@ fn direct(present: bool, reopen: bool) {
     }
     engine.handle_uncommitted_chunks(PREFIX, 10).unwrap();
     absent(&engine, base.as_ref(), &candidate);
-    assert!(engine.handle_uncommitted_chunks(PREFIX, 10).unwrap().is_empty());
+    assert!(engine
+        .handle_uncommitted_chunks(PREFIX, 10)
+        .unwrap()
+        .is_empty());
     drop(engine);
     let reopened = Engine::open(&cfg).unwrap();
     absent(&reopened, base.as_ref(), &candidate);
@@ -126,7 +132,11 @@ fn rejected_before_occupancy(engine: &Engine, pos: Position) {
     };
     let before = snapshot();
     let result = engine.meta_store.reserve_pending_positions();
-    assert_eq!(snapshot(), before, "a rejected record changed position ownership");
+    assert_eq!(
+        snapshot(),
+        before,
+        "a rejected record changed position ownership"
+    );
     assert!(result.is_err());
 }
 
@@ -326,7 +336,10 @@ fn a_fresh_head_retry_with_the_same_request_id_removes_the_key() {
     assert_eq!(fresh.meta().chunk_ver, candidate.chunk_ver);
     reopened.commit_chunk(fresh, true).unwrap();
     absent(&reopened, Some(&base), &candidate);
-    assert!(reopened.handle_uncommitted_chunks(PREFIX, 10).unwrap().is_empty());
+    assert!(reopened
+        .handle_uncommitted_chunks(PREFIX, 10)
+        .unwrap()
+        .is_empty());
     drop(reopened);
     absent(&Engine::open(&cfg).unwrap(), Some(&base), &candidate);
 }
@@ -369,7 +382,10 @@ fn ordinary_truncation_to_the_same_length_keeps_the_key() {
     assert_eq!(current.meta().chunk_ver, 2);
     assert_eq!(current.meta().chain_ver, 10);
     assert!(!current.meta().uncommitted);
-    assert!(reopened.query_uncommitted_chunks(PREFIX).unwrap().is_empty());
+    assert!(reopened
+        .query_uncommitted_chunks(PREFIX)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -438,7 +454,10 @@ fn legacy_receiver(remove: bool) {
     req.last_request_id = 42;
     let replacement = receiver.update_chunk(KEY, &mut req).unwrap();
     receiver.commit_chunk(replacement, true).unwrap();
-    assert!(receiver.query_uncommitted_chunks(PREFIX).unwrap().is_empty());
+    assert!(receiver
+        .query_uncommitted_chunks(PREFIX)
+        .unwrap()
+        .is_empty());
     no_key(&receiver, MetaKey::writing_chunk_key(KEY));
     drop(receiver);
     let reopened = Engine::open(&cfg).unwrap();
@@ -452,7 +471,10 @@ fn legacy_receiver(remove: bool) {
         assert_eq!(meta.meta().last_request_id, 42);
         assert!(!meta.meta().uncommitted);
         assert_eq!(count(&reopened), 1);
-        assert!(reopened.query_uncommitted_chunks(PREFIX).unwrap().is_empty());
+        assert!(reopened
+            .query_uncommitted_chunks(PREFIX)
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -564,7 +586,10 @@ fn late_intent_mismatch_crc_error_or_truncation_cannot_publish_an_earlier_key() 
             assert!(list.values().all(|entry| entry.abort));
         }
         write(&original);
-        assert_eq!(engine.handle_uncommitted_chunks(PREFIX, 13).unwrap().len(), 2);
+        assert_eq!(
+            engine.handle_uncommitted_chunks(PREFIX, 13).unwrap().len(),
+            2
+        );
         assert!(engine.get(KEY).unwrap().is_none());
         assert_eq!(committed_bytes(&engine, OTHER), b"new");
     }
@@ -606,7 +631,10 @@ fn same_metadata_with_another_operation_cannot_replace_the_owner() {
     let original = seed(&engine);
     let meta = pending_delete(&engine, true);
     for wrong in [WriteIntent::Put, WriteIntent::Untagged] {
-        engine.meta_store.persist_pending_write(KEY, &meta, wrong).unwrap();
+        engine
+            .meta_store
+            .persist_pending_write(KEY, &meta, wrong)
+            .unwrap();
         for grant in [None, Some(10)] {
             assert!(matches!(
                 engine.recover_prefix(PREFIX, grant),
@@ -616,7 +644,10 @@ fn same_metadata_with_another_operation_cannot_replace_the_owner() {
             assert_eq!(committed_bytes(&engine, KEY), DATA);
         }
     }
-    engine.meta_store.persist_pending_write(KEY, &meta, WriteIntent::Remove).unwrap();
+    engine
+        .meta_store
+        .persist_pending_write(KEY, &meta, WriteIntent::Remove)
+        .unwrap();
     engine.handle_uncommitted_chunks(PREFIX, 10).unwrap();
     absent(&engine, Some(&original), &meta);
 }
