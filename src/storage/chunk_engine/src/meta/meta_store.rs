@@ -484,7 +484,9 @@ impl MetaStore {
             if applied {
                 self.rocksdb.delete(chunk_meta_key, sync)?;
             }
-            return Err(Error::RocksDBError("injected lost writing delete status".into()));
+            return Err(Error::RocksDBError(
+                "injected lost writing delete status".into(),
+            ));
         }
         self.rocksdb.delete(chunk_meta_key, sync)
     }

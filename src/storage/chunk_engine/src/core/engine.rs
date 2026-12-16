@@ -516,9 +516,9 @@ impl Engine {
         self.check_prefix_status(chunk_id)?;
         match entry.get() {
             Some(chunk) if Arc::ptr_eq(chunk, old_chunk) && !self.has_pending_write(chunk_id) => {
-                if let Err(error) = self
-                    .meta_store
-                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)
+                if let Err(error) =
+                    self.meta_store
+                        .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)
                 {
                     self.fence_prefix(chunk_id, Some(new_chunk));
                     return Err(error);

@@ -237,7 +237,10 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
     let bytes = data();
     let mut receipts = Vec::new();
     use StageWritePoint::{Abort, Intent, Progress, Reservation, Seal};
-    for (index, point) in [Reservation, Intent, Progress, Seal, Abort].into_iter().enumerate() {
+    for (index, point) in [Reservation, Intent, Progress, Seal, Abort]
+        .into_iter()
+        .enumerate()
+    {
         for after_commit in [false, true] {
             let id = 1 + index as u8 * 2 + u8::from(after_commit);
             let key = [b'e', b'c', id];
@@ -252,7 +255,10 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
             if point == Seal {
                 engine.append(&key, stage, 0, &bytes).unwrap();
             }
-            *engine.0.fault.lock().unwrap() = Some(StageFault { point, after_commit });
+            *engine.0.fault.lock().unwrap() = Some(StageFault {
+                point,
+                after_commit,
+            });
             let outcome = match point {
                 Reservation => engine.begin(&key, &writer).map(|_| ()),
                 Intent | Progress => engine.append(&key, stage, 0, &bytes).map(|_| ()),
@@ -260,7 +266,10 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
                 Abort => engine.cancel_after_fence(&key, stage).map(|_| ()),
                 _ => unreachable!(),
             };
-            assert!(matches!(outcome, Err(ImmutableStageError::OutcomeUnknown(_))));
+            assert!(matches!(
+                outcome,
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
             let before = store.stage_record(&key).unwrap();
             assert_eq!(before.is_none(), point == Reservation && !after_commit);
             let used = engine.0.engine.used_size();
@@ -282,7 +291,11 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
             );
             // A rejected claim cannot write a missing reservation, confirm a
             // prefix, or finish an uncertain Seal/Abort on the writer's behalf.
-            assert_eq!(store.stage_record(&key).unwrap(), before, "{point:?}/{after_commit}");
+            assert_eq!(
+                store.stage_record(&key).unwrap(),
+                before,
+                "{point:?}/{after_commit}"
+            );
             assert_eq!(snapshot(), local, "{point:?}/{after_commit}");
             assert_eq!(engine.0.engine.used_size(), used);
             assert_eq!(engine.lock_registry().unwrap().active, 1);
@@ -291,7 +304,9 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
                 engine.append(&key, stage, 0, &bytes),
                 Err(ImmutableStageError::OutcomeUnknown(_))
             ));
-            let receipt = engine.collect_known_stage_after_claim(&key, &valid).unwrap();
+            let receipt = engine
+                .collect_known_stage_after_claim(&key, &valid)
+                .unwrap();
             assert_eq!(engine.query_known_stage_gc(&key, &valid).unwrap(), receipt);
             assert_eq!(engine.lock_registry().unwrap().active, 0);
             assert_eq!(engine.0.engine.used_size().position_count, 0);
@@ -303,7 +318,10 @@ fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
     config.create = false;
     let reopened = open(&config);
     for (key, valid, receipt) in receipts {
-        assert_eq!(reopened.query_known_stage_gc(&key, &valid).unwrap(), receipt);
+        assert_eq!(
+            reopened.query_known_stage_gc(&key, &valid).unwrap(),
+            receipt
+        );
     }
     assert_eq!(reopened.committed_size(b"ec").unwrap(), 0);
 }

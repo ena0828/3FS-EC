@@ -1129,9 +1129,17 @@ fn lost_immutable_publication(applied: bool) {
     {
         let engine = Engine::open(&cfg).unwrap();
         MetaStore::lose_next_batch_for_test(applied);
-        assert_lost_batch(engine.create_immutable_with_context(key, &data, checksum, true, &context));
-        assert_eq!(engine.meta_store.get_chunk_meta(key).unwrap().is_some(), applied);
-        assert_eq!(engine.meta_store.pending_write(key).unwrap().is_none(), applied);
+        assert_lost_batch(
+            engine.create_immutable_with_context(key, &data, checksum, true, &context),
+        );
+        assert_eq!(
+            engine.meta_store.get_chunk_meta(key).unwrap().is_some(),
+            applied
+        );
+        assert_eq!(
+            engine.meta_store.pending_write(key).unwrap().is_none(),
+            applied
+        );
         assert_eq!(engine.used_size().position_count, 1);
         if !applied {
             engine

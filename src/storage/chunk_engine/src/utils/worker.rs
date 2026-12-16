@@ -127,7 +127,10 @@ mod tests {
         use std::time::Duration;
 
         let mut stopped = Vec::new();
-        for state in [WorkerState::Pause, WorkerState::Wait(Duration::from_secs(8))] {
+        for state in [
+            WorkerState::Pause,
+            WorkerState::Wait(Duration::from_secs(8)),
+        ] {
             let (entered, running) = channel();
             let (resume, wait) = channel();
             let (alive, exit) = channel::<()>();

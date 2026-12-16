@@ -5,7 +5,9 @@ fn assert_fenced(engine: &Engine, key: &[u8]) {
     assert!(engine.query_all_chunks(prefix).is_err());
     assert!(engine.query_uncommitted_chunks(prefix).is_err());
     assert!(engine.query_chunks(prefix, prefix, 8).is_err());
-    assert!(engine.query_chunks_by_timestamp(prefix, 0, u64::MAX, 8).is_err());
+    assert!(engine
+        .query_chunks_by_timestamp(prefix, 0, u64::MAX, 8)
+        .is_err());
     assert!(engine.get(key).is_err());
     assert!(engine.move_chunk(key).is_err());
     assert!(prepare(engine, key, b"replacement").is_err());
@@ -28,7 +30,10 @@ fn replica_fence_checks_short_bounds_even_when_the_scan_is_empty() {
         let deletion = remove_owner(&engine, key);
         MetaStore::lose_next_batch_for_test(applied);
         assert_lost_batch(engine.commit_chunk(deletion, true));
-        assert_eq!(engine.meta_store.get_chunk_meta(key).unwrap().is_none(), applied);
+        assert_eq!(
+            engine.meta_store.get_chunk_meta(key).unwrap().is_none(),
+            applied
+        );
         assert_fenced(&engine, key);
         assert!(engine.get(b"bb-neighbor").is_err());
         assert!(engine.remove(b"bb-neighbor").is_err());
@@ -123,7 +128,10 @@ fn lost_relocation(applied: bool) {
         assert_lost_batch(engine.install_relocation(key, &old, copy));
         drop(old);
         drop(engine);
-        assert_eq!(peer.meta_store.get_chunk_meta(key).unwrap(), Some(expected.clone()));
+        assert_eq!(
+            peer.meta_store.get_chunk_meta(key).unwrap(),
+            Some(expected.clone())
+        );
         // There is no pending-write holder for a background copy. A return
         // value alone cannot tell the allocator which position to recycle.
         assert_eq!(peer.used_size(), before);
@@ -169,7 +177,10 @@ fn replica_complete_inventory_includes_the_exact_prefix_key_once() {
         assert_eq!(inventory.len(), 2);
         let by_id: BTreeMap<_, _> = inventory.into_iter().collect();
         assert_eq!(by_id.get(prefix), Some(expected));
-        assert_eq!(by_id.get(child), Some(engine.get(child).unwrap().unwrap().meta()));
+        assert_eq!(
+            by_id.get(child),
+            Some(engine.get(child).unwrap().unwrap().meta())
+        );
         // A page cursor still excludes an exact upper key. Only the complete
         // inventory and whole-prefix retirement include the bare prefix.
         let page = engine.query_chunks(prefix, prefix, 8).unwrap();
@@ -189,7 +200,13 @@ fn replica_complete_inventory_includes_the_exact_prefix_key_once() {
     cfg.create = false;
     let reopened = Engine::open(&cfg).unwrap();
     check(&reopened, &prepared);
-    assert_eq!(reopened.handle_uncommitted_chunks(prefix, 12).unwrap().len(), 1);
+    assert_eq!(
+        reopened
+            .handle_uncommitted_chunks(prefix, 12)
+            .unwrap()
+            .len(),
+        1
+    );
     check(&reopened, reopened.get(prefix).unwrap().unwrap().meta());
     assert_eq!(reopened.batch_remove(prefix, prefix, 1).unwrap(), 1);
     assert!(reopened.get(child).unwrap().is_none());
@@ -264,7 +281,10 @@ fn lost_replica_commit(change: Change, applied: bool) {
         }
         drop(engine);
         assert_eq!(peer.used_size().position_count, positions);
-        assert_eq!(peer.meta_store.pending_write(key).unwrap().is_none(), applied);
+        assert_eq!(
+            peer.meta_store.pending_write(key).unwrap().is_none(),
+            applied
+        );
         let stored = peer.meta_store.get_chunk_meta(key).unwrap();
         assert_eq!(stored.is_some(), if applied { !remove } else { !create });
         if applied && !remove {
@@ -272,8 +292,14 @@ fn lost_replica_commit(change: Change, applied: bool) {
         }
         assert_fenced(&peer, key);
         if let Some(second) = companion {
-            assert_eq!(peer.meta_store.pending_write(second).unwrap().is_none(), applied);
-            assert_eq!(peer.meta_store.get_chunk_meta(second).unwrap().is_none(), applied);
+            assert_eq!(
+                peer.meta_store.pending_write(second).unwrap().is_none(),
+                applied
+            );
+            assert_eq!(
+                peer.meta_store.get_chunk_meta(second).unwrap().is_none(),
+                applied
+            );
             assert_fenced(&peer, second);
         }
         let other = prepare(&peer, b"ac-other", b"separate").unwrap();
@@ -294,7 +320,11 @@ fn lost_replica_commit(change: Change, applied: bool) {
                 assert_eq!(committed_bytes(&engine, second), b"delete me");
             }
         }
-        let expected = if applied { 0 } else { 1 + usize::from(companion.is_some()) };
+        let expected = if applied {
+            0
+        } else {
+            1 + usize::from(companion.is_some())
+        };
         let mut count = 0;
         for prefix in [b"aa", b"ab"] {
             count += engine.handle_uncommitted_chunks(prefix, 10).unwrap().len();
@@ -444,7 +474,9 @@ fn in_place_trial(batch: bool, sync: bool, fault: Option<bool>) {
     let mut owners = Vec::new();
     for (key, before, after) in cases {
         let prior = before.map(|bytes| {
-            let seed = engine.commit_chunk(prepare(&engine, key, &seed).unwrap(), true).unwrap();
+            let seed = engine
+                .commit_chunk(prepare(&engine, key, &seed).unwrap(), true)
+                .unwrap();
             let truncate = prepare_truncate(&engine, key, bytes.len());
             let base = engine.commit_chunk(truncate, true).unwrap();
             assert_eq!(seed.meta().pos, base.meta().pos);
@@ -462,7 +494,11 @@ fn in_place_trial(batch: bool, sync: bool, fault: Option<bool>) {
         // Fix data durability as a test precondition. Only the metadata
         // submission and its acknowledgement vary across the six trials.
         Engine::sync_immutable_data(&owner.chunk).unwrap();
-        let intent = if after.is_some() { WriteIntent::Put } else { WriteIntent::Remove };
+        let intent = if after.is_some() {
+            WriteIntent::Put
+        } else {
+            WriteIntent::Remove
+        };
         prepared.push((intent, owner.meta().clone()));
         owners.push(owner);
     }
@@ -505,14 +541,20 @@ fn in_place_trial(batch: bool, sync: bool, fault: Option<bool>) {
         assert_eq!(log.as_ref(), (!applied).then_some(record));
         let visible = if applied { after } else { before };
         let meta = engine.meta_store.get_chunk_meta(key).unwrap();
-        assert_eq!(meta.as_ref().map(|m| m.len as usize), visible.map(<[u8]>::len));
+        assert_eq!(
+            meta.as_ref().map(|m| m.len as usize),
+            visible.map(<[u8]>::len)
+        );
         if fault.is_some() {
             assert_fenced(&engine, key);
         } else {
             check_in_place_result(&engine, key, record.1.pos, after);
         }
     }
-    assert_eq!(engine.used_size().position_count, if fault.is_some() { 5 } else { 3 });
+    assert_eq!(
+        engine.used_size().position_count,
+        if fault.is_some() { 5 } else { 3 }
+    );
     if !sync {
         // Observability above is not durability. Cross a separate WAL
         // barrier before demanding a specific image on clean reopen.
