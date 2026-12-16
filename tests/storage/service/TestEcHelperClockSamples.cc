@@ -2,6 +2,9 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <coroutine>
+#include <deque>
+#include <exception>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <future>
@@ -14,9 +17,11 @@
 #include "client/storage/EcHelperClockExchange.h"
 #include "common/net/IOWorker.h"
 #include "common/net/Transport.h"
+#include "common/net/Waiter.h"
 #include "common/serde/ClientContext.h"
 #include "common/serde/Serde.h"
 #include "common/utils/FdWrapper.h"
+#include "common/utils/RobinHoodUtils.h"
 #include "fbs/storage/Service.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_helper/EcHelperForward.h"
@@ -819,6 +824,151 @@ TEST_F(TestEcSendQueue, DefaultOptionsKeepOriginalQueueSemantics) {
   ASSERT_NO_FATAL_FAILURE(heldAppend(opts));
   held_->drain();
   ASSERT_NO_FATAL_FAILURE(expectFrame());
+}
+
+// Use a raw Baton waiter: the probe must run in post(), without an executor
+// moving the continuation to a different thread and hiding a locked shard.
+struct InlineCleanupProbe {
+  struct promise_type {
+    InlineCleanupProbe get_return_object() noexcept { return {}; }
+    std::suspend_never initial_suspend() noexcept { return {}; }
+    std::suspend_never final_suspend() noexcept { return {}; }
+    void return_void() noexcept {}
+    void unhandled_exception() noexcept { std::terminate(); }
+  };
+};
+
+template <class F>
+InlineCleanupProbe observeCleanup(net::Waiter::Item &item, F onWake) {
+  co_await item.baton;
+  onWake();
+}
+
+struct BoundCleanupWaiter {
+  net::Waiter::Item item;
+  const size_t uuid = net::Waiter::instance().bind(item);
+
+  explicit BoundCleanupWaiter(const net::TransportPtr &connection) {
+    EXPECT_TRUE(net::Waiter::instance().setTransport(uuid, connection));
+  }
+  ~BoundCleanupWaiter() { net::Waiter::instance().sendFail(uuid); }
+};
+
+TEST_F(TestEcSendQueue, CleanupPublishesOutsideTheUuidShard) {
+  using namespace std::chrono_literals;
+  auto &waiter = net::Waiter::instance();
+  BoundCleanupWaiter row(held_);
+  std::promise<void> wake;
+  auto probe = std::async(std::launch::async, [&, start = wake.get_future()] {
+    if (start.wait_for(5s) != std::future_status::ready) return false;
+    if (waiter.contains(row.uuid)) return false;
+    waiter.timeout(row.uuid);  // A late completion has no owner.
+    return true;
+  });
+
+  const auto caller = std::this_thread::get_id();
+  bool inlineWake = false;
+  bool unlocked = false;
+  observeCleanup(row.item, [&] {
+    inlineWake = std::this_thread::get_id() == caller;
+    wake.set_value();
+    // A direct contains() here would deadlock the old code. Give the other
+    // thread a bounded window, then return from post() even on regression.
+    unlocked = probe.wait_for(2s) == std::future_status::ready;
+  });
+  waiter.clearPendingRequestsOnTransportFailure(held_.get());
+  if (!row.item.baton.ready()) {
+    ADD_FAILURE() << "transport cleanup did not wake its waiter";
+    waiter.sendFail(row.uuid);
+    if (!row.item.baton.ready()) row.item.baton.post();
+  }
+  EXPECT_TRUE(inlineWake);
+  EXPECT_TRUE(unlocked);
+  EXPECT_TRUE(probe.get());
+  EXPECT_EQ(row.item.status.code(), RPCCode::kTimeout);
+}
+
+TEST_F(TestEcSendQueue, CleanupDrainsEveryShardAndPreservesOtherTransports) {
+  int fd[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd), 0);
+  FdWrapper peer(fd[1]);
+  auto other = std::make_shared<HeldTransport>(fd[0], worker_);
+  auto &waiter = net::Waiter::instance();
+  // Match Waiter::kShardsSize and Shards::position(), not uuid % 256.
+  constexpr size_t shards = 256;
+  std::array<size_t, shards> targets{};
+  std::array<BoundCleanupWaiter *, shards> keep{};
+  std::deque<BoundCleanupWaiter> rows;
+  size_t missing = shards;
+  while (missing && rows.size() < shards * 256) {
+    auto &row = rows.emplace_back(held_);
+    const auto shard = robinhoodCombineHash(row.uuid) % shards;
+    if (!keep[shard]) {
+      ASSERT_TRUE(waiter.setTransport(row.uuid, other));
+      keep[shard] = &row;
+    } else if (++targets[shard] == 65) {
+      --missing;
+    }
+  }
+  ASSERT_EQ(missing, 0u) << "need more than one 64-entry batch in every shard";
+  waiter.clearPendingRequestsOnTransportFailure(held_.get());
+  for (auto &row : rows) {
+    const bool retained = keep[robinhoodCombineHash(row.uuid) % shards] == &row;
+    ASSERT_EQ(waiter.contains(row.uuid), retained) << row.uuid;
+    ASSERT_EQ(row.item.baton.ready(), !retained) << row.uuid;
+    if (!retained) {
+      ASSERT_EQ(row.item.status.code(), RPCCode::kTimeout) << row.uuid;
+    }
+  }
+  waiter.clearPendingRequestsOnTransportFailure(other.get());
+  for (auto *row : keep) {
+    ASSERT_FALSE(waiter.contains(row->uuid));
+    ASSERT_TRUE(row->item.baton.ready());
+    ASSERT_EQ(row->item.status.code(), RPCCode::kTimeout);
+  }
+}
+
+TEST_F(TestEcSendQueue, CleanupAndTimerHaveOneWinner) {
+  using namespace std::chrono_literals;
+  auto &waiter = net::Waiter::instance();
+  auto timerFirst = std::make_shared<BoundCleanupWaiter>(held_);
+  BoundCleanupWaiter cleanupFirst(held_);
+  struct Gate {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::promise<bool> finished;
+  };
+  auto gate = std::make_shared<Gate>();
+  auto entered = gate->entered.get_future();
+  auto finished = gate->finished.get_future();
+  observeCleanup(timerFirst->item, [gate, timerFirst] {
+    auto release = gate->release.get_future();
+    gate->entered.set_value();
+    gate->finished.set_value(release.wait_for(3s) == std::future_status::ready &&
+                             timerFirst->item.status.code() == RPCCode::kTimeout);
+  });
+  waiter.schedule(timerFirst->uuid, 0ms);
+  const bool started = entered.wait_for(3s) == std::future_status::ready;
+  if (started) {
+    // The single real timer thread has detached the first UUID and is still
+    // in its post(). A second timer is already due while cleanup runs.
+    waiter.schedule(cleanupFirst.uuid, 0ms);
+    waiter.clearPendingRequestsOnTransportFailure(held_.get());
+    EXPECT_FALSE(waiter.contains(timerFirst->uuid));
+    EXPECT_FALSE(waiter.contains(cleanupFirst.uuid));
+    EXPECT_TRUE(cleanupFirst.item.baton.ready());
+    EXPECT_EQ(finished.wait_for(0s), std::future_status::timeout);
+    waiter.sendFail(cleanupFirst.uuid);  // No effect after cleanup wins.
+  }
+  gate->release.set_value();
+  if (!started) waiter.sendFail(timerFirst->uuid);
+  ASSERT_TRUE(started);
+  ASSERT_EQ(finished.wait_for(3s), std::future_status::ready);
+  EXPECT_TRUE(finished.get());
+  waiter.sendFail(timerFirst->uuid);
+  waiter.timeout(cleanupFirst.uuid);
+  EXPECT_EQ(timerFirst->item.status.code(), RPCCode::kTimeout);
+  EXPECT_EQ(cleanupFirst.item.status.code(), RPCCode::kTimeout);
 }
 
 }  // namespace
