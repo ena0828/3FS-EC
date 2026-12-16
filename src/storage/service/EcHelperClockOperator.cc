@@ -46,7 +46,7 @@ CoTryTask<EcHelperClockPrepareRsp> StorageOperator::prepareEcHelperClock(const E
     auto authorized = verifyEcClockSampleGrant(*ecHelpers_->key, req.grant, req.binding, components_.appInfo.nodeId, now);
     if (!authorized) {
       rsp.result = makeError(authorized.error().code() == StorageCode::kEcGrantAwaitingActivation
-                                 ? ecGrantRefusal(now)
+                                 ? ecGrantRefusalAfterCheck(now, ecAuthorizationNow_)
                                  : authorized.error());
     } else {
       rsp.result = ecHelpers_->clockSamples.prepare(req.binding);

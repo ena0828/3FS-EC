@@ -409,6 +409,63 @@ TEST(TestEcHelperClockSamples, RelativeDelayLeavesRoomForOneFreshShortProposal) 
   }
 }
 
+TEST(TestEcHelperClockSamples, OnlyConfirmedAdjacentSecondCanShortenAnOtherwiseMissingHint) {
+  using namespace std::chrono_literals;
+  using Wall = std::chrono::system_clock;
+  constexpr auto boundary = Wall::time_point{1000s};
+  unsigned reads = 0;
+  uint64_t now = 1000;
+  const auto read = [&] {
+    ++reads;
+    return now;
+  };
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusalAfterCheck(999, read, boundary - 40ms)), 42ms);
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusalAfterCheck(999, read, boundary - 1001ms)), 1000ms);
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusalAfterCheck(999, read, boundary + 1s)), 1000ms);
+  EXPECT_EQ(ecGrantDelay(ecGrantRefusalAfterCheck(999, read, Wall::time_point{} - 1us)), 1000ms);
+  EXPECT_EQ(reads, 0u);
+  for (uint64_t rejected : {998, 999, 1001}) {
+    now = rejected;
+    EXPECT_EQ(ecGrantDelay(ecGrantRefusalAfterCheck(999, read, boundary)), 1000ms);
+  }
+  now = 1000;
+  const auto refusal = ecGrantRefusalAfterCheck(999, read, boundary);
+  EXPECT_EQ(refusal.code(), StorageCode::kEcGrantAwaitingActivation);
+  EXPECT_EQ(ecGrantDelay(refusal), 3ms);
+  EXPECT_EQ(reads, 4u);
+}
+
+TEST(TestEcHelperClockSamples, ConfirmedCrossingPreservesTheOriginalBudgetAndAttemptLimit) {
+  using namespace std::chrono_literals;
+  const auto base = proposal();
+  const auto phase = std::chrono::system_clock::time_point{1000s};
+  for (bool active : {false, true}) {
+    std::vector<EcHelperClockBinding> seen;
+    const auto prepare = [&](const EcHelperClockPrepareReq &r) -> CoTryTask<EcHelperClockPrepareRsp> {
+      seen.push_back(r.binding);
+      if (seen.size() == 1 || !active) {
+        const auto refusal = ecGrantRefusalAfterCheck(999, [] { return 1000u; }, phase);
+        co_return EcHelperClockPrepareRsp{.result = makeError(refusal)};
+      }
+      co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{r.binding, Uuid::random()}};
+    };
+    const auto start = ecHelperBootMicros();
+    ASSERT_TRUE(start);
+    const auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
+        *start + 250'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, prepare));
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_NE(seen[0].nonce, seen[1].nonce);
+    EXPECT_LT(seen[1].budgetMicros, seen[0].budgetMicros);
+    if (active) {
+      ASSERT_TRUE(result);
+      EXPECT_EQ(result->binding, seen[1]);
+    } else {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code(), StatusCode::kAuthenticationFail);
+    }
+  }
+}
+
 TEST(TestEcHelperClockSamples, ActivationReproposalConsumesTheSameTwoAttemptBudget) {
   const auto base = proposal();
   std::vector<EcHelperClockBinding> seen;

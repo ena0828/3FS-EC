@@ -76,7 +76,7 @@ StorageOperator::EcValidation StorageOperator::ecAuthorization(const EcCapabilit
     // be taken as evidence that a new create is safe.
     if (phase == EcValidationPhase::BeforeAdmission && issued > now && issued - now == 1 &&
         verifyEcGrant(*key, grant, expected, right, issued, kEcGrantMaxTtlSeconds)) {
-      return makeError(ecGrantRefusal(now));
+      return makeError(ecGrantRefusalAfterCheck(now, ecAuthorizationNow_));
     }
     return verifyEcGrant(*key, grant, expected, right, now, kEcGrantMaxTtlSeconds);
   };

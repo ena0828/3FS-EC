@@ -148,7 +148,7 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     auto atIssue = validateAt(issued);
     // No V2 data admission, durable job or queue item
     // exists. Checking at the signed start time can only produce a refusal.
-    if (atIssue) co_return makeError(ecGrantRefusal(now));
+    if (atIssue) co_return makeError(ecGrantRefusalAfterCheck(now, ecAuthorizationNow_));
     if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());
     // A malformed block or changed route retains the original check order.
   }
