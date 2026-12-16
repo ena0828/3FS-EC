@@ -623,6 +623,96 @@ fn test_immutable_stage_begin_and_query_agree_after_uncertain_writes_without_reo
 }
 
 #[test]
+fn test_immutable_stage_consecutive_write_faults_recheck_only_the_confirmed_prefix() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, mut config) = root();
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    let key = b"ec-interrupted-stream";
+    let block = IMMUTABLE_STAGE_BLOCK_BYTES;
+    let mut bytes = data(2 * block + 4097, 43);
+    bytes[block] ^= 1;
+    let writer = spec(&bytes, 7);
+    let id = &writer.stage_id;
+    let (first, rest) = bytes.split_at(block);
+    let (second, tail) = rest.split_at(block);
+    engine.begin(key, &writer).unwrap();
+    let pos = position(&engine, key);
+    let clusters = &engine.0.engine.allocators.select_by_pos(pos).unwrap().clusters;
+    engine.append(key, id, 0, first).unwrap();
+
+    // The same block loses its intent reply, then its progress write, then
+    // the reply to a successful progress write. Never restart between them.
+    use StageWritePoint::{Intent, Progress};
+    for (point, applied, revision, completed) in
+        [(Intent, true, 4, 1), (Progress, false, 4, 1), (Progress, true, 5, 2)]
+    {
+        inject(&engine, point, applied);
+        assert!(matches!(
+            engine.append(key, id, 1, second),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        let mut observed = engine.query(key, id).unwrap();
+        assert!(observed.needs_reconcile);
+        assert_eq!(observed.revision, revision);
+        assert_eq!(observed.prefix_bytes, (completed * block) as u32);
+        assert_eq!(observed.pending_block, completed == 1);
+        assert_eq!(engine.begin(key, &writer).unwrap(), observed);
+        assert_eq!(position(&engine, key), pos);
+        assert!(matches!(
+            engine.append(key, id, 1, second),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        if point == Progress && !applied {
+            // The write reached the data file, but its progress batch did
+            // not. Reconciliation cannot promote or trust these bytes.
+            clusters.pwrite(pos, &[second[0] ^ 1], block as u32).unwrap();
+        } else if completed == 2 {
+            // Damage an earlier confirmed block. A newly visible progress
+            // revision cannot authorize the tail until the whole prefix verifies.
+            clusters.pwrite(pos, &[first[0] ^ 1], 0).unwrap();
+            assert!(matches!(
+                engine.reconcile(key, id),
+                Err(ImmutableStageError::Corrupt(_))
+            ));
+            assert_eq!(engine.query(key, id).unwrap(), observed);
+            assert!(matches!(
+                engine.append(key, id, 2, tail),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            clusters.pwrite(pos, &first[..1], 0).unwrap();
+        }
+        observed.needs_reconcile = false;
+        assert_eq!(engine.reconcile(key, id).unwrap(), observed);
+        assert_eq!(engine.append(key, id, 1, first), Err(ImmutableStageError::Conflict));
+        assert_eq!(engine.query(key, id).unwrap(), observed);
+        assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+    }
+
+    engine.append(key, id, 2, tail).unwrap();
+    inject(&engine, StageWritePoint::Seal, true);
+    assert!(matches!(
+        engine.seal(key, id),
+        Err(ImmutableStageError::OutcomeUnknown(_))
+    ));
+    let mut sealed = engine.query(key, id).unwrap();
+    assert!(sealed.needs_reconcile);
+    assert_eq!(sealed.state, ImmutableStageState::Sealed);
+    assert_eq!(sealed.revision, 8);
+    drop(engine);
+    config.create = false;
+    let reopened = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    assert_eq!(reopened.query(key, id).unwrap(), sealed);
+    sealed.needs_reconcile = false;
+    assert_eq!(reopened.reconcile(key, id).unwrap(), sealed);
+    assert_eq!(reopened.seal(key, id).unwrap().pos, pos);
+    assert_eq!(reopened.committed_size(b"ec").unwrap(), pos.chunk_size().0);
+    assert_eq!(reopened.0.engine.used_size().position_count, 1);
+    for (index, expected) in bytes.chunks(block).enumerate() {
+        assert_eq!(reopened.read_sealed_block(key, id, index).unwrap(), expected);
+    }
+}
+
+#[test]
 fn test_immutable_stage_progress_confirmation_loss_recovers_exact_prefix() {
     let _serial = ENGINE_TEST.lock().unwrap();
     let (_dir, config) = root();
