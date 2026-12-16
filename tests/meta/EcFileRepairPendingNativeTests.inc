@@ -18,6 +18,9 @@ TEST_F(TestEcFileNativeRepair, CentralPendingTargetResumesAfterEngineReopen) {
 TEST_F(TestEcFileNativeRepair, PipelinePendingTargetResumesAfterEngineReopen) {
   recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 1);
 }
+TEST_F(TestEcFileNativeRepair, WriteFirstReopensThePendingSecondTargetAndReusesConfirmedPrefixes) {
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 1, true, StopAfter::WriteFirstPending);
+}
 TEST_F(TestEcFileNativeRepair, PipelineReadsOnlyThePendingTailOnExplicitResume) {
   recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 1, 0, true);
 }
@@ -37,6 +40,12 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   const bool copy = !(mask & (1u << shard));
   const bool direct = mode == EcFileRepairMode::HelperChainDirect;
   using storage::client::EcRpcMethod;
+  const bool writeFirst = stop == StopAfter::WriteFirstPending;
+  if (writeFirst) {
+    ASSERT_TRUE(reusePrefix && mode == EcFileRepairMode::ClientPipeline);
+    ASSERT_EQ(mask, 3u);
+    ASSERT_EQ(shard, 1u);
+  }
   const bool laggingBegin = stop == StopAfter::LastCopySealWithLegacyBegin;
   const bool loseSeal = stop == StopAfter::LastCopySeal || laggingBegin;
   if (loseSeal) {
@@ -87,7 +96,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   const std::array<uint8_t, 10> selected{2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
   // W=1 forces a replay from zero to encounter the earlier completed
   // block before a second worker could clear the pending intent.
-  const uint16_t window = copy && !loseSeal ? 2 : 1;
+  const uint16_t window = writeFirst || (copy && !loseSeal) ? 2 : 1;
   auto run = prepareEcTreeRepair(opened->session, opened->root, label, 0, mask, mode, selected, window);
   ASSERT_OK(run);
   const auto journalPath = std::filesystem::path(traces_.path().string()) / label;
@@ -170,8 +179,15 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   auto connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   auto client = std::move(*connected);
-  auto interrupted = loseSeal ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, false)
-                              : client->repair(*journal, ctl());
+  auto attempt = [&](bool resume) {
+    if (writeFirst)
+      return client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, resume,
+                            EcClientAppendPolicy::WriteFirst);
+    if (resume ? reusePrefix : loseSeal)
+      return client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, resume);
+    return client->repair(*journal, ctl(), resume);
+  };
+  auto interrupted = attempt(false);
   ASSERT_TRUE(interrupted.failure);
   const auto refused = fault::observation();
   if (loseSeal) {
@@ -211,6 +227,24 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     ASSERT_TRUE(confirmed->pendingBlock);  // Reconcile must not invent completed bytes.
     ASSERT_EQ(confirmed->prefixBytes, blockBytes);
     ASSERT_EQ(confirmed->revision, pending->revision);
+  }
+  uint32_t peerBlocks = 0;
+  if (writeFirst) {
+    // The other append may have completed before EIO or stopped after the first
+    // column. Take the durable prefix as the oracle, never the dispatch order.
+    const auto peer = access(fixed.targets[0]);
+    const auto &grant = fixed.writes[0];
+    auto state = blockingWait(storageClient_->queryEcStageV2Controlled({peer, grant}, control()));
+    ASSERT_OK(state);
+    ASSERT_OK(storage::validateEcStageStateV2(*state, peer, grant.claims));
+    ASSERT_EQ(state->state, 1);
+    ASSERT_FALSE(state->pendingBlock);
+    ASSERT_TRUE(state->prefixBytes == blockBytes || state->prefixBytes == shardBytes);
+    peerBlocks = state->prefixBytes / blockBytes;
+    ASSERT_TRUE(interrupted.metrics.available);
+    EXPECT_EQ(interrupted.metrics.at(EcRepairPoint::NativeSeal).entered, 0u);
+    EXPECT_EQ(interrupted.metrics.at(EcRepairPoint::HealthyCopy).entered, 0u);
+    EXPECT_EQ(interrupted.metrics.at(EcRepairPoint::Publish).entered, 0u);
   }
   auto observed = client->query(*journal, ctl());
   ASSERT_FALSE(observed.failure);
@@ -331,8 +365,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.obscureCopyBegin = fixed.targets[shard + 1].fragment.identity.allocation;
   }
-  auto completed = reusePrefix ? client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, true)
-                               : client->repair(*journal, ctl(), true);
+  auto completed = attempt(true);
   ASSERT_FALSE(completed.failure) << completed.failure->describe();
   if (loseSeal) {
     const auto &metrics = completed.metrics;
@@ -377,7 +410,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   } else {
     const auto targets = mask == 1 ? 1u : 2u;
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeSeal).succeeded, targets);
-    EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeAppend).apiInvocations, direct ? 0u : 2 * targets - 1);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeAppend).apiInvocations, direct ? 0u : 2 * targets - 1 - peerBlocks);
     if (mode == EcFileRepairMode::ClientPipeline)
       EXPECT_EQ(completed.metrics.at(EcRepairPoint::NativeRead).apiInvocations, reusePrefix ? 10u : 20u);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyAppend).succeeded, 2 * (12 - targets));

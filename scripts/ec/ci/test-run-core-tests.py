@@ -259,7 +259,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 78)
+        self.assertEqual(len(cases), 79)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
@@ -293,6 +293,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileNativeRepair.RebindsTheWriterAfterALaggingUnconfirmedBegin",
             "TestEcFileNativeRepair.CentralPendingTargetResumesAfterEngineReopen",
             "TestEcFileNativeRepair.PipelinePendingTargetResumesAfterEngineReopen",
+            "TestEcFileNativeRepair.WriteFirstReopensThePendingSecondTargetAndReusesConfirmedPrefixes",
             "TestEcFileNativeRepair.PipelineReadsOnlyThePendingTailOnExplicitResume",
             "TestEcFileNativeRepair.HelperReturnPendingTargetResumesAfterEngineReopen",
             "TestEcFileNativeRepair.HelperDirectPendingTargetResumesAfterEngineReopen",

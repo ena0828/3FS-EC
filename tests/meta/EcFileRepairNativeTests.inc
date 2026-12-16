@@ -12,12 +12,12 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
     bool refuseOnce = false;
   };
   void exerciseSharedFileRepairs(std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases,
-                                 std::optional<ReadbackFault> fault = std::nullopt);
+                                 std::optional<ReadbackFault> fault = std::nullopt, bool writeFirst = false);
   void rejectMissingReplacement();
   enum class PeerRepair { Full, Shared, SharedDirect };
   enum class PeerFault { NextBatch, Timeout, Busy, Damaged, DifferentEndpoint };
   void publishWithPeerReceipt(PeerRepair layout, PeerFault fault = PeerFault::NextBatch);
-  enum class StopAfter { PendingWrite, LastCopySeal, LastCopySealWithLegacyBegin };
+  enum class StopAfter { PendingWrite, WriteFirstPending, LastCopySeal, LastCopySealWithLegacyBegin };
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
 };

@@ -669,7 +669,16 @@ struct RmwActionTrace {
   bool delaySubmitReply = false;
   size_t delayed = 0;
 };
+// Protected by ControlFailure::mutex. Withhold one real first-column
+// response until both distinct allocations have completed their appends.
+struct FirstAppendGate {
+  Uuid child{};
+  uint16_t completed = 0;
+  std::condition_variable changed;
+  folly::coro::Baton release;
+};
 struct ControlFailure {
+  std::shared_ptr<FirstAppendGate> firstAppends;
   std::optional<RmwActionTrace> rmwActions;
   std::shared_ptr<ReplacementReadbackTrace> readback;
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
@@ -995,6 +1004,20 @@ class ControlFailureStorageService : public storage::StorageService {
         }
       }
     }
+    co_return response;
+  }
+  CoTryTask<storage::EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const storage::EcAppendStageV2Req &req) {
+    auto response = co_await storage::StorageService::appendEcStageV2(ctx, req);
+    std::shared_ptr<FirstAppendGate> held;
+    if (response && response->result && req.blockIndex == 0 && req.request.identity.shard < 12) {
+      std::lock_guard lock(fault_.mutex);
+      if (auto &gate = fault_.firstAppends; gate && gate->child == req.request.operationId) {
+        if (!gate->completed) held = gate;
+        gate->completed |= uint16_t(1u << req.request.identity.shard);
+        gate->changed.notify_one();
+      }
+    }
+    if (held) co_await held->release;
     co_return response;
   }
   CoTryTask<storage::EcStageV2Rsp> queryEcStageV2(serde::CallContext &ctx, const storage::EcQueryStageV2Req &req) {

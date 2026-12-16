@@ -348,7 +348,8 @@ TEST_F(TestEcSharedRevokeClock, SharedPublicationAndAbortPersistExactReplacement
 }
 
 void TestEcFileNativeRepair::exerciseSharedFileRepairs(
-    std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases, std::optional<ReadbackFault> fault) {
+    std::initializer_list<std::pair<uint16_t, EcFileRepairMode>> cases, std::optional<ReadbackFault> fault,
+    bool writeFirst) {
   using namespace hf3fs::client::ec;
   using storage::client::EcRpcMethod;
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
@@ -585,7 +586,39 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       ASSERT_TRUE(serde::serialize((*journal)->record()) == serde::serialize(*run));
       ASSERT_TRUE((*journal)->latest() && (*journal)->latest()->dataComplete);
     }
-    auto completed = (*client)->repair(**journal, ctl(), true);
+    EcTreeRepairOutcome completed;
+    if (writeFirst) {
+      ASSERT_FALSE(fault);
+      ASSERT_EQ(mode, EcFileRepairMode::ClientPipeline);
+      ASSERT_EQ(count, 2u);
+      auto invalid = (*client)->repair(**journal, ctl(), true, 1, EcClientSourceOrder::Plan, false,
+                                       EcClientAppendPolicy::WriteFirst);
+      ASSERT_TRUE(invalid.failure);
+      EXPECT_EQ(invalid.failure->code(), StatusCode::kInvalidArg);
+      ASSERT_TRUE(invalid.metrics.available);
+      EXPECT_EQ(invalid.metrics.at(EcRepairPoint::Query).entered, 0u);
+      EXPECT_EQ(invalid.metrics.at(EcRepairPoint::Begin).entered, 0u);
+      ASSERT_FALSE((*journal)->latest());
+      auto gate = std::make_shared<FirstAppendGate>();
+      gate->child = run->intent.child;
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.firstAppends = gate;
+      }
+      auto attempt = std::async(std::launch::async, [&] {
+        return (*client)->repair(**journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, false,
+                                 EcClientAppendPolicy::WriteFirst);
+      });
+      {
+        auto release = folly::makeGuard([&] { gate->release.post(); });
+        std::unique_lock lock(controlFault_.mutex);
+        EXPECT_TRUE(gate->changed.wait_for(lock, std::chrono::seconds(5), [&] { return gate->completed == mask; }));
+        controlFault_.firstAppends.reset();
+      }
+      completed = attempt.get();
+    } else {
+      completed = (*client)->repair(**journal, ctl(), true);
+    }
     ASSERT_FALSE(completed.failure) << (completed.failure ? completed.failure->describe() : "");
     ASSERT_TRUE(completed.revalidated);
     ASSERT_TRUE(completed.progress.record);
@@ -842,6 +875,10 @@ TEST_F(TestEcSharedReadWindow, SingleReplacementStopsAtBadBlockAndReopens) {
 
 TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocations) {
   exerciseSharedFileRepairs({{1, EcFileRepairMode::CentralSerial}, {2049, EcFileRepairMode::ClientPipeline}});
+}
+
+TEST_F(TestEcFileNativeRepair, SharedWriteFirstOverlapsTwoNativeAppendsBeforePublication) {
+  exerciseSharedFileRepairs({{2049, EcFileRepairMode::ClientPipeline}}, std::nullopt, true);
 }
 
 TEST_F(TestEcFileNativeRepair, RejectsInconsistentLastHelperRouteAndResumesIssuedPlan) {
