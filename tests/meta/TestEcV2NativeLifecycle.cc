@@ -4367,6 +4367,54 @@ TEST_F(TestEcV2NativeGcAdmin, LoadedFileRoleAliasesAndAuthenticationDisableFailC
   metaConfig_.set_authenticate(true);
 }
 
+TEST_F(TestEcV2NativeLifecycle, PlacementAndWorkerSelectionRequireOneConsistentServingRoute) {
+  using Policy = storage::client::EcRequestControl::TransportPolicy;
+  EcCoordinator data(metaConfig_, mgmtd_, storageClient_);
+  EcV2Coordinator v2(metaConfig_, mgmtd_, storageClient_);
+  auto pool = v2.configuredPool();
+  ASSERT_OK(pool);
+  const auto &worker = pool->front();
+  const auto &p = worker.placement;
+  auto address = v2.workerAddress(worker, Policy::TcpOnly);
+  ASSERT_OK(address);
+  ASSERT_EQ(address->type, net::Address::TCP);
+  ASSERT_ERROR(v2.workerAddress(worker, Policy::Automatic), StatusCode::kInvalidArg);
+  ASSERT_ERROR(v2.workerAddress(worker, Policy::RdmaOnly), StorageClientCode::kRoutingError);
+
+  uint64_t epoch = 10;
+  auto reject = [&](auto change) {
+    auto next = std::make_shared<flat::RoutingInfo>(*routing_);
+    next->routingInfoVersion = flat::RoutingInfoVersion{++epoch};
+    change(next->chains.at(p.chain), next->targets.at(p.target), next->nodes.at(p.node));
+    fakeMgmtd_->setRoutingInfo(next);
+    ASSERT_ERROR(data.route(p), StorageClientCode::kRoutingError);
+    ASSERT_ERROR(v2.route(worker), StorageClientCode::kRoutingError);
+    ASSERT_ERROR(v2.workerAddress(worker, Policy::TcpOnly), StorageClientCode::kRoutingError);
+  };
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &c, auto &, auto &) { c.chainVersion = storage::ChainVer{}; }));
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &c, auto &, auto &) { c.chainId = storage::ChainId{}; }));
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &, auto &t, auto &) { t.targetId = storage::TargetId{}; }));
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &, auto &, auto &n) { n.app.nodeId = flat::NodeId{}; }));
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &, auto &, auto &n) { n.status = flat::NodeStatus::HEARTBEAT_FAILED; }));
+  ASSERT_NO_FATAL_FAILURE(reject([](auto &c, auto &t, auto &) {
+    t.publicState = c.targets.front().publicState = flat::PublicTargetState::OFFLINE;
+  }));
+  auto next = std::make_shared<flat::RoutingInfo>(*routing_);
+  next->routingInfoVersion = flat::RoutingInfoVersion{++epoch};
+  next->chains.at(p.chain).chainVersion = storage::ChainVer{2};
+  fakeMgmtd_->setRoutingInfo(next);
+  auto oldFormat = data.route(p);
+  auto current = v2.route(worker);
+  ASSERT_OK(oldFormat);
+  ASSERT_OK(current);
+  EXPECT_EQ(oldFormat->chainVer, storage::ChainVer{2});
+  EXPECT_EQ(current->chainVer, storage::ChainVer{2});
+  auto refreshed = v2.workerAddress(worker, Policy::TcpOnly);
+  ASSERT_OK(refreshed);
+  EXPECT_EQ(*refreshed, *address);
+  fakeMgmtd_->setRoutingInfo(routing_);
+}
+
 TEST_F(TestEcV2NativeLifecycle, ExactGcAdminIsDisabledByDefault) {
   auto req = request<CollectEcFragmentV2Req>();
   req.object = {InodeId{12345}, Uuid::random()};

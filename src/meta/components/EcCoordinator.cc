@@ -5,6 +5,7 @@
 #include <folly/ScopeGuard.h>
 #include <set>
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcAuthorized.h"
 #include "storage/ec_codec/EcCodec.h"
@@ -51,17 +52,11 @@ Result<storage::VersionedChainId> EcCoordinator::route(const EcPlacement &p) con
   }
   auto routing = mgmtd_->getRoutingInfo();
   if (!routing || !routing->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
-  const auto *chain = routing->raw()->getChain(p.chain);
-  const auto *target = routing->raw()->getTarget(p.target);
-  const auto *node = routing->raw()->getNode(p.node);
-  if (!chain || !target || !node || chain->targets.size() != 1 || chain->targets.front().targetId != p.target ||
-      chain->targets.front().publicState != flat::PublicTargetState::SERVING ||
-      target->publicState != flat::PublicTargetState::SERVING || target->chainId != p.chain || !target->nodeId ||
-      *target->nodeId != p.node || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED) {
+  auto route = client::EcStorageRoute::find(*routing->raw(), p.chain, p.target, p.node);
+  if (!route || !route->serving()) {
     return makeError(StorageClientCode::kRoutingError, "EC placement is not the exact current serving target");
   }
-  return storage::VersionedChainId{p.chain, chain->chainVersion};
+  return storage::VersionedChainId{p.chain, route->version};
 }
 
 Result<std::array<EcPlacement, 12>> EcCoordinator::placements() const {

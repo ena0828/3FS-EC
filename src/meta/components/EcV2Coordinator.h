@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "client/mgmtd/ICommonMgmtdClient.h"
+#include "client/storage/EcRequestControl.h"
 #include "client/storage/StorageClient.h"
 #include "fbs/meta/Service.h"
 #include "meta/base/Config.h"
@@ -21,6 +22,8 @@ class EcV2Coordinator {
   Result<EcV2ReservationCatalog::PhysicalPool> configuredPool() const;
   Result<EcV2ReservationCatalog::PhysicalPool> pool(uint16_t replacementMask = kEcAllShards) const;
   Result<storage::VersionedChainId> route(const EcV2PhysicalEndpoint &) const;
+  Result<net::Address> workerAddress(const EcV2PhysicalEndpoint &,
+                                     storage::client::EcRequestControl::TransportPolicy) const;
   const Uuid &authority() const { return authority_; }
   const storage::EcScopeControlKey &controlKey() const { return *controlKey_; }
   // Historical owner observations only: no current pool or route is needed.

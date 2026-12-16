@@ -2,6 +2,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/WithCancellation.h>
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "client/storage/EcGrantActivation.h"
 #include "common/utils/SemaphoreGuard.h"
 #include "storage/ec_rmw/EcRmwActivation.h"
@@ -52,17 +53,10 @@ std::array<uint8_t, 16> rmwBytes(const Uuid &u) {
 Result<VersionedChainId> rmwRoute(hf3fs::client::ICommonMgmtdClient &mgmtd, const EcScopeEndpoint &endpoint) {
   auto routing = mgmtd.getRoutingInfo();
   if (!routing || !routing->raw()) return makeError(StorageClientCode::kRoutingError);
-  const auto *chain = routing->raw()->getChain(endpoint.chainId);
-  const auto *target = routing->raw()->getTarget(endpoint.targetId);
-  const auto *node = routing->raw()->getNode(endpoint.nodeId);
-  if (!chain || !target || !node || chain->targets.size() != 1 ||
-      chain->targets.front().targetId != endpoint.targetId ||
-      chain->targets.front().publicState != flat::PublicTargetState::SERVING ||
-      target->publicState != flat::PublicTargetState::SERVING || target->chainId != endpoint.chainId ||
-      !target->nodeId || *target->nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED)
-    return makeError(StorageClientCode::kRoutingError);
-  return VersionedChainId{endpoint.chainId, chain->chainVersion};
+  auto route = hf3fs::client::EcStorageRoute::find(
+      *routing->raw(), endpoint.chainId, endpoint.targetId, endpoint.nodeId);
+  if (!route || !route->serving()) return makeError(StorageClientCode::kRoutingError);
+  return VersionedChainId{endpoint.chainId, route->version};
 }
 Result<net::Address> rmwMeta(hf3fs::client::ICommonMgmtdClient &mgmtd) {
   auto routing = mgmtd.getRoutingInfo();

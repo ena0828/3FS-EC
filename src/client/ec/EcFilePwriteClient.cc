@@ -5,6 +5,7 @@
 #include <folly/synchronization/Baton.h>
 #include <thread>
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "client/storage/EcRmwProgress.h"
 #include "detail/EcFileValidation.h"
 #include "detail/EcPwritePoll.h"
@@ -53,18 +54,9 @@ Result<net::Address> address(hf3fs::client::ICommonMgmtdClient &mgmtd,
   auto route = mgmtd.getRoutingInfo();
   if (!route || !route->raw()) return makeError(StorageClientCode::kRoutingError);
   const auto &e = worker.placement;
-  auto target = route->getTarget(e.target);
-  auto chain = route->getChain(e.chain);
-  auto node = route->raw()->getNode(e.node);
-  if (!target || !chain || !node || target->nodeId != e.node || target->chainId != e.chain ||
-      target->publicState != flat::PublicTargetState::SERVING || chain->targets.size() != 1 ||
-      chain->targets[0].targetId != e.target || chain->targets[0].publicState != flat::PublicTargetState::SERVING ||
-      node->type != flat::NodeType::STORAGE || node->status != flat::NodeStatus::HEARTBEAT_CONNECTED)
-    return makeError(StorageClientCode::kRoutingError);
-  for (const auto &g : node->app.serviceGroups)
-    if (g.services.contains("StorageSerde"))
-      for (const auto &a : g.endpoints)
-        if (a.type == type) return a;
+  auto workerRoute = EcStorageRoute::find(*route->raw(), e.chain, e.target, e.node);
+  if (!workerRoute) return makeError(StorageClientCode::kRoutingError);
+  if (auto address = workerRoute->address(type)) return *address;
   return makeError(StorageClientCode::kRoutingError);
 }
 }  // namespace

@@ -6,6 +6,7 @@
 #include <folly/ScopeGuard.h>
 #include <set>
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "EcDrainExchange.h"
 #include "EcPublicationShard.h"
 #include "EcPublicationWindow.h"
@@ -255,19 +256,33 @@ Result<storage::VersionedChainId> EcV2Coordinator::route(const EcV2PhysicalEndpo
     return makeError(StatusCode::kInvalidArg, "V2 allocation has no persistent instance");
   auto routing = mgmtd_->getRoutingInfo();
   if (!routing || !routing->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
-  const auto *chain = routing->raw()->getChain(p.chain);
-  const auto *target = routing->raw()->getTarget(p.target);
-  const auto *node = routing->raw()->getNode(p.node);
-  if (!chain || !target || !node || chain->targets.size() != 1 || chain->targets.front().targetId != p.target ||
-      chain->targets.front().publicState != flat::PublicTargetState::SERVING ||
-      target->publicState != flat::PublicTargetState::SERVING || target->chainId != p.chain || !target->nodeId ||
-      *target->nodeId != p.node || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED)
+  auto route = client::EcStorageRoute::find(*routing->raw(), p.chain, p.target, p.node);
+  if (!route || !route->serving())
     return makeError(StorageClientCode::kRoutingError, "V2 allocation is not at its fixed serving endpoint");
   // The pool may change for future Begin calls. It cannot replace an already
   // reserved historical instance; Storage checks that instance in the MAC.
-  return storage::VersionedChainId{p.chain, chain->chainVersion};
+  return storage::VersionedChainId{p.chain, route->version};
 }
+
+Result<net::Address> EcV2Coordinator::workerAddress(
+    const EcV2PhysicalEndpoint &worker,
+    storage::client::EcRequestControl::TransportPolicy transport) const {
+  if (!storage::client::isExplicitEcTransportPolicy(transport) || worker.engineUuid.is_nil() ||
+      worker.targetIncarnation.is_nil())
+    return makeError(StatusCode::kInvalidArg);
+  // Validate placement and choose the service address in one snapshot.
+  auto routing = mgmtd_->getRoutingInfo();
+  if (!routing || !routing->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
+  const auto &p = worker.placement;
+  auto route = client::EcStorageRoute::find(*routing->raw(), p.chain, p.target, p.node);
+  if (!route) return makeError(StorageClientCode::kRoutingError);
+  const auto type = transport == storage::client::EcRequestControl::TransportPolicy::RdmaOnly
+                        ? net::Address::RDMA
+                        : net::Address::TCP;
+  if (auto address = route->address(type)) return *address;
+  return makeError(StorageClientCode::kRoutingError, "fixed RMW worker has no serving StorageSerde endpoint");
+}
+
 Result<EcV2ReservationCatalog::PhysicalPool> EcV2Coordinator::pool(uint16_t replacementMask) const {
   CHECK_RESULT(result, configuredPool());
   for (size_t i = 0; i != result.size(); ++i)

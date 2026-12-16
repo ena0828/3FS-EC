@@ -1,5 +1,6 @@
 #include "detail/EcStripeClientCore.h"
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "fbs/meta/EcRequestDigest.h"
 
 namespace hf3fs::client::ec::detail {
@@ -50,20 +51,12 @@ Result<storage::VersionedChainId> EcStripeClientCore::route(const flat::RoutingI
                                                            RouteUse use) {
   using PS = flat::PublicTargetState;
   using NS = flat::NodeStatus;
-  const auto *chain = routing.getChain(endpoint.chainId);
-  const auto *target = routing.getTarget(endpoint.targetId);
-  const auto *node = routing.getNode(endpoint.nodeId);
-  if (!chain || !target || !node || chain->targets.size() != 1 || chain->targets[0].targetId != endpoint.targetId ||
-      target->chainId != endpoint.chainId || target->nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
-      chain->targets[0].publicState != target->publicState) {
+  auto route = EcStorageRoute::find(routing, endpoint.chainId, endpoint.targetId, endpoint.nodeId);
+  if (!route)
     return makeError(StorageClientCode::kNotInitialized, "fixed EC endpoint absent or inconsistent in routing");
-  }
-  if (chain->chainVersion == 0 || chain->chainId != endpoint.chainId || target->targetId != endpoint.targetId ||
-      node->app.nodeId != endpoint.nodeId)
-    return makeError(StorageClientCode::kNotInitialized, "invalid fixed EC route version or identity");
-  const auto state = target->publicState;
-  const auto status = node->status;
-  if (state != PS::SERVING || status != NS::HEARTBEAT_CONNECTED) {
+  if (!route->serving()) {
+    const auto state = route->state;
+    const auto status = route->owner.status;
     // Only a known, correctly bound read candidate can count as an erasure.
     // A bad mapping or an unknown state still requires the full digest.
     // During mgmtd bootstrap, connected routes remain usable but absence
@@ -76,7 +69,7 @@ Result<storage::VersionedChainId> EcStripeClientCore::route(const flat::RoutingI
       return makeError(StorageClientCode::kNotAvailable, "fixed EC read endpoint is not serving");
     return makeError(StorageClientCode::kNotInitialized, "fixed EC endpoint is not serving in current routing");
   }
-  return storage::VersionedChainId{endpoint.chainId, chain->chainVersion};
+  return storage::VersionedChainId{endpoint.chainId, route->version};
 }
 CoTask<void> EcStripeClientCore::close(std::shared_ptr<EcStripeClientCore> core) {
   bool first = false;

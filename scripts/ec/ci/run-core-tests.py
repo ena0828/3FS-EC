@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 META_SINGLE_CASES = (
     "TestEcLayoutGuards.InodeChmodRetriesAgainstCurrentOwnerAndRejectsLegacyBatchPeers",
     "TestEcV2NativeLifecycle.InodeChmodRevokesNewAccessAndPreservesPublishedFragments",
+    "TestEcV2NativeLifecycle.PlacementAndWorkerSelectionRequireOneConsistentServingRoute",
     "TestEcFileLifecycle.RecoverOriginalOpenChecksIdentityAndNeverSynthesizesMissingHistory",
 )
 META_FILTER = ":".join((
@@ -53,6 +54,7 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "RestartResolvesBothSidesOfTheOpenCommitBoundary",
     "RestartPublishesOnlyCompleteAcceptanceJournals",
     "ContendedRingCloseRetiresOnlyItsOwnSession",
+    "ContendedRingBatchesKeepAdmissionUntilClose",
     "FailedZeroSourcePublicationReleasesAllDrainedAllocations",
     "RestartConfirmsFencedCleanupAfterLostReply",
     "RetiringFailedWritesNeverUploadsTheSavedPayload",

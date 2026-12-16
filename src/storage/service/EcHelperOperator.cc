@@ -2,6 +2,7 @@
 #include <chrono>
 #include <folly/ScopeGuard.h>
 
+#include "client/mgmtd/EcStorageRoute.h"
 #include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
@@ -26,25 +27,11 @@ Result<net::Address> StorageOperator::ecHelperAddress(const EcScopeEndpoint &end
   if (!mgmtd) return makeError(StorageClientCode::kRoutingError);
   auto routing = mgmtd->getRoutingInfo();
   if (!routing || !routing->raw()) return makeError(StorageClientCode::kRoutingError);
-  const auto &table = routing->raw();
-  if (version == ChainVer{}) return makeError(StorageClientCode::kRoutingVersionMismatch);
-  // Borrow from this snapshot only. A lookup by key does not verify the
-  // identity inside the record, even when its membership and state match.
-  const auto *node = table->getNode(endpoint.nodeId);
-  const auto *target = table->getTarget(endpoint.targetId);
-  const auto *chain = table->getChain(endpoint.chainId);
-  if (!node || node->app.nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED || !target || target->targetId != endpoint.targetId ||
-      target->nodeId != endpoint.nodeId || target->chainId != endpoint.chainId ||
-      target->publicState != flat::PublicTargetState::SERVING || !chain || chain->chainId != endpoint.chainId ||
-      chain->chainVersion != version || chain->targets.size() != 1 || chain->targets.front().targetId != endpoint.targetId ||
-      chain->targets.front().publicState != flat::PublicTargetState::SERVING)
+  auto route = hf3fs::client::EcStorageRoute::find(
+      *routing->raw(), endpoint.chainId, endpoint.targetId, endpoint.nodeId);
+  if (!route || !route->serving() || route->version != version)
     return makeError(StorageClientCode::kRoutingVersionMismatch);
-  for (const auto &group : node->app.serviceGroups) {
-    if (!group.services.contains("StorageSerde")) continue;
-    for (const auto &address : group.endpoints)
-      if (address.type == transportType) return address;
-  }
+  if (auto address = route->address(transportType)) return *address;
   return makeError(StorageClientCode::kRoutingError, "fixed helper has no matching transport StorageSerde endpoint");
 }
 Result<Void> StorageOperator::initEcHelpers() {

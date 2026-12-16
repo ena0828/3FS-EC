@@ -117,26 +117,6 @@ CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uu
   }
   co_return rsp;
 }
-Result<net::Address> workerAddress(const EcV2Coordinator &coordinator,
-                                   client::ICommonMgmtdClient &mgmtd,
-                                   const EcV2PhysicalEndpoint &worker,
-                                   Control::TransportPolicy transport) {
-  if (!storage::client::isExplicitEcTransportPolicy(transport))
-    return makeError(StatusCode::kInvalidArg);
-  const auto required = transport == Control::TransportPolicy::RdmaOnly ? net::Address::RDMA
-                                                                         : net::Address::TCP;
-  RETURN_ON_ERROR(coordinator.route(worker));
-  auto routing = mgmtd.getRoutingInfo();
-  if (!routing || !routing->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
-  const auto *node = routing->raw()->getNode(worker.placement.node);
-  if (!node || node->type != flat::NodeType::STORAGE) return makeError(StorageClientCode::kRoutingError);
-  for (const auto &group : node->app.serviceGroups) {
-    if (!group.services.contains("StorageSerde")) continue;
-    for (const auto &address : group.endpoints)
-      if (address.type == required) return address;
-  }
-  return makeError(StorageClientCode::kRoutingError, "fixed RMW worker has no StorageSerde endpoint for the selected transport");
-}
 // Cleanup keeps candidate and source scope evidence separate. The source
 // cannot drain until the entire candidate/worker scope has stopped executing.
 CoTryTask<Void> cleanup(kv::IKVEngine &db,
@@ -365,7 +345,7 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     CO_RETURN_ON_ERROR(issued);
     const auto &p = issued->observed.plan->input();
     const auto &worker = issued->observed.record.candidates[p.workerIndex].endpoint;
-    auto address = workerAddress(*ecV2Coordinator_, *mgmtd_, worker, control.transport);
+    auto address = ecV2Coordinator_->workerAddress(worker, control.transport);
     CO_RETURN_ON_ERROR(address);
     storage::EcRmwInstallReq install;
     install.plan.input = p;

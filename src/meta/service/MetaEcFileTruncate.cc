@@ -105,25 +105,6 @@ CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req) {
   out.progress.observed = std::move(o);
   co_return out;
 }
-Result<net::Address> workerAddress(const EcV2Coordinator &coordinator,
-                                   client::ICommonMgmtdClient &mgmtd,
-                                   const EcV2PhysicalEndpoint &worker,
-                                   Control::TransportPolicy transport) {
-  if (!storage::client::isExplicitEcTransportPolicy(transport))
-    return makeError(StatusCode::kInvalidArg);
-  const auto required = transport == Control::TransportPolicy::RdmaOnly ? net::Address::RDMA
-                                                                         : net::Address::TCP;
-  RETURN_ON_ERROR(coordinator.route(worker));
-  const auto routes = mgmtd.getRoutingInfo();
-  if (!routes || !routes->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
-  const auto *node = routes->raw()->getNode(worker.placement.node);
-  if (!node || node->type != flat::NodeType::STORAGE) return makeError(StorageClientCode::kRoutingError);
-  for (const auto &group : node->app.serviceGroups)
-    if (group.services.contains("StorageSerde"))
-      for (const auto &address : group.endpoints)
-        if (address.type == required) return address;
-  return makeError(StorageClientCode::kRoutingError, "truncate worker has no StorageSerde endpoint for the selected transport");
-}
 CoTryTask<Void> closeDebt(kv::IKVEngine &db,
                           storage::client::StorageClient &storage,
                           const EcV2Coordinator &coordinator,
@@ -307,8 +288,7 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
           plan.operationId != i.child || plan.patchLength || plan.patchOffset)
         co_return makeError(StatusCode::kDataCorruption);
       auto address =
-          workerAddress(*ecV2Coordinator_, *mgmtd_,
-                        issued->observed.record.candidates[plan.workerIndex].endpoint, control.transport);
+          ecV2Coordinator_->workerAddress(issued->observed.record.candidates[plan.workerIndex].endpoint, control.transport);
       CO_RETURN_ON_ERROR(address);
       CO_RETURN_ON_ERROR(ready(control));
       storage::EcRmwInstallReq install;
