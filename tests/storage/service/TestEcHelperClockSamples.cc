@@ -1,15 +1,27 @@
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <future>
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
+#include <sys/socket.h>
 #include <thread>
 
 #include "client/storage/EcHelperClockExchange.h"
+#include "common/net/IOWorker.h"
+#include "common/net/Transport.h"
+#include "common/serde/ClientContext.h"
 #include "common/serde/Serde.h"
+#include "common/utils/FdWrapper.h"
+#include "fbs/storage/Service.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
+#include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
+#include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -716,6 +728,97 @@ TEST(TestEcHelperClockSamples, WireRoundTripPreservesTheBindingAndRedactsTheTick
   ASSERT_TRUE(serde::deserialize(answer, serde::serialize(reply)));
   ASSERT_TRUE(answer.result);
   EXPECT_TRUE(ecHelperClockCanConfirm(binding, *answer.result, binding.budgetMicros));
+}
+
+// Do not register a writable event. Only the test releases the actual MPSC
+// queue. No server, data engine, credentials or fault injection are involved.
+class HeldTransport final : public net::Transport {
+ public:
+  HeldTransport(int fd, net::IOWorker &worker)
+      : Transport(std::make_unique<net::TcpSocket>(fd), worker, net::Address{0, 0, net::Address::TCP}) {}
+  void drain() { doWrite(false); }
+};
+
+class TestEcSendQueue : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_OK(worker_.start("SendQ"));
+    int fd[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd), 0);
+    peer_ = fd[1];
+    held_ = std::make_shared<HeldTransport>(fd[0], worker_);
+  }
+
+  void assertNoBytes() {
+    uint8_t byte;
+    ASSERT_EQ(::recv(peer_, &byte, 1, MSG_PEEK), -1);
+    ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+  }
+
+  void heldAppend(const net::UserRequestOptions &opts) {
+    serde::ClientContext ctx(held_);
+    EcAppendStageV2Req append;
+    append.payload.data.assign(4096, 'x');
+    ASSERT_ERROR(folly::coro::blockingWait(StorageSerde<>::appendEcStageV2(ctx, append, &opts)), RPCCode::kTimeout);
+    ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+  }
+
+  void expectFrame() {
+    std::array<uint8_t, 32768> data{};
+    const auto n = ::recv(peer_, data.data(), data.size(), 0);
+    ASSERT_GT(n, ssize_t(net::kMessageHeaderSize));
+    const auto header = net::MessageHeader::load(data.data());
+    ASSERT_TRUE(header.isSerdeMessage());
+    ASSERT_EQ(net::kMessageHeaderSize + header.size, size_t(n));
+    ASSERT_EQ(header.checksum,
+              net::Checksum::calcSerde(data.data() + net::kMessageHeaderSize, header.size, header.isCompressed()));
+    ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+  }
+
+  CPUExecutorGroup proc_{1, "SendQP"}, io_{1, "SendQI"};
+  folly::IOThreadPoolExecutor conn_{1};
+  serde::Services services_;
+  net::Processor::Config processorConfig_;
+  net::Processor processor_{services_, proc_, processorConfig_};
+  net::IOWorker::Config workerConfig_;
+  net::IOWorker worker_{processor_, io_, conn_, workerConfig_};
+  FdWrapper peer_;
+  std::shared_ptr<HeldTransport> held_;
+};
+
+TEST_F(TestEcSendQueue, ClockedAppendRetiresBeforeFirstByte) {
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  const auto budget = EcHelperDeadline::fromBootDeadline(*boot + 100000);
+  ASSERT_TRUE(budget);
+  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP);
+  ASSERT_OK(opts);
+  ASSERT_NO_FATAL_FAILURE(heldAppend(*opts));
+  std::this_thread::sleep_until(budget->localDeadline);
+  ASSERT_TRUE(budget->expired());
+  held_->drain();
+  ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+}
+
+TEST_F(TestEcSendQueue, LegacyRetiredUuidCannotStartEvenWithTimeLeft) {
+  const auto budget = EcHelperDeadline::receive(EcHelperDeadline::wallMillis() + 30000, 0);
+  ASSERT_TRUE(budget);
+  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP);
+  ASSERT_OK(opts);
+  opts->timeout = 25_ms;
+  ASSERT_NO_FATAL_FAILURE(heldAppend(*opts));
+  ASSERT_FALSE(budget->expired());
+  held_->drain();
+  ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+}
+
+TEST_F(TestEcSendQueue, DefaultOptionsKeepOriginalQueueSemantics) {
+  net::UserRequestOptions opts;
+  opts.timeout = 25_ms;
+  opts.sendRetryTimes = 0;
+  ASSERT_NO_FATAL_FAILURE(heldAppend(opts));
+  held_->drain();
+  ASSERT_NO_FATAL_FAILURE(expectFrame());
 }
 
 }  // namespace
