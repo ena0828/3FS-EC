@@ -148,10 +148,17 @@ class SystemEntrypoints(unittest.TestCase):
                 self.assertEqual(report[f"required_{kind}_cases"], sorted(required))
             for path in ("storage/store/TestEcGcExecutor.cc", "storage/store/EcGcAbsentExecutorTests.inc",
                          "storage/store/TestEcEmptyGroupTrim.inc", "storage/store/TestEcHelperDirectAuthorization.cc",
+                         "storage/store/TestEcStagingBridge.cc", "client/TestEcRepairPipeline.cc",
+                         "storage/service/EcHelperStampNativeTests.inc", "storage/service/EcHelperDirectNativeTests.inc",
                          "storage/service/TestEcGcDiscoveryService.cc", "client/TestEcTreeRepairJournal.cc",
                          "client/TestEcTreeReadClient.cc"):
                 fixture = source / "tests" / path
                 self.assertEqual(report["inputs_sha256"][str(fixture)], regression.digest(fixture))
+            for path in ("ec_stage/EcStagingEngine.cc", "ec_codec/EcContribution.h", "ec_repair/EcRepairPlan.cc",
+                         "ec_helper/EcHelperProofActivation.h", "service/EcHelperOperator.cc",
+                         "service/EcHelperDirectOperator.cc"):
+                implementation = source / "src/storage" / path
+                self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
             for path in ("detail/EcStripeClientCore.h", "EcStripeClientCore.cc", "EcStripeClientRead.cc"):
                 implementation = source / "src/client/ec" / path
                 self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
@@ -199,12 +206,17 @@ class SystemEntrypoints(unittest.TestCase):
     def test_native_filters_cover_ec_cases_in_sources_and_includes(self):
         root = Path(__file__).resolve().parents[3]
         driver = regression.module(root / "scripts/ec/test-native-fragments.py", "inventory_native_driver")
+        service = (root / "tests/storage/service/TestEcStageService.cc").read_text(encoding="utf-8")
+        for fixture in ("EcHelperStampNativeTests.inc", "EcHelperDirectNativeTests.inc"):
+            self.assertIn(f'#include "{fixture}"', service)
         # Filtered --gtest_list_tests alone cannot detect a missing fixture.
         declaration = re.compile(r"^\s*TEST(?:_F)?\(\s*(TestEc[A-Z]\w*|EcHealthyCopy)\s*,\s*(\w+)\s*\)", re.M)
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 36, (
+            "client": (regression.CLIENT_MANDATORY, 40, (
+                "TestEcRepairPipeline.VerifiedPrefix", "TestEcTreeReadClient.ReadAndReleasePersist",
+                "TestEcTreeReadClient.UnchangedPhase",
                 "TestEcNativeTransportPolicy.PendingIntentResumes", "TestEcNativeTransportPolicy.ClientResumeUses",
                 "TestEcRepairPipeline.ClientSuffix", "TestEcRepairPipeline.BlockFirstAdmissionIsRelative",
                 "TestEcFlatReadClient.",
@@ -212,7 +224,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
                 "TestEcTreeRepairJournal.FailedInitialWrite", "TestEcTreeRepairJournal.NeverReplaces",
                 "TestEcTreeRepairJournal.UnpublishedDirectory", "TestEcTreeRepairJournal.OnlyCanonical")),
-            "storage/store": (regression.MANDATORY, 10, (
+            "storage/store": (regression.MANDATORY, 12, (
+                "TestEcStagingBridge.InconsistentWholeCrc", "TestEcStagingBridge.SealRechecksEveryBlock",
                 "TestEcRmw.ReconstructedDataMustMatch", "TestEcRmw.CrossRowPatch",
                 "TestEcRmw.SparseVisibleSuffix", "TestEcRmw.FullOverwriteStillRejects",
                 "TestEcAuthorizationV2.OwnedStageRechecks",

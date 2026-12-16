@@ -219,6 +219,14 @@ class TestCoreAcceptanceContract(unittest.TestCase):
         meta = Path(__file__).resolve().parents[3] / "tests" / "meta"
         included = (meta / "TestEcV2NativeLifecycle.cc").read_text(encoding="utf-8")
         helpers = (meta / "EcFileSharedRepairNativeTests.inc").read_text(encoding="utf-8")
+        self.assertIn('#include "EcFileOutputResolutionNativeTests.inc"', included)
+        tree = (meta / "store/TestEcFileTree.cc").read_text(encoding="utf-8")
+        self.assertIn('#include "TestEcTreeRead.inc"', tree)
+        reads = (meta / "store/TestEcTreeRead.inc").read_text(encoding="utf-8")
+        for name in RUNNER.RECOVERY_CASES:
+            if name.startswith(("TestEcFileTree.RealFdbTreeRead", "TestEcFileTree.RealFdbTreeRangeClosing",
+                                "TestEcFileTree.RealFdbEmptyAndZeroRanges")):
+                self.assertIn("TEST_F(TestEcFileTree, " + name.split(".")[1] + ")", reads)
         expected = []
         for fixture in (
                 "EcRmwClockNativeTests.inc",
@@ -362,6 +370,12 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
         self.assertEqual(len(set(RUNNER.FUSE_CASES)), 50)
+        import re
+        fuse = Path(__file__).resolve().parents[3] / "tests/fuse_ec"
+        declared = [suite + "." + name for file in fuse.rglob("*.cc")
+                    for suite, name in re.findall(r"^\s*TEST(?:_F)?\(\s*(TestEc\w+)\s*,\s*(\w+)\s*\)",
+                                                  file.read_text(encoding="utf-8"), re.M)]
+        RUNNER.exact_names(declared, RUNNER.FUSE_CASES)
         self.assertIn("TestEcFileMount.RingReadWaitsForThePriorPayloadBeforeOpening", RUNNER.FUSE_CASES)
         for cases, test_filter in ((RUNNER.META_CASES, RUNNER.META_FILTER),
                                    (RUNNER.FUSE_CASES, RUNNER.FUSE_FILTER)):

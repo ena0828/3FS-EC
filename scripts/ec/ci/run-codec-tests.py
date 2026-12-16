@@ -197,7 +197,7 @@ def main():
         "src/storage/chunk_engine/src/lib.rs", "src/storage/chunk_engine/src/cxx.rs",
         "src/storage/chunk_engine/src/ec_codec.rs", "scripts/ec/ci/run-codec-tests.py",
         "cmake/AddCrate.cmake", "cmake/EcCodecBackend.cmake",
-        ISAL_LOCK, "src/storage/ec_codec/EcCodec.h",
+        ISAL_LOCK, "src/storage/ec_codec/EcCodec.h", "src/storage/ec_codec/EcContribution.h",
         "src/storage/ec_codec/EcCodec.cc", "scripts/ec/ci/codec-probe/main.cc",
         "scripts/ec/ci/codec-probe/CMakeLists.txt", "scripts/ec/ci/codec-probe/crate/CMakeLists.txt",
     )
