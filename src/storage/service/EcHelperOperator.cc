@@ -251,7 +251,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
                                                                 ecAuthorizationNow_, finalProof, check));
     }
-    CO_RETURN_ON_ERROR(check());
+    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(result.finalStamp, ecAuthorizationNow_(), check));
     // Owned response construction and the last route/expiry checks happen
     // before ticket destruction. No response is a drain or publication proof.
     co_return result;

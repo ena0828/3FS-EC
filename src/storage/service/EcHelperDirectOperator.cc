@@ -362,7 +362,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     };
     CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
         ecAuthorizationNow_, finalProof, check));
-    CO_RETURN_ON_ERROR(check());
+    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(result.finalStamp, ecAuthorizationNow_(), check));
     co_return result;
   };
   try {

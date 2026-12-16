@@ -30,6 +30,17 @@ struct EcHelperProofActivation {
 };
 
 namespace ec_helper_detail {
+// The caller still owns the immutable result it signed or verified. Only
+// recheck its lifetime, using the same authorization sample as the source,
+// predecessor and ticket checks. This cannot authenticate a new result.
+template <class Stamp, class CheckLive>
+Result<Void> recheckFinalHandoff(const Stamp &stamp, uint64_t now, const CheckLive &checkLive) {
+  RETURN_ON_ERROR(checkLive(now));
+  if (now < stamp.issuedAtSeconds || now >= stamp.expiresAtSeconds)
+    return makeError(StatusCode::kAuthenticationFail, "helper final proof is outside its lifetime");
+  return Void{};
+}
+
 // The receiver can observe its own authorization clock without another RPC.
 inline CoTryTask<uint64_t> observeProofClock(const EcHelperDeadline &budget, uint64_t start, uint64_t issued,
                                             const std::function<uint64_t()> &clock, CancellationToken cancel,
