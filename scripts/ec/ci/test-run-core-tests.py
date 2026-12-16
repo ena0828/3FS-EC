@@ -249,7 +249,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 72)
+        self.assertEqual(len(cases), 73)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())

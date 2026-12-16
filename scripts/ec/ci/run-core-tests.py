@@ -141,6 +141,7 @@ RECOVERY_CASES = (
     "TestEcFourPublicationSlots.FourFilesOverlapAndFifthKeepsIdentity",
     "TestEcPublicationAdmission.OneFileAtATimeByDefault",
     "TestEcPublicationAdmission.ResumesRefusedTailWithoutReplayingVerifiedBlocks",
+    "TestEcPublicationAdmission.ThrowingExchangeRetainsOnlyTheVerifiedDrainPrefix",
     "TestEcTwoPublicationSlots.DifferentFilesOverlapWithBoundedAdmission",
     "TestEcFileNativeRepair.AdminRediscoversOnlyIssuedTargetsAfterSharedPrepareResponseIsLost",
     "TestEcSharedRevokeClock.SharedPublicationAndAbortPersistExactReplacementAcks",

@@ -55,6 +55,7 @@
 #include "meta/components/EcV2Coordinator.h"
 #include "meta/components/EcDrainExchange.h"
 #include "meta/components/EcMutationSourceDrain.h"
+#include "meta/components/EcRmwPublicationVerifier.h"
 #include "meta/service/MetaSerdeService.h"
 #include "meta/store/EcCatalog.h"
 #include "meta/store/DirEntry.h"

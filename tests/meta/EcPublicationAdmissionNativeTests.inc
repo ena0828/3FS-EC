@@ -223,3 +223,102 @@ TEST_F(TestEcPublicationAdmission, ResumesRefusedTailWithoutReplayingVerifiedBlo
   close.session = publish.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(close)));
 }
+
+TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPrefix) {
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "throw-during-drain");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = kEcSessionWrite;
+  open.perm = Permission{0600};
+  auto created = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(created);
+  AdvanceEcFilePwriteReq publish;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*created, 0, bytes(3 * kShardBytes + 19, 66), false, publish, true));
+  publish.action = EcFileAdvanceAction::Publish;
+  const EcOwner owner{user_.uid, metaClientId_.uuid};
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  ASSERT_OK(coordinator.checkEnabled());
+  auto identities = coordinator.loadedKeyFileIdentities();
+  ASSERT_OK(identities);
+  auto rmw = storage::EcRmwKey::loadFile(rmwKeyPath_.string(), *identities);
+  ASSERT_OK(rmw);
+  auto issuer = EcRmwPlanIssuer::create(
+      {authority_, metaConfig_.ec_rmw_grant_ttl_seconds(), detail::EcRmwClockFault::wall}, kv_,
+      std::shared_ptr<const storage::EcRmwKey>(std::move(*rmw)), coordinator.sharedDataKey());
+  ASSERT_OK(issuer);
+  auto probe = std::make_shared<ControlFailure::PublicationAckProbe>();
+  probe->child = publish.child;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.publicationAck = probe;
+  }
+  // Let endpoint 0 return its actual signed ACK. Interrupt the next
+  // exchange before dispatch. No timeout or system clock adjustment.
+  bool threw = false;
+  auto tick = [&]() -> uint64_t {
+    std::lock_guard lock(controlFault_.mutex);
+    if (probe->calls == 1 && !threw) {
+      threw = true;
+      throw std::runtime_error("interrupted publication exchange");
+    }
+    return detail::EcRmwClockFault::wall();
+  };
+  auto route = [&](const EcV2PhysicalEndpoint &ep) { return coordinator.route(ep); };
+  auto verifier = EcRmwPublicationVerifier::create({authority_, tick, route, 1, false, 4}, kv_, *issuer,
+                                                    storageClient_, coordinator.sharedControlKey());
+  ASSERT_OK(verifier);
+  auto result = blockingWait((*verifier)->verify(publish.object, owner, publish.child, control()));
+  ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+  auto observe = [&] {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+    return blockingWait(EcFileExecutionCatalog::get(tx, owner, publish.object, publish.child));
+  };
+  auto stopped = observe();
+  ASSERT_OK(stopped);
+  ASSERT_EQ(stopped->record.state, EcFileExecutionState::Closing);
+  ASSERT_TRUE(stopped->record.drain);
+  const auto &d = *stopped->record.drain;
+  ASSERT_EQ(d.identity.endpoints.count, 12u);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(probe->calls, 1u);
+    probe->withhold = d.identity.endpoints.endpoints[0].placement.target;
+  }
+  ASSERT_TRUE(d.observations[0]);
+  const auto &ack = *d.observations[0];
+  ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), d, 0, ack.request, ack.ack));
+  for (size_t n = 1; n < d.observations.size(); ++n) ASSERT_FALSE(d.observations[n]);
+  auto unchanged = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(unchanged);
+  ASSERT_EQ(unchanged->root.sequence, created->root.sequence);
+  ASSERT_EQ(unchanged->root.root, created->root.root);
+  auto completed = blockingWait(metaClient_->advanceEcFilePwrite(publish));
+  ASSERT_OK(completed);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(probe->calls, 12u);
+    EXPECT_EQ(probe->repeated, 0u);
+    controlFault_.publicationAck.reset();
+  }
+  auto published = observe();
+  ASSERT_OK(published);
+  ASSERT_EQ(published->record.state, EcFileExecutionState::Published);
+  ASSERT_TRUE(published->record.drain);
+  EXPECT_EQ(serde::serialize(published->record.drain->identity), serde::serialize(d.identity));
+  ASSERT_TRUE(published->record.drain->observations[0]);
+  EXPECT_EQ(serde::serialize(*published->record.drain->observations[0]), serde::serialize(ack));
+  publish.action = EcFileAdvanceAction::CleanupChild;
+  publish.outputRevocation = Uuid::random();
+  publish.sourceRevocation = Uuid::random();
+  auto closed = blockingWait(metaClient_->advanceEcFilePwrite(publish));
+  ASSERT_OK(closed);
+  EXPECT_TRUE(closed->progress.outputDrained && closed->progress.sourceReleased);
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = publish.object;
+  end.session = publish.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
