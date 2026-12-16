@@ -97,10 +97,12 @@ uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec,
   auto *p = head_;
   for (uint32_t scanned = 0; p && scanned < len; ++scanned) {
     auto *next = p->next.load(std::memory_order_acquire);
-    // Never cut the remainder of a partially accepted stream frame.
-    if (!offset && p->guarded) {
+    // A started frame must be completed even if its caller retires.
+    // Keep it in single-send mode so any positive progress is recorded
+    // before a subsequent frame can hit a socket error.
+    if (p->guarded) {
       if (!batchGuards && n) break;
-      const auto status = Waiter::instance().firstWriteStatus(p->uuid);
+      const auto status = offset ? StatusCode::kOK : Waiter::instance().firstWriteStatus(p->uuid);
       if (status != StatusCode::kOK) {
         if (previous) previous->next.store(next, std::memory_order_release);
         else head_ = next;

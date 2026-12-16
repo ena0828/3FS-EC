@@ -63,7 +63,16 @@ status_code_t Waiter::firstWriteStatus(size_t uuid) {
 }
 
 void Waiter::schedule(uint64_t uuid, std::chrono::milliseconds timeout) {
-  const int64_t runTime = nowMS() + timeout.count();
+  scheduleMillis(uuid, nowMS() + timeout.count());
+}
+
+void Waiter::scheduleAt(uint64_t uuid, std::chrono::steady_clock::time_point deadline) {
+  // The timer compares whole ticks. Round the absolute instant once so
+  // a fraction of a millisecond cannot expire in the preceding tick.
+  scheduleMillis(uuid, std::chrono::ceil<std::chrono::milliseconds>(deadline.time_since_epoch()).count());
+}
+
+void Waiter::scheduleMillis(uint64_t uuid, int64_t runTime) {
   auto idx = std::hash<std::thread::id>{}(std::this_thread::get_id()) % taskShards_.size();
   auto earlier = taskShards_[idx].schedule(uuid, runTime);
   if (earlier) {

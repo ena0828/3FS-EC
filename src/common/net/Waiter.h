@@ -10,6 +10,7 @@
 
 #include "common/net/Network.h"
 #include "common/net/RDMAControl.h"
+#include "common/net/RequestOptions.h"
 #include "common/net/Transport.h"
 #include "common/serde/MessagePacket.h"
 #include "common/serde/RpcCallSizes.h"
@@ -130,9 +131,11 @@ class Waiter {
   // Pure admission only. Never post a baton while collecting iovecs.
   status_code_t firstWriteStatus(size_t uuid);
   void schedule(uint64_t uuid, std::chrono::milliseconds timeout);
+  void scheduleAt(uint64_t uuid, std::chrono::steady_clock::time_point deadline);
 
  private:
   Waiter();
+  void scheduleMillis(uint64_t uuid, int64_t runTime);
 
   Item *find(size_t uuid) {
     return shards_.withLock(

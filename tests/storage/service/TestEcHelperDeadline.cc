@@ -1,5 +1,6 @@
 #include <array>
 #include <chrono>
+#include <folly/experimental/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
@@ -270,6 +271,19 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
     EXPECT_EQ(entry->item.status.code(), RPCCode::kTimeout);
     EXPECT_FALSE(entry->pending());
   }
+
+  // A scheduled expiration must not round down into a still-live tick.
+  const auto join = [](net::Waiter::Item &item) -> folly::coro::Task<void> { co_await item.baton; };
+  for (const auto fraction : {1us, 500us, 999us}) {
+    QueueFrame subTick(queueBudget());
+    const auto limit = std::chrono::ceil<std::chrono::milliseconds>(Clock::now()) + 2ms + fraction;
+    subTick.item.sendBy = limit;
+    net::Waiter::instance().scheduleAt(subTick.uuid, limit);
+    folly::coro::blockingWait(join(subTick.item));
+    EXPECT_GE(Clock::now(), limit);
+    EXPECT_EQ(subTick.item.status.code(), RPCCode::kTimeout);
+    EXPECT_FALSE(subTick.pending());
+  }
 }
 
 TEST(TestEcHelperDeadline, QueuedRetirementExaminesOnlyOneBatchAtATime) {
@@ -323,6 +337,28 @@ TEST(TestEcHelperDeadline, QueuedNonBatchingSocketKeepsPerFrameAdmission) {
     queue.advance(batch.bytes);
   }
   EXPECT_TRUE(queue.empty());
+
+  // A partial controlled frame remains isolated from an ordinary successor.
+  QueueFrame partial(queueBudget()), tail;
+  queue.concat(partial.encode());
+  queue.concat(tail.encode());
+  queue.advance(1);
+  net::Waiter::instance().timeout(partial.uuid);
+  {
+    QueueBatch batch(queue, false);
+    ASSERT_EQ(batch.count, 1u);
+    ASSERT_TRUE(batch.guarded);
+    EXPECT_EQ(batch.at(0), std::string_view(partial.bytes).substr(1));
+    queue.advance(batch.bytes);
+  }
+  {
+    QueueBatch batch(queue, false);
+    ASSERT_EQ(batch.count, 1u);
+    EXPECT_FALSE(batch.guarded);
+    EXPECT_EQ(batch.at(0), tail.bytes);
+    queue.advance(batch.bytes);
+  }
+  EXPECT_TRUE(queue.empty());
 }
 
 TEST(TestEcHelperDeadline, QueuedRetryPreservesLimitsAndCancellation) {
@@ -372,7 +408,7 @@ TEST(TestEcHelperDeadline, QueuedShortWriteCompletesOnlyTheStartedFrame) {
   for (unsigned turn = 0; turn != 128 && !queue.empty(); ++turn) {
     QueueBatch batch(queue);
     ASSERT_EQ(batch.count, turn ? 1u : 2u);
-    EXPECT_EQ(batch.guarded, !turn);
+    EXPECT_TRUE(batch.guarded);
     bool rescan = false;
     auto sent = socket.sendBatch(batch.vec.data(), batch.count, &rescan);
     ASSERT_OK(sent);

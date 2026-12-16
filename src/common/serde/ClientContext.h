@@ -119,10 +119,10 @@ class ClientContext {
       }
 
       if (item.firstWrite) {
-        const auto now = std::chrono::steady_clock::now();
-        options.timeout = now < item.sendBy ? Duration(item.sendBy - now) : Duration{};
+        net::Waiter::instance().scheduleAt(uuid, item.sendBy);
+      } else {
+        net::Waiter::instance().schedule(uuid, options.timeout);
       }
-      net::Waiter::instance().schedule(uuid, options.timeout);
     } catch (...) {
       // The socket or timer could already own this UUID. Compete for its
       // single completion and join the winner before releasing the frame.
