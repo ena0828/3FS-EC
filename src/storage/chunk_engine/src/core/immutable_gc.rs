@@ -234,6 +234,14 @@ impl ImmutableStagingEngine {
             }
             self.0.engine.meta_store.sync_wal()?;
         } else if slot.unknown {
+            // Reconciliation may reassert a reservation or release a terminal
+            // holder. Bind the claim to the original writer before either.
+            // The authoritative record is still checked below.
+            let expected = slot.record.as_ref().ok_or(ImmutableStageError::Missing)?;
+            if expected.spec != claim.spec {
+                Self::log_gc_rejection(claim, "gc.unconfirmed_spec_mismatch", 64, 0, 0, 0);
+                return Err(ImmutableStageError::Conflict);
+            }
             self.reconcile_locked(key, &mut slot)?;
         }
         let before = self.actual(key, &slot).map_err(|error| {
