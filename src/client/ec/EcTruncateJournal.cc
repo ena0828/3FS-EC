@@ -196,11 +196,21 @@ Result<Void> EcTruncateJournal::append(EcTruncateJournalState progress) {
   if (poisoned_)
     return makeError(StatusCode::kIOError, "file run requires close and explicit resume after persistence error");
   try {
-    if (retiring_ && latest_) {
+    // Query, Advance intent and the reply can be identical to the latest
+    // durable state of the same attempt. Never suppress an observation
+    // that changes the operation, its progress or local completion.
+    const auto *tail = progress.progress && progress.progress->observed ? &*progress.progress->observed : nullptr;
+    const bool pending = progress.advanceIssued && !progress.closeIssued && !progress.localComplete &&
+                         !progress.errorCode && tail && tail->tailRequired &&
+                         tail->state == meta::EcFileTruncateState::Planned && remainingObservationBudget() != 0;
+    if (latest_ && (retiring_ || pending)) {
       progress.sequence = latest_->sequence;
-      if (serde::serialize(progress) == serde::serialize(*latest_)) return Void{};
+      if (serde::serialize(progress) == serde::serialize(*latest_)) {
+        if (!retiring_) ++reusedObservations_;
+        return Void{};
+      }
     }
-    if (latest_ && latest_->sequence >= kMaximumStates - 1)
+    if (!remainingObservationBudget())
       return makeError(StatusCode::kInvalidArg, "file run observation limit");
     progress.sequence = latest_ ? latest_->sequence + 1 : 0;
     RETURN_ON_ERROR(progress.validate(record_, latest_ ? &*latest_ : nullptr));

@@ -671,7 +671,7 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
         break;
       }
       stage = "journal_budget";
-      if (journal->remainingStates() < kCallStates + kCleanupStates + kRecoveryStates) {
+      if (journal->remainingObservationBudget() < kCallStates + kCleanupStates + kRecoveryStates) {
         // Retain a definite conflict if that was the last actual result.
         if (progress || progress.error().code() != TransactionCode::kConflict)
           progress = makeError(StorageClientCode::kResourceBusy, "truncate journal recovery capacity reserved");

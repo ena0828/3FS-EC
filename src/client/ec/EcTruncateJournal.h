@@ -66,6 +66,12 @@ class EcTruncateJournal {
   std::string_view inspectionLatestStateBytes() const { return inspectionLatestStateBytes_; }
   // Capacity only, not a durability or cleanup-completion observation.
   uint64_t remainingStates() const;
+  // Charge even reused observations on this open handle. A mounted call
+  // keeps its original retry budget. Recovery uses the physical capacity.
+  uint64_t remainingObservationBudget() const {
+    const auto remaining = remainingStates();
+    return remaining > reusedObservations_ ? remaining - reusedObservations_ : 0;
+  }
   Result<Void> append(EcTruncateJournalState);
 
  private:
@@ -79,6 +85,7 @@ class EcTruncateJournal {
   int directory_ = -1, lock_ = -1;
   EcTruncateRun record_;
   std::optional<EcTruncateJournalState> latest_;
+  uint64_t reusedObservations_ = 0;
   bool poisoned_ = false;
   bool readOnly_ = false;
   bool retiring_ = false;
