@@ -196,7 +196,10 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
     let before = engine.query_uncommitted_chunks(b"ec").unwrap();
     assert_eq!(before.len(), 2);
     for grant in [None, Some(7)] {
-        assert!(engine.recover_prefix(b"ec", grant).unwrap().is_none());
+        assert_eq!(
+            engine.recover_prefix(b"ec", grant).unwrap(),
+            PrefixRecovery::Busy
+        );
         assert_eq!(engine.query_uncommitted_chunks(b"ec").unwrap(), before);
     }
     assert!(matches!(
@@ -218,7 +221,7 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
             changed.chain_ver += 1;
             engine
                 .meta_store
-                .persist_writing_chunk(left, &changed)
+                .persist_pending_write(left, &changed, WriteIntent::Put)
                 .unwrap();
         }
         for grant in [None, Some(7)] {
@@ -237,10 +240,13 @@ fn prefix_recovery_requires_exclusive_owners_and_the_exact_log() {
     }
     engine
         .meta_store
-        .persist_writing_chunk(left, &record)
+        .persist_pending_write(left, &record, WriteIntent::Put)
         .unwrap();
     for _ in 0..2 {
-        assert_eq!(engine.recover_prefix(b"ec", None).unwrap(), Some(vec![]));
+        assert_eq!(
+            engine.recover_prefix(b"ec", None).unwrap(),
+            PrefixRecovery::Ready(vec![])
+        );
         assert_eq!(engine.query_uncommitted_chunks(b"ec").unwrap(), before);
         for (key, meta) in &before {
             assert_eq!(

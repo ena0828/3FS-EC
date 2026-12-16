@@ -494,8 +494,10 @@ Result<Void> StorageTarget::finishRecoverySync(ChainVer version) {
   CHECK_RESULT(pending, uncommitted());
   if (!pending.empty()) {
     CHECK_RESULT(ready, ChunkEngine::recoverPrefix(*engine_, chainId(), std::nullopt));
-    if (!ready)
+    if (ready == chunk_engine::RawPrefixRecovery::Busy)
       return makeError(StorageClientCode::kResourceBusy, "a forwarded write is awaiting commit");
+    if (ready != chunk_engine::RawPrefixRecovery::Ready)
+      return makeError(StorageCode::kTargetStateInvalid, "a pending write still requires synchronization");
     // The last live owner may have committed since the first query.
     CHECK_RESULT(remaining, uncommitted());
     if (!remaining.empty())

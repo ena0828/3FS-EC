@@ -163,22 +163,24 @@ struct ChunkEngine {
 
   static Result<Void> resetUncommittedChunks(chunk_engine::Engine &engine, ChainId chainId, ChainVer chainVer) {
     CHECK_RESULT(ready, recoverPrefix(engine, chainId, chainVer));
-    if (!ready) return makeError(StorageCode::kChunkMetadataGetError, "prefix still has active writers");
+    if (ready != chunk_engine::RawPrefixRecovery::Ready)
+      return makeError(StorageCode::kChunkMetadataGetError, "prefix has active writers or requires synchronization");
     return Void{};
   }
 
-  // false is retryable. A metadata error must never be treated as a busy writer.
-  static Result<bool> recoverPrefix(chunk_engine::Engine &engine, ChainId chainId, std::optional<ChainVer> grant) {
+  static Result<chunk_engine::RawPrefixRecovery> recoverPrefix(chunk_engine::Engine &engine,
+                                                               ChainId chainId,
+                                                               std::optional<ChainVer> grant) {
     rust::Slice<const uint8_t> prefix{(const uint8_t *)&chainId, sizeof(chainId)};
 
     std::string error;
-    bool busy = false;
-    auto chunks = engine.recover_raw_prefix(prefix, grant.value_or(ChainVer{}), grant.has_value(), busy, error);
+    auto state = chunk_engine::RawPrefixRecovery::Busy;
+    auto chunks = engine.recover_raw_prefix(prefix, grant.value_or(ChainVer{}), grant.has_value(), state, error);
     if (UNLIKELY(!error.empty())) {
       XLOGF(CRITICAL, "pending write recovery failed: {}, chain {}", error, chainId);
       return makeError(StorageCode::kChunkMetadataGetError, std::move(error));
     }
-    if (busy) return false;
+    if (state != chunk_engine::RawPrefixRecovery::Ready) return state;
 
     auto len = chunks->len();
     XLOGF_IF(CRITICAL, len > 0, "reset uncommitted chunks succ, chain: {}, size: {}", chainId, len);
@@ -192,7 +194,7 @@ struct ChunkEngine {
       XLOGF(CRITICAL, "reset uncommitted chain {} chunk {} meta {}", chainId, id, meta);
     }
 
-    return true;
+    return state;
   }
 
   static Result<Void> removeAllChunks(chunk_engine::Engine &engine, ChainId chainId) {

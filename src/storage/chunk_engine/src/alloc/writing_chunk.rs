@@ -1,9 +1,10 @@
-use crate::{Bytes, Chunk, ChunkArc, ChunkMeta};
+use crate::{Bytes, Chunk, ChunkArc, ChunkMeta, WriteIntent};
 use dashmap::DashMap;
 use std::{collections::HashMap, sync::Arc};
 
 pub struct WritingHolder {
     pub chunk: Chunk,
+    pub(crate) intent: WriteIntent,
     pub abort: bool,
 }
 

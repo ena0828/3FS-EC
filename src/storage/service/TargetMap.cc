@@ -319,7 +319,10 @@ void TargetMap::recoverLastReplica(Target &target, const flat::RoutingInfo &rout
     XLOGF(ERR, "target {} requires engine recovery: {}", id, ready.error());
     return withhold(Next::Reopen);
   }
-  if (!*ready) return withhold(retry);
+  if (*ready == chunk_engine::RawPrefixRecovery::Busy) return withhold(retry);
+  // An old log identifies the chunk but cannot distinguish Put from Remove.
+  // A new predecessor may reconcile it. A timed retry cannot decide it.
+  if (*ready != chunk_engine::RawPrefixRecovery::Ready) return withhold(Next::NewElection);
   store->resumePrepares(version.chainVer, !commit);
   if (commit) {
     pendingResets_.erase(id);

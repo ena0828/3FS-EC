@@ -15,6 +15,19 @@ pub struct MetaStore {
     config: MetaStoreConfig,
 }
 
+pub(crate) struct PendingPosition {
+    pub id: Bytes,
+    pub meta: ChunkMeta,
+    pub intent: WriteIntent,
+    occupied: bool,
+}
+
+impl PendingPosition {
+    pub fn into_position(self) -> (Bytes, ChunkMeta, bool) {
+        (self.id, self.meta, self.occupied)
+    }
+}
+
 impl MetaStore {
     thread_local! {
         static BYTES: RefCell<DownwardBytes> = RefCell::new(DownwardBytes::with_capacity(Size::MB.into()));
@@ -45,8 +58,16 @@ impl MetaStore {
         self.read_meta(MetaKey::chunk_meta_key(chunk_id))
     }
 
+    #[cfg(test)]
     pub(crate) fn get_writing_chunk_meta(&self, chunk_id: &[u8]) -> Result<Option<ChunkMeta>> {
-        self.read_meta(MetaKey::writing_chunk_key(chunk_id))
+        Ok(self.pending_write(chunk_id)?.map(|(_, meta)| meta))
+    }
+
+    pub(crate) fn pending_write(&self, id: &[u8]) -> Result<Option<(WriteIntent, ChunkMeta)>> {
+        self.rocksdb
+            .get(MetaKey::writing_chunk_key(id))?
+            .map(|bytes| WriteIntent::decode(id, bytes.as_ref()))
+            .transpose()
     }
 
     fn read_meta(&self, key: MetaKey) -> Result<Option<ChunkMeta>> {
@@ -375,12 +396,19 @@ impl MetaStore {
     }
 
     pub fn persist_writing_chunk(&self, chunk_id: &[u8], chunk_meta: &ChunkMeta) -> Result<()> {
-        let chunk_meta_key = MetaKey::writing_chunk_key(chunk_id);
+        self.persist_pending_write(chunk_id, chunk_meta, WriteIntent::Untagged)
+    }
+
+    pub(crate) fn persist_pending_write(
+        &self,
+        chunk_id: &[u8],
+        chunk_meta: &ChunkMeta,
+        intent: WriteIntent,
+    ) -> Result<()> {
+        let key = MetaKey::writing_chunk_key(chunk_id);
         Self::with_tls_bytes(|bytes| {
-            chunk_meta
-                .serialize_to(bytes)
-                .map_err(Error::SerializationError)?;
-            self.rocksdb.put(chunk_meta_key, &bytes[..], true)
+            intent.encode(chunk_id, chunk_meta, bytes)?;
+            self.rocksdb.put(key, &bytes[..], true)
         })
     }
 
@@ -394,48 +422,73 @@ impl MetaStore {
     }
 
     pub fn occupy_uncommitted_positions(&mut self) -> Result<Vec<(Bytes, ChunkMeta, bool)>> {
-        let mut prefix_len = 0;
-        std::mem::swap(&mut self.config.prefix_len, &mut prefix_len);
-        let list = self.query_uncommitted_chunks(&[])?;
-        std::mem::swap(&mut self.config.prefix_len, &mut prefix_len);
+        Ok(self
+            .reserve_pending_positions()?
+            .into_iter()
+            .map(PendingPosition::into_position)
+            .collect())
+    }
 
-        let mut uncommitted_chunks = vec![];
+    // Read every pending key, including a malformed bare prefix, before
+    // reserving any position. Keep the configured id length throughout.
+    pub(crate) fn reserve_pending_positions(&self) -> Result<Vec<PendingPosition>> {
+        let mut pending = Vec::new();
+        let mut it = self.iterator();
+        it.seek(MetaKey::writing_chunk_key_prefix())?;
+        while let Some(key) = it.key() {
+            if key.first() != Some(&MetaKey::WRITING_CHUNK_KEY_PREFIX) {
+                break;
+            }
+            let id = MetaKey::parse_writing_chunk_key(key)?;
+            self.check_chunk_id(&id)?;
+            let (intent, meta) = WriteIntent::decode(
+                &id,
+                it.value()
+                    .ok_or_else(|| Error::MetaError("missing pending value".into()))?,
+            )?;
+            pending.push(PendingPosition {
+                id,
+                meta,
+                intent,
+                occupied: false,
+            });
+            it.next();
+        }
+        it.status()?;
+        drop(it);
+
         let mut write_batch = RocksDB::new_write_batch();
         let mut count = 0;
-        for (chunk_id, writing_meta) in list {
-            let pos = writing_meta.pos;
-            match self.get_chunk_meta(&chunk_id)? {
-                Some(meta) if meta.pos == writing_meta.pos => {
-                    uncommitted_chunks.push((chunk_id, writing_meta, false));
-                }
-                _ => {
-                    uncommitted_chunks.push((chunk_id.clone(), writing_meta, true));
-
-                    count += 1;
-                    let pos_to_chunk_key = MetaKey::pos_to_chunk_key(pos);
-                    write_batch.put(pos_to_chunk_key, chunk_id);
-
-                    let group_bits_key = MetaKey::group_bits_key(pos.group_id());
-                    Self::with_tls_bytes(|bytes| {
-                        MergeState::acquire(pos.index())
-                            .serialize_to(bytes)
-                            .map_err(Error::SerializationError)?;
-                        write_batch.merge(group_bits_key, &bytes[..]);
-                        Ok(())
-                    })?;
-                }
+        for record in &mut pending {
+            let pos = record.meta.pos;
+            if self
+                .get_chunk_meta(&record.id)?
+                .is_some_and(|meta| meta.pos == pos)
+            {
+                continue;
             }
+            record.occupied = true;
+            count += 1;
+            write_batch.put(MetaKey::pos_to_chunk_key(pos), record.id.as_slice());
+            let group_bits_key = MetaKey::group_bits_key(pos.group_id());
+            Self::with_tls_bytes(|bytes| {
+                MergeState::acquire(pos.index())
+                    .serialize_to(bytes)
+                    .map_err(Error::SerializationError)?;
+                write_batch.merge(group_bits_key, &bytes[..]);
+                Ok(())
+            })?;
         }
-        if !uncommitted_chunks.is_empty() {
+        if count > 0 {
             self.write(write_batch, true)?;
             tracing::info!("occupy {} positions for writing chunks", count);
         }
-        Ok(uncommitted_chunks)
+        Ok(pending)
     }
 
     pub fn vacate_uncommitted_positions(
         &self,
-        uncommitted_chunks: Vec<(Bytes, ChunkMeta, bool)>,
+        uncommitted_chunks: impl IntoIterator<Item = (Bytes, ChunkMeta, bool)>,
     ) -> Result<()> {
         let mut write_batch = RocksDB::new_write_batch();
         let mut count = 0;
@@ -460,43 +513,6 @@ impl MetaStore {
         self.write(write_batch, true)?;
         tracing::info!("vacate {} positions for writing chunks", count);
         Ok(())
-    }
-
-    fn query_uncommitted_chunks(&self, prefix: &[u8]) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        self.check_prefix(prefix)?;
-
-        let mut it = self.iterator();
-        let mut out = Vec::<(Bytes, ChunkMeta)>::with_capacity(4096);
-
-        let end_key = MetaKey::writing_chunk_key(prefix);
-        it.seek(&end_key)?;
-
-        if it.key() == Some(end_key.as_ref()) {
-            it.next(); // [begin, end)
-        }
-
-        loop {
-            if !it.valid() {
-                break;
-            }
-
-            if it.key().unwrap()[0] != MetaKey::WRITING_CHUNK_KEY_PREFIX {
-                break;
-            }
-
-            let chunk_id = MetaKey::parse_writing_chunk_key(it.key().unwrap())?;
-            if prefix <= chunk_id.as_ref() {
-                let chunk_meta = ChunkMeta::deserialize(it.value().unwrap())
-                    .map_err(Error::SerializationError)?;
-                out.push((chunk_id, chunk_meta))
-            } else {
-                break;
-            }
-
-            it.next();
-        }
-
-        Ok(out)
     }
 
     fn check_chunk_id(&self, chunk_id: &[u8]) -> Result<()> {

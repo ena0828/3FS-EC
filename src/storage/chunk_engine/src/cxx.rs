@@ -491,14 +491,18 @@ impl Engine {
         prefix: &[u8],
         chain_ver: u32,
         commit: bool,
-        busy: &mut bool,
+        state: &mut ffi::RawPrefixRecovery,
         error: Pin<&mut CxxString>,
     ) -> Box<RawChunks> {
-        *busy = false;
+        *state = ffi::RawPrefixRecovery::Busy;
         match self.recover_prefix(prefix, commit.then_some(chain_ver)) {
-            Ok(Some(chunks)) => Box::new(RawChunks { vec: chunks }),
-            Ok(None) => {
-                *busy = true;
+            Ok(PrefixRecovery::Ready(chunks)) => {
+                *state = ffi::RawPrefixRecovery::Ready;
+                Box::new(RawChunks { vec: chunks })
+            }
+            Ok(PrefixRecovery::Busy) => Box::default(),
+            Ok(PrefixRecovery::NeedsSync) => {
+                *state = ffi::RawPrefixRecovery::NeedsSync;
                 Box::default()
             }
             Err(e) => {
@@ -538,6 +542,12 @@ impl RawChunks {
 
 #[::cxx::bridge(namespace = "hf3fs::chunk_engine")]
 pub mod ffi {
+    enum RawPrefixRecovery {
+        Ready,
+        Busy,
+        NeedsSync,
+    }
+
     // Process-local scope ABI, deliberately unrelated to capability v1 wire.
     #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
     struct RawEcScopeTarget {
@@ -1119,7 +1129,7 @@ pub mod ffi {
             prefix: &[u8],
             chain_ver: u32,
             commit: bool,
-            busy: &mut bool,
+            state: &mut RawPrefixRecovery,
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
     }

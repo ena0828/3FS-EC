@@ -22,6 +22,13 @@ const MAX_RETAINED_WRITING_PER_KEY: usize = 8;
 const MAX_RETAINED_WRITING_CHUNKS: usize = 64;
 type RetainedWriting = HashMap<Bytes, Vec<Chunk>>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrefixRecovery {
+    Ready(Vec<(Bytes, ChunkMeta)>),
+    Busy,
+    NeedsSync,
+}
+
 /// Metadata persisted together with a newly created immutable chunk.
 ///
 /// The caller validates the routing version and request identity. Zero values
@@ -121,7 +128,7 @@ impl Engine {
         // Ordinary/V1 identity creation keeps its existing new-store rule.
         // V2 initialization instead uses the exclusive preflight token below.
         let ec_scope_create = config.create && !meta_config.rocksdb.path.exists();
-        let (mut meta_store, staging_provision) = if immutable_staging {
+        let (meta_store, staging_provision) = if immutable_staging {
             let (store, provision) = MetaStore::open_with_validation(&meta_config, |raw| {
                 let provision = crate::ec_scope::preflight_staging_format(
                     raw,
@@ -155,7 +162,7 @@ impl Engine {
                 ));
             }
         }
-        let uncommitted_chunks = meta_store.occupy_uncommitted_positions()?;
+        let uncommitted_chunks = meta_store.reserve_pending_positions()?;
         let meta_store = Arc::new(meta_store);
         let allocators = Allocators::new(&config.path, create_clusters, meta_store.clone())?;
         let meta_cache = Arc::new(LockMap::with_capacity_and_shard_amount(1 << 20, 256));
@@ -183,16 +190,28 @@ impl Engine {
 
         if !uncommitted_chunks.is_empty() {
             // resume writing chunks in memory.
-            for (chunk_id, meta, _) in &uncommitted_chunks {
+            for record in &uncommitted_chunks {
+                let (chunk_id, meta) = (&record.id, &record.meta);
                 let old_chunk = engine.get(chunk_id)?;
 
                 let prefix: Bytes = chunk_id[..engine.prefix_len].into();
                 let mut writing_list = engine.writing_list.entry(prefix).or_default();
                 let allocator = engine.allocators.select_by_pos(meta.pos)?;
                 let chunk = allocator.try_reference(meta.clone(), old_chunk.is_none())?;
-                writing_list.insert(chunk_id.clone(), WritingHolder { chunk, abort: true });
+                writing_list.insert(
+                    chunk_id.clone(),
+                    WritingHolder {
+                        chunk,
+                        intent: record.intent,
+                        abort: true,
+                    },
+                );
             }
-            meta_store.vacate_uncommitted_positions(uncommitted_chunks)?;
+            meta_store.vacate_uncommitted_positions(
+                uncommitted_chunks
+                    .into_iter()
+                    .map(PendingPosition::into_position),
+            )?;
         }
 
         engine.upgrade_version()?;
@@ -378,7 +397,7 @@ impl Engine {
     }
 
     fn validate_prefix(&self, chunk_id: &[u8]) -> Result<()> {
-        if chunk_id.len() < self.prefix_len {
+        if chunk_id.is_empty() || chunk_id.len() < self.prefix_len {
             return Err(Error::InvalidArg(format!(
                 "chunk id {:?} is too short for prefix {}",
                 chunk_id, self.prefix_len
@@ -976,8 +995,18 @@ impl Engine {
             new_chunk.set_etag(etag);
         }
 
+        // Immutable V1 is a separate API. Even an empty explicit ETag
+        // denotes an immutable create, whose existing log format is fixed.
+        let intent = if desired_etag.is_some() {
+            WriteIntent::Untagged
+        } else if req.is_remove {
+            WriteIntent::Remove
+        } else {
+            WriteIntent::Put
+        };
         let holder = WritingHolder {
             chunk: new_chunk.try_clone()?,
+            intent,
             abort: false,
         };
         let prefix: Bytes = chunk_id[..self.prefix_len].into();
@@ -986,6 +1015,14 @@ impl Engine {
             std::collections::hash_map::Entry::Occupied(mut occupied_entry)
                 if occupied_entry.get().abort =>
             {
+                if occupied_entry.get().intent == WriteIntent::Untagged
+                    && intent != WriteIntent::Untagged
+                    && !(req.is_syncing && (req.is_remove || req.offset == 0))
+                {
+                    return Err(Error::InvalidArg(
+                        "old pending write needs an explicit predecessor replacement".into(),
+                    ));
+                }
                 // Lock order is writing_list -> retained_writing. No code
                 // holding retained_writing acquires writing_list. Recheck
                 // under both locks so concurrent retries cannot exceed caps.
@@ -1024,7 +1061,7 @@ impl Engine {
             commit_succ: false,
         };
         self.meta_store
-            .persist_writing_chunk(chunk_id, writing.meta())?;
+            .persist_pending_write(chunk_id, writing.meta(), intent)?;
         // Only a successful synchronous put proves that the log no longer
         // references any old candidate. Release positions outside the lock.
         self.release_retained_writing(chunk_id);
@@ -1198,18 +1235,25 @@ impl Engine {
         prefix: &[u8],
         chain_ver: u32,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        self.recover_prefix(prefix, Some(chain_ver))?
-            .ok_or_else(|| Error::InvalidArg("prefix still has active writers".into()))
+        match self.recover_prefix(prefix, Some(chain_ver))? {
+            PrefixRecovery::Ready(chunks) => Ok(chunks),
+            PrefixRecovery::Busy => Err(Error::InvalidArg("prefix still has active writers".into())),
+            PrefixRecovery::NeedsSync => Err(Error::MetaError(
+                "untagged pending write requires predecessor synchronization".into(),
+            )),
+        }
     }
 
-    // None in the result means an existing writer must finish first.
     // Without a serving grant, validate only. A sync receiver must report
     // the original pending writes to its predecessor, never publish them.
     pub(crate) fn recover_prefix(
         &self,
         prefix: &[u8],
         grant: Option<u32>,
-    ) -> Result<Option<Vec<(Bytes, ChunkMeta)>>> {
+    ) -> Result<PrefixRecovery> {
+        if prefix.len() != self.prefix_len {
+            return Err(Error::InvalidArg("wrong recovery prefix length".into()));
+        }
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
         // Bind the recovery owners to one healthy snapshot. Replacement
         // takes these locks in the same order.
@@ -1218,37 +1262,39 @@ impl Engine {
         // A live writer (including another recovery) still owns its entry.
         // Do not assign a second owner that could erase it on Drop.
         if writing_list.values().any(|holder| !holder.abort) {
-            return Ok(None);
+            return Ok(PrefixRecovery::Busy);
         }
         let mut references = Vec::with_capacity(writing_list.len());
         // WritingChunk::drop locks this same prefix. Until all fallible
         // references have been acquired, keep only ordinary Chunk values
         // and leave both the original metadata and ownership unchanged.
         for (chunk_id, holder) in writing_list.iter() {
-            references.push((chunk_id.clone(), holder.chunk.try_clone()?));
+            references.push((chunk_id.clone(), holder.chunk.try_clone()?, holder.intent));
         }
         for holder in writing_list.values_mut() {
             holder.abort = false;
         }
         drop(retained);
         drop(writing_list);
-        let mut chunks: Vec<_> = references
+        let (mut chunks, intents): (Vec<_>, Vec<_>) = references
             .into_iter()
-            .map(|(chunk_id, chunk)| WritingChunk {
-                chunk_id,
-                chunk,
-                list: self.writing_list.clone(),
-                prefix_len: self.prefix_len as _,
-                is_remove: false,
-                commit_succ: false,
+            .map(|(chunk_id, chunk, intent)| {
+                let owner = WritingChunk {
+                    chunk_id,
+                    chunk,
+                    list: self.writing_list.clone(),
+                    prefix_len: self.prefix_len as _,
+                    is_remove: intent == WriteIntent::Remove,
+                    commit_succ: false,
+                };
+                (owner, intent)
             })
-            .collect();
-        // A failed synchronous put may have kept the old log or no log at
-        // all. Only a matching durable record can be completed in place.
-        // Do the RocksDB reads outside the prefix and retention locks.
-        for chunk in &chunks {
-            let persisted = self.meta_store.get_writing_chunk_meta(&chunk.chunk_id)?;
-            if persisted.as_ref() != Some(chunk.meta()) {
+            .unzip();
+        // Validate every operation and metadata pair before committing even
+        // one entry. A prior failed synchronous put can leave either record.
+        for (chunk, intent) in chunks.iter().zip(&intents) {
+            let persisted = self.meta_store.pending_write(&chunk.chunk_id)?;
+            if persisted.as_ref().map(|(op, meta)| (op, meta)) != Some((intent, chunk.meta())) {
                 return Err(Error::MetaError(
                     "writing log differs from the pending owner; reopen for recovery".into(),
                 ));
@@ -1257,15 +1303,20 @@ impl Engine {
         let Some(chain_ver) = grant else {
             // Drop returns each entry to the abandoned state without
             // changing its metadata or its persistent record.
-            return Ok(Some(vec![]));
+            return Ok(PrefixRecovery::Ready(vec![]));
         };
+        // Old puts and deletes may have identical metadata. Neither the
+        // contents nor a fresh grant can determine which one was intended.
+        if intents.contains(&WriteIntent::Untagged) {
+            return Ok(PrefixRecovery::NeedsSync);
+        }
         let mut uncommitted_chunks = Vec::with_capacity(chunks.len());
         for chunk in &mut chunks {
             chunk.chunk.set_chain_ver(chain_ver);
             uncommitted_chunks.push((chunk.chunk_id.clone(), chunk.meta().clone()));
         }
         self.commit_chunks(chunks, true)?;
-        Ok(Some(uncommitted_chunks))
+        Ok(PrefixRecovery::Ready(uncommitted_chunks))
     }
 
     pub fn query_chunks(
