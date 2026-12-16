@@ -152,6 +152,27 @@ bool waitStarted(const BlockTransport &transport, size_t count) {
   return transport.started.load() >= count;
 }
 
+TEST(TestEcBlockRead, BatchBuildsTheSameRequestsAsIndividualReadsWithFreshTags) {
+  auto batch = input(storage::kEcIntegrityBlockBytes + 13, 1);
+  for (size_t i = 0; i < batch.requests.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto &request = batch.requests[i];
+    const auto &fragment = batch.pinned.manifest.fragments[i];
+    EcBlockBinding binding{fragment.identity,
+                           fragment.operation,
+                           batch.pinned.snapshot.endpoints[i].endpoint.controlEndpoint(),
+                           fragment.integrity};
+    auto single = makeEcReadBlockRequest(binding, request.grant, request.request.vChainId, 1);
+    ASSERT_TRUE(single);
+    const auto &id = request.request.tag.clientId.uuid;
+    ASSERT_FALSE(id.is_nil());
+    for (size_t j = 0; j < i; ++j) EXPECT_NE(batch.requests[j].request.tag.clientId.uuid, id);
+    // Normalize only the random UUID, not any other field of the request.
+    single->request.tag.clientId.uuid = id;
+    EXPECT_EQ(serde::serialize(*single), serde::serialize(request));
+  }
+}
+
 TEST(TestEcBlockRead, QuorumFirstReadsTenHealthySourcesAndReplacesCorruption) {
   folly::CPUThreadPoolExecutor executor(2);
   for (bool corrupt : {false, true}) {

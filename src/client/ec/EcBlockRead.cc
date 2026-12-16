@@ -37,6 +37,22 @@ Result<Void> validateBinding(const EcBlockBinding &binding,
   return Void{};
 }
 
+// Both callers pass a fresh request after validating this exact binding.
+// Leave its transport tag and user info at their original defaults.
+void fillValidatedRequest(storage::EcReadBlockV2Req &request,
+                          const EcBlockBinding &binding,
+                          const storage::EcCapabilityV2 &grant,
+                          storage::VersionedChainId route,
+                          uint32_t block) {
+  request.request.identity = binding.identity;
+  request.request.operationId = binding.originalOperation;
+  request.request.vChainId = route;
+  request.request.targetId = binding.endpoint.targetId;
+  request.request.integrity = binding.integrity;
+  request.blockIndex = block;
+  request.grant = grant;
+}
+
 EcBlockBinding bindingAt(const meta::EcV2PinnedRead &input, size_t index) {
   const auto &fragment = input.manifest.fragments[index];
   return {fragment.identity,
@@ -132,13 +148,7 @@ Result<storage::EcReadBlockV2Req> makeEcReadBlockRequest(const EcBlockBinding &b
                                                          uint32_t block) {
   RETURN_ON_ERROR(validateBinding(binding, grant, route, block));
   storage::EcReadBlockV2Req request;
-  request.request.identity = binding.identity;
-  request.request.operationId = binding.originalOperation;
-  request.request.vChainId = route;
-  request.request.targetId = binding.endpoint.targetId;
-  request.request.integrity = binding.integrity;
-  request.blockIndex = block;
-  request.grant = grant;
+  fillValidatedRequest(request, binding, grant, route, block);
   return request;
 }
 Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
@@ -149,8 +159,9 @@ Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
   result.pinned = std::move(pinned);
   result.blockIndex = block;
   for (size_t index = 0; index != 12; ++index) {
-    CHECK_RESULT(request, makeEcReadBlockRequest(bindingAt(result.pinned, index), grants[index], routes[index], block));
-    result.requests[index] = std::move(request);
+    const auto binding = bindingAt(result.pinned, index);
+    RETURN_ON_ERROR(validateBinding(binding, grants[index], routes[index], block));
+    fillValidatedRequest(result.requests[index], binding, grants[index], routes[index], block);
   }
   RETURN_ON_ERROR(validateInput<RequestOrigin::LocalFactory>(result));
   return result;

@@ -126,6 +126,7 @@ CLIENT_MANDATORY |= {
     "TestEcStripeFragmentRecovery.ExplicitConflictsNeverAuthorizeAWrite",
     "TestEcStripeFragmentRecovery.UnknownBeginRequiresSameWriterAndProgress",
     "TestEcBlockRead.QuorumFirstReadsTenHealthySourcesAndReplacesCorruption",
+    "TestEcBlockRead.BatchBuildsTheSameRequestsAsIndividualReadsWithFreshTags",
     "TestEcBlockRead.QuorumFirstHedgesTwoStalledSourcesAndJoinsThem",
     "TestEcStripeClient.ForegroundReadPreservesPinnedIndicesAndPrioritizesRoutableData",
     "TestEcStripeClient.ReadBlockAssemblyMatchesOriginalForEverySurvivorSetAndPartialTail",
