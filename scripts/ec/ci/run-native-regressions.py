@@ -271,6 +271,16 @@ SERVICE_MANDATORY |= {
         "ClockedDirectRejectsReceiverRollbackOnUpdateWorker",
         "ClockedReturnRejectsRollbackAtFirstStamp",
         "ClockedDirectRejectsRollbackAtFirstStamp",
+        "ClockedReturnFinalHandoffStable",
+        "ClockedDirectFinalHandoffStable",
+        "ClockedReturnFinalHandoffRollback",
+        "ClockedDirectFinalHandoffRollback",
+        "ClockedReturnFinalHandoffRollbackAfterActivation",
+        "ClockedDirectFinalHandoffRollbackAfterActivation",
+        "ClockedReturnFinalHandoffExpiry",
+        "ClockedDirectFinalHandoffExpiry",
+        "LegacyReturnFinalHandoffRollback",
+        "LegacyDirectFinalHandoffRollback",
         "DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask",
         "PartialPredecessorDoesNotReleaseTheOtherTarget",
         "PrefixProbeDeferralRequiresAdjacentLiveSubscriptionsAndBothBudgets",
@@ -296,6 +306,8 @@ CLIENT_MANDATORY |= {
     "TestEcBlockRead.VerifiedZeroColumnHasNoSyntheticReceiptsAndCannotSkipAdmission",
 } | {
     "TestEcTreeReadClient." + name for name in (
+        "ReadAndReleasePersistSixBoundariesAndRetireEveryPrefix",
+        "UnchangedPhaseStillChecksIdentityAndFailedTerminalSaveRequiresReopen",
         "HelperRotationBalancesEverySourcePositionForEachRepairMask",
         "HelperGroupingMinimizesCrossingsWithFixedEnds",
         "HelperOrderUsesOnlyMatchingActiveReadAndCurrentRoutes",
@@ -656,6 +668,7 @@ def main():
         source / "tests/client/TestEcNativeTransportPolicy.cc",
         source / "src/client/ec/detail/EcStripeClientCore.h",
         source / "src/client/ec/EcStripeClientCore.cc", source / "src/client/ec/EcStripeClientRead.cc",
+        source / "src/client/ec/EcFileClientTreeRead.cc", source / "src/client/ec/EcTreeReadJournal.cc",
         source / "tests/client/TestEcTreeReadClient.cc")}
     if args.require_target_retirement:
         inputs.update({str(source / path): digest(source / path) for path in (
