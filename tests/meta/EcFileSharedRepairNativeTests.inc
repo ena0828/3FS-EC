@@ -710,11 +710,63 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       }
       EXPECT_EQ(actual, (*encoded)[n]);
     }
+    const bool reopenWithReaders = direct && !fault && count == 2;
+    if (reopenWithReaders) {
+      // The helper source, the old reader and the new reader have distinct
+      // scopes even on the ten inherited physical allocations.
+      auto end = request<CloseEcFileSessionReq>();
+      end.object = run->intent.object;
+      end.session = open.session;
+      auto closing = blockingWait(metaClient_->closeEcFileSession(end));
+      ASSERT_OK(closing);
+      ASSERT_EQ(closing->session.state, EcFileSessionState::Closing);
+      ASSERT_EQ(closing->session.activeReadRanges, 2u);
+      auto debt = request<CloseEcFileRepairDebtReq>();
+      debt.uuid = run->closeRequest;
+      debt.intent = run->intent;
+      debt.outputRevocation = run->outputRevocation;
+      debt.sourceRevocation = run->sourceRevocation;
+      // Discard a successful response before the client can journal it.
+      ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(debt)));
+      journal->reset();
+      ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+      journal = EcTreeRepairJournal::resume(path);
+      ASSERT_OK(journal);
+      ASSERT_TRUE((*journal)->latest());
+      ASSERT_FALSE((*journal)->latest()->progress.sourceReleased);
+      auto observed = (*client)->query(**journal, ctl(), true);
+      ASSERT_FALSE(observed.failure);
+      ASSERT_TRUE(observed.revalidated && observed.progress.sourceReleased);
+      ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeRead(pin())), StatusCode::kTokenStale);
+      auto renewed = blockingWait(metaClient_->acquireEcTreeRead(before));
+      ASSERT_OK(renewed);
+      ASSERT_TRUE(renewed->read);
+      ASSERT_TRUE(serde::equals(renewed->read->manifest, original->read->manifest));
+      for (size_t n = 0; n < 12; ++n) {
+        std::string actual;
+        for (uint32_t b = 0; b < blocks; ++b) {
+          auto value = readOne(*renewed->read, n, b);
+          ASSERT_OK(value);
+          actual += value->payload.data;
+        }
+        EXPECT_EQ(actual, (*encoded)[n]);
+      }
+      RecordProperty("renewed_prior_blocks", static_cast<int>(12 * blocks));
+    }
     for (const auto &range : {before, after}) {
       auto release = request<ReleaseEcTreeReadReq>();
       release.intent = range.intent;
       release.revocations[0] = Uuid::random();
       ASSERT_OK(blockingWait(metaClient_->releaseEcTreeRead(release)));
+      if (reopenWithReaders) {
+        const bool last = range.intent.range == after.intent.range;
+        auto raw = kv_->createReadWriteTransaction();
+        EcFileTreeTxnBudget tx(*raw);
+        auto session = blockingWait(EcFileSessionCatalog::get(tx, run->intent.object, open.session, run->intent.owner));
+        ASSERT_OK(session);
+        EXPECT_EQ(session->activeReadRanges, last ? 0u : 1u);
+        EXPECT_EQ(session->state, last ? EcFileSessionState::Closed : EcFileSessionState::Closing);
+      }
     }
     auto closed = (*client)->closeDebt(**journal, ctl(), true);
     ASSERT_FALSE(closed.failure) << (closed.failure ? closed.failure->describe() : "");
