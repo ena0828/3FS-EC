@@ -55,6 +55,9 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // With merge_overlaps, allow a later SQE to fill an earlier gap if the
   // selected submission prefix covers its entire file interval.
   CONFIG_ITEM(ec_usrbio_merge_covered, false);
+  // With merge_block_gaps, join complete groups without adding integrity
+  // blocks to healthy range reads. Bound added span by one block per batch.
+  CONFIG_ITEM(ec_usrbio_merge_read_groups, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
     // Flat V2 only. Verify the intersecting blocks against the pinned

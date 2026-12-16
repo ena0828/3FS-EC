@@ -183,8 +183,11 @@ CoTask<void> IoRing::process(
                   return std::nullopt;
                 return EcRingReadBatch::Item{next.fileOff, {bufs[j]->ptr(), next.ioLen}};
               };
-              group.collect(layout->shardBytes, std::min<size_t>(limit, toProc - i),
-                            clients.config->ec_usrbio_merge_covered(), lookup);
+              const auto covered = clients.config->ec_usrbio_merge_covered();
+              if (clients.config->ec_usrbio_merge_read_groups())
+                group.collectGroups(layout->shardBytes, limit, toProc - i, covered, lookup);
+              else
+                group.collect(layout->shardBytes, std::min<size_t>(limit, toProc - i), covered, lookup);
             }
           }
           const auto *batch = group.count() > 1 ? &group : nullptr;

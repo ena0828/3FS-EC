@@ -56,6 +56,23 @@ class EcRingReadBatch {
     }
   }
 
+  // Start with a fresh batch. Joining a prefix of the next group could
+  // split one block read across two snapshots. Plan the full group with
+  // its original limit, even when only one slot is left in this batch.
+  template <class Lookup>
+  void collectGroups(uint32_t shard, size_t limit, size_t available, bool mergeCovered, Lookup lookup) {
+    limit = std::min(limit, kMaxItems);
+    collect(shard, std::min(limit, available), mergeCovered, lookup);
+    if (!mergeBlockGaps_ || !count_) return;
+    size_t extra = 0;
+    while (count_ < limit && count_ < available) {
+      EcRingReadBatch next(mergeOverlaps_, true);
+      next.collect(shard, std::min(limit, available - count_), mergeCovered,
+                   [&](size_t i) { return lookup(count_ + i); });
+      if (!next.count_ || next.count_ > limit - count_ || !join(next, extra)) break;
+    }
+  }
+
   bool append(uint64_t pos, std::span<uint8_t> out, uint32_t shard) {
     // Bound the total scatter work even when every request reads the same page.
     if (!shard || count_ == kMaxItems || !fits(pos, out, requested_)) return false;
@@ -108,6 +125,34 @@ class EcRingReadBatch {
   }
 
  private:
+  bool join(const EcRingReadBatch &next, size_t &extra) {
+    if (next.requested_ > kMaxBytes - requested_ || (!mergeOverlaps_ && next.start_ < end_)) return false;
+    const auto start = std::min(start_, next.start_);
+    const auto stop = std::max(end_, next.end_);
+    const auto stripe = uint64_t(shard_) * 10;
+    // Clipping at EOF must not switch a partial read to full verification.
+    if (stop - start > kMaxBytes || start % stripe == 0 || start / stripe != (stop - 1) / stripe) return false;
+
+    const auto left = std::min(end_, next.end_);
+    const auto right = std::max(start_, next.start_);
+    if (left < right) {
+      // Even if EOF falls inside the gap, every added byte must be covered
+      // by the integrity block containing the last byte of the left group.
+      constexpr auto block = storage::kEcIntegrityBlockBytes;
+      if (right - left > block - extra || (left - 1) / shard_ != (right - 1) / shard_ ||
+          ((left - 1) % shard_) / block != ((right - 1) % shard_) / block)
+        return false;
+      extra += right - left;
+    }
+    std::copy_n(next.outputs_.begin(), next.count_, outputs_.begin() + count_);
+    count_ += next.count_;
+    requested_ += next.requested_;
+    start_ = start;
+    end_ = stop;
+    hasGaps_ = hasGaps_ || next.hasGaps_ || left < right;
+    return true;
+  }
+
   static bool fits(uint64_t pos, std::span<uint8_t> out, size_t requested) {
     return out.data() && !out.empty() && out.size() <= kMaxBytes - requested && pos <= UINT64_MAX - out.size();
   }

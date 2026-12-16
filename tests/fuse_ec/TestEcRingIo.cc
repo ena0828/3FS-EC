@@ -154,6 +154,72 @@ EcRingReadBatch collectReads(std::span<const RingItem> items, uint32_t shard,
   return group;
 }
 
+EcRingReadBatch joinReads(std::span<const RingItem> items, uint32_t shard, size_t limit = EcRingReadBatch::kMaxItems,
+                          bool overlap = true, bool gaps = true) {
+  EcRingReadBatch group(overlap, gaps);
+  group.collectGroups(shard, limit, items.size(), true, [&](size_t i) -> std::optional<RingItem> {
+    if (i < items.size()) return items[i];
+    ADD_FAILURE() << "read beyond the claimed job";
+    return std::nullopt;
+  });
+  return group;
+}
+
+TEST(TestEcRingIo, JoinsOnlyCompleteGroupsWithoutSplittingTheNextBlock) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  std::array<uint8_t, 4096> page{};
+  std::array<RingItem, 8> items;
+  for (size_t i = 0; i < items.size(); ++i) items[i] = {(i * 16 + (i < 4 ? 4 : 0)) * 1024, page};
+  EXPECT_EQ(collectReads(items, 2 * block, true, true, true).count(), 4u);
+  EXPECT_EQ(joinReads(items, 2 * block, 8, true, false).count(), 1u);
+  EXPECT_EQ(joinReads(items, 2 * block, 6).count(), 4u);
+  auto joined = joinReads(items, 2 * block, 8, false);
+  EXPECT_EQ(joined.count(), 8u);
+  EXPECT_EQ(joined.offset(), 4096u);
+  EXPECT_EQ(joined.bytes(), 112u * 1024);
+  std::reverse(items.begin(), items.end());
+  EXPECT_EQ(joinReads(items, 2 * block, 8, false).count(), 1u);
+  EXPECT_EQ(joinReads(items, 2 * block).count(), 8u);
+
+  std::array<uint8_t, 1> one{};
+  std::array<RingItem, 17> tail;
+  tail.fill(RingItem{5, one});
+  tail[0].pos = 3;
+  // Taking the first fifteen overlapping reads of shard 1 would read its
+  // block again for SQE 17. The whole job is visible, the batch is bounded.
+  EXPECT_EQ(joinReads(tail, 5).count(), 1u);
+  EXPECT_EQ(joinReads(std::span(tail).first(16), 5).count(), 16u);
+  EXPECT_EQ(joinReads(std::span(tail).subspan(1), 5).count(), 16u);
+}
+
+TEST(TestEcRingIo, JoinedGapsRespectShortShardsEofAndCumulativeSpan) {
+  std::array<uint8_t, 1> one{};
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t shard = block + 5;
+  std::array<RingItem, 2> pair{{{block - 3, one}, {block, one}}};
+  EXPECT_EQ(joinReads(pair, shard).count(), 2u);
+  pair[1].pos = block + 1;  // EOF at block + 1 would pull in a new block.
+  EXPECT_EQ(joinReads(pair, shard).count(), 1u);
+  pair[0].pos = block + 1;
+  pair[1].pos = shard;
+  EXPECT_EQ(joinReads(pair, shard).count(), 2u);
+  ++pair[1].pos;
+  EXPECT_EQ(joinReads(pair, shard).count(), 1u);
+  pair = {{{0, one}, {block, one}}};
+  EXPECT_EQ(joinReads(pair, shard).count(), 1u);
+  pair = {{{10 * shard - 3, one}, {10 * shard, one}}};
+  EXPECT_EQ(joinReads(pair, shard).count(), 1u);
+  pair = {{{UINT64_MAX - 4, one}, {UINT64_MAX, one}}};
+  EXPECT_EQ(joinReads(pair, shard).count(), 1u);
+
+  // Two gaps spanning exactly one extra block. A third one is too much.
+  std::array<uint8_t, block - 2> almost{};
+  std::array<RingItem, 4> chain{{{1, one}, {block, almost}, {2 * block, one}, {3 * block, one}}};
+  EXPECT_EQ(joinReads(chain, 4 * block).count(), 3u);
+  chain[1].out = std::span(almost).first(almost.size() - 1);
+  EXPECT_EQ(joinReads(chain, 4 * block).count(), 2u);
+}
+
 TEST(TestEcRingIo, CoveredPrefixRequiresCompleteCoverageAndOptIn) {
   std::array<uint8_t, 8> dst{};
   const auto byte = std::span(dst).first(1);
