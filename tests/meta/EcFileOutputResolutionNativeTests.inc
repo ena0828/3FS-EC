@@ -614,12 +614,50 @@ TEST_F(TestEcFileOutputResolution, IssuedOverwriteKeepsItsSourceUntilTheOriginal
   auto retry = [&] { return blockingWait(metaClient_->advanceEcFilePwrite(accepted)); };
   auto cleanup = [&] { return blockingWait(metaClient_->advanceEcFilePwrite(close)); };
   ASSERT_NO_FATAL_FAILURE(checkIssuedHistory(accepted.object, accepted.child, observe, retry, cleanup));
+  // Restoring ECFE does not cancel an installed worker's admission. A
+  // Pending reply must leave the exact source live and the output Closing.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  size_t busy = 0;
   auto closed = cleanup();
+  while (!closed && closed.error().code() == StorageClientCode::kResourceBusy) {
+    ++busy;
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    {
+      auto raw = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+      auto current = blockingWait(EcFileExecutionCatalog::get(
+          tx, EcOwner{user_.uid, metaClientId_.uuid}, accepted.object, accepted.child));
+      ASSERT_OK(current);
+      const auto &record = current->record;
+      ASSERT_EQ(record.state, EcFileExecutionState::Closing);
+      ASSERT_TRUE(record.drain);
+      ASSERT_EQ(record.drain->identity.revocationId, close.outputRevocation);
+      ASSERT_EQ(record.drain->identity.scopeId, close.child);
+      ASSERT_FALSE(ecAllTerminal(*record.drain));
+      auto pin = blockingWait(EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(record.child)));
+      ASSERT_OK(pin);
+      ASSERT_EQ(pin->state, EcTreeSourcePinState::Active);
+      ASSERT_GT(pin->issuanceSequence, 0u);
+      ASSERT_EQ(pin->issuanceSequence, record.issuanceSequence);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    closed = cleanup();
+  }
+  RecordProperty("restored_worker_pending", std::to_string(busy));
   ASSERT_OK(closed);
   EXPECT_TRUE(closed->progress.outputDrained);
   EXPECT_TRUE(closed->progress.sourceReleased);
   ASSERT_TRUE(closed->progress.child);
   EXPECT_EQ(closed->progress.child->state, EcFileChildState::Fenced);
+  auto output = observeFileOutput(accepted.object, accepted.operation, accepted.child, EcFileOutputOwner::Pwrite);
+  ASSERT_OK(output);
+  const auto &final = output->observation;
+  ASSERT_EQ(final.state, EcFileOutputState::Aborted);
+  ASSERT_TRUE(final.outputT2Confirmed && final.drain);
+  EXPECT_EQ(final.drain->identity.revocationId, close.outputRevocation);
+  EXPECT_EQ(final.drain->identity.scopeId, accepted.child);
+  ASSERT_EQ(final.endpoints.count, 12);
+  EXPECT_EQ(final.drain->ackMask, (uint32_t{1} << final.endpoints.count) - 1);
 }
 
 TEST_F(TestEcFileOutputResolution, TruncateDistinguishesUnusedAndLostTailExecutions) {
