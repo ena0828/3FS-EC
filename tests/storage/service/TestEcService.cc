@@ -2,10 +2,13 @@
 #include <atomic>
 #include <fcntl.h>
 #include <folly/ScopeGuard.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <future>
 #include <linux/magic.h>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -515,6 +518,111 @@ TEST_F(TestEcAuthorizedService, LegacyFragmentDeadlinesIncludeBothAdmissionQueue
     timeout(queued->authorizedReconcileEcFragment({reconcileFor(create), token}));
   });
   ASSERT_OK(blockingWait(client_->authorizedCreateEcFragment({create, token})));
+}
+
+// Stop only the calling executor. The real network worker must already
+// have selected the response, before the original local budget expires.
+TEST_F(TestEcAuthorizedService, LegacyDurableReceiptsCannotOutliveTheCallerBudget) {
+  using namespace std::chrono_literals;
+  using BudgetClock = std::chrono::steady_clock;
+  struct Caller final : folly::ManualExecutor {
+    std::atomic<bool> watch{false};
+    std::promise<BudgetClock::time_point> queued;
+    void add(folly::Func f) override {
+      folly::ManualExecutor::add(std::move(f));
+      if (watch.exchange(false)) queued.set_value(BudgetClock::now());
+    }
+  };
+  struct Gate {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> first{true};
+    std::atomic<bool> timedOut{false};
+    std::atomic<size_t> samples{0};
+  };
+
+  constexpr auto budget = 600ms;
+  client::StorageClient::Config config;
+  config.set_implementation_type(client::StorageClient::ImplementationType::RPC);
+  config.retry().set_max_wait_time(600_ms);
+  smallClient(config.net_client());
+  smallClient(config.net_client_for_updates());
+  auto bounded = client::StorageClient::create(ClientId::random(), config, *mgmtd_->asCommon());
+  ASSERT_NE(bounded, nullptr);
+  auto stop = folly::makeGuard([&] { bounded->stop(); });
+  const auto create = createRequest(4097, 462);
+  const auto token = grantFor(create);
+  const EcAuthorizedCreateReq write{create, token};
+  const EcAuthorizedReconcileReq reconcile{reconcileFor(create), token};
+  const EcAuthorizedReadReq read{readFor(create), token};
+  const auto pauseCaller = [&](auto submit) {
+    Caller executor;
+    auto queued = executor.queued.get_future();
+    auto gate = std::make_shared<Gate>();
+    auto entered = gate->entered.get_future();
+    // Prevent an immediate response from winning before the caller has
+    // suspended on the network waiter. No clock adjustment or fake reply.
+    StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [gate] {
+      ++gate->samples;
+      if (gate->first.exchange(false)) {
+        gate->entered.set_value();
+        if (gate->released.wait_for(3s) != std::future_status::ready) gate->timedOut = true;
+      }
+      return uint64_t{1000};
+    });
+    SCOPE_EXIT {
+      StorageEcAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
+    };
+    // The non-coroutine public V1 wrapper captures its deadline between
+    // these samples. The bounded request and its signed input remain live.
+    const auto earliest = BudgetClock::now() + budget;
+    auto call = submit();
+    const auto latest = BudgetClock::now() + budget;
+    auto pending = std::move(call).scheduleOn(&executor).start();
+    executor.drain();
+    EXPECT_EQ(entered.wait_until(earliest), std::future_status::ready);
+    executor.watch = true;
+    gate->release.set_value();
+    const auto signaled = queued.wait_until(earliest);
+    EXPECT_EQ(signaled, std::future_status::ready);
+    if (signaled == std::future_status::ready) EXPECT_LT(queued.get(), earliest);
+    EXPECT_FALSE(pending.isReady());
+    std::this_thread::sleep_until(latest + 5ms);
+    while (!pending.isReady()) executor.drive();
+    EXPECT_FALSE(gate->timedOut.load());
+    EXPECT_GT(gate->samples.load(), 0u);
+    return std::move(pending).get();
+  };
+  const auto expectLate = [](const Result<EcFragmentReceipt> &outcome) {
+    ASSERT_ERROR(outcome, StorageCode::kEcSealOutcomeUnknown);
+    ASSERT_TRUE(outcome.error().hasPayload());
+    const auto *cause = outcome.error().payload<Status>();
+    ASSERT_NE(cause, nullptr);
+    EXPECT_EQ(cause->code(), StorageClientCode::kTimeout);
+    EXPECT_NE(cause->message().find("V1 receipt"), std::string_view::npos);
+  };
+  auto lateWrite = pauseCaller([&] { return bounded->authorizedCreateEcFragment(write); });
+  expectLate(lateWrite);
+  auto actual = blockingWait(client_->authorizedReadEcFragment(read));
+  ASSERT_OK(actual);
+  EXPECT_EQ(actual->payload.data, create.payload.data);
+  EXPECT_EQ(actual->receipt.operationId, create.operationId);
+  auto lateReconcile = pauseCaller([&] { return bounded->authorizedReconcileEcFragment(reconcile); });
+  expectLate(lateReconcile);
+  auto confirmed = blockingWait(bounded->authorizedReconcileEcFragment(reconcile));
+  ASSERT_OK(confirmed);
+  EXPECT_EQ(confirmed->operationId, create.operationId);
+  EXPECT_EQ(confirmed->checksum, create.checksum);
+  EXPECT_EQ(confirmed->length, create.payload.data.size());
+  // A genuine correlated application refusal is not an ambiguous success.
+  auto exists = pauseCaller([&] { return bounded->authorizedCreateEcFragment(write); });
+  ASSERT_ERROR(exists, StorageCode::kChunkAlreadyExists);
+  auto lateRead = pauseCaller([&] { return bounded->authorizedReadEcFragment(read); });
+  ASSERT_ERROR(lateRead, StorageClientCode::kTimeout);
+  actual = blockingWait(client_->authorizedReadEcFragment(read));
+  ASSERT_OK(actual);
+  EXPECT_EQ(actual->payload.data, create.payload.data);
 }
 
 TEST_F(TestEcAuthorizedService, RejectsMacBindingRightsExpiryAndPayloadMismatch) {
