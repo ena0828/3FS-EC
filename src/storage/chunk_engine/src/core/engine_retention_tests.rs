@@ -23,6 +23,57 @@ fn poison<T>(mutex: &Mutex<T>) {
     assert!(mutex.is_poisoned());
 }
 
+#[test]
+fn worker_failure_joins_peers_before_reporting_the_original_panic() {
+    use std::sync::mpsc::{channel, TryRecvError};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let (entered, started) = channel();
+    let failed = WorkerBuilder::default().spawn(move || {
+        entered.send(()).unwrap();
+        panic!("allocation failed in test")
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cleanup = Arc::new(AtomicBool::new(false));
+    let stop = cleanup.clone();
+    let (alive, exit) = channel::<()>();
+    let peer = WorkerBuilder::default().spawn(move || {
+        let _lifetime = &alive;
+        if stop.load(Ordering::Acquire) {
+            WorkerState::Stop
+        } else {
+            WorkerState::Wait(Duration::from_millis(10))
+        }
+    });
+    engine.workers.lock().unwrap().extend([failed, peer]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.stop_and_join()));
+    let joined = exit.try_recv();
+    let poisoned = engine.workers.is_poisoned();
+    // Even the failing control must release its detached test worker.
+    cleanup.store(true, Ordering::Release);
+    engine.workers.clear_poison();
+    assert!(result.is_err());
+    assert_eq!(joined, Err(TryRecvError::Disconnected));
+    assert!(!poisoned);
+    assert!(engine.workers.lock().unwrap().is_empty());
+    engine.stop_and_join();
+}
+
+#[test]
+fn worker_registry_poison_can_be_drained_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let registry = engine.workers.clone();
+    let worker = WorkerBuilder::default().spawn(|| WorkerState::Stop);
+    registry.lock().unwrap().push(worker);
+    poison(&registry);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(engine)));
+    assert!(result.is_ok());
+    assert!(registry.lock().unwrap().is_empty());
+}
+
 fn prepare(engine: &Engine, key: &[u8], bytes: &[u8]) -> Result<WritingChunk> {
     prepare_at(engine, key, bytes, 0)
 }

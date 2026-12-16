@@ -91,9 +91,13 @@ impl Worker {
         }
     }
 
-    pub fn stop_and_join(&mut self) {
+    fn request_stop(&self) {
         self.stopping.store(true, Ordering::Release);
         self.condvar.notify_all();
+    }
+
+    pub fn stop_and_join(&mut self) {
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             handle.join().unwrap();
         }
@@ -103,6 +107,34 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_stop_before_park_cannot_lose_its_wakeup() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let mut stopped = Vec::new();
+        for state in [WorkerState::Pause, WorkerState::Wait(Duration::from_secs(8))] {
+            let (entered, running) = channel();
+            let (resume, wait) = channel();
+            let (alive, exit) = channel::<()>();
+            let mut worker = WorkerBuilder::default().spawn(move || {
+                let _lifetime = &alive;
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                state
+            });
+            running.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Finish the notification while the callback has not yet
+            // returned Pause or Wait. There is no scheduler race here.
+            worker.request_stop();
+            resume.send(()).unwrap();
+            stopped.push(exit.recv_timeout(Duration::from_secs(2)));
+            // A second stop also releases the old implementation on failure.
+            worker.stop_and_join();
+        }
+        assert_eq!(stopped, [Err(RecvTimeoutError::Disconnected); 2]);
+    }
 
     #[test]
     fn test_worker() {
