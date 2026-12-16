@@ -489,7 +489,11 @@ fn compaction_skips_an_abandoned_update_but_moves_its_clean_neighbor() {
         let first = prepare(&engine, key, b"before").unwrap();
         let base = engine.commit_chunk(first, true).unwrap().meta().clone();
         let other_owner = prepare(&engine, other, b"steady").unwrap();
-        let neighbor = engine.commit_chunk(other_owner, true).unwrap().meta().clone();
+        let neighbor = engine
+            .commit_chunk(other_owner, true)
+            .unwrap()
+            .meta()
+            .clone();
         assert_eq!(base.pos.group_id(), neighbor.pos.group_id());
 
         let abandoned = prepare(&engine, key, b"second").unwrap();
