@@ -16,7 +16,7 @@ Result<EcHelperDeadline> admit(EcHelperRuntime *helpers, const Envelope &wire, u
   if (!helpers) return makeError(StatusCode::kAuthenticationFail);
   const auto &packet = wire.request.packet;
   const auto &binding = wire.confirmation.binding;
-  if (binding.mode != mode || binding.position != packet.nextHelper ||
+  if (binding.operation() != mode || binding.position != packet.nextHelper ||
       binding.block != packet.blockIndex || binding.planDigest != packet.planDigest ||
       wire.request.deadlineUnixMillis != 0)
     return makeError(StatusCode::kInvalidArg, "clock sample and execution differ");

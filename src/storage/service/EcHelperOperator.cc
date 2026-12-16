@@ -231,8 +231,10 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
           co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*address, probe, &*probeOptions);
         };
         const auto end = ec_helper_detail::forwardBootDeadline(budget);
-        auto confirmation = co_await client::prepareEcHelperClockExchange(end, plan->digest(),
-            block, position + 1, kEcHelperClockReturn, request.helpers[position + 1], prepare);
+        const auto mode =
+            config_.ec_helper_shorten_forward_budget() ? kEcHelperClockReturnCeiling : kEcHelperClockReturn;
+        auto confirmation = co_await client::prepareEcHelperClockExchange(
+            end, plan->digest(), block, position + 1, mode, request.helpers[position + 1], prepare);
         CO_RETURN_ON_ERROR(confirmation);
         CO_RETURN_ON_ERROR(check());
         auto current = ecHelperAddress(next, version, transportType);

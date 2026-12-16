@@ -636,6 +636,59 @@ TEST_F(TestEcNativeRepairService, ClockedHelperRejectsPredecessorsFromTheOtherPr
   roundTrip(EcClockedHelperDirectReq{*sample->result, *direct, *mac});
 }
 
+TEST_F(TestEcDefaultRepairClock, OnlyForwardingHelpersUseTheNegotiatedIntervalCeiling) {
+  ASSERT_FALSE(config_.storage().ec_helper_shorten_forward_budget());
+  config_.storage().set_ec_helper_shorten_forward_budget(true);
+  for (bool direct : {false, true}) {
+    auto value = prepare({0, 11}, 257, 1);
+    ASSERT_OK(value);
+    const auto digest = value->plan->digest();
+    std::vector<EcHelperClockBinding> observed;
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeConfirmedClock = [&](const EcHelperClockBinding &binding) {
+        if (binding.planDigest == digest) observed.push_back(binding);
+      };
+    }
+    SCOPE_EXIT {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeConfirmedClock = {};
+    };
+    if (direct) {
+      ASSERT_OK(beginDirect(*value));
+      auto wire = directRequest(*value);
+      ASSERT_OK(wire);
+      wire->version = kEcHelperClockedDirectVersion;
+      wire->deadlineUnixMillis = 0;
+      bool sent = false;
+      auto result = blockingWait(client_->executeClockedEcHelperDirect(*wire, control(), sent));
+      ASSERT_OK(result);
+      ASSERT_TRUE(sent);
+      ASSERT_OK(validateEcHelperDirectResult(*value->plan, *wire, *result));
+      ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+    } else {
+      auto wire = request(*value);
+      wire.deadlineUnixMillis = 0;
+      auto result = blockingWait(client_->executeClockedEcHelper(std::move(wire), control()));
+      ASSERT_OK(result);
+      ASSERT_OK(verifyEcHelperFinal(*helperKey_, *value->plan, *result, 1000, true));
+      EXPECT_EQ(result->packet.outputs[0].data, value->data.shards[0]);
+      EXPECT_EQ(result->packet.outputs[1].data, value->data.shards[11]);
+    }
+    std::lock_guard lock(replyDrop_.mutex);
+    std::array<unsigned, 10> samples{};
+    for (const auto &binding : observed) {
+      ASSERT_LT(binding.position, samples.size());
+      EXPECT_EQ(binding.operation(), direct ? kEcHelperClockDirect : kEcHelperClockReturn);
+      EXPECT_EQ(ecHelperClockAllowsShortening(binding.mode), binding.position != 0);
+      ++samples[binding.position];
+    }
+    EXPECT_GE(samples[0], 1u);
+    EXPECT_LE(samples[0], 2u);
+    for (size_t i = 1; i < samples.size(); ++i) EXPECT_EQ(samples[i], 1u);
+  }
+}
+
 TEST_F(TestEcDefaultRepairClock, DirectSeedCompressionUsesExistingFramesAndExcludesShortTails) {
   ASSERT_FALSE(clientConfig_.ec_helper_compress_seed());
   ASSERT_EQ(clientConfig_.net_client().default_compression_level(), 0u);

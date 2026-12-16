@@ -210,8 +210,10 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
           co_return co_await ecHelpers_->messenger.prepareEcHelperClock(*nextAddress, probe, &*probeOptions);
         };
         const auto end = ec_helper_detail::forwardBootDeadline(budget);
-        auto confirmation = co_await client::prepareEcHelperClockExchange(end, plan->digest(),
-            block, position + 1, kEcHelperClockDirect, forwarded.helpers[position + 1], prepare);
+        const auto mode =
+            config_.ec_helper_shorten_forward_budget() ? kEcHelperClockDirectCeiling : kEcHelperClockDirect;
+        auto confirmation = co_await client::prepareEcHelperClockExchange(
+            end, plan->digest(), block, position + 1, mode, forwarded.helpers[position + 1], prepare);
         CO_RETURN_ON_ERROR(confirmation);
         CO_RETURN_ON_ERROR(check());
         auto current = address(next, version);

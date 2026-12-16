@@ -4,6 +4,17 @@
 #include <new>
 
 namespace hf3fs::storage {
+namespace {
+
+// At opposite rate limits this interval expires no later than the sender's.
+// Both the prepared ceiling and the final interval use the same rounding.
+constexpr uint64_t receiverDuration(uint64_t budget) {
+  constexpr uint64_t scale = 1'000'000;
+  constexpr auto rateError = EcHelperClockSamples::kRateErrorPpm;
+  return budget * (scale - rateError) / (scale + rateError);
+}
+
+}  // namespace
 
 Result<uint64_t> EcHelperClockSamples::nowLocked() {
   const auto now = clock_();
@@ -40,10 +51,7 @@ Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperCl
     nonces.erase(previous);
   }
   if (samples_.size() >= capacity_) return makeError(StorageClientCode::kResourceBusy);
-  // If the sender runs at most (1+p) and the receiver at least (1-p),
-  // this interval expires no later than B sender microseconds. Round down.
-  constexpr uint64_t scale = 1'000'000;
-  const auto duration = binding.budgetMicros * (scale - kRateErrorPpm) / (scale + kRateErrorPpm);
+  const auto duration = receiverDuration(binding.budgetMicros);
   if (!duration || now > std::numeric_limits<uint64_t>::max() - duration) return makeError(StorageClientCode::kTimeout);
   CHECK_RESULT(ticket, ec_helper_clock_detail::randomId());
   EcHelperClockConfirmation confirmation{binding, ticket};
@@ -61,9 +69,19 @@ Result<uint64_t> EcHelperClockSamples::consume(const EcHelperClockBinding &expec
   std::lock_guard lock(mutex_);
   CHECK_RESULT(now, nowLocked());
   const auto found = samples_.find(ticket);
-  if (found == samples_.end() || found->confirmation.binding != expected)
-    return makeError(StatusCode::kAuthenticationFail);
-  const auto deadline = found->deadline;
+  if (found == samples_.end()) return makeError(StatusCode::kAuthenticationFail);
+  const auto &proposal = found->confirmation.binding;
+  auto deadline = found->deadline;
+  if (proposal != expected) {
+    if (!ecHelperClockAllowsShortening(proposal.mode) || expected.budgetMicros >= proposal.budgetMicros)
+      return makeError(StatusCode::kAuthenticationFail);
+    auto narrowed = proposal;
+    narrowed.budgetMicros = expected.budgetMicros;
+    if (narrowed != expected) return makeError(StatusCode::kAuthenticationFail);
+    // Recover the original sample, never restart the interval at consume().
+    // prepare() checked the addition for the larger of the two durations.
+    deadline = deadline - receiverDuration(proposal.budgetMicros) + receiverDuration(expected.budgetMicros);
+  }
   samples_.erase(found);
   if (now >= deadline) return makeError(StorageClientCode::kTimeout);
   return deadline;

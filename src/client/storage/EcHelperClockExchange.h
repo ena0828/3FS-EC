@@ -27,9 +27,9 @@ inline Semaphore &ecHelperClockActivationWaiters() {
   return waiters;
 }
 
-// The confirmation can be released only after the same peer samples its clock
-// and the sender still has the whole proposed budget. Transit on the execution
-// leg consumes the receiver's fixed interval, even if the sender is suspended.
+// Confirm only an interval still available after the same peer samples its
+// clock. Transit on the execution leg consumes the receiver's fixed interval,
+// even if the sender is suspended.
 template <class Prepare>
 CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
     uint64_t bootDeadlineMicros, const EcSha256 &digest, uint32_t block, uint8_t position,
@@ -67,6 +67,14 @@ CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
     if (reply.binding != *binding || reply.ticket.is_nil()) co_return makeError(StatusCode::kTokenMismatch);
     const auto after = ecHelperClockRemainingMicros(bootDeadlineMicros);
     if (after > before) co_return makeError(StatusCode::kIOError, "helper sender boot clock regressed");
+    if (ecHelperClockAllowsShortening(mode)) {
+      // The forwarder seals this final interval with the rest of the hop.
+      // No second sample is needed even when preparation took longer than
+      // the fixed-budget reserve. One microsecond rounds down to zero.
+      if (after < 2) break;
+      response->result->binding.budgetMicros = std::min(after, binding->budgetMicros);
+      co_return std::move(*response->result);
+    }
     if (ecHelperClockCanConfirm(*binding, reply, after)) co_return std::move(*response->result);
     // A well-formed reply arrived too late for this proposal. No execute has
     // been sent. One fresh nonce may reserve twice the observed preparation time.

@@ -96,6 +96,8 @@ TEST(TestEcHelperClockSamples, RejectsBindingSubstitutionWithoutConsumingTheVali
   rejects();
   ++changed.budgetMicros;
   rejects();
+  --changed.budgetMicros;
+  rejects();
   changed.nonce = Uuid::from(9, 8);
   rejects();
   EXPECT_TRUE(registry.consume(base, receipt->ticket));
@@ -161,6 +163,131 @@ TEST(TestEcHelperClockSamples, MalformedInputsUnusableTimeAndOverflowFailClosed)
   now = std::numeric_limits<uint64_t>::max() - 100;
   EcHelperClockSamples overflow([&] { return now; });
   EXPECT_FALSE(overflow.prepare(base));
+}
+
+TEST(TestEcHelperClockSamples, ShortenedForwardIntervalsKeepTheFirstSampleIncludingRounding) {
+  for (auto mode : {kEcHelperClockReturnCeiling, kEcHelperClockDirectCeiling}) {
+    auto upper = proposal();
+    upper.mode = mode;
+    const auto exact = upper.operation();
+    EXPECT_EQ(exact, mode == kEcHelperClockReturnCeiling ? kEcHelperClockReturn : kEcHelperClockDirect);
+    EXPECT_FALSE(makeEcHelperClockBinding(upper.planDigest, upper.block, 0, mode, 1001));
+    const auto made = makeEcHelperClockBinding(upper.planDigest, upper.block, upper.position, mode, 1001);
+    ASSERT_TRUE(made);
+    EXPECT_EQ(made->budgetMicros, 1001u);
+    for (uint64_t elapsed : {0u, 997u, 998u, 999u}) {
+      // d(1001) = 999, d(1000) = 998 but d(1) = 0. Subtracting a
+      // separately rounded duration from the old deadline would be late.
+      const uint64_t start = std::numeric_limits<uint64_t>::max() - 999;
+      uint64_t now = start;
+      EcHelperClockSamples registry([&] { return now; }, 1);
+      auto receipt = registry.prepare(upper);
+      ASSERT_TRUE(receipt);
+      now += elapsed;
+      auto final = upper;
+      --final.budgetMicros;
+      if (elapsed < 999) {
+        auto repeated = registry.prepare(upper);
+        ASSERT_TRUE(repeated);
+        EXPECT_EQ(repeated->ticket, receipt->ticket);
+        EXPECT_FALSE(registry.prepare(final));
+      }
+      auto result = registry.consume(final, receipt->ticket);
+      if (elapsed < 998) {
+        ASSERT_TRUE(result);
+        EXPECT_EQ(*result, start + 998);
+      } else {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
+      }
+      EXPECT_FALSE(registry.consume(upper, receipt->ticket));
+    }
+  }
+}
+
+TEST(TestEcHelperClockSamples, OnlyTheIntervalMayShrinkOnAnInternalHop) {
+  EcHelperClockSamples registry([] { return 100u; }, 1);
+  auto upper = proposal();
+  upper.mode = kEcHelperClockReturnCeiling;
+  auto receipt = registry.prepare(upper);
+  ASSERT_TRUE(receipt);
+  auto shorter = upper;
+  shorter.budgetMicros = 501;
+  const auto reject = [&](auto change) {
+    auto copy = shorter;
+    change(copy);
+    EXPECT_FALSE(registry.consume(copy, receipt->ticket));
+  };
+  reject([](auto &b) { b.mode = kEcHelperClockReturn; });
+  reject([](auto &b) { b.mode = kEcHelperClockDirectCeiling; });
+  reject([](auto &b) { b.position = 0; });
+  reject([](auto &b) { ++b.position; });
+  reject([](auto &b) { ++b.block; });
+  reject([](auto &b) { ++b.planDigest[1]; });
+  reject([](auto &b) { b.nonce = Uuid::from(9, 8); });
+  reject([](auto &b) { b.budgetMicros = 1002; });
+  EXPECT_TRUE(registry.consume(upper, receipt->ticket));
+  auto next = registry.prepare(upper);
+  ASSERT_TRUE(next);
+  shorter.budgetMicros = 1;
+  auto expired = registry.consume(shorter, next->ticket);
+  ASSERT_FALSE(expired);
+  EXPECT_EQ(expired.error().code(), StorageClientCode::kTimeout);
+  EXPECT_FALSE(registry.consume(upper, next->ticket));
+}
+
+TEST(TestEcHelperClockSamples, LostPrepareReplyHoldsOnlyItsOriginalInterval) {
+  const auto base = proposal();
+  for (auto mode : {kEcHelperClockReturn, kEcHelperClockReturnCeiling}) {
+    const auto first = makeEcHelperClockBinding(base.planDigest, base.block, base.position, mode, 300'000);
+    ASSERT_TRUE(first);
+    uint64_t now = 0;
+    EcHelperClockSamples registry([&] { return now; }, 1);
+    const auto lost = registry.prepare(*first);
+    ASSERT_TRUE(lost);
+    // No execute follows a lost reply. Until expiry the slot is occupied
+    // for the entire proposed interval, including any unused headroom.
+    const uint64_t end = mode == kEcHelperClockReturn ? 261'975 : 299'400;
+    now = end - 1;
+    const auto full = registry.prepare(base);
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error().code(), StorageClientCode::kResourceBusy);
+    now = end;
+    EXPECT_TRUE(registry.prepare(base));
+    EXPECT_FALSE(registry.consume(*first, lost->ticket));
+  }
+}
+
+TEST(TestEcHelperClockSamples, ForwarderNarrowsOnlyAnExactReplyUsingTheOriginalDeadline) {
+  const auto base = proposal();
+  for (bool change : {false, true}) {
+    const auto start = ecHelperBootMicros();
+    ASSERT_TRUE(start);
+    const auto deadline = *start + 3'000'000;
+    uint64_t afterWait = 0;
+    std::vector<EcHelperClockBinding> proposals;
+    auto delayed = [&](const EcHelperClockPrepareReq &req) -> CoTryTask<EcHelperClockPrepareRsp> {
+      proposals.push_back(req.binding);
+      auto echo = req.binding;
+      if (change) --echo.budgetMicros;
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      afterWait = ecHelperClockRemainingMicros(deadline);
+      co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{echo, Uuid::from(1, 2)}};
+    };
+    auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
+        deadline, base.planDigest, base.block, base.position, kEcHelperClockDirectCeiling, EcHelperCapability{}, delayed));
+    ASSERT_EQ(proposals.size(), 1u);
+    if (change) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code(), StatusCode::kTokenMismatch);
+    } else {
+      ASSERT_TRUE(result);
+      EXPECT_LE(result->binding.budgetMicros, afterWait);
+      EXPECT_LT(result->binding.budgetMicros, proposals[0].budgetMicros);
+      proposals[0].budgetMicros = result->binding.budgetMicros;
+      EXPECT_EQ(result->binding, proposals[0]);
+    }
+  }
 }
 
 TEST(TestEcHelperClockSamples, LatePreparationMaySpendOneFreshProposal) {

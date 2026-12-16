@@ -68,6 +68,9 @@ class StorageOperator {
     CONFIG_OBJ(ec_rmw_transport, net::Client::Config);
     CONFIG_ITEM(enable_ec_helpers, false);
     CONFIG_ITEM(require_ec_helper_clock_handshake, true);
+    // Enable only when the next helpers accept a shorter confirmed interval.
+    // This affects preparation between helpers, never a client or a legacy hop.
+    CONFIG_ITEM(ec_helper_shorten_forward_budget, false);
     // Legacy helpers only. Bound how far this Storage's wall clock at admission can lag the sender's
     // wall time at dispatch plus elapsed transit time, including clock steps in flight.
     CONFIG_ITEM(ec_helper_clock_uncertainty_ms, 0u, [](auto value) { return value < EcHelperDeadline::kMaximumMillis; });

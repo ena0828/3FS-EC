@@ -11,7 +11,15 @@ namespace hf3fs::storage {
 
 inline constexpr uint8_t kEcHelperClockReturn = 1;
 inline constexpr uint8_t kEcHelperClockDirect = 2;
+// A forwarding helper can commit a shorter interval after preparation.
+// Distinct modes keep exact-budget receipts and the client ingress unchanged.
+inline constexpr uint8_t kEcHelperClockReturnCeiling = 3;
+inline constexpr uint8_t kEcHelperClockDirectCeiling = 4;
 inline constexpr uint64_t kEcHelperClockMaxMicros = 60'000'000;
+
+inline constexpr bool ecHelperClockAllowsShortening(uint8_t mode) {
+  return mode == kEcHelperClockReturnCeiling || mode == kEcHelperClockDirectCeiling;
+}
 
 struct EcHelperClockBinding {
   EcSha256 planDigest{};
@@ -22,9 +30,15 @@ struct EcHelperClockBinding {
   Uuid nonce = Uuid::zero();
 
   bool operator==(const EcHelperClockBinding &) const = default;
+  uint8_t operation() const {
+    if (mode == kEcHelperClockReturnCeiling) return kEcHelperClockReturn;
+    if (mode == kEcHelperClockDirectCeiling) return kEcHelperClockDirect;
+    return mode;
+  }
   bool valid() const {
     return planDigest != EcSha256{} && block < kEcIntegrityMaxBlocks && position < 10 &&
-           (mode == kEcHelperClockReturn || mode == kEcHelperClockDirect) &&
+           (mode == kEcHelperClockReturn || mode == kEcHelperClockDirect ||
+            (position != 0 && ecHelperClockAllowsShortening(mode))) &&
            budgetMicros > 0 && budgetMicros <= kEcHelperClockMaxMicros && !nonce.is_nil();
   }
 };
@@ -93,10 +107,10 @@ struct BinaryRecord {
 inline Result<EcHelperClockBinding> makeEcHelperClockBinding(const EcSha256 &planDigest, uint32_t block,
                                                               uint8_t position, uint8_t mode,
                                                               uint64_t remainingMicros) {
-  // Leave time for the preparation round trip. Check the sender's actual
-  // remaining time again *after* receiving this exact proposal's reply.
-  const auto reserve = std::clamp<uint64_t>(remainingMicros / 8, 1, 50'000);
-  if (remainingMicros <= reserve) return makeError(StorageClientCode::kTimeout);
+  // Exact proposals must leave room for the round trip. A ceiling is narrowed
+  // to the remaining time after the receiver echoes this exact proposal.
+  if (remainingMicros < 2) return makeError(StorageClientCode::kTimeout);
+  const auto reserve = ecHelperClockAllowsShortening(mode) ? 0 : std::clamp<uint64_t>(remainingMicros / 8, 1, 50'000);
   const auto budget = std::min(remainingMicros - reserve, kEcHelperClockMaxMicros);
   CHECK_RESULT(nonce, ec_helper_clock_detail::randomId());
   EcHelperClockBinding binding{planDigest, block, position, mode, budget, nonce};
