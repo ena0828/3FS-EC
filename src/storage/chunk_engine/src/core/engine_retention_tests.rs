@@ -428,3 +428,197 @@ fn failed_replacement_preserves_the_exact_logged_append_across_reopen() {
     assert_eq!(committed_bytes(&engine, key), expected);
     assert_eq!(recovered[0].1.checksum, crc32c::crc32c(&expected));
 }
+
+fn assert_relocation_log(engine: &Engine, key: &[u8], expected: &ChunkMeta) {
+    let durable = engine.meta_store.get_writing_chunk_meta(key).unwrap();
+    assert_eq!(durable.as_ref(), Some(expected));
+    let entries = engine.query_uncommitted_chunks(b"ec").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0.as_slice(), key);
+    assert_eq!(&entries[0].1, expected);
+}
+
+#[test]
+fn relocation_preserves_a_live_append_until_its_own_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let key = b"ec-live";
+    let base = vec![0x37; 4093];
+    let tail = vec![0x64; 4097];
+    let expected = [base.as_slice(), tail.as_slice()].concat();
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        let first = prepare(&engine, key, &base).unwrap();
+        let committed = engine.commit_chunk(first, true).unwrap().meta().clone();
+        let owner = prepare_at(&engine, key, &tail, base.len() as u32).unwrap();
+        let pending = owner.meta().clone();
+        assert_eq!(pending.pos, committed.pos);
+        assert_relocation_log(&engine, key, &pending);
+
+        let moved = engine.move_chunk(key).unwrap();
+        assert_relocation_log(&engine, key, &pending);
+        assert!(moved.is_none());
+        assert_eq!(engine.get(key).unwrap().unwrap().meta(), &committed);
+        assert_eq!(committed_bytes(&engine, key), base);
+        assert!(engine.handle_uncommitted_chunks(b"ec", 9).is_err());
+
+        engine.commit_chunk(owner, true).unwrap();
+        assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
+        assert!(engine
+            .meta_store
+            .get_writing_chunk_meta(key)
+            .unwrap()
+            .is_none());
+        assert_eq!(committed_bytes(&engine, key), expected);
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(committed_bytes(&engine, key), expected);
+    assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
+}
+
+#[test]
+fn compaction_skips_an_abandoned_update_but_moves_its_clean_neighbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let key = b"ec-pending";
+    let other = b"ec-clean";
+    let pending;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        let first = prepare(&engine, key, b"before").unwrap();
+        let base = engine.commit_chunk(first, true).unwrap().meta().clone();
+        let other_owner = prepare(&engine, other, b"steady").unwrap();
+        let neighbor = engine.commit_chunk(other_owner, true).unwrap().meta().clone();
+        assert_eq!(base.pos.group_id(), neighbor.pos.group_id());
+
+        let abandoned = prepare(&engine, key, b"second").unwrap();
+        pending = abandoned.meta().clone();
+        assert_ne!(pending.pos, base.pos);
+        drop(abandoned);
+        assert_relocation_log(&engine, key, &pending);
+        let used = engine.meta_store.query_used_size(b"ec").unwrap();
+
+        assert!(engine.compact_groups(0) > 0);
+        assert_relocation_log(&engine, key, &pending);
+        assert_eq!(engine.get(key).unwrap().unwrap().meta(), &base);
+        assert_ne!(engine.get(other).unwrap().unwrap().meta().pos, neighbor.pos);
+        assert_eq!(committed_bytes(&engine, key), b"before");
+        assert_eq!(committed_bytes(&engine, other), b"steady");
+        assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), used);
+    }
+    cfg.create = false;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        assert_relocation_log(&engine, key, &pending);
+        assert_eq!(committed_bytes(&engine, key), b"before");
+        let recovered = engine.handle_uncommitted_chunks(b"ec", 9).unwrap();
+        assert_eq!(recovered.len(), 1);
+        let mut expected = pending.clone();
+        expected.uncommitted = false;
+        expected.chain_ver = 9;
+        assert_eq!(engine.get(key).unwrap().unwrap().meta(), &expected);
+        assert_eq!(committed_bytes(&engine, key), b"second");
+        assert!(engine
+            .meta_store
+            .get_writing_chunk_meta(key)
+            .unwrap()
+            .is_none());
+    }
+    let engine = Engine::open(&cfg).unwrap();
+    assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
+    assert_eq!(committed_bytes(&engine, key), b"second");
+    assert_eq!(committed_bytes(&engine, other), b"steady");
+}
+
+#[test]
+fn relocation_preserves_identity_and_conditional_updates() {
+    const TAG: &[u8] = b"non-inline-relocation-tag";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let key = b"ec-relocate";
+    let data = b"same logical record";
+    let check = |engine: &Engine, expected: &ChunkMeta| {
+        assert_eq!(engine.get(key).unwrap().unwrap().meta(), expected);
+        let stored = engine.meta_store.get_chunk_meta(key).unwrap();
+        assert_eq!(stored.as_ref(), Some(expected));
+        assert_eq!(committed_bytes(engine, key), data);
+        let by_time = engine
+            .query_chunks_by_timestamp(b"ec", expected.timestamp, expected.timestamp + 1, 2)
+            .unwrap();
+        assert_eq!(by_time.len(), 1);
+        assert_eq!(by_time[0].0.as_slice(), key);
+        assert_eq!(&by_time[0].1, expected);
+    };
+    let mut expected;
+    let used;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        let owner = engine
+            .update_chunk(
+                key,
+                &mut UpdateReq {
+                    chain_ver: 5,
+                    last_request_id: 37,
+                    last_client_low: 101,
+                    last_client_high: 102,
+                    desired_tag: TAG,
+                    length: data.len() as u32,
+                    checksum: crc32c::crc32c(data),
+                    data: data.as_ptr() as u64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        expected = engine.commit_chunk(owner, true).unwrap().meta().clone();
+        assert_eq!(expected.etag.as_slice(), TAG);
+        check(&engine, &expected);
+        used = engine.meta_store.query_used_size(b"ec").unwrap();
+
+        let moved = engine.move_chunk(key).unwrap().unwrap();
+        assert_ne!(moved.meta().pos, expected.pos);
+        expected.pos = moved.meta().pos;
+        check(&engine, &expected);
+        assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), used);
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    check(&engine, &expected);
+    assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), used);
+    let conditional = engine
+        .update_chunk(
+            key,
+            &mut UpdateReq {
+                chain_ver: expected.chain_ver,
+                is_remove: true,
+                expected_tag: TAG,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.commit_chunk(conditional, true).unwrap();
+    assert!(engine.get(key).unwrap().is_none());
+}
+
+#[test]
+fn relocation_keeps_the_exact_timestamp_index_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let key = b"ec-index";
+    let owner = prepare(&engine, key, b"data").unwrap();
+    let committed = engine.commit_chunk(owner, true).unwrap();
+    let t = committed.meta().timestamp;
+    let lookup = || {
+        engine
+            .meta_store
+            .query_chunks_by_timestamp(b"ec", t, t + 1, 2)
+            .unwrap()
+    };
+    let before = lookup();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].as_slice(), key);
+    let moved = engine.move_chunk(key).unwrap().unwrap();
+    assert_ne!(moved.meta().pos, committed.meta().pos);
+    assert_eq!(moved.meta().timestamp, t);
+    assert_eq!(lookup(), before);
+}
