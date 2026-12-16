@@ -198,6 +198,40 @@ TEST_F(TestEcStagingBridge, RealWorkerSealsBoundedBlocksAndRejectsLegacyAccess) 
   EXPECT_TRUE(targets->engines().empty());  // No hidden legacy Engine escape hatch.
 }
 
+TEST_F(TestEcStagingBridge, InconsistentWholeCrcCannotReserveTheAllocation) {
+  // Same independent vector as TestEcIntegrity. The root is authentic for
+  // this descriptor and every block verifies, but the whole CRC is wrong.
+  for (uint8_t i = 0; i < 16; ++i) {
+    request.identity.object.data[i] = i;
+    request.identity.allocation.data[i] = 0xe0 + i;
+  }
+  request.identity.stripe = 0x0102030405060708;
+  request.identity.generation = 0x1112131415161718;
+  request.identity.shard = 10;
+  data = "123456789";
+  auto correct = computeEcIntegrity(request.identity, data);
+  ASSERT_OK(correct);
+  request.integrity = *correct;
+  auto invalid = request;
+  invalid.integrity.wholeCrc32c ^= 1;
+  auto root = serde::SerdeMethod<EcSha256>::serdeFromReadable(
+      "6260f4eb55308479d71b7684acfe54cd03aaa17bcb25d3e133a606f03c7ff003");
+  ASSERT_OK(root);
+  invalid.integrity.root = *root;
+  ASSERT_OK(validateEcIntegrity(invalid.identity, invalid.integrity));
+  ASSERT_OK(verifyEcIntegrityBlock(invalid.identity, invalid.integrity, 0, data));
+  const auto before = store->usedSize();
+  ASSERT_ERROR(run(invalid), StatusCode::kDataCorruption);
+  EXPECT_EQ(store->usedSize(), before);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(writeAll());
+  auto sealed = run(op(EcStageOperation::Seal));
+  ASSERT_OK(sealed);
+  ASSERT_TRUE(sealed->sealed);
+  EXPECT_EQ(sealed->sealed->operationId, request.operationId);
+  EXPECT_EQ(sealed->sealed->length, data.size());
+}
+
 TEST_F(TestEcStagingBridge, ExactTailAndTrustedBlockProofAreRequired) {
   ASSERT_OK(run(request));
   ASSERT_OK(append(0));
