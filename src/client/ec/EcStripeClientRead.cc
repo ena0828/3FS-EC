@@ -123,7 +123,7 @@ class RoutedReadTransport final : public EcBlockReadTransport {
   // response against its immutable request before accounting or selection.
   CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req request, EcReadControl control) override {
     CO_RETURN_ON_ERROR(admit(request));
-    co_return co_await native_.readCandidate(std::move(request), control);
+    co_return co_await native_.readOwned(std::move(request), control, NativeEcBlockTransport::VerifyAt::Quorum);
   }
   Result<Void> admit(const storage::EcReadBlockV2Req &request) const {
     const auto index = request.request.identity.shard;

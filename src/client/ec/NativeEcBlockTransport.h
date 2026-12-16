@@ -22,7 +22,8 @@ class NativeEcBlockTransport final : public EcBlockReadTransport {
  private:
   friend class detail::RoutedReadTransport;
   // Only the routed quorum reader may defer verification to BlockPolicy.
-  CoTryTask<storage::EcReadBlockResultV2> readCandidate(storage::EcReadBlockV2Req owned, EcReadControl control);
+  enum class VerifyAt { Transport, Quorum };
+  CoTryTask<storage::EcReadBlockResultV2> readOwned(storage::EcReadBlockV2Req, EcReadControl, VerifyAt);
   std::shared_ptr<storage::client::StorageClient> client_;
   // Borrowed until read() and its controlled child have joined.
   storage::client::EcRpcObservation *observation_;
