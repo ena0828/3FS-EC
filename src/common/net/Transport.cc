@@ -267,7 +267,13 @@ void Transport::doWrite(bool error, bool logError /* = true */) {
     // 1. collect items to write.
     auto newList = mpscWriteList_.takeOut();
     if (newList.empty() && inWritingList_.empty()) {
-      socket_->flush();
+      // A buffered socket may have accepted a frame but failed to post
+      // the final buffer. The stream cannot safely carry another frame.
+      auto flushed = socket_->flush();
+      if (UNLIKELY(!flushed)) {
+        XLOGF(WARNING, "transport {} flush failed: {}", describe(), flushed.error());
+        return tryToCleanUp(true);
+      }
       auto action = tryToSuspend<kWriteNewMsgFlag, kWriteHasMsgFlag, "write_has_msg">();
       if (action == Action::Suspend) {
         return;

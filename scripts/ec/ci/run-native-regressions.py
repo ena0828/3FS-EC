@@ -367,6 +367,7 @@ SERVICE_MANDATORY |= {
     "TestEcSendQueue.LegacyRetiredUuidCannotStartEvenWithTimeLeft",
     "TestEcSendQueue.DefaultOptionsKeepOriginalQueueSemantics",
     "TestEcSendQueue.CleanupPublishesOutsideTheUuidShard",
+    "TestEcSendQueue.CleanupBufferedFlushFailureRetiresAcceptedFrames",
     "TestEcSendQueue.CleanupDrainsEveryShardAndPreservesOtherTransports",
     "TestEcSendQueue.CleanupAndTimerHaveOneWinner",
     "TestEcHelperDeadline.QueuedMixedBatchDefersCancellationAndKeepsOrder",
