@@ -41,7 +41,10 @@ CoTryTask<meta::ReleaseEcReadV2Rsp> releaseAfterCleanup(std::shared_ptr<detail::
 
 EcStripeReadOutput &EcStripeReadOutput::operator=(EcStripeReadOutput &&other) noexcept {
   if (this != &other) {
-    logicalData = std::move(other.logicalData);
+    // The incoming lease covers its own capacity only. An ordinary string
+    // move assignment could leave the old allocation live in either object.
+    std::string{}.swap(logicalData);
+    logicalData.swap(other.logicalData);
     reservation_ = std::move(other.reservation_);
     pinned = std::move(other.pinned);
     contentSha256 = other.contentSha256;

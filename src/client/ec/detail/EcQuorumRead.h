@@ -14,6 +14,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +66,14 @@ struct EcQuorumSnapshot {
   size_t activeOperations, activeRequests, reservedPayloadBytes;
 };
 
+// A move assignment into a nonempty string may retain its old allocation
+// on either side of the move. Drop that storage while both leases are live.
+template <typename Shard, size_t N>
+void replaceReadShards(std::array<Shard, N> &current, std::array<Shard, N> &&incoming) noexcept {
+  for (auto &shard : current) std::string{}.swap(shard.result.payload.data);
+  current = std::move(incoming);
+}
+
 template <typename Response>
 struct EcQuorumSelection {
   // Declared before payloads so destruction releases bytes before their charge.
@@ -83,7 +92,7 @@ struct EcQuorumSelection {
   EcQuorumSelection &operator=(const EcQuorumSelection &) = delete;
   EcQuorumSelection &operator=(EcQuorumSelection &&other) noexcept {
     if (this != &other) {
-      shards = std::move(other.shards);
+      replaceReadShards(shards, std::move(other.shards));
       reservation = std::move(other.reservation);
       responseCount = other.responseCount;
       attempted = other.attempted;

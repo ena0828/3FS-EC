@@ -207,7 +207,7 @@ struct EcBlockReadState {
 // before assigning the following payload members.
 EcBlockSelection &EcBlockSelection::operator=(EcBlockSelection &&other) noexcept {
   if (this != &other) {
-    shards = std::move(other.shards);
+    detail::replaceReadShards(shards, std::move(other.shards));
     payloadReservation = std::move(other.payloadReservation);
     pinned = std::move(other.pinned);
     blockIndex = other.blockIndex;
