@@ -296,7 +296,7 @@ struct TreeCalls {
   meta::EcTreeReadRecord record;
   std::optional<meta::AcquireEcReadV2Rsp> data;
   std::atomic<size_t> acquire{0}, refresh{0}, query{0}, release{0}, oldAcquire{0}, oldRelease{0};
-  bool unknownFirst = false, missingQuery = false;
+  bool unknownFirst = false, missingQuery = false, attachUnexpectedRead = false;
   std::vector<meta::AcquireEcTreeReadReq> acquisitions;
   std::vector<meta::QueryEcTreeReadReq> queries;
   std::vector<meta::ReleaseEcTreeReadReq> releases;
@@ -338,6 +338,7 @@ class TreeService final : public meta::MockMetaService {
     if (calls_->missingQuery) co_return makeError(MetaCode::kNotFound);
     meta::EcTreeReadRsp rsp;
     rsp.record = calls_->record;
+    if (calls_->attachUnexpectedRead) rsp.read = calls_->data;
     co_return rsp;
   }
   CoTryTask<meta::EcTreeReadRsp> releaseEcTreeRead(serde::CallContext &,
@@ -1035,6 +1036,23 @@ TEST_F(TestEcTreeReadClient, UnchangedPhaseStillChecksIdentityAndFailedTerminalS
   installData();
   const auto active = calls_->record;
   const auto run = journal_->record();
+  // Fail the first intent publication. Even after the obstruction is gone
+  // the original object must refuse retries until a fresh directory scan.
+  const auto first = path_ / fmt::format("state-{:020}.data", 0);
+  ASSERT_TRUE(std::filesystem::create_directory(first));
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kIOError);
+  ASSERT_TRUE(journal_->poisoned());
+  ASSERT_FALSE(journal_->latest());
+  ASSERT_TRUE(std::filesystem::remove(first));
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kIOError);
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kIOError);
+  ASSERT_EQ(calls_->acquire.load() + calls_->refresh.load() + calls_->query.load() + calls_->release.load(), 0u);
+  journal_.reset();
+  auto initial = EcTreeReadJournal::resume(path_);
+  ASSERT_OK(initial);
+  journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*initial));
+  ASSERT_FALSE(journal_->latest());
+
   // Resume a pre-compaction v1 journal with separate begin and intent,
   // observed range, data-ready and local completion states.
   EcTreeReadProgress p;
@@ -1089,6 +1107,24 @@ TEST_F(TestEcTreeReadClient, UnchangedPhaseStillChecksIdentityAndFailedTerminalS
   EXPECT_EQ(journal_->latest()->errorCode, 0u);
   EXPECT_EQ(calls_->query.load(), 3u);
   EXPECT_EQ(calls_->queries.back().uuid, run.queryRequest);
+
+  // The terminal phase is unchanged in all three replies. None may
+  // bypass validation or overwrite the prior proof on a retirement retry.
+  const auto stable = *journal_->latest();
+  calls_->record.closeAuthority = Uuid::random();
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kInvalidFormat);
+  calls_->record = *result;
+  calls_->record.revocations[0] = Uuid::random();
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kInvalidFormat);
+  calls_->record = *result;
+  ASSERT_TRUE(calls_->data);
+  calls_->attachUnexpectedRead = true;
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kDataCorruption);
+  calls_->attachUnexpectedRead = false;
+  EXPECT_TRUE(sameBytes(*journal_->latest(), stable));
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_TRUE(sameBytes(*journal_->latest(), stable));
+  EXPECT_EQ(calls_->query.load(), 7u);
   EXPECT_EQ(calls_->release.load(), 1u);
   EXPECT_EQ(calls_->acquire.load(), 0u);
   EXPECT_EQ(calls_->refresh.load(), 0u);

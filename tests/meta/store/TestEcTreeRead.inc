@@ -146,6 +146,47 @@ TEST_F(TestEcFileTree, RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcqu
   ASSERT_OK(closed);
   EXPECT_EQ(closed->state, EcFileSessionState::Closed);
   EXPECT_EQ(closed->activeReadRanges, 0u);
+
+  // The prior two-commit implementation could stop with a durable Closing
+  // record and one live session hold even when the range contained no Data.
+  auto oldSession = openTreeRead(f);
+  ASSERT_OK(oldSession);
+  const auto legacy = treeReadIntent(f, *oldSession, 639, 700);
+  auto held = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, legacy); });
+  ASSERT_OK(held);
+  ASSERT_EQ(held->state, EcTreeReadState::Active);
+  ASSERT_EQ(held->stripeCount, 3u);
+  for (const auto &entry : held->stripes) ASSERT_FALSE(entry.snapshot);
+  held->state = EcTreeReadState::Closing;
+  held->closeAuthority = authority;
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) {
+    return store(t, idKey(kv::KeyPrefix::EcFileTreeReadRange, f.birth.object, legacy.range), *held);
+  }));
+  auto pending = f.run([&](Tx &t) {
+    return EcFileSessionCatalog::close(t, f.birth.object, oldSession->session, oldSession->owner);
+  });
+  ASSERT_OK(pending);
+  ASSERT_EQ(pending->state, EcFileSessionState::Closing);
+  ASSERT_EQ(pending->activeReadRanges, 1u);
+  auto recover = runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, legacy, authority, revocations); });
+  ASSERT_OK(recover);
+  ASSERT_TRUE(same(*recover, *held));
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto finish = [&](Tx &t) { return TreeReads::finishRelease(t, legacy, **key); };
+  auto released = runTreeRead(f, finish);
+  ASSERT_OK(released);
+  ASSERT_EQ(released->state, EcTreeReadState::Released);
+  EXPECT_GT(f.lastUsage.mutationBytes, 0u);
+  auto repeated = runTreeRead(f, finish);
+  ASSERT_OK(repeated);
+  EXPECT_TRUE(same(*repeated, *released));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto complete = f.run([&](Tx &t) {
+    return EcFileSessionCatalog::get(t, f.birth.object, oldSession->session, oldSession->owner);
+  });
+  ASSERT_OK(complete);
+  EXPECT_EQ(complete->state, EcFileSessionState::Closed);
+  EXPECT_EQ(complete->activeReadRanges, 0u);
 }
 
 TEST_F(TestEcFileTree, RealFdbEmptyAndZeroRangesReleaseOnceAcrossSessionCloseConflict) {
