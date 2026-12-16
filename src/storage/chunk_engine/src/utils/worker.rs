@@ -39,8 +39,14 @@ impl WorkerBuilder {
     }
 }
 
+#[derive(Default)]
+struct StopSignal {
+    stopping: AtomicBool,
+    park: Mutex<()>,
+}
+
 pub struct Worker {
-    stopping: Arc<AtomicBool>,
+    signal: Arc<StopSignal>,
     condvar: Arc<Condvar>,
     handle: Option<JoinHandle<()>>,
 }
@@ -50,8 +56,8 @@ impl Worker {
     where
         F: FnMut() -> WorkerState + Send + 'static,
     {
-        let stopping = Arc::new(AtomicBool::default());
-        let stopping_clone = stopping.clone();
+        let signal = Arc::new(StopSignal::default());
+        let control = signal.clone();
         let condvar = condvar.unwrap_or_default();
         let condvar_clone = condvar.clone();
 
@@ -63,21 +69,23 @@ impl Worker {
         let handle = Some(
             builder
                 .spawn(move || {
-                    let mutex = Mutex::new(());
-                    while !stopping_clone.load(Ordering::Acquire) {
-                        match f() {
+                    while !control.stopping.load(Ordering::Acquire) {
+                        let state = f();
+                        match state {
                             WorkerState::Continue => continue,
-                            WorkerState::Pause => {
-                                drop(condvar_clone.wait(mutex.lock().unwrap()).unwrap());
-                            }
-                            WorkerState::Wait(duration) => {
-                                drop(
-                                    condvar_clone
-                                        .wait_timeout(mutex.lock().unwrap(), duration)
-                                        .unwrap(),
-                                );
-                            }
                             WorkerState::Stop => break,
+                            WorkerState::Pause | WorkerState::Wait(_) => {}
+                        }
+                        // Never hold this mutex across the callback. It protects
+                        // only the handoff between rechecking stop and parking.
+                        let guard = control.park.lock().unwrap_or_else(|e| e.into_inner());
+                        if control.stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let WorkerState::Wait(duration) = state {
+                            drop(condvar_clone.wait_timeout(guard, duration));
+                        } else {
+                            drop(condvar_clone.wait(guard));
                         }
                     }
                 })
@@ -85,21 +93,26 @@ impl Worker {
         );
 
         Worker {
-            stopping,
+            signal,
             condvar,
             handle,
         }
     }
 
-    fn request_stop(&self) {
-        self.stopping.store(true, Ordering::Release);
+    pub(crate) fn request_stop(&self) {
+        let _guard = self.signal.park.lock().unwrap_or_else(|e| e.into_inner());
+        self.signal.stopping.store(true, Ordering::Release);
         self.condvar.notify_all();
+    }
+
+    pub(crate) fn join(&mut self) -> std::thread::Result<()> {
+        self.handle.take().map_or(Ok(()), JoinHandle::join)
     }
 
     pub fn stop_and_join(&mut self) {
         self.request_stop();
-        if let Some(handle) = self.handle.take() {
-            handle.join().unwrap();
+        if let Err(cause) = self.join() {
+            std::panic::resume_unwind(cause);
         }
     }
 }

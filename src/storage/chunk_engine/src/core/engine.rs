@@ -288,10 +288,19 @@ impl Engine {
         finish
     }
 
+    fn worker_registry(&self) -> MutexGuard<'_, Vec<Worker>> {
+        // This vector owns handles only. Even after an interrupted start,
+        // every inserted handle is valid and must be joined. No allocation
+        // or persistence state is inferred from the registry.
+        self.workers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn start_allocate_workers(&self, num: usize) {
-        let workers = (0..num)
-            .map(|i| {
-                let allocators = self.allocators.clone();
+        let mut workers = self.worker_registry();
+        workers.reserve(num);
+        for i in 0..num {
+            let allocators = self.allocators.clone();
+            workers.push(
                 WorkerBuilder::default()
                     .name(format!("Allocate{}", i))
                     .spawn(move || {
@@ -301,17 +310,28 @@ impl Engine {
                         } else {
                             WorkerState::Wait(std::time::Duration::from_millis(100))
                         }
-                    })
-            })
-            .collect::<Vec<_>>();
+                    }),
+            );
+        }
+    }
 
-        self.workers.lock().unwrap().extend(workers);
+    fn join_workers(&self) -> std::thread::Result<()> {
+        let mut workers = self.worker_registry();
+        for worker in workers.iter() {
+            worker.request_stop();
+        }
+        let mut first = Ok(());
+        for mut worker in workers.drain(..) {
+            // Join every peer before propagating the first failure.
+            first = first.and(worker.join());
+        }
+        self.workers.clear_poison();
+        first
     }
 
     pub fn stop_and_join(&self) {
-        let mut workers = self.workers.lock().unwrap();
-        for mut worker in workers.drain(..) {
-            worker.stop_and_join();
+        if let Err(cause) = self.join_workers() {
+            std::panic::resume_unwind(cause);
         }
     }
 
@@ -1627,7 +1647,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop_and_join();
+        if self.join_workers().is_err() {
+            tracing::error!("allocation worker panicked during engine shutdown");
+        }
     }
 }
 
