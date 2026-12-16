@@ -1,5 +1,6 @@
 class TestEcPublicationAdmission : public TestEcFileNativeWrite {
  protected:
+  void checkInterruptedExchange(std::optional<ReceiptCommitEngine::Fault> fault);
   void checkAdmission() {
     std::array<AdvanceEcFilePwriteReq, 5> publish;
     std::array<std::string, 5> payload;
@@ -225,9 +226,19 @@ TEST_F(TestEcPublicationAdmission, ResumesRefusedTailWithoutReplayingVerifiedBlo
 }
 
 TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPrefix) {
+  ASSERT_NO_FATAL_FAILURE(checkInterruptedExchange(std::nullopt));
+  ASSERT_NO_FATAL_FAILURE(checkInterruptedExchange(ReceiptCommitEngine::Fault::Discard));
+  ASSERT_NO_FATAL_FAILURE(checkInterruptedExchange(ReceiptCommitEngine::Fault::LoseReply));
+}
+
+void TestEcPublicationAdmission::checkInterruptedExchange(std::optional<ReceiptCommitEngine::Fault> fault) {
+  using Fault = ReceiptCommitEngine::Fault;
+  const bool retained = fault != Fault::Discard;
+  const auto label = !fault ? "normal" : retained ? "committed" : "discarded";
+  SCOPED_TRACE(label);
   auto open = request<OpenEcFileSessionReq>();
   open.createNew = true;
-  open.path = PathAt(parent_, "throw-during-drain");
+  open.path = PathAt(parent_, fmt::format("throw-during-drain-{}", label));
   open.shardBytes = kShardBytes;
   open.session = Uuid::random();
   open.rights = kEcSessionWrite;
@@ -254,6 +265,14 @@ TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPr
     std::lock_guard lock(controlFault_.mutex);
     controlFault_.publicationAck = probe;
   }
+  auto db = kv_;
+  std::shared_ptr<ReceiptCommitEngine> uncertain;
+  if (fault) {
+    auto row = ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, publish.object, publish.child);
+    uncertain = std::make_shared<ReceiptCommitEngine>(*kv_, std::move(row), *fault);
+    uncertain->armed = false;
+    db = uncertain;
+  }
   // Let endpoint 0 return its actual signed ACK. Interrupt the next
   // exchange before dispatch. No timeout or system clock adjustment.
   bool threw = false;
@@ -261,16 +280,24 @@ TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPr
     std::lock_guard lock(controlFault_.mutex);
     if (probe->calls == 1 && !threw) {
       threw = true;
+      // Arm the exact output row only after Closing committed. Drop the
+      // next receipt transaction either before or after its FDB commit.
+      if (uncertain) uncertain->armed = true;
       throw std::runtime_error("interrupted publication exchange");
     }
     return detail::EcRmwClockFault::wall();
   };
   auto route = [&](const EcV2PhysicalEndpoint &ep) { return coordinator.route(ep); };
-  auto verifier = EcRmwPublicationVerifier::create({authority_, tick, route, 1, false, 4}, kv_, *issuer,
+  auto verifier = EcRmwPublicationVerifier::create({authority_, tick, route, 1, false, 4}, db, *issuer,
                                                     storageClient_, coordinator.sharedControlKey());
   ASSERT_OK(verifier);
   auto result = blockingWait((*verifier)->verify(publish.object, owner, publish.child, control()));
-  ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_ERROR(result, fault ? TransactionCode::kMaybeCommitted : StorageCode::kEcSealOutcomeUnknown);
+  if (uncertain) {
+    ASSERT_EQ(uncertain->attempts, 1u);
+    ASSERT_EQ(uncertain->committed, retained ? 1u : 0u);
+    ASSERT_EQ(uncertain->conflicts, 0u);
+  }
   auto observe = [&] {
     auto raw = kv_->createReadWriteTransaction();
     EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
@@ -286,11 +313,13 @@ TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPr
     std::lock_guard lock(controlFault_.mutex);
     ASSERT_TRUE(threw);
     ASSERT_EQ(probe->calls, 1u);
-    probe->withhold = d.identity.endpoints.endpoints[0].placement.target;
+    if (retained) probe->withhold = d.identity.endpoints.endpoints[0].placement.target;
   }
-  ASSERT_TRUE(d.observations[0]);
-  const auto &ack = *d.observations[0];
-  ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), d, 0, ack.request, ack.ack));
+  ASSERT_EQ(d.observations[0].has_value(), retained);
+  if (retained) {
+    const auto &ack = *d.observations[0];
+    ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), d, 0, ack.request, ack.ack));
+  }
   for (size_t n = 1; n < d.observations.size(); ++n) ASSERT_FALSE(d.observations[n]);
   auto unchanged = blockingWait(metaClient_->openEcFileSession(open));
   ASSERT_OK(unchanged);
@@ -300,8 +329,9 @@ TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPr
   ASSERT_OK(completed);
   {
     std::lock_guard lock(controlFault_.mutex);
-    EXPECT_EQ(probe->calls, 12u);
+    EXPECT_EQ(probe->calls, retained ? 12u : 13u);
     EXPECT_EQ(probe->repeated, 0u);
+    RecordProperty(fmt::format("interrupted_{}_revokes", label), static_cast<int>(probe->calls));
     controlFault_.publicationAck.reset();
   }
   auto published = observe();
@@ -310,7 +340,9 @@ TEST_F(TestEcPublicationAdmission, ThrowingExchangeRetainsOnlyTheVerifiedDrainPr
   ASSERT_TRUE(published->record.drain);
   EXPECT_EQ(serde::serialize(published->record.drain->identity), serde::serialize(d.identity));
   ASSERT_TRUE(published->record.drain->observations[0]);
-  EXPECT_EQ(serde::serialize(*published->record.drain->observations[0]), serde::serialize(ack));
+  const auto &first = *published->record.drain->observations[0];
+  ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), *published->record.drain, 0, first.request, first.ack));
+  if (retained) EXPECT_EQ(serde::serialize(first), serde::serialize(*d.observations[0]));
   publish.action = EcFileAdvanceAction::CleanupChild;
   publish.outputRevocation = Uuid::random();
   publish.sourceRevocation = Uuid::random();

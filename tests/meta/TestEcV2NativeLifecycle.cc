@@ -2191,7 +2191,6 @@ struct ExpectedRepairRpcs {
 #include "EcFileOpenResolutionNativeTests.inc"
 #include "EcRmwClockNativeTests.inc"
 #include "EcRevokeClockNativeTests.inc"
-#include "EcPublicationAdmissionNativeTests.inc"
 #include "EcRmwBindConflictNativeTests.inc"
 #include "EcFileOutputNativeTests.inc"
 #include "EcFileOutputResolutionNativeTests.inc"
@@ -4748,13 +4747,15 @@ class RangeCountingTransaction : public kv::IReadWriteTransaction {
   kv::IReadWriteTransaction &inner_;
 };
 
-// One direct invocation of the production source drain per fault. No
+// One direct invocation of a source or publication drain per fault. No
 // transaction retry in the RPC client can hide a second receipt commit.
-class SourceReceiptCommitEngine final : public kv::IKVEngine {
+class ReceiptCommitEngine final : public kv::IKVEngine {
  public:
   enum class Fault { Discard, Conflict, LoseReply };
-  SourceReceiptCommitEngine(kv::IKVEngine &db, const EcTreeSourcePinIntent &pin, Fault fault)
-      : db_(db), pinKey_(ec_tree_detail::idKey(kv::KeyPrefix::EcTreeSourcePin, pin.object, pin.pin)), fault_(fault) {}
+  ReceiptCommitEngine(kv::IKVEngine &db, const EcTreeSourcePinIntent &pin, Fault fault)
+      : ReceiptCommitEngine(db, ec_tree_detail::idKey(kv::KeyPrefix::EcTreeSourcePin, pin.object, pin.pin), fault) {}
+  ReceiptCommitEngine(kv::IKVEngine &db, std::string key, Fault fault)
+      : db_(db), receiptKey_(std::move(key)), fault_(fault) {}
   std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
     return db_.createReadonlyTransaction();
   }
@@ -4771,26 +4772,26 @@ class SourceReceiptCommitEngine final : public kv::IKVEngine {
  private:
   class ReceiptTransaction final : public RangeCountingTransaction {
    public:
-    ReceiptTransaction(SourceReceiptCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
+    ReceiptTransaction(ReceiptCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
         : RangeCountingTransaction(*raw), parent_(parent), raw_(std::move(raw)) {}
     CoTryTask<void> set(std::string_view k, std::string_view v) override {
-      if (k != parent_.pinKey_) co_return makeError(StatusCode::kDataCorruption);
+      if (k != parent_.receiptKey_) co_return makeError(StatusCode::kDataCorruption);
       co_return co_await RangeCountingTransaction::set(k, v);
     }
     CoTryTask<void> commit() override {
-      // Retirement lookup does not write in this test.
+      // Other read-only observations never consume the injected failure.
       if (!sets && !clears) co_return co_await RangeCountingTransaction::commit();
       if (sets != 1 || clears || ++parent_.attempts != 1) co_return makeError(StatusCode::kDataCorruption);
       if (parent_.fault_ == Fault::Discard) co_return makeError(TransactionCode::kMaybeCommitted);
       if (parent_.fault_ == Fault::Conflict) {
         // Write the original bytes from a second FDB transaction after
-        // the first has read the source. No fabricated conflict status.
+        // the first has read the record. No fabricated conflict status.
         auto racing = parent_.db_.createReadWriteTransaction();
         if (!racing) co_return makeError(StatusCode::kKVStoreNotFound);
-        auto before = co_await racing->get(parent_.pinKey_);
+        auto before = co_await racing->get(parent_.receiptKey_);
         CO_RETURN_ON_ERROR(before);
         if (!*before) co_return makeError(StatusCode::kDataCorruption);
-        CO_RETURN_ON_ERROR(co_await racing->set(parent_.pinKey_, **before));
+        CO_RETURN_ON_ERROR(co_await racing->set(parent_.receiptKey_, **before));
         CO_RETURN_ON_ERROR(co_await racing->commit());
       }
       auto outcome = co_await RangeCountingTransaction::commit();
@@ -4804,18 +4805,20 @@ class SourceReceiptCommitEngine final : public kv::IKVEngine {
     }
 
    private:
-    SourceReceiptCommitEngine &parent_;
+    ReceiptCommitEngine &parent_;
     std::unique_ptr<kv::IReadWriteTransaction> raw_;
   };
   kv::IKVEngine &db_;
-  const std::string pinKey_;
+  const std::string receiptKey_;
   const Fault fault_;
 };
+
+#include "EcPublicationAdmissionNativeTests.inc"
 
 TEST_F(TestEcFileNativeRepair, SourceBatchUnknownCommitRecoversOnlyDurableAcks) {
   using namespace hf3fs::client::ec;
   using Tx = EcFileTreeTxnBudget;
-  using Fault = SourceReceiptCommitEngine::Fault;
+  using Fault = ReceiptCommitEngine::Fault;
   auto open = request<OpenEcFileSessionReq>();
   open.createNew = true;
   open.path = PathAt(parent_, "receipt-commit");
@@ -4876,7 +4879,7 @@ TEST_F(TestEcFileNativeRepair, SourceBatchUnknownCommitRecoversOnlyDurableAcks) 
     ASSERT_TRUE(initial->drain);
     ASSERT_EQ(initial->state, EcTreeSourcePinState::Closing);
     for (size_t n = 0; n < 12; ++n) ASSERT_FALSE(ecTerminalAt(*initial->drain, n));
-    SourceReceiptCommitEngine engine(*kv_, pin, fault);
+    ReceiptCommitEngine engine(*kv_, pin, fault);
     const auto before = revokes();
     auto result = blockingWait(ec_tree_detail::drainMutationSource(
         engine, Tx::Profile::Repair, *storageClient_, **key, pin, *initial->drain, now, control(), 4));

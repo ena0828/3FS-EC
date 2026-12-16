@@ -11,7 +11,7 @@ class TestEcTreeReadBatch : public TestEcFileNativeWrite {
 
 TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersReceipts) {
   using Catalog = EcFileTreeReadCatalog;
-  using Fault = SourceReceiptCommitEngine::Fault;
+  using Fault = ReceiptCommitEngine::Fault;
   using Events = std::vector<std::pair<size_t, size_t>>;
   ASSERT_EQ(metaConfig_.ec_tree_read_ack_batch(), 4u);
   auto open = request<OpenEcFileSessionReq>();
@@ -130,7 +130,7 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
 
   for (auto fault : {Fault::Discard, Fault::LoseReply}) {
     SCOPED_TRACE(fault == Fault::Discard ? "discard" : "commit without response");
-    auto engine = std::make_shared<SourceReceiptCommitEngine>(*kv_, probe->pin, fault);
+    auto engine = std::make_shared<ReceiptCommitEngine>(*kv_, probe->pin, fault);
     engine->armed = false;  // Meta initialization may maintain its own GC directory.
     auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, engine, mgmtd_, storageClient_, nullptr);
     ASSERT_OK(blockingWait(peer->init(std::nullopt)));
