@@ -181,6 +181,41 @@ class PortableExperiments(unittest.TestCase):
                 with self.subTest(rejected=action), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     file_command.parser().parse_args(["--root", str(root), action, "--run-dir", str(run), "--metrics"])
 
+    def test_helper_auto_sources_only_for_new_repairs(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent).resolve()
+            (root / "cluster.json").write_text(json.dumps({"root": str(root), "file_api": True}))
+            parser = file_command.parser()
+            run = root / "new repair"
+            fixed = "10,9,8,7,6,5,4,3,2,1"
+
+            def command(action, *options):
+                args = ["--root", str(root), action, "--run-dir", str(run), *options]
+                return file_command.command(parser.parse_args(args))
+
+            for action in ("repair", "prepare-repair"):
+                common = ["--session", str(root / "session"), "--stripe", "9", "--targets", "0,11", "--strategy"]
+                for strategy in ("central", "pipeline", "helper"):
+                    manual = command(action, *common, strategy, "--sources", fixed)
+                    self.assertIn("--config.repair_source_order=" + fixed, manual)
+                    if strategy != "helper":
+                        for extra in ([], ["--sources", "auto"]):
+                            with self.subTest(action=action, strategy=strategy, extra=extra), self.assertRaises(ValueError):
+                                command(action, *common, strategy, *extra)
+                helper = [*common, "helper", "--delivery", "direct", "--layout", "shared"]
+                automatic = command(action, *helper)
+                self.assertEqual(automatic, command(action, *helper, "--sources", "auto"))
+                self.assertEqual(automatic.count("--config.repair_source_order=auto"), 1)
+                self.assertFalse(any(v.startswith("--config.repair_read_run_dir=") for v in automatic))
+                for bad in ("", "AUTO", "auto,1", "1,2,3,4,5,6,7,8,9,9"):
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        command(action, *helper, "--sources", bad)
+            for action in ("resume-repair", "query-repair", "close-repair-debt"):
+                self.assertFalse(any(v.startswith("--config.repair_source_order=") for v in command(action)))
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    command(action, "--sources", "auto")
+            self.assertFalse(run.exists())
+
     def test_file_wrapper_preserves_paths_and_decimal_arguments_without_creating_runs(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent).resolve()
