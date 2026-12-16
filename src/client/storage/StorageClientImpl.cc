@@ -1064,7 +1064,9 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
     const auto left = ecTimeLeft(*control);
     if (left <= left.zero()) co_return makeError(StorageClientCode::kTimeout);
     if (control->cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-    requestCtx.requestTimeout = Duration(left);
+    // The low-level timeout may already include a shorter per-call limit.
+    requestCtx.requestTimeout = std::min(requestCtx.requestTimeout, Duration(left));
+    if (requestCtx.requestTimeout <= Duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     options.timeout = requestCtx.requestTimeout;
     options.firstWrite = std::make_shared<EcQueuedSend>(*control, requestCtx.legacyEcDeadline);
   }
@@ -2723,7 +2725,8 @@ decltype(auto) ecRequest(WireReq &wire) {
 // wait to the original local timer. Only a correlated application refusal
 // sets delay, never an outer transport status or an uncertain durable outcome.
 struct EcFragmentAttempt {
-  std::chrono::steady_clock::time_point deadline;
+  // The joined authorizedFragment coroutine owns this value across both attempts.
+  const EcRequestControl &control;
   std::optional<std::chrono::milliseconds> delay{};
 
   // Limit each queue wait separately. Never cancel a dispatched legacy
@@ -2733,7 +2736,7 @@ struct EcFragmentAttempt {
       co_await permit.coWait();
       co_return Void{};
     }
-    const auto left = attempt->deadline - std::chrono::steady_clock::now();
+    const auto left = ecTimeLeft(attempt->control);
     if (left <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     if (permit.tryWait()) co_return Void{};
     try {
@@ -2742,15 +2745,17 @@ struct EcFragmentAttempt {
     } catch (const folly::FutureTimeout &) {
       co_return makeError(StorageClientCode::kTimeout);
     } catch (const OperationCancelled &) {
-      co_return makeError(std::chrono::steady_clock::now() >= attempt->deadline ? StorageClientCode::kTimeout
-                                                                               : StorageClientCode::kRequestCanceled);
+      co_return makeError(ecTimeLeft(attempt->control) <= std::chrono::steady_clock::duration::zero()
+                              ? StorageClientCode::kTimeout
+                              : StorageClientCode::kRequestCanceled);
     }
   }
 
   Result<Void> beforeDispatch(ClientRequestContext &ctx) const {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) return makeError(StorageClientCode::kTimeout);
-    ctx.requestTimeout = Duration(deadline - now);
+    const auto left = ecTimeLeft(control);
+    if (left <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
+    ctx.requestTimeout = Duration(left);
+    ctx.ecControl = &control;
     return Void{};
   }
 
@@ -2772,7 +2777,7 @@ Semaphore &fragmentActivationWaiters() {
 
 template <class Output, class Submit>
 CoTryTask<Output> authorizedFragment(EcRequestControl control, Submit submit) {
-  EcFragmentAttempt attempt{control.deadline};
+  EcFragmentAttempt attempt{control};
   auto first = co_await submit(attempt);
   if (!attempt.delay) co_return first;
   {
@@ -2877,10 +2882,12 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
   constexpr bool authorized = std::is_same_v<WireReq, EcAuthorizedReadReq>;
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   CO_RETURN_ON_ERROR(req.validate());
-  const auto checkControl = [control]() -> Result<Void> {
-    if (!control) return Void{};
-    if (std::chrono::steady_clock::now() >= control->deadline) return makeError(StorageClientCode::kTimeout);
-    if (control->cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+  // A legacy authorized attempt also has a local deadline. Its transport
+  // selection stays automatic unless the caller supplies an explicit policy.
+  const auto checkControl = [budget = attempt ? &attempt->control : control]() -> Result<Void> {
+    if (!budget) return Void{};
+    if (ecTimeLeft(*budget) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
+    if (budget->cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
     return Void{};
   };
   CO_RETURN_ON_ERROR(checkControl());
@@ -2920,12 +2927,13 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
     else
       return &StorageMessenger::readEcFragment;
   }();
-  if (control) {
+  if (attempt) {
+    CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
+  } else if (control) {
     CO_RETURN_ON_ERROR(checkControl());
-    requestCtx.requestTimeout = Duration(control->deadline - std::chrono::steady_clock::now());
+    requestCtx.requestTimeout = Duration(ecTimeLeft(*control));
     requestCtx.ecControl = control;
   }
-  if (attempt) CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
   auto response = co_await callMessengerMethod<WireReq, EcReadRsp, method>(
       messenger_, requestCtx, *nodeInfo, wireRequest, 1, nullptr, true,
       control && control->transport == EcTransportPolicy::TcpOnly,
@@ -2961,6 +2969,7 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
   if (checksum != request.checksum) {
     co_return makeError(StorageClientCode::kChecksumMismatch, "EC read payload checksum verification failed");
   }
+  CO_RETURN_ON_ERROR(checkControl());
   co_return std::move(result);
 }
 
@@ -3582,6 +3591,7 @@ CoTryTask<EcGcAbsentAck> StorageClientImpl::exchangeEcGcAbsentControlled(EcGcAbs
     if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     const DebugOptions debug;
     ClientRequestContext context(MethodType::exchangeEcGcAbsent, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+    context.ecControl = &control;
     // Resolve only the signed historical node's selected transport; no current
     // chain/target failover and no retry after dispatch. Waiter owns its timer.
     auto response = co_await folly::coro::co_withCancellation(
@@ -3654,6 +3664,7 @@ CoTryTask<EcGcAbsentDiscoveryObservation> StorageClientImpl::getEcGcAbsentCapabi
   const DebugOptions debug;
   ClientRequestContext
       context(MethodType::getEcGcAbsentCapability, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+  context.ecControl = &control;
   // No asynchronous task is detached. Once dispatched, the native Waiter owns
   // its finite timer and the coroutine retains request/key until it returns.
   auto response = co_await callMessengerMethod<EcGcAbsentDiscoveryRequest, EcGcAbsentDiscoveryRsp,
@@ -3722,6 +3733,7 @@ CoTryTask<EcGcAck> StorageClientImpl::exchangeEcGcControlled(EcGcRequest request
     if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     const DebugOptions debug;
     ClientRequestContext context(MethodType::exchangeEcGc, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+    context.ecControl = &control;
     // Resolve only the signed historical node's selected transport; no current
     // chain/target failover and no retry after dispatch. Waiter owns its timer.
     auto response = co_await folly::coro::co_withCancellation(
@@ -3798,6 +3810,7 @@ CoTryTask<EcTargetRetirementObservation> StorageClientImpl::controlEcTargetRetir
   ClientRequestContext context(action == EcTargetRetirementAction::Prepare ? MethodType::prepareEcTargetRetirement
                                                                          : MethodType::queryEcTargetRetirement,
                                flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+  context.ecControl = &control;
   bool dispatched = false;
   Result<EcTargetRetirementRsp> response = makeError(StorageClientCode::kNotInitialized);
   try {
@@ -3878,6 +3891,7 @@ CoTryTask<EcTargetDiscoveryObservation> StorageClientImpl::getEcTargetIdentityCo
   const DebugOptions debug;
   ClientRequestContext
       context(MethodType::getEcTargetIdentity, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+  context.ecControl = &control;
   // No asynchronous task is detached. Once dispatched, the native Waiter owns
   // its finite timer and the coroutine retains request/key until it returns.
   auto response = co_await callMessengerMethod<EcTargetDiscoveryRequest, EcTargetDiscoveryRsp,
@@ -3932,6 +3946,7 @@ CoTryTask<EcGcDiscoveryObservation> StorageClientImpl::getEcGcCapabilityControll
   const DebugOptions debug;
   ClientRequestContext
       context(MethodType::getEcGcCapability, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
+  context.ecControl = &control;
   // No asynchronous task is detached. Once dispatched, the native Waiter owns
   // its finite timer and the coroutine retains request/key until it returns.
   auto response = co_await callMessengerMethod<EcGcDiscoveryRequest, EcGcDiscoveryRsp,
@@ -3983,6 +3998,7 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::controlEcScope(const EcScopeCont
     const auto now = std::chrono::steady_clock::now();
     if (control->deadline <= now) co_return makeError(StorageClientCode::kTimeout);
     context.requestTimeout = std::min(context.requestTimeout, Duration(control->deadline - now));
+    context.ecControl = control;
   }
   // Resolve only the exact signed node's address. Do not replace the persisted
   // instance using a chain's current owner or require SERVING/heartbeat state.
