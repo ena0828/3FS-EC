@@ -103,7 +103,11 @@ impl RocksDB {
         let mut read_options = rocksdb::ReadOptions::default();
         read_options.fill_cache(fill);
         read_options.set_readahead_size(Size::mebibyte(4).into());
-        RocksDBIterator(self.db.raw_iterator_opt(read_options))
+        RocksDBIterator(
+            self.db.raw_iterator_opt(read_options),
+            #[cfg(test)]
+            IterationFault::None,
+        )
     }
 }
 
@@ -113,9 +117,25 @@ impl Drop for RocksDB {
     }
 }
 
-pub struct RocksDBIterator<'a>(rocksdb::DBRawIterator<'a>);
+#[cfg(test)]
+#[derive(PartialEq)]
+enum IterationFault {
+    None,
+    Armed,
+    Failed,
+}
+
+pub struct RocksDBIterator<'a>(
+    rocksdb::DBRawIterator<'a>,
+    #[cfg(test)] IterationFault,
+);
 
 impl RocksDBIterator<'_> {
+    #[cfg(test)]
+    pub(crate) fn fail_next_advance_for_test(&mut self) {
+        self.1 = IterationFault::Armed;
+    }
+
     pub fn iterate<P, Fn>(&mut self, prefix: P, mut func: Fn) -> Result<usize>
     where
         P: AsRef<[u8]>,
@@ -142,24 +162,45 @@ impl RocksDBIterator<'_> {
     }
 
     pub fn valid(&self) -> bool {
+        #[cfg(test)]
+        if self.1 == IterationFault::Failed {
+            return false;
+        }
         self.0.valid()
     }
 
     pub fn status(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.1 == IterationFault::Failed {
+            return Err(Error::RocksDBError("injected iterator I/O error".into()));
+        }
         self.0
             .status()
             .map_err(|e| Error::RocksDBError(e.to_string()))
     }
 
     pub fn next(&mut self) {
+        #[cfg(test)]
+        if self.1 == IterationFault::Armed {
+            self.1 = IterationFault::Failed;
+            return;
+        }
         self.0.next();
     }
 
     pub fn key(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        if self.1 == IterationFault::Failed {
+            return None;
+        }
         self.0.key()
     }
 
     pub fn value(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        if self.1 == IterationFault::Failed {
+            return None;
+        }
         self.0.value()
     }
 }

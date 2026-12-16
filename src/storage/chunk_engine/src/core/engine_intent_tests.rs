@@ -99,6 +99,163 @@ fn direct(present: bool, reopen: bool) {
     absent(&reopened, base.as_ref(), &candidate);
 }
 
+fn read_exact_record(engine: &Engine, key: MetaKey) -> Option<Vec<u8>> {
+    let mut it = engine.meta_store.iterator();
+    it.seek(key.as_ref()).unwrap();
+    let value = (it.key() == Some(key.as_ref())).then(|| it.value().unwrap().to_vec());
+    it.status().unwrap();
+    value
+}
+
+fn inject_legacy_record(engine: &Engine, id: &[u8], meta: &ChunkMeta) {
+    let bytes: derse::DownwardBytes = derse::Serialize::serialize(meta).unwrap();
+    let mut batch = RocksDB::new_write_batch();
+    batch.put(MetaKey::writing_chunk_key(id), bytes.as_slice());
+    engine.meta_store.write(batch, true).unwrap();
+}
+
+// Exercise the startup preflight directly. An invalid pending record must
+// never mutate a committed reverse index or allocator bitmap, even if a later
+// part of Engine::open would discover the inconsistency and reject startup.
+fn rejected_before_occupancy(engine: &Engine, pos: Position) {
+    let snapshot = || {
+        (
+            read_exact_record(engine, MetaKey::pos_to_chunk_key(pos)),
+            read_exact_record(engine, MetaKey::group_bits_key(pos.group_id())),
+        )
+    };
+    let before = snapshot();
+    let result = engine.meta_store.reserve_pending_positions();
+    assert_eq!(snapshot(), before, "a rejected record changed position ownership");
+    assert!(result.is_err());
+}
+
+#[test]
+fn legacy_record_cannot_borrow_another_prefix_committed_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let mut meta = seed(&engine);
+    let pos = meta.pos;
+    assert_eq!(
+        read_exact_record(&engine, MetaKey::pos_to_chunk_key(pos)).as_deref(),
+        Some(KEY)
+    );
+    meta.uncommitted = true;
+    inject_legacy_record(&engine, b"ed-foreign", &meta);
+    rejected_before_occupancy(&engine, pos);
+    assert_eq!(committed_bytes(&engine, KEY), DATA);
+}
+
+#[test]
+fn allocated_bit_without_reverse_owner_is_not_a_free_pending_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let mut meta = seed(&engine);
+    let pos = meta.pos;
+    let mut batch = RocksDB::new_write_batch();
+    batch.delete(MetaKey::pos_to_chunk_key(pos));
+    engine.meta_store.write(batch, true).unwrap();
+    let bits = read_exact_record(&engine, MetaKey::group_bits_key(pos.group_id())).unwrap();
+    assert!(GroupState::from(&bits).unwrap().check(pos.index()));
+    meta.uncommitted = true;
+    inject_legacy_record(&engine, b"ed-foreign", &meta);
+    rejected_before_occupancy(&engine, pos);
+}
+
+#[test]
+fn distinct_pending_keys_must_have_distinct_positions_before_any_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let owner = prepare(&engine, KEY, DATA).unwrap();
+    let meta = owner.meta().clone();
+    drop(owner);
+    inject_legacy_record(&engine, b"ed-mirror", &meta);
+    rejected_before_occupancy(&engine, meta.pos);
+}
+
+#[test]
+fn malformed_pending_position_is_rejected_before_writing_the_reverse_index() {
+    for invalid_size in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&config(dir.path())).unwrap();
+        let owner = prepare(&engine, KEY, DATA).unwrap();
+        let mut meta = owner.meta().clone();
+        drop(owner);
+        if invalid_size {
+            meta.pos = Position::from(0u64);
+        } else {
+            meta.len = meta.pos.chunk_size().0 as u32 + 1;
+        }
+        inject_legacy_record(&engine, KEY, &meta);
+        rejected_before_occupancy(&engine, meta.pos);
+    }
+}
+
+#[test]
+fn repeated_reservation_of_the_same_pending_owner_survives_interrupted_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let owner = prepare(&engine, KEY, DATA).unwrap();
+    let pos = owner.meta().pos;
+    drop(owner);
+    let first = engine.meta_store.reserve_pending_positions().unwrap();
+    assert_eq!(first.len(), 1);
+    drop(first);
+    // Same state as an interrupted startup between reserve and vacate.
+    assert_eq!(
+        read_exact_record(&engine, MetaKey::pos_to_chunk_key(pos)).as_deref(),
+        Some(KEY)
+    );
+    let second = engine.meta_store.reserve_pending_positions().unwrap();
+    assert_eq!(second.len(), 1);
+    engine
+        .meta_store
+        .vacate_uncommitted_positions(second.into_iter().map(PendingPosition::into_position))
+        .unwrap();
+    no_key(&engine, MetaKey::pos_to_chunk_key(pos));
+    let bits = read_exact_record(&engine, MetaKey::group_bits_key(pos.group_id())).unwrap();
+    assert!(!GroupState::from(&bits).unwrap().check(pos.index()));
+    engine.handle_uncommitted_chunks(PREFIX, 12).unwrap();
+    assert_eq!(committed_bytes(&engine, KEY), DATA);
+}
+
+#[test]
+fn startup_recovers_after_reservation_but_before_allocator_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let pos = {
+        let engine = Engine::open(&cfg).unwrap();
+        let owner = prepare(&engine, KEY, DATA).unwrap();
+        let pos = owner.meta().pos;
+        drop(owner);
+        let reserved = engine.meta_store.reserve_pending_positions().unwrap();
+        assert_eq!(reserved.len(), 1);
+        pos
+    };
+    let engine = Engine::open(&cfg).unwrap();
+    no_key(&engine, MetaKey::pos_to_chunk_key(pos));
+    let next = prepare(&engine, b"ed-second", b"other").unwrap();
+    assert_ne!(next.meta().pos, pos);
+    engine.commit_chunk(next, true).unwrap();
+    engine.handle_uncommitted_chunks(PREFIX, 12).unwrap();
+    assert_eq!(committed_bytes(&engine, KEY), DATA);
+    assert_eq!(committed_bytes(&engine, b"ed-second"), b"other");
+    assert_eq!(engine.get(KEY).unwrap().unwrap().meta().pos, pos);
+}
+
+#[test]
+fn a_reverse_entry_alone_does_not_certify_an_interrupted_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    let owner = prepare(&engine, KEY, DATA).unwrap();
+    let pos = owner.meta().pos;
+    drop(owner);
+    let mut batch = RocksDB::new_write_batch();
+    batch.put(MetaKey::pos_to_chunk_key(pos), KEY);
+    engine.meta_store.write(batch, true).unwrap();
+    rejected_before_occupancy(&engine, pos);
+}
+
 #[test]
 fn existing_key_in_memory() {
     direct(true, false);
@@ -215,6 +372,24 @@ fn ordinary_truncation_to_the_same_length_keeps_the_key() {
     assert!(reopened.query_uncommitted_chunks(PREFIX).unwrap().is_empty());
 }
 
+#[test]
+fn a_failed_iterator_advance_must_not_return_a_partial_sync_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    for id in [KEY, b"ec-next"] {
+        let owner = prepare(&engine, id, DATA).unwrap();
+        engine.commit_chunk(owner, true).unwrap();
+    }
+    assert_eq!(engine.query_all_chunks(PREFIX).unwrap().len(), 2);
+    let mut it = engine.meta_store.iterator();
+    it.fail_next_advance_for_test();
+    let rows = engine
+        .meta_store
+        .query_chunks_from_iterator(it, PREFIX, PREFIX, u64::MAX);
+    assert!(matches!(rows, Err(Error::RocksDBError(_))));
+    assert_eq!(engine.query_all_chunks(PREFIX).unwrap().len(), 2);
+}
+
 fn legacy_receiver(remove: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path());
@@ -329,6 +504,99 @@ fn one_ambiguous_entry_withholds_only_its_own_prefix() {
     assert!(final_state.get(KEY).unwrap().is_none());
     assert_eq!(committed_bytes(&final_state, b"ec-put"), b"one");
     assert_eq!(committed_bytes(&final_state, b"ed-put"), b"two");
+}
+
+#[test]
+fn late_intent_mismatch_crc_error_or_truncation_cannot_publish_an_earlier_key() {
+    const OTHER: &[u8] = b"ec-another";
+    for fault in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&config(dir.path())).unwrap();
+        seed(&engine);
+        pending_delete(&engine, true);
+        drop(prepare(&engine, OTHER, b"new").unwrap());
+        // Make the final in-memory entry the bad one regardless of hash order.
+        let (id, op, meta) = {
+            let entries = engine.writing_list.get(PREFIX).unwrap();
+            let (id, owner) = entries.iter().last().unwrap();
+            (id.clone(), owner.intent, owner.chunk.meta().clone())
+        };
+        let read = || {
+            let key = MetaKey::writing_chunk_key(&id);
+            let mut it = engine.meta_store.iterator();
+            it.seek(key.as_ref()).unwrap();
+            assert_eq!(it.key(), Some(key.as_ref()));
+            it.value().unwrap().to_vec()
+        };
+        let write = |bytes: &[u8]| {
+            let mut batch = RocksDB::new_write_batch();
+            batch.put(MetaKey::writing_chunk_key(&id), bytes);
+            engine.meta_store.write(batch, true).unwrap();
+        };
+        let original = read();
+        match fault {
+            0 => {
+                let other_op = match op {
+                    WriteIntent::Put => WriteIntent::Remove,
+                    WriteIntent::Remove => WriteIntent::Put,
+                    WriteIntent::Untagged => unreachable!(),
+                };
+                engine
+                    .meta_store
+                    .persist_pending_write(&id, &meta, other_op)
+                    .unwrap();
+            }
+            1 => {
+                let mut flipped = original.clone();
+                flipped[1] ^= 1;
+                write(&flipped);
+            }
+            _ => write(&original[..original.len() - 1]),
+        }
+        let damaged = read();
+        for grant in [None, Some(12)] {
+            assert!(engine.recover_prefix(PREFIX, grant).is_err());
+            assert_eq!(read(), damaged);
+            assert_eq!(committed_bytes(&engine, KEY), DATA);
+            assert!(engine.get(OTHER).unwrap().is_none());
+            let list = engine.writing_list.get(PREFIX).unwrap();
+            assert_eq!(list.len(), 2);
+            assert!(list.values().all(|entry| entry.abort));
+        }
+        write(&original);
+        assert_eq!(engine.handle_uncommitted_chunks(PREFIX, 13).unwrap().len(), 2);
+        assert!(engine.get(KEY).unwrap().is_none());
+        assert_eq!(committed_bytes(&engine, OTHER), b"new");
+    }
+}
+
+#[test]
+fn immutable_preparation_keeps_the_legacy_bytes_even_with_an_empty_context_tag() {
+    for tag in [b"".as_slice(), b"immutable-id"] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(&config(dir.path())).unwrap();
+        let mut req = UpdateReq {
+            length: DATA.len() as u32,
+            checksum: crc32c::crc32c(DATA),
+            create_new: true,
+            ..Default::default()
+        };
+        let guard = engine.meta_cache.entry_by_ref(KEY);
+        let owner = engine
+            .prepare_update_chunk(KEY, &mut req, DATA, None, Some(tag))
+            .unwrap();
+        drop(guard);
+        let expected: derse::DownwardBytes = derse::Serialize::serialize(owner.meta()).unwrap();
+        let key = MetaKey::writing_chunk_key(KEY);
+        let mut it = engine.meta_store.iterator();
+        it.seek(key.as_ref()).unwrap();
+        assert_eq!(it.key(), Some(key.as_ref()));
+        assert_eq!(it.value(), Some(expected.as_slice()));
+        assert_eq!(
+            engine.meta_store.pending_write(KEY).unwrap(),
+            Some((WriteIntent::Untagged, owner.meta().clone()))
+        );
+    }
 }
 
 #[test]
