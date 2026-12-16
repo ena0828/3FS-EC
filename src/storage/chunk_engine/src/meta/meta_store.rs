@@ -42,8 +42,15 @@ impl MetaStore {
     }
 
     pub fn get_chunk_meta(&self, chunk_id: &[u8]) -> Result<Option<ChunkMeta>> {
-        let chunk_meta_key = MetaKey::chunk_meta_key(chunk_id);
-        let value = self.rocksdb.get(chunk_meta_key)?;
+        self.read_meta(MetaKey::chunk_meta_key(chunk_id))
+    }
+
+    pub(crate) fn get_writing_chunk_meta(&self, chunk_id: &[u8]) -> Result<Option<ChunkMeta>> {
+        self.read_meta(MetaKey::writing_chunk_key(chunk_id))
+    }
+
+    fn read_meta(&self, key: MetaKey) -> Result<Option<ChunkMeta>> {
+        let value = self.rocksdb.get(key)?;
 
         if let Some(value) = value {
             Ok(Some(

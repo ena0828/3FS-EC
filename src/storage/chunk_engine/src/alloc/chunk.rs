@@ -34,6 +34,12 @@ impl Chunk {
         &self.meta
     }
 
+    /// Engine operations must propagate a failed position reference before
+    /// publishing metadata. Cloning an Arc never needs a new position reference.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        self.allocator.try_reference(self.meta.clone(), false)
+    }
+
     pub fn capacity(&self) -> u32 {
         self.meta.pos.chunk_size().into()
     }

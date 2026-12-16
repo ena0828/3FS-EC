@@ -863,7 +863,7 @@ impl Engine {
 
         // 4. do update.
         let mut new_chunk = match old_chunk {
-            Some(old_chunk) if req.is_remove => old_chunk.as_ref().clone(),
+            Some(old_chunk) if req.is_remove => old_chunk.as_ref().try_clone()?,
             Some(old_chunk)
                 if req.is_syncing
                     || (req.length > 0 && req.offset < old_chunk.meta().len)
@@ -880,7 +880,7 @@ impl Engine {
                 )?
             }
             Some(old_chunk) => {
-                let mut new_chunk = old_chunk.as_ref().clone();
+                let mut new_chunk = old_chunk.as_ref().try_clone()?;
                 new_chunk.safe_write(
                     data,
                     req.offset,
@@ -920,6 +920,10 @@ impl Engine {
             new_chunk.set_etag(etag);
         }
 
+        let holder = WritingHolder {
+            chunk: new_chunk.try_clone()?,
+            abort: false,
+        };
         let prefix: Bytes = chunk_id[..self.prefix_len].into();
         let mut writing_list = self.writing_list.entry(prefix).or_default();
         match writing_list.entry(chunk_id.into()) {
@@ -937,12 +941,7 @@ impl Engine {
                 candidates.try_reserve(1).map_err(|e| {
                     Error::MetaError(format!("cannot reserve writing-log retention: {e}"))
                 })?;
-                let replaced = occupied_entry
-                    .insert(WritingHolder {
-                        chunk: new_chunk.clone(),
-                        abort: false,
-                    })
-                    .chunk;
+                let replaced = occupied_entry.insert(holder).chunk;
                 candidates.push(replaced);
             }
             std::collections::hash_map::Entry::Occupied(occupied_entry) => {
@@ -953,10 +952,7 @@ impl Engine {
                 )));
             }
             std::collections::hash_map::Entry::Vacant(vacant_entry) => {
-                vacant_entry.insert(WritingHolder {
-                    chunk: new_chunk.clone(),
-                    abort: false,
-                });
+                vacant_entry.insert(holder);
             }
         }
         drop(writing_list);
@@ -1028,7 +1024,7 @@ impl Engine {
     ) -> Result<ChunkArc> {
         chunk.set_committed();
         let chunk_id = &chunk.chunk_id;
-        let new_chunk: ChunkArc = (&*chunk).into();
+        let new_chunk = Arc::new(chunk.chunk.try_clone()?);
 
         if chunk.is_remove {
             match self.get_with_entry(chunk_id, entry)? {
@@ -1084,9 +1080,13 @@ impl Engine {
         }
 
         let mut write_batch = RocksDB::new_write_batch();
+        // Acquire every cache reference before the one durable batch. A
+        // failed reference must leave the entire writing log recoverable.
+        let mut cache = Vec::with_capacity(chunks.len());
         for chunk in &mut chunks {
             chunk.set_committed();
             if chunk.is_remove {
+                cache.push(None);
                 match entries.get_mut(&chunk.chunk_id).unwrap().get() {
                     Some(old_chunk) => self.meta_store.remove_mut(
                         &chunk.chunk_id,
@@ -1095,9 +1095,10 @@ impl Engine {
                     )?,
                     None => self
                         .meta_store
-                        .remove_writing_chunk(&chunk.chunk_id, sync)?,
+                        .remove_writing_chunk_mut(&chunk.chunk_id, &mut write_batch),
                 }
             } else {
+                cache.push(Some(Arc::new(chunk.chunk.try_clone()?)));
                 match entries.get_mut(&chunk.chunk_id).unwrap().get() {
                     Some(old_chunk) => self.meta_store.move_chunk_mut(
                         &chunk.chunk_id,
@@ -1115,18 +1116,16 @@ impl Engine {
         }
         self.meta_store.write(write_batch, sync)?;
 
-        for chunk in &mut chunks {
+        for (chunk, next) in chunks.iter_mut().zip(cache) {
             if sync {
                 self.release_retained_writing(&chunk.chunk_id);
             }
             chunk.commit_succ();
-            if chunk.is_remove {
-                entries.get_mut(&chunk.chunk_id).unwrap().remove();
+            let entry = entries.get_mut(&chunk.chunk_id).unwrap();
+            if let Some(new_chunk) = next {
+                entry.insert(new_chunk);
             } else {
-                entries
-                    .get_mut(&chunk.chunk_id)
-                    .unwrap()
-                    .insert(chunk.deref().into());
+                entry.remove();
             }
         }
         Ok(())
@@ -1151,24 +1150,48 @@ impl Engine {
         // takes these locks in the same order.
         let retained = self.lock_retained_writing()?;
 
-        let mut chunks = Vec::with_capacity(writing_list.len());
-        let mut uncommitted_chunks = Vec::with_capacity(writing_list.len());
-        // commit it!
-        for (chunk_id, holder) in writing_list.iter_mut() {
-            holder.chunk.set_chain_ver(chain_ver);
-            let chunk = holder.chunk.clone();
-            chunks.push(WritingChunk {
-                chunk_id: chunk_id.clone(),
+        // A live writer (including another recovery) still owns its entry.
+        // Do not assign a second owner that could erase it on Drop.
+        if writing_list.values().any(|holder| !holder.abort) {
+            return Err(Error::InvalidArg("prefix still has active writers".into()));
+        }
+        let mut references = Vec::with_capacity(writing_list.len());
+        // WritingChunk::drop locks this same prefix. Until all fallible
+        // references have been acquired, keep only ordinary Chunk values
+        // and leave both the original metadata and ownership unchanged.
+        for (chunk_id, holder) in writing_list.iter() {
+            references.push((chunk_id.clone(), holder.chunk.try_clone()?));
+        }
+        for holder in writing_list.values_mut() {
+            holder.abort = false;
+        }
+        drop(retained);
+        drop(writing_list);
+        let mut chunks: Vec<_> = references
+            .into_iter()
+            .map(|(chunk_id, chunk)| WritingChunk {
+                chunk_id,
                 chunk,
                 list: self.writing_list.clone(),
                 prefix_len: self.prefix_len as _,
                 is_remove: false,
                 commit_succ: false,
-            });
-            uncommitted_chunks.push((chunk_id.clone(), holder.chunk.meta().clone()));
+            })
+            .collect();
+        // A failed synchronous put may have kept the old log or no log at
+        // all. Only a matching durable record can be completed in place.
+        // Do the RocksDB reads outside the prefix and retention locks.
+        let mut uncommitted_chunks = Vec::with_capacity(chunks.len());
+        for chunk in &mut chunks {
+            let persisted = self.meta_store.get_writing_chunk_meta(&chunk.chunk_id)?;
+            if persisted.as_ref() != Some(chunk.meta()) {
+                return Err(Error::MetaError(
+                    "writing log differs from the pending owner; reopen for recovery".into(),
+                ));
+            }
+            chunk.chunk.set_chain_ver(chain_ver);
+            uncommitted_chunks.push((chunk.chunk_id.clone(), chunk.meta().clone()));
         }
-        drop(retained);
-        drop(writing_list);
         self.commit_chunks(chunks, true)?;
         Ok(uncommitted_chunks)
     }
