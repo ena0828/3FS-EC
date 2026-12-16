@@ -16,10 +16,14 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
     watch.operation = value->plan->input().operationId;
     watch.selected = boundary;
     watch.frozen = conditions == StampConditions::Frozen || conditions == StampConditions::ShortDeadline;
+    watch.rollbackOnWorker = conditions == StampConditions::WorkerRollback;
     if (conditions == StampConditions::ShortCatchUp) watch.untilTick = std::chrono::milliseconds(100);
     watch.enabled.store(true, std::memory_order_relaxed);
   }
-  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&watch] { return watch.now(); });
+  auto &op = components_->storageOperator;
+  StorageEcStageAuthorizationTestAccess::clock(op, [&watch, &op] {
+    return watch.now(StorageEcStageAuthorizationTestAccess::onUpdateWorker(op));
+  });
   SCOPE_EXIT {
     StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
   };
@@ -84,7 +88,16 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
     RecordProperty("signer_incoming_issued", static_cast<int>(watch.incomingIssued[signer]));
     RecordProperty("observed_proof_issued", static_cast<int>(watch.issued));
     RecordProperty("node_clock_regressions", static_cast<int>(watch.regressions));
-    EXPECT_EQ(watch.regressions, 0u);
+    const bool rollback = conditions == StampConditions::WorkerRollback;
+    EXPECT_EQ(watch.regressions, rollback ? 1u : 0u);
+    if (clocked && (catchUp || rollback)) {
+      const size_t reads = rollback ? 5 : 10;
+      for (size_t pos = 0; pos < watch.sourceChecks.size(); ++pos)
+        EXPECT_EQ(watch.sourceChecks[pos], pos < reads ? 1u : 0u) << pos;
+      EXPECT_GT(watch.caughtUpSamples, 0u);
+    }
+    const size_t receiver = boundary == StampBoundary::Predecessor ? 4 : 8;
+    RecordProperty("receiver_worker_checks", static_cast<int>(watch.sourceChecks[receiver]));
     if (boundary == StampBoundary::Final) {
       RecordProperty("returning_verifier_incoming_issued", static_cast<int>(watch.incomingIssued[8]));
     }
@@ -99,9 +112,6 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
       RecordProperty("receiver_budget_us", static_cast<int>(watch.receiverBudgetMicros));
       EXPECT_GT(watch.receiverBudgetMicros, 0u);
       EXPECT_LT(watch.receiverBudgetMicros, 1'000'000u);
-    }
-    if (clocked && catchUp) {
-      EXPECT_GT(watch.caughtUpSamples, 0u);
     }
   }
   // Even when the previous implementation loses the small final response,
@@ -130,6 +140,14 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
 
 TEST_F(TestEcNativeRepairService, ClockedReturnAcceptsPredecessorAfterReceiverTick) {
   exerciseStampBoundary(StampBoundary::Predecessor, false, true);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnRejectsReceiverRollbackOnUpdateWorker) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, true, StampConditions::WorkerRollback);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectRejectsReceiverRollbackOnUpdateWorker) {
+  exerciseStampBoundary(StampBoundary::Predecessor, true, true, StampConditions::WorkerRollback);
 }
 
 TEST_F(TestEcNativeRepairService, ClockedReturnAcceptsFinalAfterReceiverTick) {

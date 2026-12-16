@@ -71,7 +71,7 @@ struct StageReplyDropState {
   // neighbouring authorization tick only across the selected real RPC boundary.
   struct StampClock {
     enum class Boundary { Predecessor, Final };
-    enum class Conditions { CatchUp, Frozen, ShortDeadline, ShortCatchUp };
+    enum class Conditions { CatchUp, Frozen, ShortDeadline, ShortCatchUp, WorkerRollback };
     struct Node : folly::RequestData {
       explicit Node(uint8_t position) : position(position) {}
       static const folly::RequestToken &token() {
@@ -100,6 +100,11 @@ struct StageReplyDropState {
     uint64_t receiverBudgetMicros = 0;
     std::array<uint64_t, 10> incomingIssued{};
     std::array<uint64_t, 10> lastTick{};
+    // These single-column trials have exactly one outstanding source read.
+    // Each hop waits for its own queued read before invoking the next one.
+    std::optional<uint8_t> queuedSource;
+    std::array<unsigned, 10> sourceChecks{};
+    bool rollbackOnWorker = false;
     unsigned regressions = 0;
     std::optional<std::chrono::steady_clock::time_point> firstSample, firstCaughtUp;
 
@@ -116,28 +121,39 @@ struct StageReplyDropState {
       if (!enabled.load(std::memory_order_relaxed)) return;
       std::lock_guard lock(mutex);
       if (id != operation) return;
-      if (boundary == Boundary::Predecessor && position < incomingIssued.size())
+      if (boundary == Boundary::Predecessor && position < incomingIssued.size()) {
         incomingIssued[position] = stamp;
+        queuedSource = position;
+      }
       if (selected == boundary && position == (boundary == Boundary::Predecessor ? 4 : 9)) {
         ++observations;
         issued = stamp;
         expires = expiry;
       }
     }
-    uint64_t now() {
+    uint64_t now(bool onWorker) {
       auto context = folly::RequestContext::try_get();
       auto *node = context ? dynamic_cast<Node *>(context->getContextData(Node::token())) : nullptr;
-      if (!node || node->position >= lastTick.size()) return 1001;  // Separate target/data request.
       std::lock_guard lock(mutex);
+      // The update queue transfers jobs, not the handler's request context.
+      // Consume only the pre-I/O check. Later target appends have their own clock.
+      const bool source = onWorker && queuedSource.has_value();
+      if (!source && (!node || node->position >= lastTick.size())) return 1001;
+      const auto position = source ? *queuedSource : node->position;
+      if (source) {
+        ++sourceChecks[position];
+        queuedSource.reset();
+      }
       const auto remember = [&](uint64_t tick) {
-        auto &previous = lastTick[node->position];
+        auto &previous = lastTick[position];
         if (tick < previous) ++regressions;
         previous = tick;
         return tick;
       };
-      if (node->position == (selected == Boundary::Predecessor ? 3 : 9)) return remember(1002);
+      if (position == (selected == Boundary::Predecessor ? 3 : 9)) return remember(1002);
       if (!observations) return remember(1001);
-      const bool receiver = node->position == (selected == Boundary::Predecessor ? 4 : 8);
+      const bool receiver = position == (selected == Boundary::Predecessor ? 4 : 8);
+      if (source && receiver && rollbackOnWorker) return remember(1001);
       const auto current = std::chrono::steady_clock::now();
       if (receiver && !firstSample) firstSample = current;
       if (frozen || !firstSample || current - *firstSample < untilTick) {
