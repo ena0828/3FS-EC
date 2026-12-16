@@ -1302,6 +1302,194 @@ fn test_immutable_stage_terminal_cache_is_not_lifetime_capacity() {
 }
 
 #[test]
+fn test_immutable_stage_abrupt_exit_reopens_exact_v1_and_v2_bytes() {
+    use ImmutableStageState::{Aborted, Active, Sealed};
+    use StageWritePoint::{Abort, Intent, Progress, Reservation, Seal};
+
+    const PATH: &str = "HF3FS_EC_ABRUPT_EXIT_TEST_PATH";
+    const CASE: &str = "HF3FS_EC_ABRUPT_EXIT_TEST_CASE";
+    const FILTER: &str =
+        "core::immutable_stage::tests::test_immutable_stage_abrupt_exit_reopens_exact_v1_and_v2_bytes";
+    const AFTER_WRITE: i32 = 89;
+    let exit_after_write = || -> ! {
+        // SAFETY: only the dedicated test subprocess reaches this point.
+        // Skip all destructors and atexit handlers, in particular DB close.
+        // The parent owns the directory. Kernel and device caches survive.
+        unsafe { libc::_exit(AFTER_WRITE) }
+    };
+    let key = b"ec-unclean";
+    let block = IMMUTABLE_STAGE_BLOCK_BYTES;
+    let bytes = data(block + 4097, 53);
+    let (first, tail) = bytes.split_at(block);
+    let writer = spec(&bytes, 12);
+    let id = &writer.stage_id;
+    let context = ImmutableCreateContext {
+        desired_etag: &writer.etag,
+        ..Default::default()
+    };
+    // None selects V1 publication. V2 Intent and Progress belong to one
+    // append, so the acknowledged append is counted only at Progress.
+    let points = [None, Some(Reservation), Some(Intent), Some(Progress), Some(Seal), Some(Abort)];
+    let faults = [None, Some(false), Some(true)];
+    if let Some(path) = std::env::var_os(PATH) {
+        let case: usize = std::env::var(CASE).unwrap().parse().unwrap();
+        let point = points[case / faults.len()];
+        let fault = faults[case % faults.len()];
+        let config = EngineConfig { path: path.into(), create: true, prefix_len: 2 };
+        let Some(point) = point else {
+            let engine = Engine::open(&config).unwrap();
+            if let Some(applied) = fault {
+                MetaStore::lose_next_batch_for_test(applied);
+            }
+            let result = engine.create_immutable_with_context(key, &bytes, writer.checksum, true, &context);
+            if fault.is_some() {
+                assert!(matches!(result,
+                    Err(Error::RocksDBError(ref s)) if s == "injected lost batch status"
+                ));
+            } else {
+                result.unwrap();
+            }
+            exit_after_write();
+        };
+        let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+        if point != Reservation {
+            engine.begin(key, &writer).unwrap();
+            engine.append(key, id, 0, first).unwrap();
+        }
+        if point == Seal {
+            engine.append(key, id, 1, tail).unwrap();
+        }
+        if let Some(applied) = fault {
+            inject(&engine, point, applied);
+        }
+        let result = match point {
+            Reservation => engine.begin(key, &writer).map(|_| ()),
+            Intent | Progress => engine.append(key, id, 1, tail).map(|_| ()),
+            Seal => engine.seal(key, id).map(|_| ()),
+            Abort => engine.cancel_after_fence(key, id).map(|_| ()),
+            _ => unreachable!(),
+        };
+        if let Some(applied) = fault {
+            let reason = if applied {
+                format!("test lost {point:?} confirmation after real commit")
+            } else {
+                format!("test rejected {point:?} write")
+            };
+            assert_eq!(result, Err(ImmutableStageError::OutcomeUnknown(reason)));
+        } else {
+            result.unwrap();
+        }
+        exit_after_write();
+    }
+
+    let _serial = ENGINE_TEST.lock().unwrap();
+    for (i, point) in points.into_iter().enumerate() {
+        for (j, fault) in faults.into_iter().enumerate() {
+            if point == Some(Intent) && fault.is_none() {
+                continue;
+            }
+            let (_dir, mut config) = if point.is_some() {
+                root()
+            } else {
+                let dir = tempfile::tempdir().unwrap();
+                let config = EngineConfig { path: dir.path().into(), create: true, prefix_len: 2 };
+                (dir, config)
+            };
+            let case = i * faults.len() + j;
+            eprintln!("unclean reopen: case={case} point={point:?} fault={fault:?}");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", FILTER, "--nocapture"])
+                .env(PATH, &config.path)
+                .env(CASE, case.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(AFTER_WRITE), "case {case}");
+            let applied = fault != Some(false);
+            config.create = false;
+            let Some(point) = point else {
+                let engine = Engine::open(&config).unwrap();
+                let pending = engine.meta_store.pending_write(key).unwrap();
+                assert_eq!(engine.get_immutable(key).unwrap().is_some(), applied);
+                if applied {
+                    assert!(pending.is_none());
+                } else {
+                    assert!(matches!(pending, Some((WriteIntent::Untagged, _))));
+                    assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), 0);
+                    assert!(engine.reconcile_immutable(key, writer.length, writer.checksum, &writer.etag).is_err());
+                    engine.create_immutable_with_context(key, &bytes, writer.checksum, true, &context).unwrap();
+                }
+                let chunk = engine.reconcile_immutable(key, writer.length, writer.checksum, &writer.etag).unwrap();
+                let mut read = vec![0; bytes.len()];
+                chunk.pread(&mut read, 0).unwrap();
+                assert_eq!(read, bytes);
+                assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), chunk.meta().pos.chunk_size().0);
+                assert!(engine.meta_store.pending_write(key).unwrap().is_none());
+                assert_eq!(engine.used_size().position_count, 1);
+                continue;
+            };
+
+            let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+            let full = writer.length;
+            let partial = block as u32;
+            let expected = match (point, applied) {
+                (Reservation, false) => {
+                    assert_eq!(engine.query(key, id), Err(ImmutableStageError::Missing));
+                    assert_eq!(engine.0.engine.used_size().position_count, 0);
+                    engine.begin(key, &writer).unwrap();
+                    (Active, 1, 0, false)
+                }
+                (Reservation, true) => (Active, 1, 0, false),
+                (Intent, false) | (Abort, false) => (Active, 3, partial, false),
+                (Intent, true) | (Progress, false) => (Active, 4, partial, true),
+                (Progress, true) | (Seal, false) => (Active, 5, full, false),
+                (Seal, true) => (Sealed, 6, full, false),
+                (Abort, true) => (Aborted, 4, partial, false),
+                _ => unreachable!(),
+            };
+            let mut observed = engine.query(key, id).unwrap();
+            assert_eq!(observed.needs_reconcile, point != Reservation || applied);
+            assert_eq!(
+                (observed.state, observed.revision, observed.prefix_bytes, observed.pending_block),
+                expected,
+                "case {case}"
+            );
+            let pos = position(&engine, key);
+            let charge = pos.chunk_size().0;
+            assert_eq!(engine.committed_size(b"ec").unwrap(), if expected.0 == Sealed { charge } else { 0 });
+            if expected.0 != Sealed {
+                assert_eq!(engine.read_sealed_block(key, id, 0), Err(ImmutableStageError::NotActive));
+            }
+            observed.needs_reconcile = false;
+            assert_eq!(engine.reconcile(key, id).unwrap(), observed);
+            if point == Abort {
+                assert_eq!(engine.cancel_after_fence(key, id).unwrap().state, Aborted);
+                assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+                assert_eq!(engine.0.engine.used_size().position_count, 0);
+                continue;
+            }
+            if observed.pending_block {
+                let mut wrong = tail.to_vec();
+                wrong[0] ^= 1;
+                assert_eq!(engine.append(key, id, 1, &wrong), Err(ImmutableStageError::Conflict));
+            }
+            // Send only missing data. Rewriting the whole fragment would mask
+            // a damaged completed block or an incorrect resume boundary.
+            if observed.prefix_bytes == 0 {
+                engine.append(key, id, 0, first).unwrap();
+            }
+            if observed.prefix_bytes < full {
+                engine.append(key, id, 1, tail).unwrap();
+            }
+            assert_eq!(engine.seal(key, id).unwrap().pos, pos);
+            assert_eq!(engine.read_sealed_block(key, id, 0).unwrap(), first);
+            assert_eq!(engine.read_sealed_block(key, id, 1).unwrap(), tail);
+            assert_eq!(engine.committed_size(b"ec").unwrap(), charge);
+            assert_eq!(engine.0.engine.used_size().position_count, 1);
+        }
+    }
+}
+
+#[test]
 fn test_immutable_stage_process_exit_recovery() {
     const CHILD_PATH: &str = "HF3FS_IMMUTABLE_STAGE_TEST_CHILD";
     const CHILD_READY: &str = "HF3FS_IMMUTABLE_STAGE_TEST_READY";
