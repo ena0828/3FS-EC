@@ -1644,7 +1644,10 @@ void recordRepairBudget(const std::string &prefix, const Tx::Usage &usage) {
 }
 
 template <class Catalog>
-void checkDrainAckBatches(Fixture &f, const EcFileRepairIntent &i, const Uuid &authority) {
+void checkDrainAckBatches(Fixture &f,
+                          const EcFileRepairIntent &i,
+                          const Uuid &authority,
+                          std::span<const EcV2PhysicalEndpoint> expected) {
   folly::test::TemporaryDirectory keys;
   const auto path = keys.path() / "control.key";
   const std::string raw(32, 'D');
@@ -1658,9 +1661,14 @@ void checkDrainAckBatches(Fixture &f, const EcFileRepairIntent &i, const Uuid &a
       Tx::Profile::Repair);
   ASSERT_OK(closing);
   const size_t count = closing->identity.endpoints.count;
-  ASSERT_GE(count, 11);
+  ASSERT_EQ(count, expected.size());
+  ASSERT_LE(count, closing->identity.endpoints.endpoints.size());
+  ASSERT_EQ(closing->identity.clusterAuthority, authority);
+  ASSERT_EQ(closing->identity.revocationId, revoke);
+  ASSERT_EQ(closing->identity.scopeId, i.child);
   std::vector<EcIndexedDrainAck> replies;
   for (size_t n = 0; n < count; ++n) {
+    ASSERT_EQ(closing->identity.endpoints.endpoints[n], expected[n]);
     auto reply = gcBudgetObservation(*closing, n, **key, raw);
     ASSERT_OK(reply);
     replies.push_back({n, std::move(*reply)});
@@ -1682,9 +1690,66 @@ void checkDrainAckBatches(Fixture &f, const EcFileRepairIntent &i, const Uuid &a
                         Tx::Profile::Repair);
   };
 
-  const auto first = Batch(replies).first(8);
   auto copy = *closing;
   ASSERT_ERROR(persist({}), StatusCode::kInvalidArg);
+  ASSERT_ERROR(finish(), StatusCode::kTokenStale);
+  if (i.version == kEcSharedFileRepairVersion) {
+    // V2 grants the child scope only to replacements. The ten sources
+    // remain under the separate read pin and must not appear in this drain.
+    ASSERT_EQ(count, i.replacementMask == 1 ? 1u : 2u);
+    const auto last = count - 1;
+    auto invalid = replies;
+    invalid.push_back(replies[0]);
+    ASSERT_ERROR(persist(invalid), StatusCode::kInvalidArg);
+    invalid = replies;
+    invalid[last].index = count;
+    ASSERT_ERROR(persist(invalid), StatusCode::kInvalidArg);
+    auto other = *closing;
+    other.identity.revocationId = Uuid::random();
+    auto unrelated = gcBudgetObservation(other, last, **key, raw);
+    ASSERT_OK(unrelated);
+    invalid = replies;
+    invalid[last].observation = *unrelated;
+    ASSERT_ERROR(mergeEcDrainAcks(copy, **key, invalid), StatusCode::kTokenMismatch);
+    ASSERT_TRUE(same(copy, *closing));
+    ASSERT_ERROR(persist(invalid), StatusCode::kTokenMismatch);
+    ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+
+    auto rawTx = f.engine->createReadWriteTransaction();
+    Tx pending(*rawTx, Tx::Profile::Repair);
+    ASSERT_OK(blockingWait(write(pending, replies)));
+    auto first = persist(Batch(replies).first(1));
+    ASSERT_OK(first);
+    ASSERT_GT(f.lastUsage.mutationBytes, 0);
+    ASSERT_TRUE(first->observations[0]);
+    ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+    if (count == 2) {
+      ASSERT_FALSE(first->observations[1]);
+      ASSERT_ERROR(finish(), StatusCode::kTokenStale);
+    }
+    auto later = gcBudgetObservation(*closing, 0, **key, raw);
+    ASSERT_OK(later);
+    replies[0].observation = *later;
+    auto merged = persist(replies);
+    ASSERT_OK(merged);
+    ASSERT_EQ(f.lastUsage.mutationBytes != 0, count == 2);
+    ASSERT_TRUE(merged->observations[0]);
+    EXPECT_TRUE(same(*merged->observations[0], *first->observations[0]));
+    if (count == 2) {
+      ASSERT_TRUE(merged->observations[1]);
+      EXPECT_TRUE(same(*merged->observations[1], replies[1].observation));
+    }
+    ASSERT_ERROR(persist(invalid), StatusCode::kTokenMismatch);
+    auto replay = persist(replies);
+    ASSERT_OK(replay);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0);
+    EXPECT_TRUE(same(*replay, *merged));
+    ASSERT_OK(finish());
+    return;
+  }
+
+  ASSERT_GE(count, 11);
+  const auto first = Batch(replies).first(8);
   ASSERT_ERROR(persist(Batch(replies).first(9)), StatusCode::kInvalidArg);
   replies[7].index = 0;
   ASSERT_ERROR(persist(first), StatusCode::kInvalidArg);
@@ -1784,29 +1849,43 @@ TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetri
   auto restored = f.runProfile(issue, Tx::Profile::Repair);
   ASSERT_OK(restored);
   ASSERT_EQ(restored->record.issuanceSequence, 3);
-  ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<Execution>(f, intent, Uuid::random()));
+  std::vector<EcV2PhysicalEndpoint> expected(fresh.begin(), fresh.end());
+  for (auto index : intent.selection.sourceOrder) expected.push_back(original.allocations[index].endpoint());
+  ASSERT_EQ(expected.size(), 22u);
+  ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<Execution>(f, intent, Uuid::random(), expected));
 }
 
 TEST_F(TestEcFileTree, RealFdbSharedRepairRetainsSourceConflictsOnRenewal) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
-  for (const auto version : {kEcSharedFileRepairVersion, kEcSharedHelperRepairVersion}) {
+  for (const auto &[version, missing] : {std::pair{kEcSharedFileRepairVersion, 1u},
+                                        std::pair{kEcSharedHelperRepairVersion, 1u},
+                                        std::pair{kEcSharedFileRepairVersion, 2u},
+                                        std::pair{kEcSharedHelperRepairVersion, 2u}}) {
     SCOPED_TRACE(version);
+    SCOPED_TRACE(missing);
     Fixture f;
     detail::EcTreeTestMetadata original;
     EcFileRepairIntent intent;
-    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, intent, original));
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, (1u << missing) - 1, intent, original));
     intent.version = version;
     intent.mode = version == kEcSharedHelperRepairVersion ? EcFileRepairMode::HelperChainDirect
                                                          : EcFileRepairMode::ClientPipeline;
     ASSERT_OK(f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, intent); }, Tx::Profile::Repair));
     const auto authority = Uuid::random();
     std::array<EcRepairLayoutProposal, 2> proposals{};
-    proposals[0].allocation = Uuid::random();
-    proposals[0].endpoint = original.allocations[0].endpoint();
+    std::vector<EcV2PhysicalEndpoint> expected;
+    if (version == kEcSharedHelperRepairVersion)
+      for (auto index : intent.selection.sourceOrder) expected.push_back(original.allocations[index].endpoint());
+    for (size_t j = 0; j < missing; ++j) {
+      proposals[j].allocation = Uuid::random();
+      proposals[j].endpoint = original.allocations[j].endpoint();
+      expected.push_back(proposals[j].endpoint);
+    }
+    ASSERT_EQ(expected.size(), missing + (version == kEcSharedHelperRepairVersion ? 10u : 0u));
     const auto issue = [&](Tx &t) {
       return EcSharedRepairCatalog::reserveIssuance(t, intent.owner, intent.object, intent.child, authority, proposals);
     };
-    const auto prefix = fmt::format("shared_v{}_", version);
+    const auto prefix = fmt::format("shared_v{}_{}", version, missing == 1 ? "" : "double_");
     auto first = f.runProfile(issue, Tx::Profile::Repair);
     ASSERT_OK(first);
     recordRepairBudget(prefix + "bind_", f.lastUsage);
@@ -1827,7 +1906,7 @@ TEST_F(TestEcFileTree, RealFdbSharedRepairRetainsSourceConflictsOnRenewal) {
     });
     ASSERT_OK(held);
     ASSERT_EQ(held->issuanceSequence, 2);
-    ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<EcSharedRepairCatalog>(f, intent, authority));
+    ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<EcSharedRepairCatalog>(f, intent, authority, expected));
   }
 }
 
