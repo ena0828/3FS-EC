@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prepare only the two locked ISA-L packages in a fresh private CI prefix.
 
-This is the package preparation used by the passed codec runner, separated for
-the full build. It neither installs packages nor starts services or compilers.
+The native build and codec acceptance share the lock, package checks and
+private library identity. No system packages are installed.
 """
 import argparse
 import hashlib
@@ -36,9 +36,19 @@ def digest(path):
 
 
 def packages_from_lock(path):
-    lock = json.loads(path.read_text(encoding='utf-8'))
-    packages = [p for p in lock['packages'] if p['package'] in PACKAGES]
-    require(len(packages) == 2 and {p['package'] for p in packages} == set(PACKAGES),
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), 'Duplicate ISA-L lock field')
+        return fields
+
+    lock = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
+    require(isinstance(lock, dict) and set(lock) == {'schema', 'packages'}
+            and type(lock['schema']) is int and lock['schema'] == 1, 'Unexpected ISA-L lock schema')
+    packages = lock['packages']
+    fields = {'package', 'version', 'architecture', 'url', 'sha256', 'size'}
+    require(isinstance(packages, list) and len(packages) == 2
+            and all(isinstance(p, dict) and set(p) == fields and isinstance(p['package'], str) for p in packages)
+            and {p['package'] for p in packages} == set(PACKAGES),
             'Expected exactly the two locked ISA-L packages')
     for item in packages:
         name = item['package']
@@ -88,7 +98,7 @@ def main():
     require(source.is_dir() and work.is_dir() and not work.is_relative_to(source), 'Invalid build/source roots')
     require(work.stat().st_uid == os.getuid() and not work.stat().st_mode & 0o077,
             'Build work must be owned and private')
-    lock = source / 'scripts/ec/reference/downloads.json'
+    lock = source / 'scripts/ec/ci/isal-packages.json'
     before = digest(lock)
     packages = packages_from_lock(lock)
     prefix, archives = work / 'isal-prefix', work / 'isal-downloads'

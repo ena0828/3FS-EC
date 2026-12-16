@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "package": "libisal-dev",
+      "version": "2.31.0-0.1build1",
+      "architecture": "amd64",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libi/libisal/libisal-dev_2.31.0-0.1build1_amd64.deb",
+      "sha256": "293bf52a13045fd95b202fe83cdc56927923f893d8f7e7d9aa8ca2884e2f3f67",
+      "size": 27434
+    },
+    {
+      "package": "libisal2",
+      "version": "2.31.0-0.1build1",
+      "architecture": "amd64",
+      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/libi/libisal/libisal2_2.31.0-0.1build1_amd64.deb",
+      "sha256": "94ae550dc0d4cbd8405a9626034dcfac655edad97b5d70d38cf4c42388111e14",
+      "size": 117168
+    }
+  ]
+}

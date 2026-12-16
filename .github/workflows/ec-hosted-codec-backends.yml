@@ -7,7 +7,8 @@ on:
       - .github/workflows/ec-hosted-codec-backends.yml
       - scripts/ec/ci/run-codec-tests.py
       - scripts/ec/ci/codec-probe/**
-      - scripts/ec/reference/downloads.json
+      - scripts/ec/ci/prepare-isal.py
+      - scripts/ec/ci/isal-packages.json
       - cmake/AddCrate.cmake
       - cmake/EcCodecBackend.cmake
       - src/storage/chunk_engine/**

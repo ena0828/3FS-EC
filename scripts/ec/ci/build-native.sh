@@ -196,7 +196,7 @@ sha256sum scripts/ec/install-build-deps.sh scripts/ec/cluster/fetch-fdb.sh \
     scripts/ec/ci/container-build-resources.py \
     scripts/ec/ci/prepare-libfuse-cache.py scripts/ec/ci/prepare-arrow-cache.py \
     scripts/ec/ci/prepare-arrow-source-cache.py \
-    scripts/ec/ci/prepare-isal.py scripts/ec/reference/downloads.json cmake/EcCodecBackend.cmake \
+    scripts/ec/ci/prepare-isal.py scripts/ec/ci/isal-packages.json cmake/EcCodecBackend.cmake \
     .github/workflows/ec-hosted-native.yml .github/workflows/ec-hosted-system.yml \
     .github/workflows/ec-hosted-target-control.yml \
     .github/workflows/ec-hosted-target-meta.yml \
@@ -738,7 +738,7 @@ if backend == 'isal':
             or (prefix / 'usr/lib/x86_64-linux-gnu/libisal.so').resolve(strict=True) != provider
             or sha(provider) != isal['provider']['sha256']
             or sha(provider) != '40ccd5e5abaff0451feff750d2b011370a546ac4706d1b06b9285ac26eda2c3c'
-            or sha(source / 'scripts/ec/reference/downloads.json') != isal['source_lock_sha256']
+            or sha(source / 'scripts/ec/ci/isal-packages.json') != isal['source_lock_sha256']
             or sha(source / 'scripts/ec/ci/prepare-isal.py') != isal['helper_sha256']
             or ('HF3FS_EC_ISAL_ROOT:PATH=' + str(prefix) + '\n') not in cache):
         raise SystemExit('Private ISA-L build input/provider changed')

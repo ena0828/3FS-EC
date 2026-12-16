@@ -95,6 +95,7 @@ def tree_files(root):
 
 
 MANAGER = 'scripts/ec/ci/local-incremental-build.py'
+ISAL_LOCK = 'scripts/ec/ci/isal-packages.json'
 PATCHES = {'third_party/folly': ('folly.patch',),
            'third_party/rocksdb': ('rocksdb.patch', 'rocksdb.patch.2')}
 ARCHIVED_NAMES = ('native-build.json', 'lab-build.json', 'build-resources.json', 'build-command.json',
@@ -108,7 +109,7 @@ def compatible_source_inputs(source, revision=None):
                 or Path(p).name in ('Cargo.lock', 'Cargo.toml', 'CMakeLists.txt', '.gitmodules')
                 or p in ('scripts/ec/ci/build-native.sh', 'scripts/ec/ci/prepare-local-build.py',
                          'scripts/ec/ci/local-incremental-build.py', 'scripts/ec/install-build-deps.sh',
-                         'scripts/ec/reference/downloads.json', 'scripts/ec/cluster/fetch-fdb.sh')
+                         ISAL_LOCK, 'scripts/ec/cluster/fetch-fdb.sh')
                 or p.startswith('scripts/ec/ci/prepare-') or p == 'scripts/ec/cluster/prepare-fdb-cache.py')]
     return {p: hashlib.sha256(git(source, 'show', revision + ':' + p)).hexdigest()
             if revision else sha(source / p) for p in selected}
@@ -327,7 +328,7 @@ def verify_configured_recovery(source, work, state):
     verify_source_snapshot(source, provenance / 'cargo-locks.sha256', old_revision,
                            ('Cargo.lock', 'src/storage/ec/Cargo.lock'))
     isal = read(provenance / 'isal-prepare.json')
-    require(isal['source_lock_sha256'] == after['scripts/ec/reference/downloads.json']
+    require(isal['source_lock_sha256'] == after[ISAL_LOCK]
             and isal['helper_sha256'] == after['scripts/ec/ci/prepare-isal.py']
             and isal['prefix'] == str(work / 'isal-prefix'), 'original ISA-L source binding differs')
     require(Path(isal['provider']['path']).is_relative_to(work / 'isal-prefix')

@@ -75,9 +75,9 @@ class ManagedBuild(unittest.TestCase):
         source, work = root / 'source', root / 'work'
         git = self.repo(source)
         files = {build.MANAGER: 'old producer', 'scripts/ec/ci/prepare-isal.py': 'fixed isal helper',
-                 'scripts/ec/reference/downloads.json': '{}', 'scripts/ec/install-build-deps.sh': 'fixed install',
+                 build.ISAL_LOCK: '{}', 'scripts/ec/install-build-deps.sh': 'fixed install',
                  'Cargo.lock': 'one', 'src/storage/ec/Cargo.lock': 'two', 'src/business.cc': 'old business',
-                 'scripts/ec/ci/build-native.sh': 'sha256sum scripts/ec/install-build-deps.sh \\\n    scripts/ec/ci/local-incremental-build.py \\\n    | tee "$work/provenance/build-inputs.sha256"\n'}
+                 'scripts/ec/ci/build-native.sh': 'sha256sum scripts/ec/install-build-deps.sh \\\n    scripts/ec/ci/local-incremental-build.py scripts/ec/ci/isal-packages.json \\\n    | tee "$work/provenance/build-inputs.sha256"\n'}
         for name, text in files.items():
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,14 +108,14 @@ class ManagedBuild(unittest.TestCase):
         (provenance / 'submodules.txt').write_bytes(b'')
         build.write_new(provenance / 'local-preflight.json', dict(revision=revision, source=str(source),
                          work=str(work), backend='isal', container_build_only=False, submodules=''))
-        for name, paths in [('build-inputs.sha256', ['scripts/ec/install-build-deps.sh', build.MANAGER]),
+        for name, paths in [('build-inputs.sha256', ['scripts/ec/install-build-deps.sh', build.MANAGER, build.ISAL_LOCK]),
                             ('cargo-locks.sha256', ['Cargo.lock', 'src/storage/ec/Cargo.lock'])]:
             (provenance / name).write_text(''.join(build.sha(source / p) + '  ' + p + '\n' for p in paths))
         isal = work / 'isal-prefix/libisal.so'
         isal.parent.mkdir()
         isal.write_bytes(b'original isal')
         build.write_new(provenance / 'isal-prepare.json', {
-            'source_lock_sha256': build.sha(source / 'scripts/ec/reference/downloads.json'),
+            'source_lock_sha256': build.sha(source / build.ISAL_LOCK),
             'helper_sha256': build.sha(source / 'scripts/ec/ci/prepare-isal.py'), 'prefix': str(isal.parent),
             'provider': {'path': str(isal), 'sha256': build.sha(isal)}, 'packages': []})
         fdb = work / 'deps/lib/libfdb_c.so'
@@ -147,6 +147,9 @@ class ManagedBuild(unittest.TestCase):
             mutations = [(work / 'build/CMakeCache.txt', b'changed cache'),
                          (work / 'provenance/build-inputs.sha256', b'0' * 64 + b'  unknown\n'),
                          (source / 'Cargo.lock', b'different dependency'),
+                         (source / build.ISAL_LOCK, b'different ISA-L lock'),
+                         (work / 'provenance/isal-prepare.json', build.encoded({
+                             **build.read(work / 'provenance/isal-prepare.json'), 'source_lock_sha256': '0' * 64})),
                          (previous / 'monitor.json', build.encoded({'remaining_group_pids': [9]})),
                          (previous / 'configured.json', b'{}'),
                          (work / 'provenance/build-command.json', b'{}')]
@@ -199,28 +202,46 @@ class ManagedBuild(unittest.TestCase):
 
     def test_real_git_fingerprint_allows_business_commit_but_locks_dependency_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            subprocess.run(['git', 'init', '-q', str(root)], check=True)
-            def git(*args):
-                return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True)
-            git('config', 'user.name', 'fixture')
-            git('config', 'user.email', 'fixture@invalid.example')
-            for name, body in [('Cargo.lock', 'locked'), ('cmake/Dependency.cmake', 'pinned'), ('src/a.cc', 'old')]:
+            root = Path(folder) / 'source'
+            git = self.repo(root)
+            native = 'scripts/ec/ci/isal-packages.json'
+            legacy = 'scripts/ec/reference/downloads.json'
+            for name, body in [('Cargo.lock', 'locked'), ('cmake/Dependency.cmake', 'pinned'), ('src/a.cc', 'old'),
+                               (legacy, 'previous lock')]:
                 path = root / name
-                path.parent.mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(body)
             git('add', '.')
             git('commit', '-qm', 'initial')
+            revision = git('rev-parse', 'HEAD').decode().strip()
+            snapshot = Path(folder) / 'previous.sha256'
+            snapshot.write_text(build.sha(root / legacy) + '  ' + legacy + '\n')
+            lock = root / native
+            lock.parent.mkdir(parents=True)
+            lock.write_text('native lock')
+            git('add', '.')
+            git('commit', '-qm', 'standalone ISA-L input')
             before = build.compatible_source_inputs(root)
+            self.assertEqual(before[native], build.sha(lock))
+            self.assertNotIn(legacy, before)
+            (root / legacy).write_text('research inputs changed')
             (root / 'src/a.cc').write_text('new business source')
             git('add', '.')
             git('commit', '-qm', 'business')
-            build.source_identity(root, git('rev-parse', 'HEAD').stdout.decode().strip())
+            new_revision = git('rev-parse', 'HEAD').decode().strip()
+            build.source_identity(root, new_revision)
             self.assertEqual(build.compatible_source_inputs(root), before)
+            self.assertEqual(build.compatible_source_inputs(root, new_revision), before)
+            build.verify_source_snapshot(root, snapshot, revision, [legacy])
+            with self.assertRaisesRegex(ValueError, 'original source input snapshot differs'):
+                build.verify_source_snapshot(root, snapshot, new_revision, [legacy])
+            lock.write_text('other native lock')
+            self.assertNotEqual(build.compatible_source_inputs(root), before)
+            lock.write_text('native lock')
             (root / 'Cargo.lock').write_text('changed dependency')
             self.assertNotEqual(build.compatible_source_inputs(root), before)
             with self.assertRaises(ValueError):
-                build.source_identity(root, git('rev-parse', 'HEAD').stdout.decode().strip())
+                build.source_identity(root, new_revision)
 
     def test_checkpoint_refuses_cache_provider_or_patch_drift_without_mutation(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(build, 'sync_dir'):

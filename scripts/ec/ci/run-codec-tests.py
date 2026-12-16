@@ -2,6 +2,7 @@
 """Build and test the real chunk_engine crate in a fresh Linux work directory."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,11 @@ import platform
 import re
 import subprocess
 import sys
-import urllib.request
 
 
 TOOLCHAIN = "1.99.1"
+ISAL_HELPER = "scripts/ec/ci/prepare-isal.py"
+ISAL_LOCK = "scripts/ec/ci/isal-packages.json"
 EXPECTED = {
     "ec_codec::tests::" + name
     for name in (
@@ -118,7 +120,15 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def isal_inputs(root):
+    spec = importlib.util.spec_from_file_location("prepare_isal", root / ISAL_HELPER)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper, helper.packages_from_lock(root / ISAL_LOCK)
+
+
 def main():
+    sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--revision", required=True)
@@ -187,10 +197,12 @@ def main():
         "src/storage/chunk_engine/src/lib.rs", "src/storage/chunk_engine/src/cxx.rs",
         "src/storage/chunk_engine/src/ec_codec.rs", "scripts/ec/ci/run-codec-tests.py",
         "cmake/AddCrate.cmake", "cmake/EcCodecBackend.cmake",
-        "scripts/ec/reference/downloads.json", "src/storage/ec_codec/EcCodec.h",
+        ISAL_LOCK, "src/storage/ec_codec/EcCodec.h",
         "src/storage/ec_codec/EcCodec.cc", "scripts/ec/ci/codec-probe/main.cc",
         "scripts/ec/ci/codec-probe/CMakeLists.txt", "scripts/ec/ci/codec-probe/crate/CMakeLists.txt",
     )
+    if args.backend == "isal":
+        inputs += (ISAL_HELPER,)
     if args.suite == "scope":
         inputs += (
             "src/storage/chunk_engine/src/ec_scope.rs",
@@ -218,31 +230,13 @@ def main():
         run("packages", ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"])
         provider = None
         if args.backend == "isal":
-            # Reuse the fixed official dependency lock, without installing
-            # packages system-wide or executing package maintainer scripts.
-            lock = json.loads((root / "scripts/ec/reference/downloads.json").read_text(encoding="utf-8"))
-            packages = [p for p in lock["packages"] if p["package"] in ("libisal-dev", "libisal2")]
-            require(len(packages) == 2 and {p["package"] for p in packages} == {"libisal-dev", "libisal2"},
-                    "Expected the two locked ISA-L packages")
+            helper, packages = isal_inputs(root)
             prefix = work / "isal-prefix"
             prefix.mkdir(mode=0o700)
             receipt["isal_packages"] = []
             for item in packages:
-                require(item["url"].startswith("https://archive.ubuntu.com/ubuntu/pool/universe/libi/libisal/"),
-                        "ISA-L URL is not an official locked Ubuntu source")
                 archive = work / (item["package"] + ".deb")
-                request = urllib.request.Request(item["url"], headers={"User-Agent": "ec-native-fixed-input/1"})
-                with urllib.request.urlopen(request, timeout=60) as response, archive.open("xb") as out:
-                    require(response.status == 200 and response.url == item["url"], "Unexpected download redirect")
-                    length = 0
-                    while True:
-                        block = response.read(65536)
-                        if not block:
-                            break
-                        length += len(block)
-                        require(length <= item["size"], "Locked ISA-L download is oversized")
-                        out.write(block)
-                require(length == item["size"] and digest(archive) == item["sha256"], "ISA-L download mismatch")
+                helper.fetch(item, archive)
                 metadata = run("metadata-" + item["package"], ["dpkg-deb", "-f", str(archive),
                                                                "Package", "Version", "Architecture"])
                 expected_metadata = {"Package": item["package"], "Version": item["version"],
@@ -252,11 +246,10 @@ def main():
                 run("extract-" + item["package"], ["dpkg-deb", "-x", str(archive), str(prefix)])
                 receipt["isal_packages"].append(item)
             libdir = prefix / "usr/lib/x86_64-linux-gnu"
-            provider = (libdir / "libisal.so").resolve(strict=True)
-            require(provider.is_relative_to(prefix), "ISA-L provider escaped private prefix")
+            receipt["isal_provider"] = helper.provider_record(prefix)
+            provider = Path(receipt["isal_provider"]["path"])
             env["HF3FS_EC_ISAL_LIBDIR"] = str(libdir)
             env["LD_LIBRARY_PATH"] = str(libdir)
-            receipt["isal_provider"] = {"path": str(provider), "sha256": digest(provider)}
         cargo = rust + ["cargo"]
         run("fetch", cargo + ["fetch", "--locked", "--manifest-path", str(root / "Cargo.toml")])
         require(before == {path: digest(root / path) for path in inputs}, "Fetch changed source or lock")

@@ -405,20 +405,46 @@ python3() { cat >/dev/null; }
                      'url': 'https://archive.ubuntu.com/ubuntu/pool/universe/libi/libisal/'
                             + name + '_2.31.0-0.1build1_amd64.deb', 'sha256': sha, 'size': size}
                     for name, (sha, size) in isal.PACKAGES.items()]
+        self.assertEqual(isal.packages_from_lock(HERE / 'isal-packages.json'), packages)
+        spec = importlib.util.spec_from_file_location('codec_runner', HERE / 'run-codec-tests.py')
+        codec = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(codec)
+        workflow = HERE.parents[2] / '.github/workflows/ec-hosted-codec-backends.yml'
+        triggers = workflow.read_text(encoding='utf-8').splitlines()
+        block = SCRIPT.read_text().split('sha256sum scripts/ec/install-build-deps.sh', 1)[1]
+        block = block.split('| tee "$work/provenance/build-inputs.sha256"', 1)[0]
+        for name in (codec.ISAL_LOCK, codec.ISAL_HELPER):
+            self.assertIn('      - ' + name, triggers)
+            self.assertIn(name, shlex.split(block))
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'lock.json'
-            path.write_text(json.dumps({'packages': packages}), encoding='utf-8')
+            # Exercise the codec loader with only the native inputs available.
+            root = Path(folder)
+            folder_ci = root / 'scripts/ec/ci'
+            folder_ci.mkdir(parents=True)
+            shutil.copyfile(HERE / 'prepare-isal.py', folder_ci / 'prepare-isal.py')
+            path = folder_ci / 'isal-packages.json'
+            path.write_text(json.dumps({'schema': 1, 'packages': packages}), encoding='utf-8')
+            helper, loaded = codec.isal_inputs(root)
+            self.assertEqual(loaded, packages)
+            self.assertEqual(helper.PROVIDER_SHA, isal.PROVIDER_SHA)
             self.assertEqual(isal.packages_from_lock(path), packages)
-            bad = [packages[:1], packages + [packages[0]]]
+            bad = [packages[:1], packages + [packages[0]], [packages[0]] * 2,
+                   packages + [dict(packages[0], package='other')], [dict(packages[0], unlisted=True), packages[1]]]
             for key, value in [('url', 'https://example.invalid/a.deb'), ('sha256', '0' * 64),
                                ('size', True), ('architecture', 'arm64'), ('version', 'next')]:
                 changed = copy.deepcopy(packages)
                 changed[0][key] = value
                 bad.append(changed)
             for values in bad:
-                path.write_text(json.dumps({'packages': values}), encoding='utf-8')
-                with self.assertRaises(ValueError):
+                path.write_text(json.dumps({'schema': 1, 'packages': values}), encoding='utf-8')
+                with self.subTest(packages=values), self.assertRaises(ValueError):
                     isal.packages_from_lock(path)
+            for invalid in (json.dumps({'packages': packages}), json.dumps({'schema': True, 'packages': packages}),
+                            json.dumps({'schema': 1, 'packages': packages, 'other': {}}),
+                            '{"schema":0,"schema":1,"packages":' + json.dumps(packages) + '}'):
+                path.write_text(invalid, encoding='utf-8')
+                with self.subTest(lock=invalid), self.assertRaises(ValueError):
+                    codec.isal_inputs(root)
 
     def test_real_cargo_wrapper_preserves_existing_lock_and_forces_missing(self):
         bash = bash_path()
@@ -607,7 +633,7 @@ rustup() { record "rustup $*"; }
                     return hashlib.sha256(path.read_bytes()).hexdigest()
                 for name in ('build-native.sh', 'prepare-isal.py', 'container-build-resources.py'):
                     put(source / 'scripts/ec/ci' / name)
-                put(source / 'scripts/ec/reference/downloads.json')
+                isal_lock = put(source / 'scripts/ec/ci/isal-packages.json', (HERE / 'isal-packages.json').read_bytes())
                 for name in ('libfdb_c.so', 'libfuse3.so.3'):
                     put(deps / 'lib' / name)
                 names = ['test_meta', 'test_fuse_ec', 'test_storage_store', 'test_storage_service', 'test_client']
@@ -628,7 +654,7 @@ rustup() { record "rustup $*"; }
                     cache += 'HF3FS_EC_ISAL_ROOT:PATH=' + str(isal_prefix) + '\n'
                     receipt = {'status': 'private-packages-prepared-not-executed', 'backend': backend,
                                'prefix': str(isal_prefix), 'provider': {'path': str(provider), 'sha256': fixed_isal},
-                               'source_lock_sha256': sha(source / 'scripts/ec/reference/downloads.json'),
+                               'source_lock_sha256': sha(isal_lock),
                                'helper_sha256': sha(source / 'scripts/ec/ci/prepare-isal.py')}
                     put(work / 'provenance/isal-prepare.json', json.dumps(receipt).encode())
                 put(work / 'build/CMakeCache.txt', cache.encode())
@@ -686,10 +712,21 @@ rustup() { record "rustup $*"; }
                             exec(code, {})
                         self.assertFalse((work / 'provenance/native-build.json').exists())
                         continue
+                    if backend == 'isal':
+                        original = isal_lock.read_bytes()
+                        isal_lock.write_bytes(original + b' ')
+                        with self.assertRaisesRegex(SystemExit, 'ISA-L build input/provider changed'):
+                            exec(code, {})
+                        self.assertFalse((work / 'provenance/native-build.json').exists())
+                        self.assertFalse((work / 'provenance/lab-build.json').exists())
+                        isal_lock.write_bytes(original)
                     exec(code, {})
                 native = json.loads((work / 'provenance/native-build.json').read_text())
                 lab = json.loads((work / 'provenance/lab-build.json').read_text())
                 self.assertEqual(native['revision'], 'a' * 40)
+                if backend == 'isal':
+                    self.assertEqual(native['isal']['source_lock_sha256'], sha(isal_lock))
+                    self.assertEqual(native['isal'], lab['isal'])
                 self.assertEqual(native['dependency_prefix'], str(deps))
                 self.assertEqual((len(native['targets']), len(lab['targets'])), (13, 8))
                 self.assertFalse(native['acceptance_executed'])
