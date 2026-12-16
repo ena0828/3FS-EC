@@ -29,6 +29,7 @@ SERVICE_FILTER += ":TestEcTargetRetirementService.*:TestEcTargetRetirementDisabl
 SERVICE_FILTER += ":TestEcTargetRetirementClock.*"
 SERVICE_FILTER += ":TestEcNativeRepairFullWindow.*:TestEcResumeInteraction.*"
 SERVICE_FILTER += ":TestEcRetiredWrite.*"
+SERVICE_FILTER += ":TestEcSendQueue.*"
 SERVICE_FILTER += ":TestEcHelperClockSamples.*:TestEcHelperDeadline.*:TestEcDefaultRepairClock.*"
 CLIENT_FILTER += ":TestEcFilePwritePoll.*:EcHealthyCopy.*:TestEcReadSpool.*"
 CLIENT_FILTER += ":TestEcTargetRetirementCommands.*"

@@ -361,6 +361,16 @@ CLIENT_MANDATORY |= {
     )
 }
 SERVICE_MANDATORY |= {
+    "TestEcSendQueue.ClockedAppendRetiresBeforeFirstByte",
+    "TestEcSendQueue.LegacyRetiredUuidCannotStartEvenWithTimeLeft",
+    "TestEcSendQueue.DefaultOptionsKeepOriginalQueueSemantics",
+    "TestEcHelperDeadline.QueuedMixedBatchDefersCancellationAndKeepsOrder",
+    "TestEcHelperDeadline.QueuedZeroProgressRechecksAndHonorsTheWinningTimeout",
+    "TestEcHelperDeadline.QueuedWritesCheckBootLegacyAndNativeCutoffs",
+    "TestEcHelperDeadline.QueuedRetirementExaminesOnlyOneBatchAtATime",
+    "TestEcHelperDeadline.QueuedNonBatchingSocketKeepsPerFrameAdmission",
+    "TestEcHelperDeadline.QueuedRetryPreservesLimitsAndCancellation",
+    "TestEcHelperDeadline.QueuedShortWriteCompletesOnlyTheStartedFrame",
     "TestEcHelperClockSamples.ShortenedForwardIntervalsKeepTheFirstSampleIncludingRounding",
     "TestEcHelperClockSamples.OnlyTheIntervalMayShrinkOnAnInternalHop",
     "TestEcHelperClockSamples.LostPrepareReplyHoldsOnlyItsOriginalInterval",
