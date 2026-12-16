@@ -1,9 +1,21 @@
+#include <array>
 #include <chrono>
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <vector>
 
+#include "client/storage/EcQueuedSend.h"
+#include "common/net/Waiter.h"
+#include "common/net/WriteItem.h"
+#include "common/net/tcp/TcpSocket.h"
+#include "common/utils/FdWrapper.h"
 #include "fbs/storage/EcHelperDeadline.h"
 #include "storage/ec_helper/EcHelperForward.h"
+#include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
 namespace {
@@ -135,5 +147,252 @@ TEST(TestEcHelperDeadline, RejectsMalformedBudgetsWithoutUnsignedWraparound) {
   EXPECT_GT(limited, 0u);
   EXPECT_LE(limited, EcHelperDeadline::wallMillis() + 2000);
 }
+
+// Bind real waiter entries and pass real serde frames through the same queue
+// as Transport. No event thread or fixture-specific RPC hook is involved.
+using QueueBudget = std::shared_ptr<const net::FirstWriteBudget>;
+
+QueueBudget queueBudget(CancellationToken token = {}) {
+  return std::make_shared<client::EcQueuedSend>(client::EcRequestControl{Clock::now() + 30s, std::move(token)});
+}
+
+struct QueueFrame {
+  explicit QueueFrame(QueueBudget budget = {}) {
+    item.firstWrite = std::move(budget);
+    item.sendBy = Clock::now() + 30s;
+    uuid = net::Waiter::instance().bind(item);
+  }
+  ~QueueFrame() { net::Waiter::instance().sendFail(uuid); }
+
+  net::WriteList encode(uint32_t retries = 0, size_t length = 37) {
+    const std::string payload(length, static_cast<char>(uuid & 255));
+    serde::MessagePacket packet(payload);
+    packet.uuid = uuid;
+    packet.flags = serde::EssentialFlags::IsReq;
+    net::CoreRequestOptions options;
+    options.sendRetryTimes = retries;
+    auto frame = net::WriteItem::createMessage(packet, options);
+    frame->uuid = uuid;
+    frame->guarded = bool(item.firstWrite);
+    bytes.assign(reinterpret_cast<const char *>(frame->buf->buff()), frame->buf->length());
+    net::WriteList list(std::move(frame));
+    list.setTransport(nullptr);
+    return list;
+  }
+
+  bool pending() const { return net::Waiter::instance().contains(uuid); }
+  net::Waiter::Item item;
+  size_t uuid;
+  std::string bytes;
+};
+
+struct QueueBatch {
+  explicit QueueBatch(net::WriteListWithProgress &queue, bool batch = true)
+      : count(queue.toIOVec(vec.data(), vec.size(), bytes, guarded, batch, rejected)) {}
+  std::string_view at(uint32_t i) const {
+    return {static_cast<const char *>(vec.at(i).iov_base), vec.at(i).iov_len};
+  }
+  std::array<struct iovec, 64> vec{};
+  size_t bytes = 0;
+  bool guarded = false;
+  net::WriteList rejected;
+  uint32_t count;
+};
+
+TEST(TestEcHelperDeadline, QueuedMixedBatchDefersCancellationAndKeepsOrder) {
+  CancellationSource source;
+  auto canceled = queueBudget(source.getToken());
+  QueueFrame head(canceled), plain, middle(canceled), first(queueBudget()), second(queueBudget()), tail(canceled);
+  net::WriteListWithProgress queue;
+  for (auto *entry : {&head, &plain, &middle, &first, &second, &tail}) queue.concat(entry->encode());
+  source.requestCancellation();
+  {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, 3u);
+    EXPECT_TRUE(batch.guarded);
+    EXPECT_EQ(batch.at(0), plain.bytes);
+    EXPECT_EQ(batch.at(1), first.bytes);
+    EXPECT_EQ(batch.at(2), second.bytes);
+    EXPECT_TRUE(head.pending() && middle.pending() && tail.pending());
+    queue.advance(batch.bytes);
+  }
+  EXPECT_TRUE(queue.empty());
+  for (auto *entry : {&head, &middle, &tail}) {
+    EXPECT_FALSE(entry->pending());
+    EXPECT_EQ(entry->item.status.code(), StorageClientCode::kRequestCanceled);
+  }
+  EXPECT_TRUE(plain.pending() && first.pending() && second.pending());
+}
+
+TEST(TestEcHelperDeadline, QueuedZeroProgressRechecksAndHonorsTheWinningTimeout) {
+  CancellationSource source;
+  QueueFrame entry(queueBudget(source.getToken()));
+  net::WriteListWithProgress queue;
+  queue.concat(entry.encode());
+  {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, 1u);
+    queue.advance(0);
+  }
+  source.requestCancellation();
+  {
+    QueueBatch batch(queue);
+    EXPECT_EQ(batch.count, 0u);
+    EXPECT_EQ(batch.bytes, 0u);
+    EXPECT_TRUE(queue.empty());
+    ASSERT_TRUE(entry.pending());
+    net::Waiter::instance().timeout(entry.uuid);
+  }
+  EXPECT_EQ(entry.item.status.code(), RPCCode::kTimeout);
+  EXPECT_FALSE(entry.pending());
+}
+
+TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
+  auto control = client::EcRequestControl{Clock::now() + 30s, {}};
+  control.helperBootDeadlineMicros = 0;
+  QueueFrame boot(std::make_shared<client::EcQueuedSend>(control));
+  const auto wall = EcHelperDeadline::wallMillis();
+  const auto legacy = EcHelperDeadline::fromSamples(wall + 30000, 0, Clock::now(), wall + 5000);
+  ASSERT_TRUE(legacy);
+  ASSERT_FALSE(legacy->expired());
+  ASSERT_FALSE(legacy->canForward());
+  QueueFrame rollback(std::make_shared<client::EcQueuedSend>(*legacy));
+  QueueFrame native(queueBudget());
+  native.item.sendBy = Clock::now() - 1ms;
+  net::WriteListWithProgress queue;
+  for (auto *entry : {&boot, &rollback, &native}) queue.concat(entry->encode());
+  {
+    QueueBatch batch(queue);
+    EXPECT_EQ(batch.count, 0u);
+    EXPECT_TRUE(queue.empty());
+  }
+  for (auto *entry : {&boot, &rollback, &native}) {
+    EXPECT_EQ(entry->item.status.code(), RPCCode::kTimeout);
+    EXPECT_FALSE(entry->pending());
+  }
+}
+
+TEST(TestEcHelperDeadline, QueuedRetirementExaminesOnlyOneBatchAtATime) {
+  QueueFrame first, last;
+  CancellationSource source;
+  auto canceled = queueBudget(source.getToken());
+  source.requestCancellation();
+  std::vector<std::unique_ptr<QueueFrame>> stale;
+  net::WriteListWithProgress queue;
+  queue.concat(first.encode());
+  for (unsigned i = 0; i != 128; ++i) {
+    stale.emplace_back(std::make_unique<QueueFrame>(canceled));
+    queue.concat(stale.back()->encode());
+  }
+  {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, 1u);
+    EXPECT_EQ(batch.at(0), first.bytes);
+    EXPECT_FALSE(batch.guarded);
+    queue.advance(batch.bytes);
+  }
+  EXPECT_FALSE(stale.at(62)->pending());
+  EXPECT_TRUE(stale.at(63)->pending());
+  queue.concat(last.encode());
+  {
+    QueueBatch batch(queue);
+    EXPECT_EQ(batch.count, 0u);
+    EXPECT_FALSE(queue.empty());
+  }
+  EXPECT_FALSE(stale.at(126)->pending());
+  EXPECT_TRUE(stale.at(127)->pending());
+  {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, 1u);
+    EXPECT_EQ(batch.at(0), last.bytes);
+    queue.advance(batch.bytes);
+  }
+  EXPECT_FALSE(stale.at(127)->pending());
+  EXPECT_TRUE(queue.empty());
+}
+
+TEST(TestEcHelperDeadline, QueuedNonBatchingSocketKeepsPerFrameAdmission) {
+  QueueFrame plain, first(queueBudget()), second(queueBudget());
+  net::WriteListWithProgress queue;
+  for (auto *entry : {&plain, &first, &second}) queue.concat(entry->encode());
+  for (auto *entry : {&plain, &first, &second}) {
+    QueueBatch batch(queue, false);
+    ASSERT_EQ(batch.count, 1u);
+    EXPECT_EQ(batch.at(0), entry->bytes);
+    EXPECT_EQ(batch.guarded, entry != &plain);
+    queue.advance(batch.bytes);
+  }
+  EXPECT_TRUE(queue.empty());
+}
+
+TEST(TestEcHelperDeadline, QueuedRetryPreservesLimitsAndCancellation) {
+  for (uint32_t retries : {0u, 1u, 2u}) {
+    QueueFrame ordinary;
+    net::WriteList list = ordinary.encode(retries);
+    for (uint32_t attempt = 0; attempt < retries; ++attempt) {
+      auto again = list.extractForRetry();
+      EXPECT_FALSE(again.empty());
+      EXPECT_TRUE(ordinary.pending());
+      list.concat(std::move(again));
+    }
+    EXPECT_TRUE(list.extractForRetry().empty());
+    EXPECT_EQ(ordinary.item.status.code(), RPCCode::kSendFailed);
+    EXPECT_FALSE(ordinary.pending());
+  }
+  CancellationSource source;
+  QueueFrame read(queueBudget(source.getToken()));
+  auto list = read.encode(1).extractForRetry();
+  ASSERT_FALSE(list.empty());
+  source.requestCancellation();
+  net::WriteListWithProgress queue;
+  list.setTransport(nullptr);
+  queue.concat(std::move(list));
+  {
+    QueueBatch batch(queue);
+    EXPECT_EQ(batch.count, 0u);
+    EXPECT_TRUE(queue.empty());
+  }
+  EXPECT_EQ(read.item.status.code(), StorageClientCode::kRequestCanceled);
+}
+
+TEST(TestEcHelperDeadline, QueuedShortWriteCompletesOnlyTheStartedFrame) {
+  int fd[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fd), 0);
+  net::TcpSocket socket(fd[0]);
+  FdWrapper peer(fd[1]);
+  const int capacity = 4096;
+  ASSERT_EQ(::setsockopt(socket.fd(), SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)), 0);
+  CancellationSource source;
+  auto budget = queueBudget(source.getToken());
+  QueueFrame started(budget), untouched(budget);
+  net::WriteListWithProgress queue;
+  queue.concat(started.encode(0, 65536));
+  queue.concat(untouched.encode());
+  std::string received;
+  for (unsigned turn = 0; turn != 128 && !queue.empty(); ++turn) {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, turn ? 1u : 2u);
+    EXPECT_EQ(batch.guarded, !turn);
+    bool rescan = false;
+    auto sent = socket.sendBatch(batch.vec.data(), batch.count, &rescan);
+    ASSERT_OK(sent);
+    ASSERT_GT(*sent, 0u);
+    ASSERT_TRUE(rescan);
+    if (turn == 0) {
+      ASSERT_LT(*sent, started.bytes.size());
+      source.requestCancellation();
+      net::Waiter::instance().timeout(started.uuid);
+    }
+    queue.advance(*sent);
+    const auto before = received.size();
+    received.resize(before + *sent);
+    ASSERT_EQ(::recv(peer, received.data() + before, *sent, 0), ssize_t(*sent));
+  }
+  EXPECT_TRUE(queue.empty());
+  EXPECT_EQ(received, started.bytes);
+  EXPECT_EQ(started.item.status.code(), RPCCode::kTimeout);
+  EXPECT_EQ(untouched.item.status.code(), StorageClientCode::kRequestCanceled);
+}
+
 }  // namespace
 }  // namespace hf3fs::storage
