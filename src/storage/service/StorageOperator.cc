@@ -1135,6 +1135,9 @@ CoTryTask<CreateTargetRsp> StorageOperator::createTarget(const CreateTargetReq &
 }
 
 CoTryTask<OfflineTargetRsp> StorageOperator::offlineTarget(const OfflineTargetReq &req) {
+  folly::coro::Baton baton;
+  auto lock = components_.storageTargets.tryLockTarget(baton, req.targetId);
+  if (!lock.locked()) co_return makeError(StorageClientCode::kResourceBusy, "target lifecycle operation in progress");
   auto targetResult = components_.targetMap.getByTargetId(req.targetId);
   if (UNLIKELY(!targetResult)) {
     auto msg = fmt::format("offline target failed: {}, {}", req, targetResult.error());
@@ -1154,61 +1157,7 @@ CoTryTask<OfflineTargetRsp> StorageOperator::offlineTarget(const OfflineTargetRe
 }
 
 CoTryTask<RemoveTargetRsp> StorageOperator::removeTarget(const RemoveTargetReq &req) {
-  // 1. get storage target.
-  auto targetResult = components_.targetMap.getByTargetId(req.targetId);
-  if (UNLIKELY(!targetResult)) {
-    auto msg = fmt::format("remove target failed: {}, {}", req, targetResult.error());
-    XLOG(ERR, msg);
-    co_return makeError(std::move(targetResult.error()));
-  }
-  auto &target = **targetResult;
-
-  // Offline EC targets still contain unpublished or live allocations. Their
-  // removal needs the EC directory/GC protocol, including when force is set.
-  if (target.ecOnly) {
-    co_return makeError(StorageCode::kTargetStateInvalid, "legacy target removal cannot delete EC allocations");
-  }
-
-  // 2. check status.
-  if (!target.unrecoverableOffline()) {
-    auto msg = fmt::format("remove failed: target is not offline! {}", target);
-    XLOG(ERR, msg);
-    co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
-  }
-
-  if (target.vChainId != VersionedChainId{} && !req.force) {
-    auto msg = fmt::format("remove failed: target is still in a chain! {}", target);
-    XLOG(ERR, msg);
-    co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
-  }
-
-  if (!target.weakStorageTarget.expired()) {
-    auto msg = fmt::format("remove failed: target is still in use! {}", target);
-    XLOG(ERR, msg);
-    co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
-  }
-
-  // 3. do remove.
-  if (target.useChunkEngine) {
-    if (target.chainId == ChainId{}) {
-      auto msg = fmt::format("remove failed: chain id is empty! {}", target);
-      XLOG(ERR, msg);
-      co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
-    }
-    auto result = components_.storageTargets.removeChunkEngineTarget(target.chainId, target.diskIndex);
-    CO_RETURN_AND_LOG_ON_ERROR(result);
-  }
-
-  boost::system::error_code ec{};
-  boost::filesystem::remove_all(target.path, ec);
-  if (ec.failed()) {
-    auto msg = fmt::format("remove failed: remove path failed! {}, {}", target, ec.message());
-    XLOG(ERR, msg);
-    co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
-  }
-
-  CO_RETURN_AND_LOG_ON_ERROR(components_.targetMap.removeTarget(req.targetId));
-
+  CO_RETURN_AND_LOG_ON_ERROR(components_.storageTargets.removeTarget(req));
   co_return RemoveTargetRsp{};
 }
 

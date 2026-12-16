@@ -57,6 +57,9 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   // set chain id.
   Result<Void> setChainId(ChainId chainId);
 
+  // A replay must still name the active physical replica on this disk.
+  Result<Void> checkReplicaBinding(ChainId expected) const;
+
   // get disk index.
   uint32_t diskIndex() const { return diskIndex_; }
 
@@ -208,6 +211,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   friend class EcGcExecutor;
   friend class EcGcAbsentExecutor;
   friend class TargetMap;
+  friend class StorageTargets;
 
   // Only for the ordinary replica engine. An UpdateJob can outlive
   // the routing snapshot that queued it. Commits of admitted writes
@@ -250,11 +254,13 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   PhysicalConfig targetConfig_;
   // First binding can race a read through an earlier map snapshot.
   std::atomic<uint32_t> physicalChain_{0};
+  std::atomic<bool> bindingNeedsSync_{false};
   ChunkStore chunkStore_;
   CoLockManager<> chunkLocks_;
   CoLockManager<> channelLocks_;
   folly::Synchronized<std::set<Size>, std::mutex> chunkSizeList_;
   bool released_ = false;
+  bool retiringReplica_ = false;
   bool initialized_ = false;
 };
 

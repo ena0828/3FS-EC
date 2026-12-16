@@ -166,6 +166,12 @@ Result<Void> TargetMap::addStorageTarget(const std::shared_ptr<StorageTarget> &s
   target.diskIndex = storageTarget->diskIndex();
   target.useChunkEngine = storageTarget->useChunkEngine();
   target.ecOnly = storageTarget->ecOnly();
+  if (storageTarget->retiringReplica_) {
+    target.offlineUponUserRequest = true;
+    target.localState = flat::LocalTargetState::OFFLINE;
+    target.weakStorageTarget = storageTarget->aliveWeakPtr();
+    target.storageTarget.reset();
+  }
   auto [it, succ] = targets_.emplace(targetId, target);
   if (UNLIKELY(!succ)) {
     if (it->second.ecOnly != target.ecOnly ||
@@ -243,6 +249,9 @@ void TargetMap::cancelRecovery(Target &target) {
   pendingResets_.erase(target.targetId);
   if (target.useChunkEngine && !target.ecOnly && target.storageTarget) {
     target.storageTarget->pausePrepares();
+    // A previous map update may have bound this shared target before
+    // failing on a different chain. Preserve the actual disk owner.
+    target.chainId = target.storageTarget->chainId();
     target.weakStorageTarget = target.storageTarget->aliveWeakPtr();
     target.storageTarget.reset();
   }
@@ -411,7 +420,8 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     target->isHead = (targetIsServing && it == chain.targets.begin());
     target->vChainId = VersionedChainId{chain.chainId, chain.chainVersion};
     if (target->storageTarget != nullptr) {
-      if (target->storageTarget->chainId() == ChainId{}) {
+      if (target->storageTarget->chainId() == ChainId{} ||
+          target->storageTarget->bindingNeedsSync_.load(std::memory_order_acquire)) {
         if (creating.contains(chain.chainId) || prefixInUse(chain.chainId, targetId, target->useChunkEngine))
           return makeError(StorageCode::kTargetStateInvalid, "cannot bind a physical prefix already in use");
         if (mode == RoutingMode::Apply)
@@ -442,6 +452,13 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
       target->weakStorageTarget = target->storageTarget->aliveWeakPtr();
       if (target->useChunkEngine && !target->ecOnly) retired.push_back(target->storageTarget);
       target->storageTarget = nullptr;
+      continue;
+    }
+
+    if (target->useChunkEngine && !target->ecOnly && target->unrecoverableOffline()) {
+      // Keep the assignment for force validation but never schedule this
+      // retired replica as a source of synchronization traffic.
+      target->isHead = false;
       continue;
     }
 
@@ -536,6 +553,11 @@ Result<Void> TargetMap::removeTarget(TargetId targetId) {
   }
   if (recoveryPending(targetId))
     return makeError(StorageCode::kTargetStateInvalid, "last replica recovery is still pending");
+  const auto route = chainToTarget_.find(target->vChainId.chainId);
+  if (route != chainToTarget_.end() && route->second == targetId) {
+    chainToTarget_.erase(target->vChainId.chainId);
+    std::erase(syncingChains_, target->vChainId);
+  }
   auto succ = targets_.erase(targetId);
   if (succ != 1) {
     auto msg = fmt::format("target {} not found", targetId);
@@ -636,17 +658,31 @@ Result<Void> AtomicallyTargetMap::updateTargetMap(auto &&updateFunc) {
   return Void{};
 };
 
-Result<Void> AtomicallyTargetMap::reservePrefix(const CreateTargetReq &req) {
+Result<bool> AtomicallyTargetMap::reservePrefix(const CreateTargetReq &req) {
   auto lock = std::unique_lock(mutex_);
+  // The caller also holds the target id lock. Only the same physical
+  // owner may resume after an error between config install and map publish.
+  if (const auto it = interruptedCreates_.find(req.targetId); it != interruptedCreates_.end()) {
+    if (!req.onlyChunkEngine || req.addChunkSize || it->second.first != req.chainId ||
+        it->second.second != req.diskIndex || snapshot()->prefixInUse(req.chainId, req.targetId, true)) {
+      return makeError(StorageCode::kStorageInitFailed, "another physical binding is incomplete");
+    }
+    return true;
+  }
   if (snapshot()->prefixInUse(req.chainId, req.targetId, req.onlyChunkEngine) ||
       !creating_.emplace(req.chainId, req.targetId).second)
     return makeError(StorageCode::kStorageInitFailed, "another physical target owns this prefix");
-  return Void{};
+  return false;
 }
 
-void AtomicallyTargetMap::releasePrefix(ChainId id) {
+void AtomicallyTargetMap::finishCreate(const CreateTargetReq &req, bool incomplete) {
   auto lock = std::unique_lock(mutex_);
-  creating_.erase(id);
+  if (incomplete) {
+    interruptedCreates_.emplace(req.targetId, std::make_pair(req.chainId, req.diskIndex));
+    return;
+  }
+  interruptedCreates_.erase(req.targetId);
+  creating_.erase(req.chainId);
 }
 
 Result<Void> AtomicallyTargetMap::addStorageTarget(std::shared_ptr<StorageTarget> storageTarget) {

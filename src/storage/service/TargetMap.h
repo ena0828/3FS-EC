@@ -150,9 +150,11 @@ class AtomicallyTargetMap {
   friend class StorageTargets;
   // Serialize a new physical prefix with first binding, without holding
   // the map mutex across disk creation.
-  Result<Void> reservePrefix(const CreateTargetReq &req);
-  void releasePrefix(ChainId id);
+  Result<bool> reservePrefix(const CreateTargetReq &req);
+  void finishCreate(const CreateTargetReq &req, bool incomplete);
   TargetMap::PendingCreates creating_;
+  // Installed on disk, but not yet present in the published target map.
+  robin_hood::unordered_map<TargetId, std::pair<ChainId, uint32_t>> interruptedCreates_;
   ConstructLog<"storage::AtomicallyTargetMap"> constructLog_;
   std::mutex mutex_;  // for update operation.
   std::function<void(const TargetMap &)> updateCallback_ = [](auto) {};

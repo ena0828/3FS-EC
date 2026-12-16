@@ -197,6 +197,17 @@ struct ChunkEngine {
     return state;
   }
 
+  static Result<Void> checkFreshPrefix(chunk_engine::Engine *engine, ChainId chainId) {
+    if (!engine || chainId == ChainId{}) {
+      return makeError(StorageCode::kStorageInitFailed, "missing engine or chain for first prefix binding");
+    }
+    rust::Slice<const uint8_t> prefix{reinterpret_cast<const uint8_t *>(&chainId), sizeof(chainId)};
+    std::string error;
+    engine->check_fresh_raw_prefix(prefix, error);
+    if (!error.empty()) return makeError(StorageCode::kStorageInitFailed, std::move(error));
+    return Void{};
+  }
+
   static Result<Void> removeAllChunks(chunk_engine::Engine &engine, ChainId chainId) {
     std::string key;
     key.reserve(sizeof(chainId));

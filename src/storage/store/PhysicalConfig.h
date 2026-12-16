@@ -9,6 +9,7 @@ namespace hf3fs::storage {
 
 // Physical configuration of the storage target. Store in `target.toml`.
 static inline constexpr auto kPhysicalConfigFileName = "target.toml";
+static inline constexpr auto kRetiringReplicaConfig = "target.retiring.toml";
 static inline constexpr auto kEcPhysicalConfigFileName = "ec-target-v1.toml";
 static inline constexpr auto kEcTargetMarker = "3FS_EC_TARGET_V1\n";
 

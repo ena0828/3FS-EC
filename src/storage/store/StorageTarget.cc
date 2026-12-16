@@ -40,45 +40,76 @@ monitor::ValueRecorder targetUnrecycledSize{"storage.target.unrecycled_size", st
 monitor::OperationRecorder pointQueryRecorder{"storage.point_query"};
 std::atomic<uint32_t> gGenerationId{};
 
-Result<Void> writeNewEcConfigFile(const Path &path, std::string_view bytes) {
+Result<Void> writeNewConfigFile(const Path &path, std::string_view bytes, bool temporary = false) {
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
   if (fd < 0) {
-    return makeError(StorageCode::kStorageInitFailed, fmt::format("create EC config {} failed: {}", path, errno));
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("create target config {} failed: {}", path, errno));
   }
-  SCOPE_EXIT { ::close(fd); };
+  auto cleanup = folly::makeGuard([&] {
+    if (temporary) ::unlink(path.c_str());
+  });
+  auto closeFd = folly::makeGuard([&] { ::close(fd); });
   while (!bytes.empty()) {
     const auto written = ::write(fd, bytes.data(), bytes.size());
     if (written < 0 && errno == EINTR) continue;
     if (written <= 0) {
-      return makeError(StorageCode::kStorageInitFailed, fmt::format("write EC config {} failed: {}", path, errno));
+      return makeError(StorageCode::kStorageInitFailed, fmt::format("write target config {} failed: {}", path, errno));
     }
     bytes.remove_prefix(static_cast<size_t>(written));
   }
   while (::fsync(fd) != 0) {
     if (errno == EINTR) continue;
-    return makeError(StorageCode::kStorageInitFailed, fmt::format("sync EC config {} failed: {}", path, errno));
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("sync target config {} failed: {}", path, errno));
   }
+  closeFd.dismiss();
+  if (::close(fd) != 0) {
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("close target config {} failed: {}", path, errno));
+  }
+  cleanup.dismiss();
   return Void{};
 }
 
-Result<Void> syncEcConfigDirectory(const Path &path) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+Result<Void> syncConfigDirectory(const Path &path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
     return makeError(StorageCode::kStorageInitFailed,
-                     fmt::format("open EC config directory {} failed: {}", path, errno));
+                     fmt::format("open target config directory {} failed: {}", path, errno));
   }
   SCOPE_EXIT { ::close(fd); };
   while (::fsync(fd) != 0) {
     if (errno == EINTR) continue;
     return makeError(StorageCode::kStorageInitFailed,
-                     fmt::format("sync EC config directory {} failed: {}", path, errno));
+                     fmt::format("sync target config directory {} failed: {}", path, errno));
   }
+  return Void{};
+}
+
+Result<Void> installReplicaConfig(const PhysicalConfig &config, bool replace) {
+  const auto tmp = config.path / boost::filesystem::unique_path("target-%%%%-%%%%-%%%%-%%%%.tmp");
+  const auto active = config.path / kPhysicalConfigFileName;
+  RETURN_ON_ERROR(writeNewConfigFile(tmp, serde::toTomlString(config), true));
+  // Never replace an existing identity during creation. A leftover private
+  // staging name is ignored by recovery. Only the active name is authoritative.
+  const int result = replace ? ::rename(tmp.c_str(), active.c_str()) : ::link(tmp.c_str(), active.c_str());
+  const auto error = errno;
+  if (!replace || result != 0) ::unlink(tmp.c_str());
+  if (result != 0)
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("install config {} failed: {}", active, error));
   return Void{};
 }
 
 Result<Path> physicalConfigPath(const Path &path) {
   const auto marker = path / kPhysicalConfigFileName;
   const auto ecConfig = path / kEcPhysicalConfigFileName;
+  const auto retired = path / kRetiringReplicaConfig;
+  if (boost::filesystem::exists(retired) || boost::filesystem::is_symlink(retired)) {
+    if (boost::filesystem::is_symlink(retired) || !boost::filesystem::is_regular_file(retired) ||
+        boost::filesystem::exists(marker) || boost::filesystem::is_symlink(marker) ||
+        boost::filesystem::exists(ecConfig) || boost::filesystem::is_symlink(ecConfig)) {
+      return makeError(StorageCode::kStorageInitFailed, "ambiguous replica retirement marker");
+    }
+    return retired;
+  }
   if (!boost::filesystem::exists(ecConfig) && !boost::filesystem::is_symlink(ecConfig)) return marker;
   if (!boost::filesystem::is_regular_file(ecConfig) || boost::filesystem::is_symlink(ecConfig) ||
       !boost::filesystem::is_regular_file(marker) || boost::filesystem::is_symlink(marker)) {
@@ -169,6 +200,10 @@ Result<Void> StorageTarget::create(const PhysicalConfig &config) {
   if (config.ec_only && (!config.only_chunk_engine || config.chain_id == 0)) {
     return makeError(StorageCode::kStorageInitFailed, "EC target requires ChunkEngine and a nonzero fixed chain id");
   }
+  const auto retiring = config.path / kRetiringReplicaConfig;
+  if (boost::filesystem::exists(retiring) || boost::filesystem::is_symlink(retiring)) {
+    return makeError(StorageCode::kStorageInitFailed, "cannot reuse a retiring replica");
+  }
   Path targetConfigFilePath = config.path / kPhysicalConfigFileName;
   if (boost::filesystem::exists(targetConfigFilePath) || boost::filesystem::is_symlink(targetConfigFilePath) ||
       boost::filesystem::exists(config.path / kEcPhysicalConfigFileName) ||
@@ -184,6 +219,11 @@ Result<Void> StorageTarget::create(const PhysicalConfig &config) {
         (config.ec_only && targetConfig_.chain_id != config.chain_id)) {
       return makeError(StorageCode::kStorageInitFailed,
                        "existing target mode or EC chain differs; conversion is forbidden");
+    }
+    if (!config.ec_only && (config.only_chunk_engine || targetConfig_.only_chunk_engine) &&
+        (targetConfig_.only_chunk_engine != config.only_chunk_engine ||
+         (config.chain_id != 0 && targetConfig_.chain_id != config.chain_id))) {
+      return makeError(StorageCode::kStorageInitFailed, "existing replica mode or physical chain differs");
     }
     if (targetConfig_.target_id != config.target_id) {
       auto msg = fmt::format("target id is different: {} != {}", targetConfig_.target_id, config.target_id);
@@ -202,6 +242,11 @@ Result<Void> StorageTarget::create(const PhysicalConfig &config) {
     return Void{};
   }
 
+  // Persistent logs without a physical target can survive a legacy removal.
+  // A normal load or exact replay above retains the original recovery owner.
+  if (config.only_chunk_engine && !config.ec_only && config.chain_id != 0) {
+    RETURN_ON_ERROR(ChunkEngine::checkFreshPrefix(engine_, ChainId{config.chain_id}));
+  }
   targetConfig_ = config;
   physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
   targetConfig_.has_sentinel = true;
@@ -239,11 +284,17 @@ Result<Void> StorageTarget::create(const PhysicalConfig &config) {
   if (ecOnly()) {
     // Write the incompatible marker first. Any interrupted initialization stays
     // unreadable by both old loaders and the strict two-file EC loader.
-    RETURN_AND_LOG_ON_ERROR(writeNewEcConfigFile(targetConfigFilePath, kEcTargetMarker));
+    RETURN_AND_LOG_ON_ERROR(writeNewConfigFile(targetConfigFilePath, kEcTargetMarker));
     RETURN_AND_LOG_ON_ERROR(
-        writeNewEcConfigFile(config.path / kEcPhysicalConfigFileName, serde::toTomlString(targetConfig_)));
-    RETURN_AND_LOG_ON_ERROR(syncEcConfigDirectory(config.path));
-    RETURN_AND_LOG_ON_ERROR(syncEcConfigDirectory(config.path.parent_path()));
+        writeNewConfigFile(config.path / kEcPhysicalConfigFileName, serde::toTomlString(targetConfig_)));
+    RETURN_AND_LOG_ON_ERROR(syncConfigDirectory(config.path));
+    RETURN_AND_LOG_ON_ERROR(syncConfigDirectory(config.path.parent_path()));
+  } else if (useChunkEngine()) {
+    RETURN_ON_ERROR(installReplicaConfig(targetConfig_, false));
+    bindingNeedsSync_.store(true, std::memory_order_release);
+    RETURN_ON_ERROR(syncConfigDirectory(config.path));
+    RETURN_ON_ERROR(syncConfigDirectory(config.path.parent_path()));
+    bindingNeedsSync_.store(false, std::memory_order_release);
   } else {
     std::ofstream targetConfigFile(targetConfigFilePath, std::ios::out);
     if (!targetConfigFile) {
@@ -271,6 +322,10 @@ Result<PhysicalConfig> StorageTarget::readPhysicalConfig(const Path &path) {
   PhysicalConfig config;
   RETURN_AND_LOG_ON_ERROR(serde::fromTomlFile(config, configPath));
   const bool hasEcConfig = configPath.filename() == kEcPhysicalConfigFileName;
+  if (configPath.filename() == kRetiringReplicaConfig &&
+      (!config.only_chunk_engine || config.ec_only || config.chain_id == 0)) {
+    return makeError(StorageCode::kStorageInitFailed, "invalid retired replica configuration");
+  }
   if ((config.ec_staging_v2 && !config.ec_only) || (config.ec_exact_gc && (!config.ec_only || !config.ec_staging_v2)) ||
       config.ec_only != hasEcConfig || (hasEcConfig && (!config.only_chunk_engine || config.chain_id == 0))) {
     return makeError(StorageCode::kStorageInitFailed, "EC target files and physical mode disagree");
@@ -288,6 +343,8 @@ Result<Void> StorageTarget::load(const Path &path) {
   RETURN_ON_ERROR(validateEcFacadeMode(config, engine_, staging_));
   targetConfig_ = std::move(config);
   physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
+  retiringReplica_ = boost::filesystem::exists(path / kRetiringReplicaConfig);
+  if (retiringReplica_) pausePrepares();
 
   auto getDeviceUUIDResult = getDeviceUUID(path);
   if (!getDeviceUUIDResult) {
@@ -303,7 +360,11 @@ Result<Void> StorageTarget::load(const Path &path) {
     return makeError(StorageCode::kStorageUUIDMismatch, std::move(msg));
   }
 
-  if (!targetConfig_.only_chunk_engine) {
+  if (useChunkEngine() && !ecOnly()) {
+    // A process restart may have followed a rename before directory sync.
+    RETURN_ON_ERROR(syncConfigDirectory(path));
+    RETURN_ON_ERROR(syncConfigDirectory(path.parent_path()));
+  } else if (!targetConfig_.only_chunk_engine) {
     RETURN_AND_LOG_ON_ERROR(chunkStore_.load(targetConfig_));
   }
   if (!targetConfig_.only_chunk_engine && config_.migrate_kv_store() &&
@@ -403,36 +464,59 @@ Result<EcFragmentReceipt> StorageTarget::reconcileEcFragment(const EcReconcileRe
   return ChunkEngine::reconcileEcFragment(*engine_, request);
 }
 
+Result<Void> StorageTarget::checkReplicaBinding(ChainId expected) const {
+  const auto &path = targetConfig_.path;
+  const auto active = path / kPhysicalConfigFileName;
+  if (!useChunkEngine() || ecOnly() || chainId() != expected || boost::filesystem::is_symlink(path) ||
+      boost::filesystem::is_symlink(active) || !boost::filesystem::is_regular_file(active)) {
+    return makeError(StorageCode::kStorageInitFailed, "replica has no matching active configuration");
+  }
+  CHECK_RESULT(config, readPhysicalConfig(path));
+  if (config.ec_only || !config.only_chunk_engine || config.target_id != targetConfig_.target_id ||
+      config.chain_id != expected.toUnderType() || config.block_device_uuid != targetConfig_.block_device_uuid ||
+      config.allow_disk_without_uuid != targetConfig_.allow_disk_without_uuid) {
+    return makeError(StorageCode::kStorageInitFailed, "active replica identity differs from memory");
+  }
+  auto uuid = getDeviceUUID(path);
+  if (!uuid && config.allow_disk_without_uuid) uuid = "";
+  RETURN_ON_ERROR(uuid);
+  if (*uuid != config.block_device_uuid)
+    return makeError(StorageCode::kStorageUUIDMismatch, "replica device changed");
+  if (bindingNeedsSync_.load(std::memory_order_acquire)) return syncConfigDirectory(path);
+  return Void{};
+}
+
 Result<Void> StorageTarget::setChainId(ChainId chainId) {
   auto chunkSizeListGuard = chunkSizeList_.lock();
-  if (ecOnly() && chainId != ChainId{targetConfig_.chain_id}) {
-    return makeError(StorageCode::kStorageInitFailed, "EC target chain id is immutable");
-  }
   if (targetConfig_.chain_id != 0) {
+    if (useChunkEngine() && this->chainId() != chainId) {
+      return makeError(StorageCode::kStorageInitFailed, "physical target chain id is immutable");
+    }
+    if (bindingNeedsSync_.load(std::memory_order_acquire)) {
+      RETURN_ON_ERROR(checkReplicaBinding(chainId));
+      bindingNeedsSync_.store(false, std::memory_order_release);
+    }
     return Void{};
+  }
+  if (ecOnly()) return makeError(StorageCode::kStorageInitFailed, "EC target has no physical chain");
+  if (useChunkEngine()) {
+    RETURN_ON_ERROR(checkReplicaBinding(ChainId{}));
+    RETURN_ON_ERROR(ChunkEngine::checkFreshPrefix(engine_, chainId));
   }
 
   auto newTargetConfig = targetConfig_;
   newTargetConfig.chain_id = chainId;
-  Path tempPath = newTargetConfig.path / fmt::format("{}.tmp", kPhysicalConfigFileName);
-  std::ofstream targetConfigFile(tempPath, std::ios::out);
-  if (!targetConfigFile || !(targetConfigFile << serde::toTomlString(newTargetConfig))) {
-    auto msg = fmt::format("Write target config file {} failed", tempPath.string());
-    XLOG(ERR, msg);
-    return makeError(StorageCode::kStorageInitFailed, std::move(msg));
-  }
+  RETURN_ON_ERROR(installReplicaConfig(newTargetConfig, true));
 
-  Path targetPath = newTargetConfig.path / kPhysicalConfigFileName;
-  boost::system::error_code ec;
-  boost::filesystem::rename(tempPath, targetPath, ec);
-  if (UNLIKELY(ec.failed())) {
-    auto msg = fmt::format("Re-write target config file {} failed, error: {}", targetPath.string(), ec.message());
-    XLOG(ERR, msg);
-    return makeError(StorageCode::kStorageInitFailed, std::move(msg));
-  }
-
+  // The new binding is visible after rename even on an fsync error. Retain
+  // it for exclusion and require a successful retry before serving.
+  if (useChunkEngine()) bindingNeedsSync_.store(true, std::memory_order_release);
   targetConfig_.chain_id = chainId;
   physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
+  if (useChunkEngine()) {
+    RETURN_ON_ERROR(syncConfigDirectory(targetConfig_.path));
+    bindingNeedsSync_.store(false, std::memory_order_release);
+  }
   return Void{};
 }
 
@@ -513,6 +597,8 @@ Result<uint32_t> StorageTarget::prepareEngineUpdate(UpdateJob &job) {
     // A sync may commit an older version of the chunk. Compare the
     // routing version of the request, never the chunk's commit version.
     const auto &io = job.updateIO();
+    if (io.key.vChainId.chainId != chainId())
+      return makeError(StorageCode::kTargetStateInvalid, "request names a different physical prefix");
     const auto version = io.key.vChainId.chainVer;
     if (version < state->minimumVersion)
       return makeError(StorageClientCode::kRoutingVersionMismatch, "update predates last replica recovery");

@@ -30,9 +30,60 @@ bool pathPresent(const Path &path) { return boost::filesystem::exists(path) || b
 Result<Void> syncRootFd(int fd, const Path &path) {
   while (::fsync(fd) != 0) {
     if (errno == EINTR) continue;
-    return makeError(StorageCode::kStorageInitFailed, fmt::format("sync EC root {} failed: {}", path, errno));
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("sync {} failed: {}", path, errno));
   }
   return Void{};
+}
+
+Result<Void> syncRetirementPath(const Path &path, bool directory) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0));
+  if (fd < 0) {
+    return makeError(StorageCode::kStorageInitFailed, fmt::format("open {} for retirement failed: {}", path, errno));
+  }
+  SCOPE_EXIT { ::close(fd); };
+  struct stat info {};
+  if (::fstat(fd, &info) != 0 || (directory ? !S_ISDIR(info.st_mode) : !S_ISREG(info.st_mode))) {
+    return makeError(StorageCode::kStorageInitFailed, "unexpected retirement path type");
+  }
+  return syncRootFd(fd, path);
+}
+
+Result<Void> retireReplicaOnDisk(chunk_engine::Engine &engine, const Target &target) {
+  const auto &path = target.path;
+  const auto active = path / kPhysicalConfigFileName;
+  const auto retired = path / kRetiringReplicaConfig;
+  // Retry after remove_all succeeded but the final parent sync failed.
+  if (!pathPresent(path) ||
+      (!boost::filesystem::is_symlink(path) && boost::filesystem::is_directory(path) &&
+       boost::filesystem::is_empty(path))) {
+    return ChunkEngine::checkFreshPrefix(&engine, target.chainId);
+  }
+  if (boost::filesystem::is_symlink(path)) {
+    return makeError(StorageCode::kStorageInitFailed, "expected a physical replica directory");
+  }
+  CHECK_RESULT(config, StorageTarget::readPhysicalConfig(path));
+  if (config.ec_only || !config.only_chunk_engine || config.target_id != target.targetId.toUnderType() ||
+      config.chain_id != target.chainId.toUnderType()) {
+    return makeError(StorageCode::kStorageInitFailed, "physical retirement identity differs");
+  }
+  rust::Slice<const uint8_t> prefix{reinterpret_cast<const uint8_t *>(&target.chainId), sizeof(target.chainId)};
+  std::string error;
+  engine.check_retiring_raw_prefix(prefix, error);
+  if (!error.empty()) return makeError(StorageCode::kChunkMetadataSetError, std::move(error));
+
+  // A restart after any committed batch must observe the retired name.
+  // Preserve the old config contents for UUID and owner verification.
+  if (!pathPresent(retired)) {
+    RETURN_ON_ERROR(syncRetirementPath(active, false));
+    boost::system::error_code ec;
+    boost::filesystem::rename(active, retired, ec);
+    if (ec.failed()) return makeError(StorageCode::kStorageInitFailed, ec.message());
+  } else {
+    RETURN_ON_ERROR(syncRetirementPath(retired, false));
+  }
+  RETURN_ON_ERROR(syncRetirementPath(path, true));
+  RETURN_ON_ERROR(syncRetirementPath(path.parent_path(), true));
+  return ChunkEngine::removeAllChunks(engine, target.chainId);
 }
 
 Result<Void> validateEcRootMarker(const Path &marker, std::string_view expected = kEcEngineRootMarker) {
@@ -73,12 +124,17 @@ Result<Void> createEcRootMarker(const Path &marker, std::string_view bytes = kEc
   return syncRootFd(fd, marker);
 }
 
+struct EngineRoot {
+  Path path;
+  bool hasBoundReplica = false;
+};
+
 // Run before opening any engine: opening RocksDB already performs recovery.
 // This protects EC roots from the old root/engine layout without depending on
 // the old executable understanding any new target or engine format field.
 // V2 opens only through the owned staging facade, which restores all
 // persistent reservations before exposing any data or admission operation.
-Result<Path> prepareEngineRoot(const Path &root, bool ecOnly, bool stagingV2 = false, bool exactGc = false) {
+Result<EngineRoot> prepareEngineRoot(const Path &root, bool ecOnly, bool stagingV2, bool exactGc) {
   constexpr std::string_view v2Marker = "3FS_EC_ENGINE_ROOT_V2\n";
   constexpr std::string_view v3Marker = "3FS_EC_ENGINE_ROOT_V3_GC\n";
   const std::string_view v1BlockerBytes =
@@ -150,22 +206,28 @@ Result<Path> prepareEngineRoot(const Path &root, bool ecOnly, bool stagingV2 = f
     if (fd < 0) return makeError(StorageCode::kStorageInitFailed, "cannot open EC root directory for synchronization");
     SCOPE_EXIT { ::close(fd); };
     RETURN_ON_ERROR(syncRootFd(fd, root));
-    return ecEngine;
+    return EngineRoot{ecEngine};
   }
   if (pathPresent(v2Engine) || pathPresent(ecEngine) ||
       (pathPresent(legacyEngine) &&
        (!boost::filesystem::is_directory(legacyEngine) || boost::filesystem::is_symlink(legacyEngine)))) {
     return makeError(StorageCode::kStorageInitFailed, "legacy mode cannot open an EC or incompatible engine root");
   }
+  bool hasBoundReplica = false;
   for (const auto &entry : boost::filesystem::directory_iterator(root)) {
     const auto &path = entry.path();
     if (path == legacyEngine || !boost::filesystem::is_directory(path)) continue;
-    if (pathPresent(path / kPhysicalConfigFileName) || pathPresent(path / kEcPhysicalConfigFileName)) {
+    if (pathPresent(path / kPhysicalConfigFileName) || pathPresent(path / kEcPhysicalConfigFileName) ||
+        pathPresent(path / kRetiringReplicaConfig)) {
       CHECK_RESULT(config, StorageTarget::readPhysicalConfig(path));
       if (config.ec_only) return makeError(StorageCode::kStorageInitFailed, "legacy process cannot load an EC target");
+      hasBoundReplica |= config.only_chunk_engine && config.chain_id != 0;
     }
   }
-  return legacyEngine;
+  if (hasBoundReplica && !pathPresent(legacyEngine)) {
+    return makeError(StorageCode::kStorageInitFailed, "bound replica has no engine directory");
+  }
+  return EngineRoot{legacyEngine, hasBoundReplica};
 }
 
 }  // namespace
@@ -203,14 +265,15 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
   }
 
   std::vector<folly::coro::TaskWithExecutor<Result<rust::Box<chunk_engine::Engine>>>> tasks;
-  std::vector<Path> enginePaths;
+  std::vector<EngineRoot> enginePaths;
   for (auto &path : targetPaths_) {
     CHECK_RESULT(enginePath,
                  prepareEngineRoot(path, config_.ec_only(), config_.ec_staging_v2(), config_.ec_exact_gc()));
     enginePaths.push_back(std::move(enginePath));
   }
   if (config_.ec_staging_v2()) {
-    for (const auto &path : enginePaths) {
+    for (const auto &root : enginePaths) {
+      const auto &path = root.path;
       const bool create = !boost::filesystem::exists(path);
       CHECK_RESULT(
           engine,
@@ -223,10 +286,12 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
     }
     return Void{};
   }
-  for (auto &engine_path : enginePaths) {
-    bool create = !boost::filesystem::exists(engine_path);
-    // Existing EC engines must not silently recreate a lost metadata store.
-    if (!config_.ec_only()) create |= config_.create_engine_path();
+  for (const auto &root : enginePaths) {
+    const auto &engine_path = root.path;
+    // A binding outlives the process. An empty replacement DB could make
+    // pending work or committed data disappear during replica recovery.
+    const bool create = !root.hasBoundReplica &&
+                        (!boost::filesystem::exists(engine_path) || (!config_.ec_only() && config_.create_engine_path()));
     tasks.push_back(folly::coro::co_invoke([engine_path, create]() -> CoTryTask<rust::Box<chunk_engine::Engine>> {
                       std::string error;
                       auto engine = chunk_engine::create(engine_path.c_str(), create, sizeof(ChainId), error);
@@ -421,11 +486,22 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
   if (!targetLock.locked()) {
     folly::coro::blockingWait(targetLock.lock());
   }
-  RETURN_ON_ERROR(targetMap_.reservePrefix(req));
-  SCOPE_EXIT { targetMap_.releasePrefix(req.chainId); };
+  CHECK_RESULT(resuming, targetMap_.reservePrefix(req));
+  bool incomplete = resuming;
+  SCOPE_EXIT { targetMap_.finishCreate(req, incomplete); };
   const auto snapshot = targetMap_.snapshot();
   if (auto existing = snapshot->getTarget(req.targetId)) {
     const auto *target = *existing;
+    if (!ecOnly && (req.onlyChunkEngine || target->useChunkEngine)) {
+      const auto physical = target->storageTarget ? target->storageTarget->chainId() : target->chainId;
+      if (req.onlyChunkEngine != target->useChunkEngine || target->diskIndex != req.diskIndex ||
+          req.chainId != physical || !target->storageTarget || target->unrecoverableOffline() ||
+          target->path != config_.target_paths()[req.diskIndex] / std::to_string(req.targetId) ||
+          pathPresent(target->path / kRetiringReplicaConfig)) {
+        return makeError(StorageCode::kStorageInitFailed, "existing replica mode, disk or chain differs");
+      }
+      RETURN_ON_ERROR(target->storageTarget->checkReplicaBinding(req.chainId));
+    }
     if (target->ecOnly != ecOnly ||
         (ecOnly && (target->chainId != req.chainId || target->diskIndex != req.diskIndex || !target->storageTarget))) {
       return makeError(StorageCode::kStorageInitFailed, "existing target mode, chain, disk or availability differs");
@@ -442,6 +518,8 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
       return makeError(StorageCode::kStorageInitFailed, std::move(msg));
     }
     if (req.addChunkSize) {
+      if (!(*existingTarget)->storageTarget)
+        return makeError(StorageCode::kTargetStateInvalid, "cannot resize an offline target");
       RETURN_AND_LOG_ON_ERROR((*existingTarget)->storageTarget->addChunkSize(req.chunkSizeList));
     }
   } else if (req.addChunkSize) {
@@ -488,7 +566,10 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
   targetConfig.target_id = req.targetId;
   targetConfig.chain_id = req.chainId;
   targetConfig.allow_disk_without_uuid = config_.allow_disk_without_uuid();
-  targetConfig.allow_existing_targets = req.allowExistingTarget;
+  if (resuming && (ecOnly || !pathPresent(targetPath / kPhysicalConfigFileName))) {
+    return makeError(StorageCode::kStorageInitFailed, "interrupted replica has no active config");
+  }
+  targetConfig.allow_existing_targets = req.allowExistingTarget || resuming;
   targetConfig.physical_file_count = req.physicalFileCount;
   targetConfig.chunk_size_list = req.chunkSizeList;
   targetConfig.kv_store_type = config_.storage_target().kv_store().type();
@@ -507,13 +588,82 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
         existing ? scope->loadTarget(req.chainId, req.targetId) : scope->registerTarget(req.chainId, req.targetId);
     RETURN_ON_ERROR(identity);
   }
-  RETURN_AND_LOG_ON_ERROR(storageTarget->create(targetConfig));
+  auto created = storageTarget->create(targetConfig);
+  if (!ecOnly && req.onlyChunkEngine && (created || storageTarget->bindingNeedsSync_.load(std::memory_order_acquire))) {
+    incomplete = true;
+  }
+  RETURN_AND_LOG_ON_ERROR(created);
   if (config_.ec_staging_v2()) {
     RETURN_AND_LOG_ON_ERROR(storageTarget->initializeEcScope(StorageTarget::EcScopeOpenMode::LoadExisting));
   }
   XLOGF(INFO, "Create storage target {} at {}", storageTarget->targetId(), targetPath.string());
   RETURN_AND_LOG_ON_ERROR(targetMap_.addStorageTarget(std::move(storageTarget)));
+  incomplete = false;
   return Void{};
+}
+
+Result<Void> StorageTargets::removeRetiredPrefix(const Target &expected, bool force) {
+  if (config_.ec_only() || expected.ecOnly) {
+    return makeError(StatusCode::kInvalidArg, "legacy engine removal is forbidden for EC");
+  }
+  auto snapshot = targetMap_.snapshot();
+  CHECK_RESULT(current, snapshot->getTarget(expected.targetId));
+  // Even an expired weak_ptr retains the old control-block identity. A
+  // concurrent recreation of the same target id must never satisfy this check.
+  if (current->weakStorageTarget.owner_before(expected.weakStorageTarget) ||
+      expected.weakStorageTarget.owner_before(current->weakStorageTarget) ||
+      current->chainId != expected.chainId || current->diskIndex != expected.diskIndex ||
+      current->path != expected.path || current->ecOnly || !current->useChunkEngine ||
+      current->chainId == ChainId{} || current->diskIndex >= engines_.size() ||
+      !current->unrecoverableOffline() || current->storageTarget || !current->weakStorageTarget.expired() ||
+      (!force && current->vChainId != VersionedChainId{}) ||
+      snapshot->recoveryPending(current->targetId) ||
+      snapshot->prefixInUse(current->chainId, current->targetId, true)) {
+    return makeError(StorageCode::kTargetStateInvalid, "retired replica does not exclusively own the prefix");
+  }
+  return retireReplicaOnDisk(*engines_[current->diskIndex], *current);
+}
+
+Result<Void> StorageTargets::removeChunkEngineTarget(ChainId chainId, uint32_t diskIndex) {
+  if (config_.ec_only() || chainId == ChainId{} || diskIndex >= engines_.size()) {
+    return makeError(StatusCode::kInvalidArg, "invalid legacy target or disk");
+  }
+  // Retain the old prefix-only entry point, but never operate on a live or
+  // unowned prefix. The complete RPC holds this same lock through map removal.
+  const auto snapshot = targetMap_.snapshot();
+  for (const auto &[id, target] : snapshot->getTargets()) {
+    if (target.diskIndex != diskIndex || target.chainId != chainId) continue;
+    folly::coro::Baton baton;
+    auto lock = tryLockTarget(baton, id);
+    if (!lock.locked()) return makeError(StorageClientCode::kResourceBusy, "target lifecycle operation in progress");
+    return removeRetiredPrefix(target);
+  }
+  return makeError(StorageCode::kTargetStateInvalid, "unowned target prefix");
+}
+
+Result<Void> StorageTargets::removeTarget(const RemoveTargetReq &req) {
+  folly::coro::Baton baton;
+  auto lock = tryLockTarget(baton, req.targetId);
+  if (!lock.locked()) return makeError(StorageClientCode::kResourceBusy, "target lifecycle operation in progress");
+  CHECK_RESULT(target, targetMap_.getByTargetId(req.targetId));
+  if (target->ecOnly) {
+    return makeError(StorageCode::kTargetStateInvalid, "legacy target removal cannot delete EC allocations");
+  }
+  if (!target->unrecoverableOffline() || !target->weakStorageTarget.expired() ||
+      (target->vChainId != VersionedChainId{} && !req.force)) {
+    return makeError(StorageCode::kTargetStateInvalid, "target must be offline, unused and detached from its chain");
+  }
+  if (target->useChunkEngine) {
+    RETURN_AND_LOG_ON_ERROR(removeRetiredPrefix(*target, req.force));
+  }
+  boost::system::error_code ec;
+  boost::filesystem::remove_all(target->path, ec);
+  if (ec.failed()) {
+    return makeError(StorageCode::kTargetStateInvalid,
+                     fmt::format("target {} directory removal failed: {}", req.targetId, ec.message()));
+  }
+  if (target->useChunkEngine) RETURN_ON_ERROR(syncRetirementPath(target->path.parent_path(), true));
+  return targetMap_.removeTarget(req.targetId);
 }
 
 Result<Void> StorageTargets::load(CPUExecutorGroup &executor) {
@@ -528,6 +678,7 @@ Result<Void> StorageTargets::load(CPUExecutorGroup &executor) {
       auto targetConfigPath = targetPath / kPhysicalConfigFileName;
       if (boost::filesystem::is_directory(targetPath) &&
           (boost::filesystem::exists(targetConfigPath) || boost::filesystem::is_symlink(targetConfigPath) ||
+           pathPresent(targetPath / kRetiringReplicaConfig) ||
            boost::filesystem::exists(targetPath / kEcPhysicalConfigFileName) ||
            boost::filesystem::is_symlink(targetPath / kEcPhysicalConfigFileName))) {
         tasks.push_back(folly::coro::co_invoke([this, targetPath]() -> CoTryTask<Void> {
@@ -557,6 +708,12 @@ Result<Void> StorageTargets::loadTarget(const Path &targetPath) {
 
   auto diskIndex = pathToDiskIndex_[diskPath];
   CHECK_RESULT(physical, StorageTarget::readPhysicalConfig(targetPath));
+  // load() re-reads the physical config under the same id lock. A stale
+  // check-worker snapshot cannot register a wrapper after removal.
+  folly::coro::Baton targetBaton;
+  auto targetLock = tryLockTarget(targetBaton, TargetId{physical.target_id});
+  if (!targetLock.locked())
+    return makeError(StorageClientCode::kResourceBusy, "target lifecycle operation in progress");
   if (physical.ec_only != config_.ec_only() || physical.ec_staging_v2 != config_.ec_staging_v2() ||
       physical.ec_exact_gc != config_.ec_exact_gc()) {
     return makeError(StorageCode::kStorageInitFailed, "restored target mode differs from the process mode");
@@ -568,6 +725,9 @@ Result<Void> StorageTargets::loadTarget(const Path &targetPath) {
                                                      config_.ec_staging_v2() ? nullptr : &*engines_[diskIndex],
                                                      config_.ec_staging_v2() ? stagingEngines_[diskIndex] : nullptr);
   RETURN_AND_LOG_ON_ERROR(storageTarget->load(targetPath));
+  if (storageTarget->targetId() != TargetId{physical.target_id}) {
+    return makeError(StorageCode::kStorageInitFailed, "target identity changed while reloading");
+  }
   if (config_.ec_staging_v2()) {
     RETURN_AND_LOG_ON_ERROR(storageTarget->initializeEcScope(StorageTarget::EcScopeOpenMode::LoadExisting));
   }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <fmt/format.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <mutex>
 
@@ -96,25 +97,16 @@ class StorageTargets {
   // legacy Engine pointers and relocation remain unavailable to this path.
   chunk_engine::RawEcStageTrimResult trimEmptyGroups(const chunk_engine::RawEcStageTrimLimits &limits) const;
 
-  // remove target.
-  Result<Void> removeChunkEngineTarget(ChainId chainId, uint32_t diskIndex) {
-    if (config_.ec_only()) {
-      return makeError(StatusCode::kInvalidArg, "legacy engine removal is forbidden in an EC-only process");
-    }
-    const auto snapshot = targetMap_.snapshot();
-    for (const auto &[id, target] : snapshot->getTargets()) {
-      if (target.chainId == chainId && target.ecOnly) {
-        return makeError(StatusCode::kInvalidArg, "legacy engine removal is forbidden on an EC target");
-      }
-    }
-    if (diskIndex >= engines_.size()) {
-      return makeError(StatusCode::kInvalidArg, "invalid disk index");
-    }
-    auto &engine = *engines_[diskIndex];
-    return ChunkEngine::removeAllChunks(engine, chainId);
+  // The id lock is shared by create, reload and administrative retirement.
+  // Prefix ownership in the map lasts until physical cleanup has succeeded.
+  auto tryLockTarget(folly::coro::Baton &baton, TargetId id) {
+    return targetLocks_.tryLock(baton, fmt::format("target:{}", id));
   }
+  Result<Void> removeTarget(const RemoveTargetReq &req);
+  Result<Void> removeChunkEngineTarget(ChainId chainId, uint32_t diskIndex);
 
  private:
+  Result<Void> removeRetiredPrefix(const Target &expected, bool force = false);
   friend struct test::StorageTargetsHelper;
   ConstructLog<"storage::StorageTargets"> constructLog_;
   const Config &config_;
