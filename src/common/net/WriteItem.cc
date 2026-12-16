@@ -15,7 +15,11 @@ monitor::CountRecorder advanceCPUTime{"common_net_advance_cpu_time"};
 void WriteList::clear() {
   while (head_ != nullptr) {
     if (head_->isReq()) {
-      Waiter::instance().sendFail(head_->uuid, head_->sendFailure);
+      if (head_->sendFailure == RPCCode::kSendFailed) {
+        Waiter::instance().sendFail(head_->uuid);
+      } else {
+        Waiter::instance().rejectBeforeSend(head_->uuid, head_->sendFailure);
+      }
     }
     WriteItemPtr old{head_};
     head_ = head_->next.load(std::memory_order_acquire);
@@ -29,9 +33,8 @@ WriteList WriteList::extractForRetry() {
 
   while (head_ != nullptr) {
     auto next = head_->next.load(std::memory_order_acquire);
-    if (head_->isReq() && head_->retriesLeft) {
+    if (head_->isReq() && head_->retriesLeft && Waiter::instance().setTransport(head_->uuid, nullptr)) {
       --head_->retriesLeft;
-      Waiter::instance().setTransport(head_->uuid, nullptr);
       if (newTail == nullptr) {
         newHead = newTail = head_;
       } else {

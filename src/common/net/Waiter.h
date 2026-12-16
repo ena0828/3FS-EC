@@ -39,6 +39,7 @@ class Waiter {
     // Only values cross the receive/wait boundary; no caller-owned output or
     // observer pointer can outlive the awaiting frame through this Item.
     bool collectFrameSizes = false;
+    bool rejectedBeforeSend = false;
     serde::RpcFrameSize responseFrame{};
     std::shared_ptr<const FirstWriteBudget> firstWrite{};
     std::chrono::steady_clock::time_point sendBy{};
@@ -112,7 +113,15 @@ class Waiter {
   }
 
   void timeout(size_t uuid) { error(find(uuid), Status(RPCCode::kTimeout)); }
-  void sendFail(size_t uuid, status_code_t code = RPCCode::kSendFailed) { error(find(uuid), Status(code)); }
+  void sendFail(size_t uuid) { error(find(uuid), Status(RPCCode::kSendFailed)); }
+
+  void rejectBeforeSend(size_t uuid, status_code_t code) {
+    // If a timer or response won, its transport cleanup policy still applies.
+    if (auto *item = find(uuid)) {
+      item->rejectedBeforeSend = true;
+      error(item, Status(code));
+    }
+  }
 
   void clearPendingRequestsOnTransportFailure(Transport *tr);
 

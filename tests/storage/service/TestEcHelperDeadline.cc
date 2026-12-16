@@ -245,6 +245,7 @@ TEST(TestEcHelperDeadline, QueuedZeroProgressRechecksAndHonorsTheWinningTimeout)
     net::Waiter::instance().timeout(entry.uuid);
   }
   EXPECT_EQ(entry.item.status.code(), RPCCode::kTimeout);
+  EXPECT_FALSE(entry.item.rejectedBeforeSend);
   EXPECT_FALSE(entry.pending());
 }
 
@@ -269,6 +270,7 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
   }
   for (auto *entry : {&boot, &rollback, &native}) {
     EXPECT_EQ(entry->item.status.code(), RPCCode::kTimeout);
+    EXPECT_TRUE(entry->item.rejectedBeforeSend);
     EXPECT_FALSE(entry->pending());
   }
 
@@ -375,6 +377,13 @@ TEST(TestEcHelperDeadline, QueuedRetryPreservesLimitsAndCancellation) {
     EXPECT_EQ(ordinary.item.status.code(), RPCCode::kSendFailed);
     EXPECT_FALSE(ordinary.pending());
   }
+  QueueFrame retired(queueBudget());
+  auto expired = retired.encode(2);
+  net::Waiter::instance().timeout(retired.uuid);
+  EXPECT_TRUE(expired.extractForRetry().empty());
+  EXPECT_EQ(retired.item.status.code(), RPCCode::kTimeout);
+  EXPECT_FALSE(retired.item.rejectedBeforeSend);
+
   CancellationSource source;
   QueueFrame read(queueBudget(source.getToken()));
   auto list = read.encode(1).extractForRetry();
@@ -389,6 +398,7 @@ TEST(TestEcHelperDeadline, QueuedRetryPreservesLimitsAndCancellation) {
     EXPECT_TRUE(queue.empty());
   }
   EXPECT_EQ(read.item.status.code(), StorageClientCode::kRequestCanceled);
+  EXPECT_TRUE(read.item.rejectedBeforeSend);
 }
 
 TEST(TestEcHelperDeadline, QueuedShortWriteCompletesOnlyTheStartedFrame) {

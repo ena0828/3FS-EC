@@ -105,24 +105,23 @@ class ClientContext {
       const auto code = net::Waiter::instance().firstWriteStatus(uuid);
       if (code != StatusCode::kOK) co_return makeError(code);
     }
+    if (UNLIKELY(std::holds_alternative<net::sync::ConnectionPool *>(connectionSource_))) {
+      co_return MAKE_ERROR_F(StatusCode::kFoundBug,
+                             "Sync client call async method: service id {}, method id {}",
+                             ServiceID,
+                             MethodID);
+    }
     std::exception_ptr failed;
     try {
+      // Register the absolute timer before handing a guarded frame to a
+      // writer. From this point every path joins the winning completion.
+      if (item.firstWrite) net::Waiter::instance().scheduleAt(uuid, item.sendBy);
       if (LIKELY(std::holds_alternative<net::IOWorker *>(connectionSource_))) {
         std::get<net::IOWorker *>(connectionSource_)->sendAsync(destAddr_, net::WriteList(std::move(writeItem)));
-      } else if (std::holds_alternative<net::Transport *>(connectionSource_)) {
+      } else {
         std::get<net::Transport *>(connectionSource_)->send(net::WriteList(std::move(writeItem)));
-      } else {
-        co_return MAKE_ERROR_F(StatusCode::kFoundBug,
-                               "Sync client call async method: service id {}, method id {}",
-                               ServiceID,
-                               MethodID);
       }
-
-      if (item.firstWrite) {
-        net::Waiter::instance().scheduleAt(uuid, item.sendBy);
-      } else {
-        net::Waiter::instance().schedule(uuid, options.timeout);
-      }
+      if (!item.firstWrite) net::Waiter::instance().schedule(uuid, options.timeout);
     } catch (...) {
       // The socket or timer could already own this UUID. Compete for its
       // single completion and join the winner before releasing the frame.
@@ -137,7 +136,10 @@ class ClientContext {
     if (sizes) sizes->response = item.responseFrame;
 
     if (UNLIKELY(!item.status)) {
-      if (item.status.code() == RPCCode::kTimeout && std::holds_alternative<net::IOWorker *>(connectionSource_)) {
+      // Local refusal of an untouched frame says nothing about the health
+      // of a shared connection. A transport timeout still joins RDMA cleanup.
+      if (item.status.code() == RPCCode::kTimeout && !item.rejectedBeforeSend &&
+          std::holds_alternative<net::IOWorker *>(connectionSource_)) {
         if (item.transport) {
           XLOGF(INFO, "req timeout and close transport {}", fmt::ptr(item.transport.get()));
           co_await item.transport->closeIB();
@@ -193,6 +195,9 @@ class ClientContext {
     // The synchronous pool creates TcpSocket, even for an RDMA-tagged address.
     if (customOptions && customOptions->requireRdma) {
       return makeError(StatusCode::kInvalidArg, "Synchronous RPC does not support RDMA");
+    }
+    if (customOptions && customOptions->firstWrite) {
+      return makeError(StatusCode::kInvalidArg, "Synchronous RPC does not support first-write budgets");
     }
     auto options = *options_.load(std::memory_order_acquire);
     if (customOptions != nullptr) {
