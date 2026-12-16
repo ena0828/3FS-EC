@@ -238,6 +238,8 @@ class TestEcDefaultRepairClock : public TestEcNativeRepairService {
   bool legacyHelperProtocol() const override { return false; }
   enum class Action { Continue, Rollback, Close };
   void exerciseInteriorPrepare(bool direct, bool ceiling, Action action);
+  enum class Activation { CatchUp, Frozen, Unrelated, Short };
+  void exerciseTargetActivation(bool append, Activation action);
 };
 
 TEST_F(TestEcDefaultRepairClock, RejectsZeroChainVersionBeforeClockPreparation) {

@@ -336,6 +336,29 @@ struct StageReplyDropState {
   std::function<void(const EcBeginStageV2Req &, EcStageV2Rsp &, serde::CallContext &)> observeBegin;
   std::function<void(const EcHelperClockBinding &)> observeConfirmedClock;
   std::function<void(const EcHelperClockBinding &, status_code_t)> observeProbeReply;
+  struct TargetClock {
+    // Two extra request contexts distinguish the target's clock from all
+    // ten helper clocks, including a parent resumed on the same thread.
+    static constexpr uint8_t kQuery = 10, kAppend = 11;
+    uint8_t phase;
+    unsigned limit;
+    bool wrongTag;
+    std::atomic<unsigned> refusals{};
+    uint64_t now() const {
+      using Node = StampClock::Node;
+      const auto context = folly::RequestContext::try_get();
+      auto *node = context ? dynamic_cast<Node *>(context->getContextData(Node::token())) : nullptr;
+      return node && node->position == phase && refusals.load() < limit ? 999 : 1000;
+    }
+    void observe(uint8_t current, EcStageV2Rsp &reply) {
+      if (current != phase || reply.result ||
+          reply.result.error().code() != StorageCode::kEcGrantAwaitingActivation)
+        return;
+      ++refusals;
+      if (wrongTag) reply.tag.requestId = RequestId{1};
+    }
+  };
+  std::shared_ptr<TargetClock> targetClock;
   size_t beginCalls = 0;
   size_t queryCalls = 0;
   size_t reconcileCalls = 0;
@@ -610,11 +633,17 @@ class StageReplyDropStorageService : public StorageService {
   }
 
   CoTryTask<EcStageV2Rsp> queryEcStageV2(serde::CallContext &ctx, const EcQueryStageV2Req &request) {
+    using Clock = StageReplyDropState::TargetClock;
+    std::shared_ptr<Clock> clock;
     {
       std::lock_guard lock(fault_.mutex);
       ++fault_.queryCalls;
+      clock = fault_.targetClock;
     }
+    std::optional<StageReplyDropState::StampClock::ScopedNode> scope;
+    if (clock) scope.emplace(fault_.stampClock, Clock::kQuery);
     auto result = co_await StorageService::queryEcStageV2(ctx, request);
+    if (clock && result) clock->observe(Clock::kQuery, *result);
     if (result && result->result) {
       std::lock_guard lock(fault_.mutex);
       if (request.grant.claims.scopeId == fault_.direct.operation) {
@@ -634,9 +663,12 @@ class StageReplyDropStorageService : public StorageService {
   }
 
   CoTryTask<EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const EcAppendStageV2Req &req) {
+    using Clock = StageReplyDropState::TargetClock;
+    std::shared_ptr<Clock> clock;
     std::shared_ptr<StageReplyDropState::ReadDelay> delay;
     {
       std::lock_guard lock(fault_.mutex);
+      clock = fault_.targetClock;
       delay = std::move(fault_.delayedAppend);
       ++fault_.state.appendCalls;
       if (req.grant.claims.scopeId == fault_.direct.operation)
@@ -647,7 +679,10 @@ class StageReplyDropStorageService : public StorageService {
       delay->entered.set_value();
       co_await delay->resume;
     }
+    std::optional<StageReplyDropState::StampClock::ScopedNode> scope;
+    if (clock) scope.emplace(fault_.stampClock, Clock::kAppend);
     auto response = co_await StorageService::appendEcStageV2(ctx, req);
+    if (clock && response) clock->observe(Clock::kAppend, *response);
     bool drop = false;
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
@@ -1875,6 +1910,7 @@ class TestEcNativeRepairService : public TestEcStageService {
 #include "EcHelperTransportNativeTests.inc"
 #include "EcHelperStampNativeTests.inc"
 #include "EcHelperInteriorPrepareTests.inc"
+#include "EcHelperTargetActivationTests.inc"
 #include "EcHelperQueueNativeTests.inc"
 
 TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen) {
