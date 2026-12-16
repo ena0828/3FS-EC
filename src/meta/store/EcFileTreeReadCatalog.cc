@@ -1,6 +1,7 @@
 #include "EcFileTreeReadCatalog.h"
 
 #include <algorithm>
+#include <folly/small_vector.h>
 #include <set>
 
 #include "meta/store/detail/EcFileMutationKeys.h"
@@ -316,21 +317,19 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::closingSource(Tx &txn,
 }
 
 namespace {
-CoTryTask<EcV2DrainRecord> recordRangeAck(Tx &txn,
-                                         const EcTreeReadIntent &intent,
-                                         size_t stripeIndex,
-                                         size_t endpointIndex,
-                                         const storage::EcScopeControlKey &key,
-                                         const storage::EcScopeControlRequest &request,
-                                         const storage::EcScopeControlAck &ack,
-                                         const EcV2DrainIdentity *verifiedIdentity) {
+CoTryTask<EcV2DrainRecord> recordRangeAcks(Tx &txn,
+                                          const EcTreeReadIntent &intent,
+                                          size_t stripeIndex,
+                                          const storage::EcScopeControlKey &key,
+                                          std::span<const EcIndexedDrainAck> replies,
+                                          const EcV2DrainIdentity *verifiedIdentity) {
   auto r = co_await retainedRange(txn, intent);
   CO_RETURN_ON_ERROR(r);
   CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
   if (r->state == State::Active) co_return makeError(StatusCode::kInvalidArg, "tree range has not entered Closing");
   const auto source = sourceIntent(*r, stripeIndex);
   const ec_tree_detail::ReadRangeAckBinding binding{r->closeAuthority, r->revocations[stripeIndex], verifiedIdentity};
-  co_return co_await ec_tree_detail::recordSourceAck(txn, source, endpointIndex, key, request, ack, &binding);
+  co_return co_await ec_tree_detail::recordSourceAcks(txn, source, key, replies, &binding);
 }
 }  // namespace
 
@@ -341,7 +340,8 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordAck(Tx &txn,
                                                             const storage::EcScopeControlKey &key,
                                                             const storage::EcScopeControlRequest &request,
                                                             const storage::EcScopeControlAck &ack) {
-  return recordRangeAck(txn, intent, stripeIndex, endpointIndex, key, request, ack, nullptr);
+  const EcIndexedDrainAck one{endpointIndex, {request, ack}};
+  co_return co_await recordRangeAcks(txn, intent, stripeIndex, key, std::span(&one, 1), nullptr);
 }
 
 CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordRetirement(Tx &txn,
@@ -394,7 +394,22 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordVerifiedAck(Tx &txn,
                                                                     size_t stripeIndex,
                                                                     const storage::EcScopeControlKey &key,
                                                                     const EcVerifiedDrainAck &evidence) {
-  return recordRangeAck(txn, intent, stripeIndex, evidence.index_, key, evidence.observation_.request,
-                        evidence.observation_.ack, &evidence.identity_);
+  return recordVerifiedAcks(txn, intent, stripeIndex, key, std::span(&evidence, 1));
+}
+
+CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordVerifiedAcks(
+    Tx &txn, const EcTreeReadIntent &intent, size_t stripeIndex, const storage::EcScopeControlKey &key,
+    std::span<const EcVerifiedDrainAck> evidence) {
+  if (evidence.empty() || evidence.size() > EcIndexedDrainAck::kMaxBatch) co_return makeError(StatusCode::kInvalidArg);
+  // An endpoint signature alone does not identify the pinned revision. Bind
+  // the whole batch to one identity and compare it to the reloaded source.
+  const auto &identity = evidence.front().identity_;
+  folly::small_vector<EcIndexedDrainAck, 1> replies;
+  replies.reserve(evidence.size());
+  for (const auto &e : evidence) {
+    if (!replies.empty() && !same(e.identity_, identity)) co_return makeError(StatusCode::kTokenMismatch);
+    replies.push_back(EcIndexedDrainAck{e.index_, e.observation_});
+  }
+  co_return co_await recordRangeAcks(txn, intent, stripeIndex, key, {replies.data(), replies.size()}, &identity);
 }
 }  // namespace hf3fs::meta::server

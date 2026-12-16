@@ -406,6 +406,103 @@ void recordTreeAck(Fixture &f, SourcePinTargetFixture &target, const EcTreeReadI
   ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, stripe, *target.key, *evidence); }));
 }
 
+TEST_F(TestEcFileTree, RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery) {
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  SourcePinTargetFixture target;
+  ASSERT_NO_FATAL_FAILURE(target.initialize(*metadata));
+  auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
+  ASSERT_OK(slot);
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto edit = f.edit(*root);
+  edit.replacement = *slot;
+  edit.visibleLength = slot->logicalLength;
+  ASSERT_OK(f.apply(edit, true));
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  auto intent = treeReadIntent(f, *opening, 0, 1);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }));
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }));
+  std::array<Uuid, 8> revocations{};
+  revocations[0] = Uuid::random();
+  auto close = [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); };
+  ASSERT_OK(runTreeRead(f, close));
+  const auto reload = [&] {
+    return runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); });
+  };
+  auto drain = reload();
+  ASSERT_OK(drain);
+  ASSERT_EQ(drain->identity.endpoints.count, 12);
+  std::vector<EcVerifiedDrainAck> evidence;
+  for (size_t n = 0; n < 12; ++n) {
+    auto request = EcV2DrainCatalog::makeRequest(*drain, n, storage::EcScopeControlAction::Revoke,
+                                                *target.key, 1700000000);
+    ASSERT_OK(request);
+    auto ack = blockingWait(
+        target.control->execute(storage::EcScopeControlAction::Revoke, *request, target.physical[n]));
+    ASSERT_OK(ack);
+    auto verified = EcVerifiedDrainAck::verify(*target.key, *drain, n, *request, *ack);
+    ASSERT_OK(verified);
+    evidence.push_back(*verified);
+    if (n == 7) {
+      auto other = *drain;
+      ++other.identity.revision;
+      auto changed = EcVerifiedDrainAck::verify(*target.key, other, n, *request, *ack);
+      ASSERT_OK(changed);
+      evidence.back() = *changed;
+      ASSERT_ERROR(runTreeRead(f, [&](Tx &t) {
+        return TreeReads::recordVerifiedAcks(t, intent, 0, *target.key, evidence);
+      }), StatusCode::kTokenMismatch);
+      EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+      evidence.back() = *verified;
+    }
+  }
+  const auto all = std::span<const EcVerifiedDrainAck>(evidence);
+  const auto first = [&](Tx &t) { return TreeReads::recordVerifiedAcks(t, intent, 0, *target.key, all.first(8)); };
+  const auto end = [&](Tx &t) { return TreeReads::recordVerifiedAcks(t, intent, 0, *target.key, all.last(4)); };
+  const auto finish = [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); };
+  // A change to the final source account must invalidate the entire group
+  // even though none of the first eight ACKs came from this endpoint.
+  auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, metadata->allocations.back().fragment.identity);
+  ASSERT_OK(key);
+  auto original = runTreeRead(f, [&](Tx &t) { return require<EcTreeSourceAllocationRecord>(t, *key); });
+  ASSERT_OK(original);
+  for (auto mode : {Tx::SourceAccountReads::Points, Tx::SourceAccountReads::BoundedSpan}) {
+    auto raw = f.engine->createReadWriteTransaction();
+    Tx tx(*raw, TreeReads::transactionProfile(), mode);
+    ASSERT_OK(blockingWait(first(tx)));
+    ASSERT_OK(runTreeRead(f, [&](Tx &t) { return store(t, *key, *original); }));
+    ASSERT_ERROR(blockingWait(tx.commit()), TransactionCode::kConflict);
+    auto unchanged = reload();
+    ASSERT_OK(unchanged);
+    EXPECT_TRUE(same(*drain, *unchanged));
+  }
+  ASSERT_OK(runTreeRead(f, first));
+  EXPECT_GT(f.lastUsage.mutationBytes, 0u);
+  ASSERT_OK(runTreeRead(f, close));
+  auto resumed = reload();
+  ASSERT_OK(resumed);
+  for (size_t n = 0; n < 12; ++n) EXPECT_EQ(bool(resumed->observations[n]), n < 8);
+  ASSERT_OK(runTreeRead(f, first));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_ERROR(runTreeRead(f, finish), StatusCode::kTokenStale);
+  ASSERT_OK(runTreeRead(f, end));
+  auto released = runTreeRead(f, finish);
+  ASSERT_OK(released);
+  EXPECT_EQ(released->state, EcTreeReadState::Released);
+  ASSERT_OK(runTreeRead(f, end));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto closed =
+      f.run([&](Tx &t) { return EcFileSessionCatalog::close(t, f.birth.object, opening->session, opening->owner); });
+  ASSERT_OK(closed);
+  EXPECT_EQ(closed->activeReadRanges, 0u);
+  EXPECT_EQ(closed->state, EcFileSessionState::Closed);
+}
+
 TEST_F(TestEcFileTree, RealFdbTreeReadFreshAcquireKeepsLastFragmentConflict) {
   Fixture f;
   uniqueTreeReadInode(f);

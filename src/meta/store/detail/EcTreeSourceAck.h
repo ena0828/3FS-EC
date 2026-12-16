@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include "fbs/meta/EcFileTreeRead.h"
 #include "meta/store/EcTreeSourcePinCatalog.h"
 
@@ -12,17 +14,15 @@ struct ReadRangeAckBinding {
 
 // Reload the protected source in the write transaction. A range owner also
 // binds its persisted closing identity before the signed receipt can be stored.
-CoTryTask<EcV2DrainRecord> recordSourceAck(EcFileTreeTxnBudget &,
-                                          const EcTreeSourcePinIntent &,
-                                          size_t index,
-                                          const storage::EcScopeControlKey &,
-                                          const storage::EcScopeControlRequest &,
-                                          const storage::EcScopeControlAck &,
-                                          const ReadRangeAckBinding *range);
+CoTryTask<EcV2DrainRecord> recordSourceAcks(EcFileTreeTxnBudget &,
+                                           const EcTreeSourcePinIntent &,
+                                           const storage::EcScopeControlKey &,
+                                           std::span<const EcIndexedDrainAck>,
+                                           const ReadRangeAckBinding *range);
 
 // Retirement certificates already live in the catalog. Reference all
 // available ones for this exact Closing source before contacting Storage.
-// Live ACKs still require their own independent durable transactions.
+// Live ACKs require signed observations, stored separately from retirements.
 CoTryTask<EcV2DrainRecord> recordSourceRetirements(EcFileTreeTxnBudget &,
                                                   const EcTreeSourcePinIntent &,
                                                   const EcV2DrainIdentity &expected,

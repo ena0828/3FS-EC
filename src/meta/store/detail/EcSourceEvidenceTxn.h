@@ -9,7 +9,7 @@
 
 namespace hf3fs::meta::server::ec_tree_detail {
 
-// One instance per closing source. A receipt still has its own transaction.
+// One instance per closing source. Each call uses a fresh transaction.
 // The callback must only consult the catalog and immutable input, never invoke
 // Storage. In particular an unconfirmed commit is not a reason to repeat it.
 class SourceEvidenceTransaction {

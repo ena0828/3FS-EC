@@ -95,6 +95,8 @@ struct Config : ConfigBase<Config> {
   // Completed endpoint observations per transaction. Incomplete observations
   // never count towards publication, independent of this batch size.
   CONFIG_ITEM(ec_publication_ack_batch, uint32_t{1}, [](auto n) { return n >= 1 && n <= 8; });
+  // A read release covers at most one source pin per receipt transaction.
+  CONFIG_ITEM(ec_tree_read_ack_batch, uint32_t{1}, [](auto n) { return n >= 1 && n <= 8; });
   // Enable only when every replacement target supports storage method 56.
   CONFIG_ITEM(ec_shared_repair_local_readback, false);
   // Requires Wait support on each eligible tail worker.

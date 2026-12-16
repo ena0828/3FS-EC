@@ -167,6 +167,7 @@ RECOVERY_CASES = (
     "TestEcMountedOpenRecovery.RestartDrainsOlderReadsBeforeFencingTenthUnobservedAcquire",
     "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
     "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
+    "TestEcFileTree.RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery",
     "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
     "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
 )

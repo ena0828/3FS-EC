@@ -434,16 +434,15 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::recordAck(Tx &txn,
                                                              const storage::EcScopeControlKey &key,
                                                              const storage::EcScopeControlRequest &request,
                                                              const storage::EcScopeControlAck &ack) {
-  return ec_tree_detail::recordSourceAck(txn, intent, index, key, request, ack, nullptr);
+  const EcIndexedDrainAck one{index, {request, ack}};
+  co_return co_await ec_tree_detail::recordSourceAcks(txn, intent, key, std::span(&one, 1), nullptr);
 }
 
-CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAck(EcFileTreeTxnBudget &txn,
-                                                          const EcTreeSourcePinIntent &intent,
-                                                          size_t index,
-                                                          const storage::EcScopeControlKey &key,
-                                                          const storage::EcScopeControlRequest &request,
-                                                          const storage::EcScopeControlAck &ack,
-                                                          const ReadRangeAckBinding *range) {
+CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAcks(EcFileTreeTxnBudget &txn,
+                                                           const EcTreeSourcePinIntent &intent,
+                                                           const storage::EcScopeControlKey &key,
+                                                           std::span<const EcIndexedDrainAck> replies,
+                                                           const ReadRangeAckBinding *range) {
   auto r = co_await EcTreeSourcePinCatalog::query(txn, intent);
   CO_RETURN_ON_ERROR(r);
   if (range) {
@@ -454,11 +453,10 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAck(EcFileTreeTxnBudget &
       co_return makeError(StatusCode::kTokenMismatch, "verified ACK belongs to a different tree read scope");
   }
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source T0 is not durable");
-  auto verified = EcVerifiedDrainAck::verify(key, *r->drain, index, request, ack);
-  CO_RETURN_ON_ERROR(verified);
-  if (ecTerminalAt(*r->drain, index)) co_return *r->drain;
+  auto changed = mergeEcDrainAcks(*r->drain, key, replies);
+  CO_RETURN_ON_ERROR(changed);
+  if (!*changed) co_return *r->drain;
   if (r->state != State::Closing) co_return makeError(StatusCode::kDataCorruption);
-  r->drain->observations[index] = EcV2DrainObservation{request, ack};
   CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
   co_return *r->drain;
 }

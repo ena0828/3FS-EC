@@ -1,7 +1,9 @@
 #include "meta/store/EcTerminalEvidence.h"
 #include <algorithm>
 #include <folly/experimental/coro/Sleep.h>
+#include <folly/small_vector.h>
 #include <new>
+#include <span>
 
 #include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaOperator.h"
@@ -89,6 +91,14 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
   CO_RETURN_ON_ERROR(ecV2Coordinator_->checkEnabled());
+  const auto batch = config_.ec_tree_read_ack_batch();
+  if (!batch || batch > EcIndexedDrainAck::kMaxBatch) co_return makeError(StatusCode::kInvalidConfig);
+  folly::small_vector<EcVerifiedDrainAck, 1> pending;
+  try {
+    pending.reserve(batch);
+  } catch (const std::bad_alloc &) {
+    co_return makeError(StatusCode::kNotEnoughMemory);
+  }
   req.intent.owner = EcOwner{req.user.uid, req.client.uuid};
   const auto authority = ecV2Coordinator_->authority();
   auto started = co_await folly::coro::co_withCancellation(
@@ -111,6 +121,23 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
     CO_RETURN_ON_ERROR(current);
     auto action = storage::EcScopeControlAction::Revoke;
     ec_tree_detail::SourceEvidenceTransaction receipts(*kvEngine_, Catalog::transactionProfile());
+    // Keep a single pin and round per batch. The caller owns pending until
+    // the commit (including a possible point-read fallback) has returned.
+    auto flush = [&]() -> CoTryTask<Void> {
+      if (pending.empty()) co_return Void{};
+      CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
+      const auto replies = std::span<const EcVerifiedDrainAck>(pending.data(), pending.size());
+      auto saved = co_await folly::coro::co_withCancellation(
+          {},
+          receipts.record(
+              [intent = req.intent, stripe, key = ecV2Coordinator_->sharedControlKey(), replies](Catalog::Tx &txn) {
+                return Catalog::recordVerifiedAcks(txn, intent, stripe, *key, replies);
+              }));
+      CO_RETURN_ON_ERROR(saved);
+      current = std::move(saved);
+      pending.clear();
+      co_return Void{};
+    };
     while (!ecAllTerminal(*current)) {
       auto retired = co_await receipts.record(
           [intent = req.intent, stripe, expected = current->identity, key = ecV2Coordinator_->sharedControlKey()](
@@ -122,23 +149,26 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
       EcDrainRound round;
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
         if (ecTerminalAt(*current, endpoint)) continue;
-        if (SteadyClock::now() >= deadline)
+        if (SteadyClock::now() >= deadline) {
+          CO_RETURN_ON_ERROR(co_await flush());
           co_return makeError(MetaCode::kOperationTimeout, "tree range remains Closing; retry its original identities");
+        }
         CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
         auto observed = co_await ecV2Coordinator_->observeDrain(*current, endpoint, action, deadline, &round);
-        CO_RETURN_ON_ERROR(observed);
+        if (!observed) {
+          CO_RETURN_ON_ERROR(co_await flush());
+          co_return makeError(std::move(observed.error()));
+        }
         if (!*observed) continue;
-        CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
-        const auto key = ecV2Coordinator_->sharedControlKey();
-        auto saved = co_await folly::coro::co_withCancellation(
-            {},
-            receipts.record(
-                [intent = req.intent, stripe, key, evidence = std::move(**observed)](Catalog::Tx &txn) {
-                  return Catalog::recordVerifiedAck(txn, intent, stripe, *key, evidence);
-                }));
-        CO_RETURN_ON_ERROR(saved);
-        current = std::move(saved);
+        pending.push_back(std::move(**observed));
+        if (pending.size() == batch) {
+          CO_RETURN_ON_ERROR(co_await flush());
+        } else {
+          // Authenticate each reply even when it waits for a later commit.
+          CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
+        }
       }
+      CO_RETURN_ON_ERROR(co_await flush());
       if (ecAllTerminal(*current))
         break;
       if (SteadyClock::now() >= deadline)

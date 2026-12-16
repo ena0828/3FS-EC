@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include "EcFileSessionCatalog.h"
 #include "EcTreeSourcePinCatalog.h"
 #include "fbs/meta/EcFileTreeRead.h"
@@ -48,6 +50,11 @@ class EcFileTreeReadCatalog {
                                                       size_t stripeIndex,
                                                       const storage::EcScopeControlKey &,
                                                       const EcVerifiedDrainAck &);
+  static CoTryTask<EcV2DrainRecord> recordVerifiedAcks(Tx &,
+                                                       const EcTreeReadIntent &,
+                                                       size_t stripeIndex,
+                                                       const storage::EcScopeControlKey &,
+                                                       std::span<const EcVerifiedDrainAck>);
   static CoTryTask<EcV2DrainRecord> recordRetirement(Tx &, const EcTreeReadIntent &, size_t stripeIndex,
                                                      size_t endpointIndex, const storage::EcScopeControlKey &);
   static CoTryTask<EcTreeReadRecord> finishRelease(Tx &, const EcTreeReadIntent &, const storage::EcScopeControlKey &);
