@@ -284,6 +284,11 @@ CLIENT_MANDATORY |= {
     )
 }
 SERVICE_MANDATORY |= {
+    "TestEcHelperClockSamples.ShortenedForwardIntervalsKeepTheFirstSampleIncludingRounding",
+    "TestEcHelperClockSamples.OnlyTheIntervalMayShrinkOnAnInternalHop",
+    "TestEcHelperClockSamples.LostPrepareReplyHoldsOnlyItsOriginalInterval",
+    "TestEcHelperClockSamples.ForwarderNarrowsOnlyAnExactReplyUsingTheOriginalDeadline",
+    "TestEcDefaultRepairClock.OnlyForwardingHelpersUseTheNegotiatedIntervalCeiling",
     "TestEcHelperClockSamples.ActivationDelayRoundsUpAndUnknownFormatsKeepTheFullTick",
     "TestEcHelperClockSamples.RelativeDelayLeavesRoomForOneFreshShortProposal",
     "TestEcHelperClockSamples.ShortProofBudgetMayCatchUpButNeverExtends",
