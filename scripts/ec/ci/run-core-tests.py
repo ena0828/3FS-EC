@@ -170,6 +170,7 @@ RECOVERY_CASES = (
     "TestEcFileTree.SourceEvidenceRetriesBudgetOnlyBeforeCommit",
     "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
     "TestEcFileTree.RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery",
+    "TestEcTreeReadBatch.ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersReceipts",
     "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
     "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
     "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",

@@ -226,6 +226,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 "EcFileSharedRepairNativeTests.inc",
                 "EcFileSharedHelperScopeTests.inc",
                 "EcCompetingPublicationNativeTests.inc",
+                "EcTreeReadBatchNativeTests.inc",
         ):
             owner = helpers if fixture == "EcFileSharedHelperScopeTests.inc" else included
             self.assertIn(f'#include "{fixture}"', owner)
@@ -247,7 +248,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 67)
+        self.assertEqual(len(cases), 68)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())

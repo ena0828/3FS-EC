@@ -684,6 +684,9 @@ struct ControlFailure {
   struct SourceBatchProbe {
     std::shared_ptr<kv::IKVEngine> db;
     EcTreeSourcePinIntent pin;
+    EcFileTreeTxnBudget::Profile profile = EcFileTreeTxnBudget::Profile::Repair;
+    std::shared_ptr<PublicationReadGate> delayNext;
+    bool timeout = false;
     size_t withhold = 12;
     std::vector<std::pair<size_t, size_t>> beforeReply;
     std::optional<EcV2DrainObservation> withheld;
@@ -1009,6 +1012,7 @@ class ControlFailureStorageService : public storage::StorageService {
     if (response && response->result) {
       if (fault_.rmwClock) fault_.rmwClock->observeRevokeAck(req.claims, response->result->claims);
       std::shared_ptr<ControlFailure::SourceBatchProbe> probe;
+      std::shared_ptr<PublicationReadGate> delayed;
       {
         std::lock_guard lock(fault_.mutex);
         if (fault_.sourceBatch && fault_.sourceBatch->pin.pin == req.claims.scopeId)
@@ -1019,7 +1023,7 @@ class ControlFailureStorageService : public storage::StorageService {
         // committed source record, before Meta can receive this next reply.
         auto raw = probe->db->createReadWriteTransaction();
         if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
-        EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+        EcFileTreeTxnBudget tx(*raw, probe->profile);
         auto current = co_await EcTreeSourcePinCatalog::query(tx, probe->pin);
         CO_RETURN_ON_ERROR(current);
         if (!current->drain || current->state != EcTreeSourcePinState::Closing ||
@@ -1036,10 +1040,23 @@ class ControlFailureStorageService : public storage::StorageService {
         if (index >= 12) co_return makeError(StatusCode::kDataCorruption);
         std::lock_guard lock(fault_.mutex);
         probe->beforeReply.emplace_back(index, prior);
+        delayed = std::exchange(probe->delayNext, nullptr);
         if (index == probe->withhold) {
           probe->withheld = EcV2DrainObservation{req, *response->result};
+          if (probe->timeout) {
+            response->result = makeError(StorageClientCode::kTimeout);
+            co_return response;
+          }
           co_return makeError(StatusCode::kNotImplemented, "test withholding a real source revoke ACK");
         }
+      }
+      if (delayed) {
+        {
+          std::lock_guard lock(delayed->mutex);
+          delayed->entered = true;
+        }
+        delayed->changed.notify_one();
+        co_await delayed->release;
       }
       std::lock_guard lock(fault_.mutex);
       ++fault_.actualRevokes;
@@ -4652,9 +4669,10 @@ class SourceReceiptCommitEngine final : public kv::IKVEngine {
   }
   std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
     auto raw = db_.createReadWriteTransaction();
-    if (!raw) return nullptr;
+    if (!raw || !armed) return raw;
     return std::make_unique<ReceiptTransaction>(*this, std::move(raw));
   }
+  std::atomic_bool armed{true};
   size_t attempts = 0;
   size_t committed = 0;
   size_t conflicts = 0;
@@ -4817,6 +4835,8 @@ TEST_F(TestEcFileNativeRepair, SourceBatchUnknownCommitRecoversOnlyDurableAcks) 
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
   RecordProperty("source_commit_attempts", "uncommitted 0, conflict 0, committed 4, resume 8, total 12");
 }
+
+#include "EcTreeReadBatchNativeTests.inc"
 
 class TestEcV2NativeFileRange : public TestEcV2NativeRetirement {
  protected:
