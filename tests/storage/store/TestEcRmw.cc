@@ -84,7 +84,7 @@ Result<EcRmwPlanInput> rmwDataInput(const repair_test::Data &old, std::string_vi
     f.operationId = Uuid::from(22, 1);
     f.writerNamespace = p.clientNamespace;
     CHECK_RESULT(descriptor, computeEcIntegrity(f.identity, old.shards[i]));
-    f.integrity = *descriptor;
+    f.integrity = descriptor;
     p.targets[i].identity.generation = 2;
     p.targets[i].identity.allocation = Uuid::from(500 + i, 1);
   }
