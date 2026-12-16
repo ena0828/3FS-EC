@@ -329,7 +329,7 @@ pub(crate) fn ec_codec_encode(
     boundary(|| {
         let size = shape(data.len() as u64, shard_bytes)?;
         let codec = codec(format)?;
-        let mut input = Vec::with_capacity(K);
+        let mut shards = Vec::with_capacity(N);
         for index in 0..K {
             let mut shard = Vec::new();
             shard
@@ -341,9 +341,14 @@ pub(crate) fn ec_codec_encode(
                 let count = size.min(data.len() - start);
                 shard[..count].copy_from_slice(&data[start..start + count]);
             }
-            input.push(shard);
+            shards.push(shard);
         }
-        Ok(output(codec.encode(&input).map_err(codec_error)?, 0..N))
+        // The bridge already owns the systematic rows. Borrow them for parity
+        // and transfer the same buffers to the caller.
+        let rows: [&[u8]; K] = std::array::from_fn(|i| shards[i].as_slice());
+        let parity = codec.encode_parity(&rows).map_err(codec_error)?;
+        shards.extend(parity);
+        Ok(output(shards, 0..N))
     })
 }
 
