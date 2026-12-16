@@ -1082,6 +1082,58 @@ fn live_stage_poison_cannot_be_cleared_by_an_absence_request() {
 }
 
 #[test]
+fn gc_seal_retains_the_holder_if_cache_admission_fails_after_commit() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, mut config) = root(true);
+    let key = b"ec-sealed-before-cache";
+    let bytes = data();
+    let request = spec(&bytes, 53);
+    let id = &request.stage_id;
+    let engine = open(&config);
+    engine.begin(key, &request).unwrap();
+    let progress = engine.append(key, id, 0, &bytes).unwrap();
+    let pos = record(&engine, key).pos;
+    engine.0.engine.allocators.select_by_pos(pos).unwrap().poison_for_stage_test();
+    assert!(matches!(
+        engine.seal(key, id),
+        Err(ImmutableStageError::Storage(Error::MetaError(_)))
+    ));
+    let sealed = record(&engine, key);
+    assert_eq!(sealed.state, ImmutableStageState::Sealed);
+    assert_eq!(sealed.pos, pos);
+    assert_eq!(sealed.revision, progress.revision + 1);
+    let pending = engine.query(key, id).unwrap();
+    assert_eq!(pending, ImmutableStagingEngine::record_status(&sealed, true));
+    assert_eq!(engine.begin(key, &request).unwrap(), pending);
+    assert!(matches!(
+        engine.reconcile(key, id),
+        Err(ImmutableStageError::Storage(Error::MetaError(_)))
+    ));
+    assert_eq!(engine.lock_registry().unwrap().active, 1);
+    assert_eq!(engine.0.engine.used_size().position_rc, 1);
+    assert_eq!(engine.committed_size(b"ec").unwrap(), pos.chunk_size().0);
+    drop(engine);
+
+    config.create = false;
+    let engine = open(&config);
+    assert_eq!(engine.lock_registry().unwrap().active, 0);
+    assert_eq!(engine.query(key, id).unwrap(), pending);
+    assert_eq!(
+        engine.reconcile(key, id).unwrap(),
+        ImmutableStagingEngine::record_status(&sealed, false)
+    );
+    assert_eq!(engine.seal(key, id).unwrap().pos, pos);
+    assert_eq!(engine.read_sealed_block(key, id, 0).unwrap(), bytes);
+    assert_eq!(engine.committed_size(b"ec").unwrap(), pos.chunk_size().0);
+    let claim = claim(&engine, &request, 65);
+    let receipt = engine.collect_known_stage_after_claim(key, &claim).unwrap();
+    assert_eq!(engine.query_known_stage_gc(key, &claim).unwrap(), receipt);
+    assert_eq!(engine.collect_known_stage_after_claim(key, &claim).unwrap(), receipt);
+    assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+    assert_eq!(engine.0.engine.used_size().position_rc, 0);
+}
+
+#[test]
 fn gc_poisoned_allocator_reopens_original_reservations() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::process::{Command, Stdio};
