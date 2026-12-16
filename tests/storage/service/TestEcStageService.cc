@@ -1914,6 +1914,167 @@ class TestEcNativeRepairService : public TestEcStageService {
 #include "EcHelperTargetActivationTests.inc"
 #include "EcHelperQueueNativeTests.inc"
 
+TEST_F(TestEcDefaultRepairClock, AppendGrantAtWorkerAndAtHandoffSurvivesReopen) {
+  // The first worker job only prepares admission. Its owner's recheck
+  // separates it from the later update worker that executes the Append.
+  // Identify that transition and the actual durable prefix independently.
+  struct Probe {
+    std::mutex mutex;
+    std::weak_ptr<StorageTarget> target;
+    EcStageRequest query;
+    uint64_t before = 1000, after = 1000;
+    bool active = false, admission = false, returned = false;
+    bool execution = false, completed = false, invalid = false;
+  };
+  struct Trial {
+    uint64_t before, after;
+    status_code_t expected;
+    bool stored;
+  };
+  const Trial trials[] = {
+      {999, 1000, StatusCode::kAuthenticationFail, false},
+      {1100, 1000, StatusCode::kAuthenticationFail, false},
+      {1000, 999, StorageCode::kEcSealOutcomeUnknown, true},
+      {1000, 1100, StorageCode::kEcSealOutcomeUnknown, true},
+      {1000, 1000, StatusCode::kOK, true},
+      {1099, 1099, StatusCode::kOK, true},
+  };
+  constexpr uint32_t length = 4097;
+  auto probe = std::make_shared<Probe>();
+  std::vector<EcAppendStageV2Req> original;
+  uint64_t used = 0;
+  {
+    auto found = components_->targetMap.getByTargetId(targetId_);
+    ASSERT_OK(found);
+    probe->target = (*found)->storageTarget;
+    used = (*found)->storageTarget->usedSize();
+  }
+  auto &op = components_->storageOperator;
+  // The callback owns its state through the real server/worker join. The
+  // weak target reference does not hold a lease across reopenStorage().
+  StorageEcStageAuthorizationTestAccess::clock(op, [probe, &op]() -> uint64_t {
+    std::lock_guard lock(probe->mutex);
+    if (!probe->active) return 1000;
+    const auto worker = StorageEcStageAuthorizationTestAccess::onUpdateWorker(op);
+    auto target = probe->target.lock();
+    if (!target) {
+      probe->invalid = true;
+      return 1100;
+    }
+    // This read-only local query neither re-enters authorization nor
+    // acknowledges durability. No stage slot is held in an auth callback.
+    auto query = target->executeEcStage(probe->query);
+    if (!query || !query->state || query->state->state != 1 || query->state->pending_block ||
+        query->state->needs_reconcile) {
+      probe->invalid = true;
+      return 1100;
+    }
+    if (query->state->revision == 3 && query->state->prefix_bytes == length) {
+      if (!probe->execution) probe->invalid = true;
+      probe->completed = true;
+      return probe->after;
+    }
+    if (query->state->revision != 1 || query->state->prefix_bytes != 0 || probe->completed) {
+      probe->invalid = true;
+      return 1100;
+    }
+    if (worker && probe->returned) {
+      probe->execution = true;
+      return probe->before;
+    }
+    if (worker) probe->admission = true;
+    if (!worker && probe->admission) probe->returned = true;
+    return 1000;
+  });
+
+  for (size_t i = 0; i != std::size(trials); ++i) {
+    const auto &trial = trials[i];
+    SCOPED_TRACE(::testing::Message() << "before=" << trial.before << " after=" << trial.after);
+    std::string bytes;
+    const auto fixed = TestEcStageService::access(length, 9000 + i, bytes);
+    const auto signedGrant = grant(fixed);
+    auto begin = blockingWait(client_->beginEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(begin);
+    ASSERT_EQ(begin->revision, 1u);
+    ASSERT_FALSE(begin->pendingBlock || begin->needsReconcile);
+    const auto sent = replyDrop_.snapshot().appendCalls;
+    {
+      std::lock_guard lock(probe->mutex);
+      probe->query.operation = EcStageOperation::Query;
+      probe->query.identity = fixed.identity;
+      probe->query.operationId = fixed.operationId;
+      probe->query.vChainId = fixed.vChainId;
+      probe->query.targetId = fixed.targetId;
+      probe->query.integrity = fixed.integrity;
+      probe->before = trial.before;
+      probe->after = trial.after;
+      probe->admission = probe->returned = probe->execution = probe->completed = probe->invalid = false;
+      probe->active = true;
+    }
+    original.push_back({fixed, 0, EcSlicePayloadV2{bytes}, signedGrant});
+    auto outcome = blockingWait(client_->appendEcStageV2(original.back()));
+    {
+      std::lock_guard lock(probe->mutex);
+      probe->active = false;
+      EXPECT_FALSE(probe->invalid);
+      EXPECT_TRUE(probe->admission && probe->returned && probe->execution);
+      EXPECT_EQ(probe->completed, trial.stored);
+    }
+    EXPECT_EQ(replyDrop_.snapshot().appendCalls, sent + 1);
+    if (trial.expected == StatusCode::kOK) {
+      ASSERT_OK(outcome);
+      EXPECT_EQ(outcome->revision, 3u);
+      EXPECT_EQ(outcome->prefixBytes, length);
+    } else {
+      ASSERT_ERROR(outcome, trial.expected);
+    }
+    auto state = blockingWait(client_->queryEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(state);
+    EXPECT_EQ(state->state, 1);
+    EXPECT_EQ(state->revision, trial.stored ? 3u : 1u);
+    EXPECT_EQ(state->prefixBytes, trial.stored ? length : 0u);
+    EXPECT_FALSE(state->pendingBlock || state->needsReconcile);
+    auto target = probe->target.lock();
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->usedSize(), used);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  for (size_t i = 0; i != std::size(trials); ++i) {
+    SCOPED_TRACE(i);
+    const auto &fixed = original[i].request;
+    const auto &signedGrant = original[i].grant;
+    const auto &bytes = original[i].payload.data;
+    auto state = blockingWait(client_->queryEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(state);
+    EXPECT_TRUE(state->needsReconcile);
+    EXPECT_EQ(state->state, 1);
+    EXPECT_EQ(state->revision, trials[i].stored ? 3u : 1u);
+    EXPECT_EQ(state->prefixBytes, trials[i].stored ? length : 0u);
+    auto recovered = blockingWait(client_->reconcileEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(recovered);
+    EXPECT_EQ(recovered->prefixBytes, state->prefixBytes);
+    EXPECT_EQ(recovered->revision, state->revision);
+    EXPECT_FALSE(recovered->needsReconcile || recovered->pendingBlock);
+    auto replay = blockingWait(client_->appendEcStageV2(original[i]));
+    ASSERT_OK(replay);
+    EXPECT_EQ(replay->revision, 3u);
+    EXPECT_EQ(replay->prefixBytes, length);
+    auto sealed = blockingWait(client_->sealEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(sealed);
+    auto actual = blockingWait(client_->readEcBlockV2({fixed, 0, signedGrant}));
+    ASSERT_OK(actual);
+    EXPECT_EQ(actual->payload.data, bytes);
+    EXPECT_TRUE(serde::equals(actual->receipt, *sealed));
+    auto duplicate = blockingWait(client_->sealEcStageV2({fixed, signedGrant}));
+    ASSERT_OK(duplicate);
+    EXPECT_TRUE(serde::equals(*sealed, *duplicate));
+    auto found = components_->targetMap.getByTargetId(targetId_);
+    ASSERT_OK(found);
+    EXPECT_EQ((*found)->storageTarget->usedSize(), used + (i + 1) * kEcIntegrityBlockBytes);
+  }
+}
+
 TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen) {
   using namespace hf3fs::client::ec;
   auto value = prepare({0, 11}, 8 * kEcIntegrityBlockBytes, 4);

@@ -235,6 +235,7 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
             "storage/service": (regression.SERVICE_MANDATORY, 48, (
                 "TestEcAuthorizedService.LegacyDurableReceipts",
+                "TestEcDefaultRepairClock.AppendGrantAtWorker",
                 "TestEcDefaultRepairClock.DirectEmptyBegin", "TestEcDefaultRepairClock.DirectPeerSeal",
                 "TestEcSendQueue.", "TestEcHelperDeadline.Queued",
                 "TestEcNativeRepairService.DirectRejectsMalformedRetries",

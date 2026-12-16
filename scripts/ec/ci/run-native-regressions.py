@@ -428,6 +428,7 @@ SERVICE_MANDATORY |= {
     "TestEcDefaultRepairClock.DirectResumeUsesOnlyConfirmedBlocksPerAllocation",
     "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
     "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",
+    "TestEcDefaultRepairClock.AppendGrantAtWorkerAndAtHandoffSurvivesReopen",
     "TestEcDefaultRepairClock.DirectEmptyBeginCanBeOvertakenByARealPeerSeal",
     "TestEcDefaultRepairClock.DirectPeerSealAfterTheBarrierStillRequiresExplicitRecovery",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
