@@ -66,7 +66,6 @@ struct LegacyPolicy {
   Result<Void> validateResponse(const Input &input, uint16_t index, const Response &response) const {
     return ec::validateResponse(input, index, response);
   }
-  void clearInput(Input &input) const { input.requests = {}; }
 };
 using Kernel = detail::EcQuorumRead<LegacyPolicy>;
 }  // namespace

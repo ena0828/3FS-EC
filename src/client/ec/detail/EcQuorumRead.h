@@ -108,7 +108,9 @@ class EcQuorumRead {
 
  private:
   struct State {
-    Input input;
+    // The selector and its attempts borrow this value up to joinAsync().
+    // Do not construct fresh requests (and their tags) at either boundary.
+    std::optional<Input> input;
     EcQuorumOptions options;
     Clock::time_point started = Clock::now();
     CancellationSource stop;
@@ -209,7 +211,7 @@ class EcQuorumRead {
     }
     try {
       auto state = std::make_shared<State>();
-      state->input = std::move(input);
+      state->input.emplace(std::move(input));
       state->options = options;
       state->shardBytes = length;
       const size_t bytes = length * 12;
@@ -262,9 +264,9 @@ class EcQuorumRead {
     Result<Response> result = makeError(StorageClientCode::kRequestCanceled);
     try {
       if (!state->stop.isCancellationRequested() && Clock::now() < state->options.deadline) {
-        result = co_await policy_->read(state->input, index, state->options.deadline, state->stop.getToken());
+        result = co_await policy_->read(*state->input, index, state->options.deadline, state->stop.getToken());
         if (result) {
-          auto valid = policy_->validateResponse(state->input, index, *result);
+          auto valid = policy_->validateResponse(*state->input, index, *result);
           if (!valid) result = makeError(valid.error());
         }
         if (Clock::now() >= state->options.deadline) result = makeError(StorageClientCode::kTimeout);
@@ -298,7 +300,7 @@ class EcQuorumRead {
         std::min(options.hedgeAfter, std::chrono::duration_cast<std::chrono::milliseconds>(limits_.maxOperationTime));
     // The policy has already verified rows [required, 10) locally. Preserve
     // the relative order of every other candidate, including both parities.
-    const size_t required = policy_->required(state->input);
+    const size_t required = policy_->required(*state->input);
     auto order = options.order;
     size_t candidates = order.size();
     if (required < 10) {
@@ -392,7 +394,7 @@ class EcQuorumRead {
     {
       std::lock_guard lock(state->mutex);
       for (auto &response : state->responses) response.reset();
-      policy_->clearInput(state->input);
+      state->input.reset();
       state->reservation.reset();
     }
     {

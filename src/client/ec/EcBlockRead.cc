@@ -137,7 +137,6 @@ struct BlockPolicy {
   Result<Void> validateResponse(const Input &input, uint16_t index, const Response &response) const {
     return storage::validateEcReadBlockV2(response, input.requests[index]);
   }
-  void clearInput(Input &input) const { input.requests = {}; }
 };
 using Kernel = detail::EcQuorumRead<BlockPolicy>;
 }  // namespace
