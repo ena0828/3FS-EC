@@ -32,6 +32,8 @@ class EcFileTreeReadCatalog {
     EcTreeSourcePinEvidence source;
   };
   static CoTryTask<Reservation> reserveRangeRead(Tx &, const EcTreeReadIntent &, size_t stripeIndex);
+  // A range without Data can return Released in this transaction. For
+  // Data, only a durable Closing permits dispatching the first revocation.
   static CoTryTask<EcTreeReadRecord> startClosing(Tx &,
                                                   const EcTreeReadIntent &,
                                                   const Uuid &authority,

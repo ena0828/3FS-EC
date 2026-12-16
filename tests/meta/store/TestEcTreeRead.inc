@@ -148,6 +148,80 @@ TEST_F(TestEcFileTree, RealFdbTreeReadRetainsZeroSnapshotAndSessionAfterLostAcqu
   EXPECT_EQ(closed->activeReadRanges, 0u);
 }
 
+TEST_F(TestEcFileTree, RealFdbEmptyAndZeroRangesReleaseOnceAcrossSessionCloseConflict) {
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto edit = f.edit(*root, 2);
+  edit.visibleLength = 1287;
+  ASSERT_OK(f.apply(edit));
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  const std::array intents{treeReadIntent(f, *opening, 639, 700),
+                           treeReadIntent(f, *opening, 1287, 1),
+                           treeReadIntent(f, *opening, 1, 0)};
+  for (const auto &intent : intents) {
+    auto active = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
+    ASSERT_OK(active);
+    ASSERT_EQ(active->state, EcTreeReadState::Active);
+    ASSERT_EQ(active->stripeCount, intent.selection.offset == 639 ? 3u : 0u);
+    for (const auto &slot : active->stripes) ASSERT_FALSE(slot.snapshot);
+  }
+
+  const auto authority = Uuid::random();
+  const std::array<Uuid, 8> revocations{};
+  auto invalid = revocations;
+  invalid[0] = Uuid::random();
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intents[0], authority, invalid); }),
+               StatusCode::kDataCorruption);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  // Session closure wins. The uncommitted terminal decision must not
+  // escape or consume the first hold.
+  auto inner = f.engine->createReadWriteTransaction();
+  Tx interrupted(*inner, TreeReads::transactionProfile());
+  auto pending = blockingWait(TreeReads::startClosing(interrupted, intents[0], authority, revocations));
+  ASSERT_OK(pending);
+  ASSERT_EQ(pending->state, EcTreeReadState::Released);
+  auto session =
+      f.run([&](Tx &t) { return EcFileSessionCatalog::close(t, f.birth.object, opening->session, opening->owner); });
+  ASSERT_OK(session);
+  ASSERT_EQ(session->state, EcFileSessionState::Closing);
+  ASSERT_EQ(session->activeReadRanges, intents.size());
+  ASSERT_ERROR(blockingWait(interrupted.commit()), TransactionCode::kConflict);
+
+  for (size_t i = 0; i < intents.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto &intent = intents[i];
+    auto active = runTreeRead(f, [&](Tx &t) { return TreeReads::query(t, intent); });
+    ASSERT_OK(active);
+    ASSERT_EQ(active->state, EcTreeReadState::Active);
+    auto release = [&](Tx &t) { return TreeReads::startClosing(t, intent, authority, revocations); };
+    ASSERT_OK(runTreeRead(f, release));  // Discard this committed reply.
+    EXPECT_GT(f.lastUsage.mutationBytes, 0u);
+    auto replay = runTreeRead(f, release);
+    ASSERT_OK(replay);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    ASSERT_EQ(replay->state, EcTreeReadState::Released);
+    EXPECT_EQ(replay->closeAuthority, authority);
+    EXPECT_EQ(replay->revocations, revocations);
+    auto wrong = Uuid::random();
+    ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, wrong, revocations); }),
+                 StatusCode::kTokenMismatch);
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    auto seen = runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); });
+    ASSERT_OK(seen);
+    EXPECT_TRUE(same(*seen, *replay));
+    EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+    session = f.run([&](Tx &t) { return EcFileSessionCatalog::get(t, f.birth.object, opening->session, opening->owner); });
+    ASSERT_OK(session);
+    const auto remaining = intents.size() - i - 1;
+    EXPECT_EQ(session->activeReadRanges, remaining);
+    EXPECT_EQ(session->state, remaining ? EcFileSessionState::Closing : EcFileSessionState::Closed);
+  }
+}
+
 TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActualStorageAcks) {
   Fixture f;
   uniqueTreeReadInode(f);
@@ -204,7 +278,11 @@ TEST_F(TestEcFileTree, RealFdbTreeRangeClosingFencesIssuanceAndWaitsForAllActual
   EXPECT_EQ(reservation->source.record().issuanceSequence, 1u);
   std::array<Uuid, 8> revocations{};
   revocations[0] = Uuid::random();
-  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
+  auto closing = runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); });
+  ASSERT_OK(closing);
+  ASSERT_EQ(closing->stripeCount, 2u);
+  EXPECT_EQ(closing->stripes[1].slot.kind, EcTreeSlotKind::Zero);
+  EXPECT_EQ(closing->state, EcTreeReadState::Closing);
   ASSERT_ERROR(blockingWait(issuing.commit()), TransactionCode::kConflict);
   ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }),
                StatusCode::kTokenStale);

@@ -292,10 +292,20 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::startClosing(Tx &txn,
   r->closeAuthority = authority;
   r->revocations = revocations;
   CO_RETURN_ON_ERROR(validRecord(*r));
+  bool hasSource = false;
   for (size_t n = 0; n < r->stripeCount; ++n) {
     if (r->stripes[n].slot.kind == EcTreeSlotKind::Zero) continue;
+    hasSource = true;
     auto drain = co_await EcTreeSourcePinCatalog::startClosing(txn, sourceIntent(*r, n), authority, revocations[n]);
     CO_RETURN_ON_ERROR(drain);
+  }
+  if (!hasSource) {
+    // EOF and Zero-only snapshots have no pin, grant or Storage scope.
+    // Retire the session hold and the exact range in one commit. A Data
+    // slot always needs a committed fence, even before its first grant.
+    CO_RETURN_ON_ERROR(
+        co_await EcFileSessionCatalog::releaseReadRange(txn, intent.selection.object, intent.session, intent.owner));
+    r->state = State::Released;
   }
   CO_RETURN_ON_ERROR(co_await store(txn, rangeKey(intent), *r));
   co_return r;
