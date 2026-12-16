@@ -354,6 +354,30 @@ TEST(TestEcHelperClockSamples, ActivationDelayRoundsUpAndUnknownFormatsKeepTheFu
   EXPECT_FALSE(ecGrantDelay(Status(StorageClientCode::kTimeout, valid.message())));
 }
 
+TEST(TestEcHelperClockSamples, CrossingWithoutASecondClockReadingConsumesAShortProposal) {
+  using namespace std::chrono_literals;
+  using Wall = std::chrono::system_clock;
+  constexpr auto sampled = Wall::time_point{999s + 999ms};
+  constexpr auto phase = sampled + 1ms;
+  constexpr auto second = std::chrono::floor<std::chrono::seconds>(sampled).time_since_epoch().count();
+  const auto refusal = ecGrantRefusal(second, phase);
+  ASSERT_EQ(ecGrantDelay(refusal), 1000ms);
+
+  const auto base = proposal();
+  size_t calls = 0;
+  auto prepare = [&](const EcHelperClockPrepareReq &r) -> CoTryTask<EcHelperClockPrepareRsp> {
+    if (++calls == 1) co_return EcHelperClockPrepareRsp{.result = makeError(refusal)};
+    co_return EcHelperClockPrepareRsp{.result = EcHelperClockConfirmation{r.binding, Uuid::random()}};
+  };
+  const auto start = ecHelperBootMicros();
+  ASSERT_TRUE(start);
+  const auto result = folly::coro::blockingWait(client::prepareEcHelperClockExchange(
+      *start + 250'000, base.planDigest, base.block, base.position, base.mode, EcHelperCapability{}, prepare));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code(), StorageClientCode::kTimeout);
+  EXPECT_EQ(calls, 1u);
+}
+
 TEST(TestEcHelperClockSamples, RelativeDelayLeavesRoomForOneFreshShortProposal) {
   using namespace std::chrono_literals;
   const auto base = proposal();
