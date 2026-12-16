@@ -71,7 +71,7 @@ struct StageReplyDropState {
   // neighbouring authorization tick only across the selected real RPC boundary.
   struct StampClock {
     enum class Boundary { Predecessor, Final };
-    enum class Conditions { CatchUp, Frozen, ShortDeadline, ShortCatchUp, WorkerRollback };
+    enum class Conditions { CatchUp, Frozen, ShortDeadline, ShortCatchUp, WorkerRollback, SignerRollback };
     struct Node : folly::RequestData {
       explicit Node(uint8_t position) : position(position) {}
       static const folly::RequestToken &token() {
@@ -105,6 +105,8 @@ struct StageReplyDropState {
     std::optional<uint8_t> queuedSource;
     std::array<unsigned, 10> sourceChecks{};
     bool rollbackOnWorker = false;
+    bool rollbackAtStamp = false;
+    unsigned firstHopSamplesAfterRead = 0;
     unsigned regressions = 0;
     std::optional<std::chrono::steady_clock::time_point> firstSample, firstCaughtUp;
 
@@ -150,6 +152,14 @@ struct StageReplyDropState {
         previous = tick;
         return tick;
       };
+      if (rollbackAtStamp) {
+        // The worker has consumed the only queued read. In its caller, sample
+        // at result handoff, before accumulation and at proof issuance. Only
+        // the last sample falls before the start of the two source grants.
+        if (!source && position == 0 && sourceChecks[0] == 1 && ++firstHopSamplesAfterRead == 3)
+          return remember(999);
+        return remember(1000);
+      }
       if (position == (selected == Boundary::Predecessor ? 3 : 9)) return remember(1002);
       if (!observations) return remember(1001);
       const bool receiver = position == (selected == Boundary::Predecessor ? 4 : 8);

@@ -6,6 +6,11 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
                                                       StampConditions conditions) {
   auto value = prepare({0, 11}, 257, 1);
   ASSERT_OK(value);
+  const bool signerRollback = conditions == StampConditions::SignerRollback;
+  if (signerRollback) {
+    ASSERT_EQ(value->helpers[0].claims.issuedAtSeconds, 1000u);
+    ASSERT_EQ(value->bindings.sources[0].grant.claims.issuedAtSeconds, 1000u);
+  }
   if (direct) {
     ASSERT_OK(beginDirect(*value));
   }
@@ -17,16 +22,16 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
     watch.selected = boundary;
     watch.frozen = conditions == StampConditions::Frozen || conditions == StampConditions::ShortDeadline;
     watch.rollbackOnWorker = conditions == StampConditions::WorkerRollback;
+    watch.rollbackAtStamp = signerRollback;
     if (conditions == StampConditions::ShortCatchUp) watch.untilTick = std::chrono::milliseconds(100);
     watch.enabled.store(true, std::memory_order_relaxed);
   }
   auto &op = components_->storageOperator;
+  // A client deadline can expire before the remote handler returns. Both
+  // references outlive the server join in TearDown; leave this clock installed.
   StorageEcStageAuthorizationTestAccess::clock(op, [&watch, &op] {
     return watch.now(StorageEcStageAuthorizationTestAccess::onUpdateWorker(op));
   });
-  SCOPE_EXIT {
-    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
-  };
   config_.storage().set_require_ec_helper_clock_handshake(clocked);
   auto code = StatusCode::kOK;
   uint64_t finalIssued = 0;
@@ -76,6 +81,19 @@ void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bo
   RecordProperty("business_status", code);
   RecordProperty("helper_calls", static_cast<int>(hops));
   RecordProperty("successful_appends", static_cast<int>(trace.appends.size()));
+  if (signerRollback) {
+    std::lock_guard lock(watch.mutex);
+    RecordProperty("hop1_incoming_issued", static_cast<int>(watch.incomingIssued[1]));
+    RecordProperty("post_read_samples", static_cast<int>(watch.firstHopSamplesAfterRead));
+    EXPECT_EQ(watch.regressions, 1u);
+    EXPECT_EQ(watch.sourceChecks[0], 1u);
+    EXPECT_EQ(watch.firstHopSamplesAfterRead, 3u);
+    EXPECT_EQ(watch.incomingIssued[1], 0u);
+    EXPECT_EQ(hops, 1u);
+    EXPECT_TRUE(trace.appendAttempts.empty());
+    EXPECT_EQ(code, direct ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kAuthenticationFail);
+    return;
+  }
   {
     std::lock_guard lock(watch.mutex);
     EXPECT_EQ(watch.observations, 1u);
@@ -150,6 +168,14 @@ TEST_F(TestEcNativeRepairService, ClockedDirectRejectsReceiverRollbackOnUpdateWo
   exerciseStampBoundary(StampBoundary::Predecessor, true, true, StampConditions::WorkerRollback);
 }
 
+TEST_F(TestEcNativeRepairService, ClockedReturnRejectsRollbackAtFirstStamp) {
+  exerciseStampBoundary(StampBoundary::Predecessor, false, true, StampConditions::SignerRollback);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedDirectRejectsRollbackAtFirstStamp) {
+  exerciseStampBoundary(StampBoundary::Predecessor, true, true, StampConditions::SignerRollback);
+}
+
 TEST_F(TestEcNativeRepairService, ClockedReturnAcceptsFinalAfterReceiverTick) {
   exerciseStampBoundary(StampBoundary::Final, false, true);
 }
@@ -208,29 +234,27 @@ TEST_F(TestEcNativeRepairService, ClockedReturnRechecksAcceptedPredecessorAfterN
     watch.operation = value->plan->input().operationId;
     watch.enabled.store(true, std::memory_order_relaxed);
   }
-  std::atomic<uint64_t> now{1002};
-  std::atomic<unsigned> confirmations{0};
+  struct Clock {
+    std::atomic<uint64_t> now{1002};
+    std::atomic<unsigned> confirmations{0};
+  };
+  auto clock = std::make_shared<Clock>();
   {
     std::lock_guard lock(replyDrop_.mutex);
-    replyDrop_.observeConfirmedClock = [&](const EcHelperClockBinding &b) {
-      if (b.planDigest == value->plan->digest() && b.mode == kEcHelperClockReturn && b.block == 0 && b.position == 5) {
-        ++confirmations;
-        now.store(1003);
+    replyDrop_.observeConfirmedClock = [clock, digest = value->plan->digest()](const EcHelperClockBinding &b) {
+      if (b.planDigest == digest && b.mode == kEcHelperClockReturn && b.block == 0 && b.position == 5) {
+        ++clock->confirmations;
+        clock->now.store(1003);
       }
     };
   }
-  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&now] { return now.load(); });
-  SCOPE_EXIT {
-    std::lock_guard lock(replyDrop_.mutex);
-    replyDrop_.observeConfirmedClock = {};
-    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] { return uint64_t{1000}; });
-  };
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [clock] { return clock->now.load(); });
   config_.storage().set_require_ec_helper_clock_handshake(true);
   auto result = blockingWait(client_->executeClockedEcHelper(std::move(wire), control()));
   RecordProperty("helper_calls", static_cast<int>(clockReturns_.load()));
-  RecordProperty("next_prepare_receipts", static_cast<int>(confirmations.load()));
+  RecordProperty("next_prepare_receipts", static_cast<int>(clock->confirmations.load()));
   ASSERT_ERROR(result, StatusCode::kAuthenticationFail);
-  EXPECT_GT(confirmations.load(), 0u);
+  EXPECT_GT(clock->confirmations.load(), 0u);
   EXPECT_EQ(clockReturns_.load(), 5u);
   std::lock_guard lock(watch.mutex);
   EXPECT_EQ(watch.observations, 1u);

@@ -268,6 +268,8 @@ SERVICE_MANDATORY |= {
         "ClockedReturnShortBudgetObservesPredecessorInTime",
         "ClockedReturnRejectsReceiverRollbackOnUpdateWorker",
         "ClockedDirectRejectsReceiverRollbackOnUpdateWorker",
+        "ClockedReturnRejectsRollbackAtFirstStamp",
+        "ClockedDirectRejectsRollbackAtFirstStamp",
         "DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask",
         "PartialPredecessorDoesNotReleaseTheOtherTarget",
         "PrefixProbeDeferralRequiresAdjacentLiveSubscriptionsAndBothBudgets",
