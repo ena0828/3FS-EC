@@ -157,6 +157,18 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
         auto observed = co_await ecV2Coordinator_->observeDrain(*current, endpoint, action, deadline, &round);
         if (!observed) {
           CO_RETURN_ON_ERROR(co_await flush());
+          // A nonempty flush reloads the exact range, source and revocation.
+          // Only that committed record can resolve a transient RPC failure.
+          const auto &peer = current->observations[endpoint];
+          const auto code = observed.error().code();
+          if (peer && (code == StorageClientCode::kResourceBusy || code == StorageClientCode::kTimeout)) {
+            const auto &cancel = co_await folly::coro::co_current_cancellation_token;
+            if (!cancel.isCancellationRequested() && SteadyClock::now() < deadline) {
+              CO_RETURN_ON_ERROR(EcVerifiedDrainAck::verify(
+                  ecV2Coordinator_->controlKey(), *current, endpoint, peer->request, peer->ack));
+              continue;
+            }
+          }
           co_return makeError(std::move(observed.error()));
         }
         if (!*observed) continue;
