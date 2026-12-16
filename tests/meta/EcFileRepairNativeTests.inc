@@ -904,6 +904,36 @@ TEST_F(TestEcFileNativeRepair, IssuedRepairRequiresItsOriginalExecutionBeforeRet
     auto issued = readPin();
     ASSERT_OK(issued);
     ASSERT_GT(issued->issuanceSequence, 0u);
+    auto query = request<QueryEcFileRepairReq>();
+    query.intent = i;
+    query.uuid = run->queryRequest;
+    if (isEcSharedRepairVersion(version)) {
+      // No preceding response may stand in for the next transaction's
+      // source pin and the last of its twelve physical protection accounts.
+      auto observed = blockingWait(metaClient_->queryEcFileRepair(query));
+      ASSERT_OK(observed);
+      ASSERT_FALSE(observed->progress.sourceReleased);
+      auto account = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation,
+                                                   issued->allocations.back().fragment.identity);
+      ASSERT_OK(account);
+      auto edit = kv_->createReadWriteTransaction();
+      auto original = blockingWait(edit->get(*account));
+      ASSERT_OK(original);
+      ASSERT_TRUE(*original);
+      ASSERT_OK(blockingWait(edit->clear(*account)));
+      ASSERT_OK(blockingWait(edit->commit()));
+      ASSERT_ERROR(blockingWait(metaClient_->queryEcFileRepair(query)), StatusCode::kDataCorruption);
+      ASSERT_ERROR(prepare(), StatusCode::kDataCorruption);
+      edit = kv_->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(edit->set(*account, **original)));
+      ASSERT_OK(blockingWait(edit->commit()));
+      auto intact = readPin();
+      ASSERT_OK(intact);
+      ASSERT_EQ(serde::serialize(*intact), serde::serialize(*issued));
+      auto recovered = blockingWait(metaClient_->queryEcFileRepair(query));
+      ASSERT_OK(recovered);
+      ASSERT_EQ(serde::serialize(recovered->progress), serde::serialize(observed->progress));
+    }
     // Independently damage just the output index. This is not a partial
     // FDB commit: issuance normally stores both records atomically.
     auto raw = kv_->createReadWriteTransaction();
@@ -912,9 +942,6 @@ TEST_F(TestEcFileNativeRepair, IssuedRepairRequiresItsOriginalExecutionBeforeRet
     ASSERT_TRUE(*saved);
     ASSERT_OK(blockingWait(raw->clear(key)));
     ASSERT_OK(blockingWait(raw->commit()));
-    auto query = request<QueryEcFileRepairReq>();
-    query.intent = i;
-    query.uuid = run->queryRequest;
     ASSERT_ERROR(blockingWait(metaClient_->queryEcFileRepair(query)), StatusCode::kDataCorruption);
     ASSERT_ERROR(prepare(), StatusCode::kDataCorruption);
     auto close = request<CloseEcFileRepairDebtReq>();
@@ -943,6 +970,9 @@ TEST_F(TestEcFileNativeRepair, IssuedRepairRequiresItsOriginalExecutionBeforeRet
     ASSERT_OK(closed);
     EXPECT_TRUE(closed->progress.outputDrained);
     EXPECT_TRUE(closed->progress.sourceReleased);
+    auto again = blockingWait(metaClient_->queryEcFileRepair(query));
+    ASSERT_OK(again);
+    EXPECT_EQ(serde::serialize(again->progress), serde::serialize(closed->progress));
   }
 }
 
