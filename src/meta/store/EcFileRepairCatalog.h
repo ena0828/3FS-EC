@@ -75,9 +75,11 @@ class EcFileRepairCatalog {
   static CoTryTask<EcTreeRoot> installRoot(Tx &, EcFileRepairRecord &, const EcTreeSlot &);
   static CoTryTask<EcFileRepairLayout> composeSharedLayout(Tx &, const EcFileRepairRecord &, const EcTreeBirth &,
                                                           std::array<EcRepairLayoutProposal, 2>, bool retained,
-                                                          EcV2AllocationBindings *sources = nullptr);
+                                                          EcV2AllocationBindings *sources = nullptr,
+                                                          uint64_t issuance = 0);
   static CoTryTask<EcFileRepairLayout> recoverSharedLayout(Tx &, const EcFileRepairRecord &, std::string_view,
-                                                           EcV2AllocationBindings *sources = nullptr);
+                                                           EcV2AllocationBindings *sources = nullptr,
+                                                           uint64_t issuance = 0);
   static CoTryTask<EcTreeBirth> requireCurrentSource(Tx &, const EcFileRepairRecord &);
 };
 }  // namespace hf3fs::meta::server

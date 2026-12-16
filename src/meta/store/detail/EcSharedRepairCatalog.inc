@@ -192,7 +192,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
   EcSharedRepairObservation o;
   o.repair = std::move(repair);
   o.selection_ = std::move(r.selection);
-  auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &o.sources);
+  auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &o.sources, r.issuance);
   CO_RETURN_ON_ERROR(layout);
   o.layout = std::move(*layout);
   o.authority = r.authority;
@@ -262,9 +262,8 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
   if (out.issuanceSequence == UINT64_MAX) co_return makeError(StorageClientCode::kResourceBusy);
   auto reserved = co_await EcTreeSourcePinCatalog::reserveSource(t, EcFileRepairCatalog::sourceIntent(out.repair));
   CO_RETURN_ON_ERROR(reserved);
-  if (out.repair.intent.version == kEcSharedHelperRepairVersion &&
-      reserved->record().issuanceSequence != out.issuanceSequence + 1)
-    co_return makeError(StatusCode::kDataCorruption, "helper source and output issuance sequences diverged");
+  if (reserved->record().issuanceSequence != out.issuanceSequence + 1)
+    co_return makeError(StatusCode::kDataCorruption, "shared repair source and output issuance sequences diverged");
   ++out.issuanceSequence;
   CO_RETURN_ON_ERROR(co_await save(t, out));
   co_return out;

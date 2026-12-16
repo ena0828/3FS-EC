@@ -108,6 +108,10 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(Tx &txn, const EcF
   if (c.source.kind == EcTreeSlotKind::Data) {
     auto source = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
     CO_RETURN_ON_ERROR(source);
+    // Each repair issue (including a rebind) advances ECFE and the exact
+    // source pin in one transaction. A new reservation starts at zero.
+    if (r.ownerKind == EcFileExecutionOwner::Repair && source->issuanceSequence != r.issuanceSequence)
+      co_return makeError(StatusCode::kDataCorruption, "repair source and output issuance sequences diverged");
     p.sourceKind = storage::EcRmwSourceKind::Data;
     p.sourcePin = c.intent.sourcePin;
     p.sourceRevision = c.source.revision;

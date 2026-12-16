@@ -463,6 +463,108 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
       "three real repair strategies; one process TCP fixture; controlled mask, not a machine-loss experiment");
 }
 
+TEST_F(TestEcFileNativeRepair, IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease) {
+  using namespace hf3fs::client::ec;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "repair-execution-history");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 7, 83), false, write));
+
+  for (uint16_t version : {uint16_t{1}, kEcSharedFileRepairVersion, kEcSharedHelperRepairVersion}) {
+    SCOPED_TRACE(version);
+    opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    const auto mode = version == kEcSharedHelperRepairVersion ? EcFileRepairMode::HelperChain
+                                                             : EcFileRepairMode::CentralSerial;
+    auto run = prepareEcTreeRepair(opened->session, opened->root, "issued-repair", 0, 3, mode,
+                                   {2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+    ASSERT_OK(run);
+    run->intent.version = version;
+    const auto &i = run->intent;
+    auto begin = request<BeginEcFileRepairReq>();
+    begin.intent = i;
+    begin.uuid = i.request;
+    auto started = blockingWait(metaClient_->beginEcFileRepair(begin));
+    ASSERT_OK(started);
+    ASSERT_TRUE(started->progress.record);
+    const auto pin = EcFileRepairCatalog::sourceIntent(*started->progress.record);
+    const auto key = ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child);
+    auto prepare = [&]() -> Result<Void> {
+      auto issue = [&](auto req, auto fn) -> Result<Void> {
+        req.intent = i;
+        req.uuid = run->prepareRequest;
+        auto response = blockingWait((metaClient_.get()->*fn)(req));
+        RETURN_ON_ERROR(response);
+        if (!response->access) return makeError(StatusCode::kInvalidArg);
+        return Void{};
+      };
+      using Client = hf3fs::meta::client::MetaClient;
+      if (version == kEcSharedHelperRepairVersion)
+        return issue(request<PrepareEcSharedHelperRepairReq>(), &Client::prepareEcSharedHelperRepair);
+      if (version == kEcSharedFileRepairVersion)
+        return issue(request<PrepareEcSharedFileRepairReq>(), &Client::prepareEcSharedFileRepair);
+      auto req = request<AdvanceEcFileRepairReq>();
+      req.action = EcFileRepairAdvance::Prepare;
+      return issue(req, &Client::advanceEcFileRepair);
+    };
+    ASSERT_OK(prepare());
+    auto readPin = [&]() {
+      auto raw = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+      return blockingWait(EcTreeSourcePinCatalog::query(tx, pin));
+    };
+    auto issued = readPin();
+    ASSERT_OK(issued);
+    ASSERT_GT(issued->issuanceSequence, 0u);
+    // Independently damage just the output index. This is not a partial
+    // FDB commit: issuance normally stores both records atomically.
+    auto raw = kv_->createReadWriteTransaction();
+    auto saved = blockingWait(raw->get(key));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    ASSERT_OK(blockingWait(raw->clear(key)));
+    ASSERT_OK(blockingWait(raw->commit()));
+    auto query = request<QueryEcFileRepairReq>();
+    query.intent = i;
+    query.uuid = run->queryRequest;
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcFileRepair(query)), StatusCode::kDataCorruption);
+    ASSERT_ERROR(prepare(), StatusCode::kDataCorruption);
+    auto close = request<CloseEcFileRepairDebtReq>();
+    close.intent = i;
+    close.outputRevocation = run->outputRevocation;
+    close.sourceRevocation = run->sourceRevocation;
+    ASSERT_ERROR(blockingWait(metaClient_->closeEcFileRepairDebt(close)), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcFileRepair(query)), StatusCode::kDataCorruption);
+    auto held = readPin();
+    ASSERT_OK(held);
+    ASSERT_EQ(serde::serialize(*held), serde::serialize(*issued));
+    raw = kv_->createReadWriteTransaction();
+    auto missing = blockingWait(raw->get(key));
+    ASSERT_OK(missing);
+    ASSERT_FALSE(*missing);
+    ASSERT_OK(blockingWait(raw->set(key, **saved)));
+    ASSERT_OK(blockingWait(raw->commit()));
+    auto restored = blockingWait(metaClient_->queryEcFileRepair(query));
+    ASSERT_OK(restored);
+    ASSERT_TRUE(restored->progress.record);
+    EXPECT_EQ(restored->progress.record->state, EcFileRepairState::Aborted);
+    EXPECT_FALSE(restored->progress.outputDrained);
+    EXPECT_FALSE(restored->progress.sourceReleased);
+    ASSERT_ERROR(prepare(), StatusCode::kTokenStale);
+    auto closed = blockingWait(metaClient_->closeEcFileRepairDebt(close));
+    ASSERT_OK(closed);
+    EXPECT_TRUE(closed->progress.outputDrained);
+    EXPECT_TRUE(closed->progress.sourceReleased);
+  }
+}
+
 TEST_F(TestEcFileNativeRepair, UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution) {
   using namespace hf3fs::client::ec;
   auto open = request<OpenEcFileSessionReq>();

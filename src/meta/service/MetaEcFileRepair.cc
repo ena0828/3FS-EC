@@ -98,6 +98,8 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   }
   auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
   CO_RETURN_ON_ERROR(source);
+  if (!*raw && source->issuanceSequence)
+    co_return makeError(StatusCode::kDataCorruption, "issued repair lost its execution");
   out.progress.sourceReleased = source->state == EcTreeSourcePinState::Released;
   if (!out.progress.validPhase()) co_return makeError(StatusCode::kDataCorruption);
   co_return out;
@@ -145,6 +147,13 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
             auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, owner, i.object, i.child);
             CO_RETURN_ON_ERROR(chosen);
             if (chosen->activeNewAllocations) co_return makeError(StatusCode::kTokenStale);
+          } else {
+            // Never discharge an issued output as unreserved. The parent
+            // fence stays committed, but its input must remain protected.
+            auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
+            CO_RETURN_ON_ERROR(source);
+            if (source->issuanceSequence)
+              co_return makeError(StatusCode::kDataCorruption, "issued repair lost its execution");
           }
           // No format-v1 shared choice can issue an output grant. The
           // independent source pin still goes through the actual T2 below.

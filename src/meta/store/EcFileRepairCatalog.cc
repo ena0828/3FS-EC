@@ -403,7 +403,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
     Tx &t, const EcFileRepairRecord &repair, const EcTreeBirth &birth, std::array<EcRepairLayoutProposal, 2> proposals,
-    bool retained, EcV2AllocationBindings *sources) {
+    bool retained, EcV2AllocationBindings *sources, uint64_t issuance) {
   if (repair.state == EcFileRepairState::Published && !sources)
     co_return makeError(StatusCode::kDataCorruption, "planning-only layout cannot have a publication");
   const auto &c = repair.child;
@@ -412,6 +412,10 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   const auto &id = repair.intent.child;
   auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(t, sourceIntent(repair), &birth);
   CO_RETURN_ON_ERROR(source);
+  // A preview, a first reservation and a planning-only selection must all
+  // have an unissued source. A retained execution supplies its own count.
+  if (source->issuanceSequence != issuance)
+    co_return makeError(StatusCode::kDataCorruption, "shared repair source and output issuance sequences diverged");
   if (sources) *sources = source->allocations;
   if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
   EcFileRepairLayout layout;
@@ -499,7 +503,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
 bool EcFileRepairCatalog::hasSharedLayoutTag(std::string_view bytes) { return bytes.starts_with(kSharedLayoutTag); }
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
-    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, EcV2AllocationBindings *sources) {
+    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, EcV2AllocationBindings *sources, uint64_t issuance) {
   if (!hasSharedLayoutTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "child already uses W1");
   raw.remove_prefix(kSharedLayoutTag.size());
   SharedRepairChoice stored;
@@ -509,7 +513,7 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
     co_return makeError(StatusCode::kDataCorruption, "invalid permanent repair choice");
   auto birth = co_await EcFileTreeCatalog::getBirth(t, repair.intent.object);
   CO_RETURN_ON_ERROR(birth);
-  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, sources);
+  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, sources, issuance);
   CO_RETURN_ON_ERROR(layout);
   if (layout->digest != stored.digest) co_return makeError(StatusCode::kDataCorruption, "repair choice digest changed");
   co_return layout;
