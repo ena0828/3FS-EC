@@ -111,16 +111,37 @@ impl MetaStore {
         end: impl AsRef<[u8]>,
         max_count: u64,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        let mut out = Vec::<(Bytes, ChunkMeta)>::with_capacity(4096);
-
         let end_key = MetaKey::chunk_meta_key(end.as_ref());
         it.seek(&end_key)?;
 
         if it.key() == Some(end_key.as_ref()) {
             it.next(); // [begin, end)
         }
+        self.read_chunk_page(it, begin, max_count)
+    }
 
-        for _ in 0..max_count {
+    pub(crate) fn query_prefix_from_iterator(
+        &self,
+        mut it: RocksDBIterator,
+        prefix: &[u8],
+    ) -> Result<Vec<(Bytes, ChunkMeta)>> {
+        if prefix.is_empty() || prefix.len() != self.config.prefix_len {
+            return self.query_chunks_from_iterator(it, prefix, prefix, u64::MAX);
+        }
+        // A complete target inventory includes the shortest legal chunk ID,
+        // which equals its prefix. Retain the original iterator's snapshot.
+        it.seek(MetaKey::chunk_meta_key(prefix))?;
+        self.read_chunk_page(it, prefix, u64::MAX)
+    }
+
+    fn read_chunk_page(
+        &self,
+        mut it: RocksDBIterator,
+        begin: impl AsRef<[u8]>,
+        max_count: u64,
+    ) -> Result<Vec<(Bytes, ChunkMeta)>> {
+        let mut out = Vec::<(Bytes, ChunkMeta)>::with_capacity(4096);
+        while (out.len() as u64) < max_count {
             if !it.valid() {
                 break;
             }
@@ -129,10 +150,18 @@ impl MetaStore {
                 break;
             }
             let chunk_id = MetaKey::parse_chunk_meta_key(key);
-            if begin.as_ref() > chunk_id.as_ref() {
+            // Complementing bytes reverses the first difference, but a
+            // shorter ID still sorts before all its extensions. A strict
+            // prefix of begin can therefore precede a qualifying chunk.
+            let below = begin.as_ref() > chunk_id.as_ref();
+            if below && !begin.as_ref().starts_with(chunk_id.as_slice()) {
                 break;
             }
             self.check_chunk_id(&chunk_id)?;
+            if below {
+                it.next();
+                continue;
+            }
             let value = it
                 .value()
                 .ok_or_else(|| Error::MetaError("missing chunk metadata".into()))?;

@@ -1412,9 +1412,7 @@ impl Engine {
             dashmap::Entry::Vacant(_) => (Default::default(), self.meta_store.iterator()),
         };
 
-        let mut chunks =
-            self.meta_store
-                .query_chunks_from_iterator(it, prefix, prefix, u64::MAX)?;
+        let mut chunks = self.meta_store.query_prefix_from_iterator(it, prefix)?;
         for (chunk_id, meta) in &mut chunks {
             meta.set_default_etag_if_need();
             if let Some(writing) = writing_list.remove(chunk_id) {
