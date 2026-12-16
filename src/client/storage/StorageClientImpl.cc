@@ -599,11 +599,16 @@ static Result<Void> validateEcReceipt(const EcFragmentReceipt &receipt,
   return Void{};
 }
 
-static Status ecSealOutcomeUnknown(const Status &cause) {
-  return Status(
-      StorageCode::kEcSealOutcomeUnknown,
-      fmt::format("EC durability outcome is unknown; retain allocation and reconcile durable state. Cause: {}", cause),
-      cause);
+static Status ecSealOutcomeUnknown(const Status &cause) noexcept {
+  try {
+    return Status(
+        StorageCode::kEcSealOutcomeUnknown,
+        fmt::format("EC durability outcome is unknown; retain allocation and reconcile durable state. Cause: {}", cause),
+        cause);
+  } catch (...) {
+    // A diagnostic allocation failure cannot make it safe to abandon the writer.
+    return Status(StorageCode::kEcSealOutcomeUnknown);
+  }
 }
 
 template <UnaryPredicate<flat::NodeInfo> NodeSelector>
@@ -2728,6 +2733,7 @@ struct EcFragmentAttempt {
   // The joined authorizedFragment coroutine owns this value across both attempts.
   const EcRequestControl &control;
   std::optional<std::chrono::milliseconds> delay{};
+  bool mutationDispatched = false;
 
   // Limit each queue wait separately. Never cancel a dispatched legacy
   // mutation on the assumption that it did not reach the storage engine.
@@ -2762,6 +2768,9 @@ struct EcFragmentAttempt {
   template <class T>
   Result<Void> checkReply(const Result<T> &reply) {
     if (reply) return Void{};
+    // Only reached after correlation with this request. In particular a
+    // not-yet-active refusal resolves that dispatch before a possible retry.
+    mutationDispatched = false;
     delay = ecGrantDelay(reply.error());
     if (delay) return makeError(StatusCode::kAuthenticationFail, "EC fragment grant is not yet active");
     return makeError(reply.error());
@@ -2778,15 +2787,26 @@ Semaphore &fragmentActivationWaiters() {
 template <class Output, class Submit>
 CoTryTask<Output> authorizedFragment(EcRequestControl control, Submit submit) {
   EcFragmentAttempt attempt{control};
-  auto first = co_await submit(attempt);
-  if (!attempt.delay) co_return first;
-  {
-    SemaphoreGuard waiting(fragmentActivationWaiters());
-    if (!waiting.tryWait()) co_return first;
-    CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control, *attempt.delay));
+  try {
+    auto first = co_await submit(attempt);
+    if (!attempt.delay) co_return first;
+    {
+      SemaphoreGuard waiting(fragmentActivationWaiters());
+      if (!waiting.tryWait()) co_return first;
+      CO_RETURN_ON_ERROR(co_await waitOneGrantTick(control, *attempt.delay));
+    }
+    attempt.delay.reset();
+    co_return co_await submit(attempt);
+  } catch (const OperationCancelled &) {
+    if (attempt.mutationDispatched) co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+    co_return makeError(ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()
+                            ? StorageClientCode::kTimeout
+                            : StorageClientCode::kRequestCanceled);
+  } catch (const std::bad_alloc &) {
+    co_return makeError(attempt.mutationDispatched ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    co_return makeError(attempt.mutationDispatched ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
   }
-  attempt.delay.reset();
-  co_return co_await submit(attempt);
 }
 }  // namespace
 
@@ -2831,7 +2851,8 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
   auto &request = ecRequest(wireRequest);
   request.tag = MessageTag(clientId_, RequestId(nextRequestId_.fetch_add(1)));
   requestCtx.logWaitingTime();
-  bool dispatched = false;
+  bool legacyDispatched = false;
+  auto &dispatched = attempt ? attempt->mutationDispatched : legacyDispatched;
   constexpr auto method = [] {
     if constexpr (authorized)
       return &StorageMessenger::authorizedCreateEcFragment;
@@ -3009,7 +3030,8 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const Wi
   auto &request = ecRequest(wireRequest);
   request.tag = MessageTag(clientId_, RequestId(nextRequestId_.fetch_add(1)));
   requestCtx.logWaitingTime();
-  bool dispatched = false;
+  bool legacyDispatched = false;
+  auto &dispatched = attempt ? attempt->mutationDispatched : legacyDispatched;
   constexpr auto method = [] {
     if constexpr (authorized)
       return &StorageMessenger::authorizedReconcileEcFragment;
@@ -3265,6 +3287,10 @@ CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &requ
     co_return makeError(interrupted(ecTimeLeft(control) <= budget.zero()
                                         ? StorageClientCode::kTimeout
                                         : StorageClientCode::kRequestCanceled));
+  } catch (const std::bad_alloc &) {
+    co_return makeError(durable && attempt.dispatched ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    co_return makeError(durable && attempt.dispatched ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
   }
 }
 
