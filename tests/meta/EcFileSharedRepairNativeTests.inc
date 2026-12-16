@@ -686,9 +686,14 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
     auto installed = blockingWait(metaClient_->acquireEcTreeRead(after));
     ASSERT_OK(installed);
     ASSERT_TRUE(installed->read);
+    ASSERT_EQ(installed->read->manifest.generation, original->read->manifest.generation);
+    ASSERT_EQ(installed->read->manifest.logicalLength, original->read->manifest.logicalLength);
+    ASSERT_EQ(installed->read->manifest.revision, completed.progress.record->child.targetRevision);
+    ASSERT_GT(installed->read->manifest.revision, original->read->manifest.revision);
     for (size_t n = 0; n < 12; ++n) {
       const auto &old = original->read->manifest.fragments[n];
       const auto &current = installed->read->manifest.fragments[n];
+      ASSERT_TRUE(serde::equals(current.integrity, old.integrity));
       if (mask & (1u << n)) {
         EXPECT_NE(current.identity.allocation, old.identity.allocation);
         EXPECT_EQ(current.operation, run->intent.child);
@@ -710,9 +715,24 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       }
       EXPECT_EQ(actual, (*encoded)[n]);
     }
-    const bool reopenWithReaders = direct && !fault && count == 2;
+    const auto verifyRenewed = [&](const auto &range, const EcManifest &expectedManifest) {
+      auto renewed = blockingWait(metaClient_->acquireEcTreeRead(range));
+      ASSERT_OK(renewed);
+      ASSERT_TRUE(renewed->read);
+      ASSERT_TRUE(serde::equals(renewed->read->manifest, expectedManifest));
+      for (size_t n = 0; n < 12; ++n) {
+        std::string actual;
+        for (uint32_t b = 0; b < blocks; ++b) {
+          auto value = readOne(*renewed->read, n, b);
+          ASSERT_OK(value);
+          actual += value->payload.data;
+        }
+        EXPECT_EQ(actual, (*encoded)[n]);
+      }
+    };
+    const bool reopenWithReaders = (direct || mode == EcFileRepairMode::ClientPipeline) && !fault && count == 2;
     if (reopenWithReaders) {
-      // The helper source, the old reader and the new reader have distinct
+      // The repair source, the old reader and the new reader have distinct
       // scopes even on the ten inherited physical allocations.
       auto end = request<CloseEcFileSessionReq>();
       end.object = run->intent.object;
@@ -738,19 +758,7 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       ASSERT_FALSE(observed.failure);
       ASSERT_TRUE(observed.revalidated && observed.progress.sourceReleased);
       ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeRead(pin())), StatusCode::kTokenStale);
-      auto renewed = blockingWait(metaClient_->acquireEcTreeRead(before));
-      ASSERT_OK(renewed);
-      ASSERT_TRUE(renewed->read);
-      ASSERT_TRUE(serde::equals(renewed->read->manifest, original->read->manifest));
-      for (size_t n = 0; n < 12; ++n) {
-        std::string actual;
-        for (uint32_t b = 0; b < blocks; ++b) {
-          auto value = readOne(*renewed->read, n, b);
-          ASSERT_OK(value);
-          actual += value->payload.data;
-        }
-        EXPECT_EQ(actual, (*encoded)[n]);
-      }
+      ASSERT_NO_FATAL_FAILURE(verifyRenewed(before, original->read->manifest));
       RecordProperty("renewed_prior_blocks", static_cast<int>(12 * blocks));
     }
     for (const auto &range : {before, after}) {
@@ -760,6 +768,12 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       ASSERT_OK(blockingWait(metaClient_->releaseEcTreeRead(release)));
       if (reopenWithReaders) {
         const bool last = range.intent.range == after.intent.range;
+        if (!last) {
+          // The repair source and old reader are both gone. Check every
+          // physical block of the installed version after Storage reopened.
+          ASSERT_NO_FATAL_FAILURE(verifyRenewed(after, installed->read->manifest));
+          RecordProperty("renewed_installed_blocks", static_cast<int>(12 * blocks));
+        }
         auto raw = kv_->createReadWriteTransaction();
         EcFileTreeTxnBudget tx(*raw);
         auto session = blockingWait(EcFileSessionCatalog::get(tx, run->intent.object, open.session, run->intent.owner));
