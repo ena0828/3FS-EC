@@ -954,6 +954,147 @@ TEST_F(TestEcFlatReadClient, JoinsCancelledReadBeforeRetryAndRelease) {
   EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
 }
 
+TEST_F(TestEcTreeReadClient, ReadAndReleasePersistSixBoundariesAndRetireEveryPrefix) {
+  using State = meta::EcTreeReadState;
+  create(0, 80, 80);
+  installData();
+  const auto active = calls_->record;
+  const auto run = journal_->record();
+  {
+    auto data = blockingWait(client_->readTree(journal_, control()));
+    ASSERT_OK(data);
+    ASSERT_EQ(data->data.size(), 80u);
+    EXPECT_EQ(data->contiguousDataBytes, 19u);
+    EXPECT_EQ(storage_->active.load(), 0);
+  }
+  ASSERT_TRUE(journal_->latest());
+  ASSERT_EQ(journal_->latest()->sequence, 2u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  const auto released = calls_->record;
+  ASSERT_EQ(released.state, State::Released);
+  EXPECT_EQ(calls_->query.load(), 1u);
+  EXPECT_EQ(calls_->release.load(), 1u);
+  ASSERT_EQ(journal_->latest()->sequence, 5u);
+  journal_.reset();
+
+  std::array<EcTreeReadProgress, 6> stages;
+  for (size_t i = 0; i < stages.size(); ++i) {
+    auto value = decodeEcTreeReadProgress(fileBytes(path_ / fmt::format("state-{:020}.data", i)));
+    ASSERT_OK(value);
+    ASSERT_OK(value->validate(run, i ? &stages[i - 1] : nullptr));
+    ASSERT_EQ(value->sequence, i);
+    EXPECT_EQ(value->attempt, i >= 3 ? 1u : 0u);
+    EXPECT_TRUE(value->acquisitionIssued);
+    EXPECT_EQ(value->dataReady, i >= 2);
+    EXPECT_EQ(value->releaseIssued, i >= 4);
+    EXPECT_EQ(value->localComplete, i == 2 || i == 5);
+    EXPECT_EQ(value->errorCode, 0u);
+    ASSERT_EQ(value->snapshot.has_value(), i != 0);
+    if (i) EXPECT_TRUE(sameBytes(*value->snapshot, i == 5 ? released : active));
+    stages[i] = std::move(*value);
+  }
+
+  // Replay every durable prefix. No restart may create a new range or
+  // read any data while retiring the original operation.
+  const auto reads = storage_->calls.load();
+  for (size_t cut = 1; cut <= stages.size(); ++cut) {
+    SCOPED_TRACE(cut);
+    calls_->record = cut == stages.size() ? released : active;
+    const auto path = path_.parent_path() / fmt::format("prefix-{}", cut);
+    auto made = EcTreeReadJournal::create(path, run);
+    ASSERT_OK(made);
+    for (size_t i = 0; i < cut; ++i) ASSERT_OK((*made)->append(stages[i]));
+    made->reset();
+    auto reopened = EcTreeReadJournal::resumeRetirement(path);
+    ASSERT_OK(reopened);
+    journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*reopened));
+    const auto queries = calls_->query.load(), releases = calls_->release.load();
+    auto result = blockingWait(client_->releaseTree(journal_, control()));
+    ASSERT_OK(result);
+    ASSERT_EQ(result->state, State::Released);
+    ASSERT_EQ(result->revocations[0], run.revocations[0]);
+    ASSERT_EQ(calls_->query.load(), queries + 1);
+    ASSERT_EQ(calls_->release.load(), releases + (cut != stages.size()));
+    ASSERT_TRUE(journal_->latest()->snapshot);
+    EXPECT_TRUE(journal_->latest()->localComplete);
+    EXPECT_EQ(journal_->latest()->dataReady, cut >= 3);
+    EXPECT_TRUE(sameBytes(*journal_->latest()->snapshot, *result));
+    EXPECT_EQ(calls_->queries.back().uuid, run.queryRequest);
+    EXPECT_TRUE(sameBytes(calls_->queries.back().intent, run.intent));
+    EXPECT_EQ(calls_->releases.back().uuid, run.releaseRequest);
+    EXPECT_TRUE(sameBytes(calls_->releases.back().intent, run.intent));
+    journal_.reset();
+  }
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  EXPECT_EQ(calls_->refresh.load(), 1u);
+  EXPECT_EQ(storage_->calls.load(), reads);
+}
+
+TEST_F(TestEcTreeReadClient, UnchangedPhaseStillChecksIdentityAndFailedTerminalSaveRequiresReopen) {
+  create(0, 80, 80);
+  installData();
+  const auto active = calls_->record;
+  const auto run = journal_->record();
+  // Resume a pre-compaction v1 journal with separate begin and intent,
+  // observed range, data-ready and local completion states.
+  EcTreeReadProgress p;
+  ASSERT_OK(journal_->append(p));
+  p.acquisitionIssued = true;
+  ASSERT_OK(journal_->append(p));
+  p.snapshot = active;
+  ASSERT_OK(journal_->append(p));
+  p.dataReady = true;
+  ASSERT_OK(journal_->append(p));
+  p.localComplete = true;
+  ASSERT_OK(journal_->append(p));
+  journal_.reset();
+  auto resumed = EcTreeReadJournal::resume(path_);
+  ASSERT_OK(resumed);
+  journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*resumed));
+
+  ++calls_->record.root.sequence;
+  ASSERT_FALSE(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(calls_->release.load(), 0u);
+  ASSERT_TRUE(journal_->latest()->snapshot);
+  EXPECT_TRUE(sameBytes(*journal_->latest()->snapshot, active));
+  ASSERT_NE(journal_->latest()->errorCode, 0u);
+  calls_->record = active;
+
+  // The next two records are begin and release intent. Block publication
+  // of the following terminal record after Meta has accepted the release.
+  const auto failed = path_ / fmt::format("state-{:020}.data", journal_->latest()->sequence + 3);
+  ASSERT_TRUE(std::filesystem::create_directory(failed));
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kIOError);
+  ASSERT_TRUE(journal_->poisoned());
+  ASSERT_TRUE(journal_->latest()->releaseIssued);
+  ASSERT_FALSE(journal_->latest()->localComplete);
+  ASSERT_TRUE(sameBytes(*journal_->latest()->snapshot, active));
+  ASSERT_EQ(calls_->record.state, meta::EcTreeReadState::Released);
+  ASSERT_EQ(calls_->release.load(), 1u);
+  ASSERT_EQ(calls_->releases.front().revocations[0], run.revocations[0]);
+  ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, control())), StatusCode::kIOError);
+  EXPECT_EQ(calls_->query.load(), 2u);
+  journal_.reset();
+  ASSERT_TRUE(std::filesystem::remove(failed));
+
+  auto recovered = EcTreeReadJournal::resumeRetirement(path_);
+  ASSERT_OK(recovered);
+  journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*recovered));
+  auto result = blockingWait(client_->releaseTree(journal_, control()));
+  ASSERT_OK(result);
+  ASSERT_TRUE(sameBytes(*result, calls_->record));
+  ASSERT_TRUE(journal_->latest()->snapshot);
+  EXPECT_TRUE(sameBytes(*journal_->latest()->snapshot, *result));
+  EXPECT_TRUE(journal_->latest()->dataReady && journal_->latest()->localComplete);
+  EXPECT_EQ(journal_->latest()->errorCode, 0u);
+  EXPECT_EQ(calls_->query.load(), 3u);
+  EXPECT_EQ(calls_->queries.back().uuid, run.queryRequest);
+  EXPECT_EQ(calls_->release.load(), 1u);
+  EXPECT_EQ(calls_->acquire.load(), 0u);
+  EXPECT_EQ(calls_->refresh.load(), 0u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+}
+
 TEST_F(TestEcTreeReadClient, ZeroRangeClipsEofAndReleasesThrough55Only) {
   create(85, 90, 160);
   auto output = blockingWait(client_->readTree(journal_, control()));

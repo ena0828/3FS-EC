@@ -32,19 +32,31 @@ Result<Void> beginTreeAttempt(EcTreeReadJournal &j) {
   p.errorCode = 0;
   return j.append(std::move(p));
 }
-Result<Void> finishTreeAttempt(EcTreeReadJournal &j, const std::optional<Status> &error) {
+Result<Void> finishTreeAttempt(EcTreeReadJournal &j, const std::optional<Status> &error, bool dataReady = false) {
   // A failed release leaves this cleanup attempt outstanding. The caller
   // still receives the RPC error and must retain the active operation.
   if (j.retiring() && error) return Void{};
   auto p = j.latest().value_or(EcTreeReadProgress{});
+  if (dataReady && !error) p.dataReady = true;
   p.localComplete = true;
   p.errorCode = error ? error->code() : 0;
   return j.append(std::move(p));
 }
-Result<meta::EcTreeReadRecord> rememberTree(EcTreeReadJournal &j, meta::EcTreeReadRecord record) {
+Result<meta::EcTreeReadRecord> rememberTree(EcTreeReadJournal &j,
+                                            meta::EcTreeReadRecord record,
+                                            bool finishOnRelease = false) {
   RETURN_ON_ERROR(validateEcTreeReadSnapshot(j.record(), record));
   auto p = j.latest().value_or(EcTreeReadProgress{});
   if (p.snapshot) RETURN_ON_ERROR(sameEcTreeReadSnapshot(*p.snapshot, record));
+  if (finishOnRelease && record.state == meta::EcTreeReadState::Released) {
+    // The release reply is terminal. Persist the proof and completion together.
+    p.localComplete = true;
+    p.errorCode = 0;
+  } else if (p.snapshot && p.snapshot->state == record.state) {
+    // The query still ran. Both validations above bind the entire range,
+    // including authority and revocations, to the immutable record on disk.
+    return record;
+  }
   p.snapshot = record;
   RETURN_ON_ERROR(j.append(std::move(p)));
   return record;
@@ -96,7 +108,9 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   CO_RETURN_ON_ERROR(active(control));
   if (dataClosed) co_return makeError(StorageClientCode::kNotInitialized, "file data manager closed");
   if (j->retiring()) co_return makeError(StatusCode::kInvalidArg, "retirement cannot acquire a read");
-  CO_RETURN_ON_ERROR(beginTreeAttempt(*j));
+  // A fresh run starts with the durable acquisition intent in treeRange.
+  // Replays still open a new attempt before querying the original identity.
+  if (j->latest()) CO_RETURN_ON_ERROR(beginTreeAttempt(*j));
   CancellationSource combined;
   folly::CancellationCallback managerStop(stop.getToken(), [&] { combined.requestCancellation(); });
   folly::CancellationCallback callerStop(control.cancellation, [&] { combined.requestCancellation(); });
@@ -220,13 +234,9 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     auto check = active(control);
     if (!check) error = std::move(check.error());
   }
-  if (!error) {
-    auto p = *j->latest();
-    p.dataReady = true;
-    auto saved = j->append(std::move(p));
-    if (!saved) error = std::move(saved.error());
-  }
-  auto saved = finishTreeAttempt(*j, error);
+  // The data cannot escape until every local stripe has joined and this
+  // single observation of data readiness and completion is durable.
+  auto saved = finishTreeAttempt(*j, error, /*dataReady=*/true);
   if (!error && !saved) error = std::move(saved.error());
   if (error) co_return makeError(std::move(*error));
   co_return output;
@@ -262,14 +272,13 @@ CoTryTask<meta::EcTreeReadRecord> EcFileClientCore::releaseTreeOwned(std::shared
     co_return makeError(std::move(*error));
   }
   if (result->read) co_return makeError(StatusCode::kDataCorruption, "release unexpectedly returned a bearer");
-  auto observed = rememberTree(*j, std::move(result->record));
+  auto observed = rememberTree(*j, std::move(result->record), /*finishOnRelease=*/true);
   CO_RETURN_ON_ERROR(observed);
   if (observed->state != meta::EcTreeReadState::Released) {
     std::optional<Status> error = Status(StatusCode::kTokenStale, "range has not completed every remote source T2");
     (void)finishTreeAttempt(*j, error);
     co_return makeError(std::move(*error));
   }
-  CO_RETURN_ON_ERROR(finishTreeAttempt(*j, std::nullopt));
   co_return *observed;
 }
 }  // namespace hf3fs::client::ec::detail
