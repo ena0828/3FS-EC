@@ -1448,6 +1448,7 @@ fn test_immutable_stage_abrupt_exit_reopens_exact_v1_and_v2_bytes() {
                 .args(["--exact", FILTER, "--nocapture"])
                 .env(PATH, &config.path)
                 .env(CASE, case.to_string())
+                .stdout(std::process::Stdio::null())
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(AFTER_WRITE), "case {case}");
