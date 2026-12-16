@@ -74,6 +74,72 @@ fn seed_retirement(engine: &Engine, key: &[u8], data: &[u8]) {
         .unwrap();
 }
 
+fn uncertain_retirement(applied: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let prefix = b"rp";
+    let first = b"rp-a".as_slice();
+    let last = b"rp-b".as_slice();
+    let neighbor = b"rq-other";
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        let peer = engine.clone();
+        seed_retirement(&engine, first, b"first");
+        seed_retirement(&engine, last, b"last");
+        seed_retirement(&engine, neighbor, b"neighbor");
+        engine.meta_store.sync_wal().unwrap();
+        let old = peer.get(first).unwrap().unwrap();
+        let moving = old.copy_chunk().unwrap();
+        let mut ids = [Bytes::from(last), Bytes::from(first)];
+        let error = engine.remove_batch_with(&mut ids, |batch| {
+            if applied {
+                engine.meta_store.write(batch, true)?;
+            }
+            Err(Error::RocksDBError("lost remove status".into()))
+        });
+        assert!(matches!(error, Err(Error::RocksDBError(ref s)) if s == "lost remove status"));
+        assert!(peer.install_relocation(first, &old, moving).is_err());
+        for id in [first, last] {
+            assert_eq!(peer.meta_store.get_chunk_meta(id).unwrap().is_none(), applied);
+            assert!(peer.get(id).is_err());
+            assert!(peer.move_chunk(id).is_err());
+        }
+        assert!(prepare(&peer, b"rp-new", b"new").is_err());
+        assert!(peer.recover_prefix(prefix, Some(7)).is_err());
+        assert!(peer.check_fresh_prefix(prefix).is_err());
+        assert!(retire(&peer, prefix).is_err());
+        assert_eq!(committed_bytes(&peer, neighbor), b"neighbor");
+        assert_eq!(retire(&peer, b"rq").unwrap(), 1);
+        peer.check_fresh_prefix(b"rq").unwrap();
+    }
+    cfg.create = false;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        assert!(engine.get(neighbor).unwrap().is_none());
+        if !applied {
+            assert_eq!(committed_bytes(&engine, first), b"first");
+            assert_eq!(committed_bytes(&engine, last), b"last");
+        }
+        assert_eq!(retire(&engine, prefix).unwrap(), if applied { 0 } else { 2 });
+        engine.check_fresh_prefix(prefix).unwrap();
+        seed_retirement(&engine, first, b"rebound");
+        engine.meta_store.sync_wal().unwrap();
+    }
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(committed_bytes(&engine, first), b"rebound");
+    assert!(engine.get(last).unwrap().is_none());
+}
+
+#[test]
+fn retire_reopens_after_a_failed_delete_without_freeing_cached_positions() {
+    uncertain_retirement(false);
+}
+
+#[test]
+fn retire_reopens_after_an_applied_delete_without_reinstalling_an_old_copy() {
+    uncertain_retirement(true);
+}
+
 #[test]
 fn retire_pending_new_chunk_never_crosses_prefix_reuse() {
     let dir = tempfile::tempdir().unwrap();
