@@ -229,6 +229,86 @@ fn gc_absence_wrong_instance_and_changed_claim_fail_closed() {
 }
 
 #[test]
+fn gc_wrong_writer_cannot_resolve_an_unknown_stage_write() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, mut config) = root(true);
+    let engine = open(&config);
+    let store = &engine.0.engine.meta_store;
+    let bytes = data();
+    let mut receipts = Vec::new();
+    use StageWritePoint::{Abort, Intent, Progress, Reservation, Seal};
+    for (index, point) in [Reservation, Intent, Progress, Seal, Abort].into_iter().enumerate() {
+        for after_commit in [false, true] {
+            let id = 1 + index as u8 * 2 + u8::from(after_commit);
+            let key = [b'e', b'c', id];
+            let writer = spec(&bytes, id);
+            let stage = &writer.stage_id;
+            let valid = claim(&engine, &writer, id);
+            let mut wrong = valid.clone();
+            wrong.spec.last_client_high ^= 1;
+            if point != Reservation {
+                engine.begin(&key, &writer).unwrap();
+            }
+            if point == Seal {
+                engine.append(&key, stage, 0, &bytes).unwrap();
+            }
+            *engine.0.fault.lock().unwrap() = Some(StageFault { point, after_commit });
+            let outcome = match point {
+                Reservation => engine.begin(&key, &writer).map(|_| ()),
+                Intent | Progress => engine.append(&key, stage, 0, &bytes).map(|_| ()),
+                Seal => engine.seal(&key, stage).map(|_| ()),
+                Abort => engine.cancel_after_fence(&key, stage).map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert!(matches!(outcome, Err(ImmutableStageError::OutcomeUnknown(_))));
+            let before = store.stage_record(&key).unwrap();
+            assert_eq!(before.is_none(), point == Reservation && !after_commit);
+            let used = engine.0.engine.used_size();
+            let held = engine.slot(&key).unwrap();
+            let snapshot = || {
+                let slot = held.lock().unwrap();
+                (
+                    slot.record.clone(),
+                    slot.chunk.as_ref().map(|chunk| chunk.meta().pos),
+                    slot.unknown,
+                    slot.reservation_unseen,
+                )
+            };
+            let local = snapshot();
+            assert!(local.2 && local.1.is_some());
+            assert_eq!(
+                engine.collect_known_stage_after_claim(&key, &wrong),
+                Err(ImmutableStageError::Conflict)
+            );
+            // A rejected claim cannot write a missing reservation, confirm a
+            // prefix, or finish an uncertain Seal/Abort on the writer's behalf.
+            assert_eq!(store.stage_record(&key).unwrap(), before, "{point:?}/{after_commit}");
+            assert_eq!(snapshot(), local, "{point:?}/{after_commit}");
+            assert_eq!(engine.0.engine.used_size(), used);
+            assert_eq!(engine.lock_registry().unwrap().active, 1);
+            assert!(store.stage_gc_record(&key).unwrap().is_none());
+            assert!(matches!(
+                engine.append(&key, stage, 0, &bytes),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            let receipt = engine.collect_known_stage_after_claim(&key, &valid).unwrap();
+            assert_eq!(engine.query_known_stage_gc(&key, &valid).unwrap(), receipt);
+            assert_eq!(engine.lock_registry().unwrap().active, 0);
+            assert_eq!(engine.0.engine.used_size().position_count, 0);
+            assert_eq!(engine.committed_size(b"ec").unwrap(), 0);
+            receipts.push((key, valid, receipt));
+        }
+    }
+    drop(engine);
+    config.create = false;
+    let reopened = open(&config);
+    for (key, valid, receipt) in receipts {
+        assert_eq!(reopened.query_known_stage_gc(&key, &valid).unwrap(), receipt);
+    }
+    assert_eq!(reopened.committed_size(b"ec").unwrap(), 0);
+}
+
+#[test]
 fn gc_unknown_before_and_after_batch_retains_original_position() {
     let _serial = ENGINE_TEST.lock().unwrap();
     for state in [ImmutableStageState::Active, ImmutableStageState::Sealed] {
