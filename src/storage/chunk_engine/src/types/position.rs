@@ -25,6 +25,20 @@ impl Position {
         Size::new(self.0 >> 40 << 8)
     }
 
+    pub(crate) fn allocator_index(&self) -> Result<usize> {
+        let chunk_size = self.chunk_size();
+        if chunk_size.is_power_of_two()
+            && CHUNK_SIZE_SMALL <= chunk_size
+            && chunk_size <= CHUNK_SIZE_ULTRA
+        {
+            Ok(chunk_size.trailing_zeros() as usize - CHUNK_SIZE_SHIFT)
+        } else {
+            Err(Error::InvalidArg(format!(
+                "select allocator invalid pos: {self:?}"
+            )))
+        }
+    }
+
     pub fn cluster(&self) -> u8 {
         (self.0 >> 32) as u8
     }

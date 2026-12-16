@@ -41,17 +41,7 @@ impl Allocators {
     }
 
     pub fn select_by_pos(&self, pos: Position) -> Result<&Arc<Allocator>> {
-        let chunk_size = pos.chunk_size();
-        if chunk_size.is_power_of_two()
-            && CHUNK_SIZE_SMALL <= chunk_size
-            && chunk_size <= CHUNK_SIZE_ULTRA
-        {
-            Ok(&self.vec[chunk_size.trailing_zeros() as usize - CHUNK_SIZE_SHIFT])
-        } else {
-            Err(Error::InvalidArg(format!(
-                "select allocator invalid pos: {pos:?}"
-            )))
-        }
+        Ok(&self.vec[pos.allocator_index()?])
     }
 
     pub fn select_by_size(&self, size: Size) -> Result<&Arc<Allocator>> {

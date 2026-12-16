@@ -459,15 +459,38 @@ impl MetaStore {
 
         let mut write_batch = RocksDB::new_write_batch();
         let mut count = 0;
+        let mut seen = std::collections::HashSet::with_capacity(pending.len());
         for record in &mut pending {
             let pos = record.meta.pos;
-            if self
+            pos.allocator_index()?;
+            if Size::from(record.meta.len) > pos.chunk_size() || !seen.insert(pos) {
+                return Err(Error::MetaError(format!(
+                    "invalid or repeated pending position {pos:?}"
+                )));
+            }
+            let committed = self
                 .get_chunk_meta(&record.id)?
-                .is_some_and(|meta| meta.pos == pos)
-            {
+                .is_some_and(|meta| meta.pos == pos);
+            let owner = self.rocksdb.get(MetaKey::pos_to_chunk_key(pos))?;
+            let bits = self.rocksdb.get(MetaKey::group_bits_key(pos.group_id()))?;
+            let allocated = bits
+                .as_deref()
+                .map(GroupState::from)
+                .transpose()?
+                .is_some_and(|group| group.check(pos.index()));
+
+            // The reverse index and bitmap change in one batch. A prior open
+            // may already have reserved this position but stopped before
+            // loading the allocator. Vacate that temporary reservation only.
+            record.occupied = !committed;
+            if allocated && owner.as_deref() == Some(record.id.as_slice()) {
                 continue;
             }
-            record.occupied = true;
+            if committed || allocated || owner.is_some() {
+                return Err(Error::MetaError(format!(
+                    "inconsistent ownership of pending position {pos:?}"
+                )));
+            }
             count += 1;
             write_batch.put(MetaKey::pos_to_chunk_key(pos), record.id.as_slice());
             let group_bits_key = MetaKey::group_bits_key(pos.group_id());
