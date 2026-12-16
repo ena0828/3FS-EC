@@ -1,6 +1,7 @@
 #include "EcStagingEngine.h"
 
 #include <algorithm>
+#include <string_view>
 
 #include "fbs/storage/EcStageValidationV2.h"
 
@@ -122,13 +123,20 @@ Result<EcStageResult> EcStagingEngine::execute(const EcStageRequest &request) co
   std::copy(std::begin(request.operationId.data), std::end(request.operationId.data), binding.operation.begin());
   binding.length = request.integrity.wholeLength;
   binding.checksum = request.integrity.wholeCrc32c;
-  const auto readBlock = [&](uint8_t index) -> Result<std::string> {
+  const auto readBlock = [&](uint8_t index, std::string *output) -> Result<Void> {
     auto result = chunk_engine::stage_read_block(*handle_, bytes(key), binding, index);
     RETURN_ON_ERROR(check(result.status));
-    std::string data;
-    if (!result.data.empty()) data.assign(reinterpret_cast<const char *>(result.data.data()), result.data.size());
-    RETURN_ON_ERROR(verifyEcIntegrityBlock(request.identity, request.integrity, index, data));
-    return data;
+    // Seal consumes the Rust-owned bytes synchronously. A normal read must
+    // still verify the owned copy that survives this call.
+    std::string_view data;
+    if (!result.data.empty()) {
+      data = {reinterpret_cast<const char *>(result.data.data()), result.data.size()};
+      if (output) {
+        output->assign(data);
+        data = *output;
+      }
+    }
+    return verifyEcIntegrityBlock(request.identity, request.integrity, index, data);
   };
   switch (request.operation) {
     case EcStageOperation::Begin: {
@@ -148,9 +156,8 @@ Result<EcStageResult> EcStagingEngine::execute(const EcStageRequest &request) co
     case EcStageOperation::Reconcile:
       return stateResult(chunk_engine::stage_reconcile(*handle_, bytes(key), binding));
     case EcStageOperation::ReadBlock: {
-      CHECK_RESULT(data, readBlock(request.blockIndex));
       EcStageResult output;
-      output.data = std::move(data);
+      RETURN_ON_ERROR(readBlock(request.blockIndex, &output.data));
       return output;
     }
     case EcStageOperation::Seal: {
@@ -164,7 +171,7 @@ Result<EcStageResult> EcStagingEngine::execute(const EcStageRequest &request) co
       // Bounded verification against the trusted descriptor even if a local
       // caller previously used the lower-level bridge with a colliding CRC.
       for (uint8_t block = 0; block != request.integrity.blockCount; ++block) {
-        auto verified = readBlock(block);
+        auto verified = readBlock(block, nullptr);
         if (!verified)
           return makeError(StorageCode::kEcSealOutcomeUnknown,
                            "sealed data did not confirm the trusted descriptor; retain allocation");
