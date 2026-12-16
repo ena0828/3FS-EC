@@ -68,8 +68,8 @@ def parser():
             item.add_argument("--stripe", type=decimal, required=True, help="文件中的条带索引")
             item.add_argument("--targets", type=lambda value: shards(value, (1, 2)), required=True,
                               help="待重建的1或2个分片索引，以英文逗号分隔，例如0,11")
-            item.add_argument("--sources", type=lambda value: shards(value, (10,)), required=True,
-                              help="固定的10个源分片索引与顺序，不得包含待重建片")
+            item.add_argument("--sources", type=lambda value: value if value == "auto" else shards(value, (10,)),
+                              default="auto", help="指定10个源分片及顺序。helper 可省略或填 auto，由客户端选序")
             item.add_argument("--strategy", choices=("central", "pipeline", "helper"), required=True)
             item.add_argument("--layout", choices=("full", "shared"),
                               help="full 为全部分片分配新位置，shared 仅替换缺失分片；默认 full")
@@ -123,12 +123,17 @@ def command(args):
     if args.action in ("repair", "prepare-repair"):
         if args.delivery is not None and args.strategy != "helper":
             raise ValueError("--delivery 只适用于 helper 修复策略")
-        if set(args.targets) & set(args.sources):
-            raise ValueError("固定源集合不得包含待重建片")
+        if args.sources == "auto":
+            if args.strategy != "helper":
+                raise ValueError("central 和 pipeline 必须用 --sources 指定10个源分片")
+            order = "auto"
+        else:
+            if set(args.targets) & set(args.sources):
+                raise ValueError("固定源集合不得包含待重建片")
+            order = ",".join(map(str, args.sources))
         options.update(repair_stripe_decimal=args.stripe,
                        repair_mask_decimal=str(sum(1 << item for item in args.targets)),
-                       repair_source_order=",".join(str(item) for item in args.sources),
-                       repair_mode=args.strategy, repair_window_decimal=args.window)
+                       repair_source_order=order, repair_mode=args.strategy, repair_window_decimal=args.window)
         if args.delivery is not None:
             options["repair_delivery"] = args.delivery
         if args.layout is not None:

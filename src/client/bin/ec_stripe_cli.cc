@@ -16,6 +16,7 @@
 #include "client/ec/EcAllocationExport.h"
 #include "client/ec/EcStripeRecoveryWrite.h"
 #include "client/ec/EcStripeRunRecord.h"
+#include "client/ec/detail/EcHelperSourceOrder.h"
 #include "client/meta/MetaClient.h"
 #include "client/mgmtd/MgmtdClientForAdmin.h"
 #include "common/logging/LogInit.h"
@@ -225,11 +226,17 @@ Result<std::unique_ptr<EcStripeRunJournal>> journal(const Config &config,
       }
       record.replacementMask = config.replacement_mask();
       record.sourceOrder = config.source_order();
-      // The resulting fixed order is persisted before Begin. It will not be
-      // adaptively changed per block or replaced after a source failure.
-      if (record.sourceOrder.empty())
+      // Single-stripe runs have no placement snapshot. Resolve a new helper
+      // order once, before journaling, and keep it fixed throughout recovery.
+      if (record.sourceOrder.empty() && record.strategy == "helper") {
+        namespace planner = hf3fs::client::ec::detail;
+        const uint16_t candidates = meta::kEcAllShards ^ record.replacementMask;
+        CHECK_RESULT(order, planner::rotateHelperSources(record.object->object.incarnation, 0, candidates));
+        record.sourceOrder.assign(order.begin(), order.end());
+      } else if (record.sourceOrder.empty()) {
         for (uint16_t i = 0; i != 12 && record.sourceOrder.size() != 10; ++i)
           if (!(record.replacementMask & (1u << i))) record.sourceOrder.push_back(i);
+      }
     }
   } else
     return makeError(StatusCode::kInvalidArg, "unknown command");
@@ -481,6 +488,7 @@ int execute(int argc, char **argv) {
            "new-read: --config.source_run=/absolute/published-run\n"
            "new-repair: source_run plus --config.strategy=central|pipeline|helper, replacement_mask, optional "
            "source_order and block_window; helper accepts --config.delivery=return|direct (default return)\n"
+           "Without source_order, helper rotates by object. Other strategies take the first ten survivors.\n"
            "resume/release/inspect/export-allocations reject delivery overrides and use the immutable run record.\n"
            "Optional --config.repair_metrics=true for new-repair/resume emits this-call observations after local "
            "join; default false, journal and durable IDs unchanged. It excludes CLI journal and admission.\n"

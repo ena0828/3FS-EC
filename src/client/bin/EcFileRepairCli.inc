@@ -38,6 +38,8 @@ const char *repairModeName(meta::EcFileRepairMode mode) {
 int executeMode4Repair(const Config &cfg, const std::string &command) {
   const bool prepareOnly = command == "mode4-prepare-repair";
   const bool fresh = command == "mode4-repair" || prepareOnly;
+  const bool autoSources = fresh && cfg.repair_mode() == "helper" &&
+                           (cfg.repair_source_order().empty() || cfg.repair_source_order() == "auto");
   const bool transfers = command == "mode4-repair" || command == "mode4-resume-repair";
   const auto &readOrderOption = cfg.repair_client_read_order();
   const auto readOrder = readOrderOption == "block-first" ? EcClientSourceOrder::BlockFirst
@@ -183,7 +185,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
         return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
       if (!readOrderOption.empty() && mode != meta::EcFileRepairMode::ClientPipeline)
         return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
-      if (cfg.repair_source_order() != "auto") {
+      if (!autoSources) {
         auto order = repairSources(cfg.repair_source_order(), mask);
         if (!order) return fail(std::move(order.error()), 2);
         sources = *order;
@@ -267,7 +269,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       auto accepted = (*writer)->open(*session, control(cfg));
       if (!accepted) return fail(std::move(accepted.error()));
       if (!session->latest()->root) return fail(Status(StatusCode::kDataCorruption));
-      if (cfg.repair_source_order() == "auto") {
+      if (autoSources) {
         const auto &root = *session->latest()->root;
         auto select = [&]() -> Result<std::array<uint8_t, 10>> {
           namespace planner = hf3fs::client::ec::detail;
