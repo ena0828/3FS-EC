@@ -132,9 +132,7 @@ struct BlockWork {
   std::shared_ptr<EcStripeClientCore> core;
   std::shared_ptr<EcStripeClientReadState> session;
   EcBlockRead &reader;
-  meta::EcV2PinnedRead pinned;
-  std::array<storage::EcCapabilityV2, 12> grants;
-  std::array<storage::VersionedChainId, 12> routes;
+  const EcBlockReadInput initial;
   EcStripeReadOptions options;
   std::string &logical;
   std::mutex mutex;
@@ -142,19 +140,27 @@ struct BlockWork {
   BlockWork(std::shared_ptr<EcStripeClientCore> manager,
             std::shared_ptr<EcStripeClientReadState> state,
             EcBlockRead &blocks,
-            meta::EcV2PinnedRead fixed,
-            std::array<storage::EcCapabilityV2, 12> capabilities,
-            std::array<storage::VersionedChainId, 12> versions,
+            EcBlockReadInput &&fixed,
             EcStripeReadOptions readOptions,
             std::string &output)
       : core(std::move(manager)),
         session(std::move(state)),
         reader(blocks),
-        pinned(std::move(fixed)),
-        grants(std::move(capabilities)),
-        routes(std::move(versions)),
+        initial(std::move(fixed)),
         options(readOptions),
         logical(output) {}
+  Result<EcBlockReadHandle> start(uint32_t block) {
+    // The grant binds the entire fragment. Keep the pin and routing snapshot
+    // unchanged. Each column owns fresh tags and still passes start's checks.
+    auto input = initial;
+    input.blockIndex = block;
+    input.verifiedPadding = session->control.verifiedPadding;
+    for (auto &wire : input.requests) {
+      wire.blockIndex = block;
+      wire.request.tag = storage::MessageTag{};
+    }
+    return reader.start(std::move(input), options);
+  }
   bool failed() {
     std::lock_guard lock(mutex);
     return error.has_value();
@@ -169,19 +175,17 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   if (work->failed()) co_return Void{};
   CO_RETURN_ON_ERROR(work->core->active(work->session->control));
   if (work->session->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-  auto input = makeEcBlockReadInput(work->pinned, work->grants, work->routes, block);
-  CO_RETURN_ON_ERROR(input);
-  input->verifiedPadding = work->session->control.verifiedPadding;
-  auto handle = work->reader.start(std::move(*input), work->options);
+  auto handle = work->start(block);
   CO_RETURN_ON_ERROR(handle);
   folly::CancellationCallback cancelled(work->session->stop.getToken(), [&handle] { handle->cancel(); });
   auto selected = co_await handle->takeReady();
   CO_RETURN_ON_ERROR(selected);
   CO_RETURN_ON_ERROR(work->core->active(work->session->control));
   if (work->session->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-  const uint32_t shardBytes = work->pinned.manifest.fragments[0].integrity.wholeLength;
+  const auto &manifest = work->initial.pinned.manifest;
+  const uint32_t shardBytes = manifest.fragments[0].integrity.wholeLength;
   const uint32_t offset = block * storage::kEcIntegrityBlockBytes;
-  const uint32_t length = work->pinned.manifest.fragments[0].integrity.blocks[block].validLength;
+  const uint32_t length = manifest.fragments[0].integrity.blocks[block].validLength;
   std::array<storage::EcCodecShardView, 10> views;
   for (size_t i = 0; i < selected->responseCount; ++i)
     views[i] = {selected->shards[i].index, selected->shards[i].result.payload.data};
@@ -191,7 +195,7 @@ CoTryTask<void> decodeBlock(std::shared_ptr<BlockWork> work, uint32_t block) {
   // resize, allocation or publication can occur while other actors write it.
   const auto &range = work->session->range;
   const auto begin = range && range->rangeQuorumColumns ? range->offset : 0;
-  CO_RETURN_ON_ERROR(assembleColumn(views, shardBytes, offset, length, work->logical, begin, &work->pinned.manifest));
+  CO_RETURN_ON_ERROR(assembleColumn(views, shardBytes, offset, length, work->logical, begin, &manifest));
   // Local selector cleanup remains owned by EcBlockRead after this ready path.
   // Its 10+2 lease and this manager's outer lease both remain continuously held.
   co_return Void{};
@@ -219,6 +223,9 @@ CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
   if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
   auto request = validated;
+  // A direct range visits each (shard, block) at most once. Only column
+  // zero can use the tag created for the original request.
+  if (block != request.blockIndex) request.request.tag = storage::MessageTag{};
   request.blockIndex = block;
   auto data = co_await transport.read(std::move(request), control);
   CO_RETURN_ON_ERROR(data);
@@ -360,11 +367,11 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       }
     }
   }
-  meta::EcV2PinnedRead pinned{acquired->manifest, acquired->snapshot};
   // Validate the complete manifest and all grant bindings before allocating
   // logical output. Individual route failures are delivered only at attempts.
-  auto initial = makeEcBlockReadInput(pinned, grants, routes, 0);
+  auto initial = makeEcBlockReadInput({std::move(acquired->manifest), std::move(acquired->snapshot)}, grants, routes, 0);
   CO_RETURN_ON_ERROR(initial);
+  const auto &pinned = initial->pinned;
   // A root can commit to inconsistent per-block and whole CRCs. Check the
   // relation once per pin, even for a direct read of just one byte.
   for (const auto &fragment : pinned.manifest.fragments)
@@ -408,7 +415,7 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   }
   reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds);
   if (required.all()) output.logicalData.resize(pinned.manifest.logicalLength);
-  auto work = std::make_shared<BlockWork>(core, state, *reader, pinned, std::move(grants), routes, options, output.logicalData);
+  auto work = std::make_shared<BlockWork>(core, state, *reader, std::move(*initial), options, output.logicalData);
   std::vector<CoTask<void>> tasks;
   tasks.reserve(blocks);
   for (uint32_t block = 0; block != blocks; ++block) {
