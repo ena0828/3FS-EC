@@ -778,9 +778,10 @@ class TestEcStageService : public ::testing::Test {
       pool->set_coroutines_num(2);
       pool->set_queue_size(8);
     }
-    // StorageServer installs Components::getCoroutinesPool independently of
-    // group.processor.max_coroutines_num. Colocated ten-hop helpers retain a
-    // pool slot while awaiting downstream; exercise that exact dispatch path.
+    // Exercise the dispatch policy of the default Storage-first configuration.
+    // The fixture deliberately advertises Core first to also check routing.
+    // It binds the policy to Storage explicitly. A production group without
+    // a pool getter schedules directly and does not occupy these pool slots.
     if (config_.storage().enable_ec_helpers()) config_.coroutines_pool_default().set_coroutines_num(dispatchSlots_);
     smallClient(config_.forward_client());
     smallClient(config_.client());
@@ -929,6 +930,26 @@ class TestEcStageService : public ::testing::Test {
   }
 
   void startProductionHelperDispatch() {
+    using Rpc = StorageSerde<>;
+    auto &components = *components_;
+    auto *const helper = components.storageOperator.ecHelperDispatchPool();
+    ASSERT_EQ(helper != nullptr, config_.storage().enable_ec_helpers());
+    for (auto *pool : {&components.defaultPool, &components.readPool, &components.updatePool, &components.syncPool}) {
+      ASSERT_NE(helper, pool);
+    }
+    for (auto id : std::array<uint16_t, 4>{Rpc::executeEcHelperMethodId,
+                                          Rpc::executeEcHelperDirectMethodId,
+                                          Rpc::executeClockedEcHelperMethodId,
+                                          Rpc::executeClockedEcHelperDirectMethodId}) {
+      ASSERT_EQ(&components.getCoroutinesPool(id), helper ? helper : &components.defaultPool) << id;
+    }
+    for (auto id : std::array<uint16_t, 5>{Rpc::prepareEcHelperClockMethodId,
+                                          Rpc::queryEcStageV2MethodId,
+                                          Rpc::appendEcStageV2MethodId,
+                                          Rpc::revokeEcScopeMethodId,
+                                          Rpc::queryEcScopeDrainMethodId}) {
+      ASSERT_EQ(&components.getCoroutinesPool(id), &components.defaultPool) << id;
+    }
     if (!config_.storage().enable_ec_helpers()) return;
     ASSERT_FALSE(helperDispatchStarted_);
     ASSERT_EQ(config_.coroutines_pool_default().coroutines_num(), dispatchSlots_);
