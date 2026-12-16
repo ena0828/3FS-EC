@@ -1990,17 +1990,22 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     bool loseLastReply = false;
     bool beginUnconfirmed = false;
     bool reopen = true;
+    bool sealFirst = false;
   };
   const Trial trials[] = {
       {{0}, {3, 0}, true},     {{0, 11}, {0, 0}, true},       {{0, 11}, {3, 1}, false},
       {{0, 11}, {3, 1}, true}, {{0, 11}, {2, 4}, true, true}, {{0, 11}, {4, 4}, true},
       {{11}, {1, 0}, true, false, true},
       {.missing = {0, 11}, .completed = {3, 1}, .reuse = true, .reopen = false},
+      {.missing = {0, 11}, .completed = {4, 4}, .reuse = true, .reopen = false},
+      {.missing = {0, 11}, .completed = {4, 4}, .reuse = false, .reopen = false},
+      {.missing = {0, 11}, .completed = {4, 1}, .reuse = true, .reopen = false, .sealFirst = true},
+      {.missing = {0, 11}, .completed = {4, 4}, .reuse = true, .sealFirst = true},
   };
   folly::CPUThreadPoolExecutor executor(2);
   for (const auto &trial : trials) {
-    SCOPED_TRACE(fmt::format("targets={} prefix={}/{} reuse={} reopen={}", trial.missing.size(),
-                             trial.completed[0], trial.completed[1], trial.reuse, trial.reopen));
+    SCOPED_TRACE(fmt::format("targets={} prefix={}/{} reuse={} reopen={} sealFirst={}", trial.missing.size(),
+                             trial.completed[0], trial.completed[1], trial.reuse, trial.reopen, trial.sealFirst));
     auto value = prepare(trial.missing, bytes, 2);
     ASSERT_OK(value);
     ASSERT_OK(beginDirect(*value));
@@ -2034,11 +2039,17 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
             ASSERT_FALSE(acknowledged->needsReconcile);
             ASSERT_FALSE(acknowledged->pendingBlock);
             ASSERT_EQ(acknowledged->revision, 1 + 2 * (b + 1));
-            ASSERT_EQ(acknowledged->prefixBytes, (b + 1) * kEcIntegrityBlockBytes);
+            ASSERT_EQ(acknowledged->prefixBytes, std::min(bytes, (b + 1) * kEcIntegrityBlockBytes));
           }
         }
       }
-      const auto start = trial.reuse ? trial.completed[i] : 0u;
+      const bool sealed = trial.sealFirst && i == 0;
+      if (sealed) {
+        auto receipt = blockingWait(client_->sealEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+        ASSERT_OK(receipt);
+        ASSERT_TRUE(serde::equals(*receipt, repair_test::receipt(fragment)));
+      }
+      const auto start = (trial.reuse || sealed) ? trial.completed[i] : 0u;
       common = std::min(common, start);
       for (uint32_t b = start; b < value->plan->blockCount(); ++b) expected.emplace_back(fixed.request.targetId, b);
     }
@@ -2049,7 +2060,7 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
         auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
         ASSERT_OK(state);
         ASSERT_TRUE(state->needsReconcile);
-        ASSERT_EQ(state->state, 1);
+        ASSERT_EQ(state->state, trial.sealFirst && i == 0 ? 2 : 1);
         ASSERT_EQ(state->prefixBytes, std::min(bytes, trial.completed[i] * kEcIntegrityBlockBytes));
       }
     }

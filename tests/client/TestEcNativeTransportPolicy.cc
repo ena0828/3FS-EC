@@ -829,10 +829,72 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
       EXPECT_EQ(client->calls.front().method, "clocked-direct");
       client->calls.clear();
     }
+    // A full prefix includes the one-byte tail. Reconcile is still mandatory.
+    // Only a single Seal may advance the revision of that complete stage.
+    for (bool sealed : {false, true}) {
+      SCOPED_TRACE(sealed);
+      auto attempt = bind(*direct, true);
+      ASSERT_OK(attempt);
+      auto complete = partial;
+      complete.prefixBytes = p.targets[0].integrity.wholeLength;
+      complete.state = sealed ? 2 : 1;
+      complete.revision = sealed ? 6 : 5;
+      client->beginReply = client->reconcileReply = complete;
+      client->queryError = StatusCode::kTokenMismatch;
+      ASSERT_OK(blockingWait((*attempt)->begin(*plan, 0, control)));
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[0].method, "begin");
+      EXPECT_EQ(client->calls[1].method, "reconcile");
+      client->calls.clear();
+
+      ++client->reconcileReply->revision;
+      ASSERT_ERROR(blockingWait((*attempt)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[1].method, "reconcile");
+      client->calls.clear();
+
+      // A clean-looking retry cannot erase an earlier unknown outcome.
+      client->reconcileReply = complete;
+      ASSERT_ERROR(blockingWait((*attempt)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
+      ASSERT_EQ(client->calls.size(), 2u);
+      EXPECT_EQ(client->calls[1].method, "query");
+      client->calls.clear();
+      client->queryError.reset();
+      client->queryReply = complete;
+      ASSERT_OK(blockingWait((*attempt)->begin(*plan, 0, control)));
+      ASSERT_EQ(client->calls.size(), 3u);
+      EXPECT_EQ(client->calls[1].method, "query");
+      EXPECT_EQ(client->calls[2].method, "reconcile");
+      client->calls.clear();
+      client->queryReply.reset();
+
+      if (!sealed) {
+        client->reconcileReply->state = 2;
+        ++client->reconcileReply->revision;
+        ASSERT_OK(blockingWait((*attempt)->begin(*plan, 0, control)));
+        ASSERT_EQ(client->calls.size(), 2u);
+        EXPECT_EQ(client->calls[1].method, "reconcile");
+        client->calls.clear();
+
+        // Abort also consumes one revision. Only the exact terminal
+        // transition is a definitive failure rather than an unknown result.
+        for (uint64_t revision : {6u, 7u}) {
+          auto stopped = bind(*direct, true);
+          ASSERT_OK(stopped);
+          client->reconcileReply->state = 3;
+          client->reconcileReply->revision = revision;
+          const auto expected = revision == 6 ? StatusCode::kInvalidArg : StorageCode::kEcSealOutcomeUnknown;
+          ASSERT_ERROR(blockingWait((*stopped)->begin(*plan, 0, control)), expected);
+          ASSERT_EQ(client->calls.size(), 2u);
+          EXPECT_EQ(client->calls[1].method, "reconcile");
+          client->calls.clear();
+        }
+      }
+    }
     // A reopened stage, a pending intent and an unexpected revision must
     // still take the full observation path even on a fresh adapter.
     client->queryError = StatusCode::kTokenMismatch;
-    for (int fault : {0, 1, 2}) {
+    for (int fault : {0, 1, 2, 3, 4}) {
       SCOPED_TRACE(fault);
       auto attempt = bind(*direct);
       ASSERT_OK(attempt);
@@ -840,6 +902,10 @@ TEST(TestEcNativeTransportPolicy, SharedHelperBindsInheritedSourcesAndOnlyReplac
       client->beginReply->needsReconcile = fault == 0;
       client->beginReply->pendingBlock = fault == 1;
       if (fault != 0) ++client->beginReply->revision;
+      if (fault >= 3) {
+        client->beginReply->prefixBytes = p.targets[0].integrity.wholeLength;
+        client->beginReply->state = fault == 3 ? 1 : 2;
+      }
       ASSERT_ERROR(blockingWait((*attempt)->begin(*plan, 0, control)), StorageCode::kEcSealOutcomeUnknown);
       ASSERT_EQ(client->calls.size(), 2u);
       EXPECT_EQ(client->calls[1].method, "query");

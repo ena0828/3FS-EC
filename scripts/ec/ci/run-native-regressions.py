@@ -402,6 +402,7 @@ TRANSPORT_REQUIRED = {
         "TestEcNativeTransportPolicy.RepairPolicyReachesRecoveryStagesAndBothHelperModes",
         "TestEcNativeTransportPolicy.PendingIntentResumesAtTheFirstUnconfirmedBlock",
         "TestEcNativeTransportPolicy.ClientResumeUsesTheShortestReconciledPrefixOfThisAttempt",
+        "TestEcNativeTransportPolicy.SharedHelperBindsInheritedSourcesAndOnlyReplacementOutputs",
         "TestEcTransportPolicy.ActualContextRejectsForcedTcpAndNullTransportBeforeEncoding",
         "TestEcTransportPolicy.ExplicitRoutesFilterServiceAndNeverFallBack",
         "TestEcTransportPolicy.LegacyAutomaticAndChunkRoutesKeepTheirOriginalPreference",

@@ -879,6 +879,53 @@ fn test_immutable_stage_active_recovery_does_not_reuse_extent() {
 }
 
 #[test]
+fn test_immutable_stage_full_observations_do_not_prove_first_block_integrity() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let (_dir, config) = root();
+    let engine = ImmutableStagingEngine::open(&config, ImmutableStageLimits::default()).unwrap();
+    let bytes = data(IMMUTABLE_STAGE_BLOCK_BYTES + 37, 39);
+    for sealed in [false, true] {
+        let key = format!("ec-corrupt-first-{sealed}");
+        let key = key.as_bytes();
+        let writer = spec(&bytes, if sealed { 2 } else { 1 });
+        let id = &writer.stage_id;
+        engine.begin(key, &writer).unwrap();
+        append_all(&engine, key, &writer, &bytes);
+        if sealed {
+            engine.seal(key, id).unwrap();
+        }
+        let original = engine.query(key, id).unwrap();
+        assert_eq!(original.revision, if sealed { 6 } else { 5 });
+        assert_eq!(original.prefix_bytes, bytes.len() as u32);
+        assert!(!original.needs_reconcile && !original.pending_block);
+        let pos = position(&engine, key);
+        let charged = engine.committed_size(b"ec").unwrap();
+        let clusters = &engine.0.engine.allocators.select_by_pos(pos).unwrap().clusters;
+
+        // Neither metadata observation reads the first block. The short
+        // tail is still intact and the same physical position is reserved.
+        clusters.pwrite(pos, &[bytes[0] ^ 1], 0).unwrap();
+        assert_eq!(engine.begin(key, &writer).unwrap(), original);
+        assert_eq!(engine.query(key, id).unwrap(), original);
+        assert!(matches!(
+            engine.reconcile(key, id),
+            Err(ImmutableStageError::Corrupt("stage block proof mismatch"))
+        ));
+        assert!(engine.query(key, id).unwrap().needs_reconcile);
+        assert!(engine.seal(key, id).is_err());
+        assert_eq!(position(&engine, key), pos);
+        assert_eq!(engine.committed_size(b"ec").unwrap(), charged);
+
+        clusters.pwrite(pos, &bytes[..1], 0).unwrap();
+        assert_eq!(engine.reconcile(key, id).unwrap(), original);
+        assert_eq!(engine.seal(key, id).unwrap().pos, pos);
+        for (index, expected) in bytes.chunks(IMMUTABLE_STAGE_BLOCK_BYTES).enumerate() {
+            assert_eq!(engine.read_sealed_block(key, id, index).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn test_immutable_stage_corruption_blocks_reconcile_and_seal() {
     let _serial = ENGINE_TEST.lock().unwrap();
     let (_dir, config) = root();
