@@ -170,12 +170,13 @@ struct StageReplyDropState {
 
   struct DirectBudgetHold {
     struct Snapshot {
-      size_t held = 0, entered = 0, finished = 0, duplicatePositionFour = 0;
+      size_t held = 0, entered = 0, finished = 0, duplicateAtBarrier = 0;
     };
     // Fixed before any request starts. Only these independently signed plans
     // participate; a separately rejected request is never part of this count.
     std::set<EcSha256> allowed;
-    std::set<EcSha256> atPositionFour;
+    uint8_t barrierPosition = 4;
+    std::set<EcSha256> atBarrier;
     std::mutex mutex;
     std::condition_variable changed;
     Snapshot state;
@@ -185,9 +186,9 @@ struct StageReplyDropState {
       std::lock_guard lock(mutex);
       if (!allowed.contains(digest) || position >= 10 || block != 0) return false;
       ++state.entered;
-      if (position == 4) {
-        if (!atPositionFour.insert(digest).second) ++state.duplicatePositionFour;
-        state.held = atPositionFour.size();
+      if (position == barrierPosition) {
+        if (!atBarrier.insert(digest).second) ++state.duplicateAtBarrier;
+        state.held = atBarrier.size();
       }
       changed.notify_all();
       return true;
@@ -452,9 +453,9 @@ class StageReplyDropStorageService : public StorageService {
       delay->entered.set_value();
       co_await delay->resume;
     }
-    // Arrival at this fifth TCP handler proves four real upstream Operator
-    // permits are still owned. This handler has not entered its Operator yet.
-    if (budgetTracked && position == 4) co_await budget->release;
+    // Each earlier hop still owns a permit. This TCP handler has not
+    // entered its Operator and contributes only a dispatch frame.
+    if (budgetTracked && position == budget->barrierPosition) co_await budget->release;
     auto result = co_await StorageService::executeEcHelperDirect(ctx, request);
     observeFinal(request, result);
     bool drop = false;
@@ -780,7 +781,7 @@ class TestEcStageService : public ::testing::Test {
     // StorageServer installs Components::getCoroutinesPool independently of
     // group.processor.max_coroutines_num. Colocated ten-hop helpers retain a
     // pool slot while awaiting downstream; exercise that exact dispatch path.
-    if (config_.storage().enable_ec_helpers()) config_.coroutines_pool_default().set_coroutines_num(128);
+    if (config_.storage().enable_ec_helpers()) config_.coroutines_pool_default().set_coroutines_num(dispatchSlots_);
     smallClient(config_.forward_client());
     smallClient(config_.client());
     components_ = std::make_unique<Components>(config_);
@@ -930,7 +931,7 @@ class TestEcStageService : public ::testing::Test {
   void startProductionHelperDispatch() {
     if (!config_.storage().enable_ec_helpers()) return;
     ASSERT_FALSE(helperDispatchStarted_);
-    ASSERT_EQ(config_.coroutines_pool_default().coroutines_num(), 128);
+    ASSERT_EQ(config_.coroutines_pool_default().coroutines_num(), dispatchSlots_);
     ASSERT_OK(components_->defaultPool.start());
     helperDispatchStarted_ = true;
     size_t selected = 0;
@@ -1057,6 +1058,7 @@ class TestEcStageService : public ::testing::Test {
   std::unique_ptr<Components> components_;
   bool operatorInitialized_ = false;
   bool helperDispatchStarted_ = false;
+  uint32_t dispatchSlots_ = 128;
   std::atomic<size_t> helperDispatches_{0};
   std::atomic<size_t> clockProbes_{0}, clockReturns_{0}, clockDirects_{0};
   StageReplyDropState replyDrop_;
@@ -1480,6 +1482,7 @@ TEST_F(TestEcStageService, LegacyBearerAndChangedRouteCannotBypassV2) {
 class TestEcNativeRepairService : public TestEcStageService {
  protected:
   virtual bool legacyHelperProtocol() const { return true; }
+  void checkHelperDispatch(bool fillBudget);
 
   void configureEcAuthorization() override {
     TestEcStageService::configureEcAuthorization();

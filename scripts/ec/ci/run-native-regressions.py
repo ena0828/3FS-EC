@@ -279,6 +279,7 @@ SERVICE_MANDATORY |= {
         "HelperDirectCancellationAndSourceFenceKeepRealDownstreamJoined",
         "HelperDirectPendingWriteEioReopensAndReplaysSameAllocation",
         "HelperDirectGlobalBudgetSaturationKeepsControlResponsive",
+        "HelperDispatchLeavesDefaultCapacityForScopeDrain",
     )
 }
 

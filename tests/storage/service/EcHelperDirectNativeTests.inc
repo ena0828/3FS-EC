@@ -123,7 +123,19 @@ TEST_F(TestEcNativeRepairService, HelperDirectPendingWriteEioReopensAndReplaysSa
 }
 
 TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControlResponsive) {
-  // Only this case enables the real control executor. Reopen before starting
+  ASSERT_NO_FATAL_FAILURE(checkHelperDispatch(true));
+}
+
+TEST_F(TestEcNativeRepairService, HelperDispatchLeavesDefaultCapacityForScopeDrain) {
+  DynamicCoroutinesPool::Config defaults;
+  dispatchSlots_ = defaults.coroutines_num();
+  ASSERT_EQ(dispatchSlots_, 64);
+  config_.coroutines_pool_default().set_coroutines_num(dispatchSlots_);
+  ASSERT_NO_FATAL_FAILURE(checkHelperDispatch(false));
+}
+
+void TestEcNativeRepairService::checkHelperDispatch(bool fillBudget) {
+  // Enable the real control executor. Reopen before starting
   // requests so its key/authority and system clock are initialized normally;
   // the fixture's later data/helper clock=1000 does not replace that clock.
   const auto controlPath = traces_.path() / "direct-budget-control.key";
@@ -142,13 +154,13 @@ TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControl
   config_.storage().set_ec_scope_control_key_file(controlPath);
   config_.storage().set_ec_scope_control_authority(fmt::to_string(authority));
   ASSERT_NO_FATAL_FAILURE(reopenStorage());
-  ASSERT_EQ(config_.coroutines_pool_default().coroutines_num(), 128);
-
-  constexpr size_t heldPlans = 16;
+  ASSERT_EQ(config_.coroutines_pool_default().coroutines_num(), fillBudget ? 128 : 64);
+  const size_t heldPlans = fillBudget ? 16 : 8;
   std::vector<Case> values;
   values.reserve(heldPlans + 1);
   auto hold = std::make_shared<StageReplyDropState::DirectBudgetHold>();
-  // Prepare the seventeenth plan before saturation as well. Every plan has
+  hold->barrierPosition = fillBudget ? 4 : 7;
+  // Prepare the extra plan before saturation as well. Every plan has
   // independent real source stages and operation scopes; no admission token
   // or private semaphore is synthesized to fill the budget.
   for (size_t i = 0; i != heldPlans + 1; ++i) {
@@ -185,19 +197,16 @@ TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControl
       ctl.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
       return blockingWait(client_->executeEcHelperDirect(std::move(request), ctl));
     }));
-    // The fixture has two independent data permits. Reach the real pre-hop4
-    // barrier before starting the next chain: this chain's four earlier local
-    // reads have completed, while its four helper permits remain held. Launching
-    // all sixteen together could hit data admission before the intended 64-slot
-    // helper-budget saturation. No permit or successful response is fabricated.
+    // Reach a real downstream TCP handler before starting the next
+    // chain. This keeps the two data permits out of the experiment.
     ASSERT_TRUE(hold->waitFor([expected = i + 1](const auto &state) { return state.held == expected; }));
   }
   ASSERT_TRUE(hold->waitFor([](const auto &state) { return state.held == heldPlans; }));
   const auto expectHeld = [&] {
     const auto snapshot = hold->snapshot();
     ASSERT_EQ(snapshot.held, heldPlans);
-    ASSERT_EQ(snapshot.duplicatePositionFour, 0);
-    ASSERT_EQ(snapshot.entered, heldPlans * 5);  // 64 upstream permits + 16 pre-Operator barriers.
+    ASSERT_EQ(snapshot.duplicateAtBarrier, 0);
+    ASSERT_EQ(snapshot.entered, fillBudget ? 80 : 64);
     ASSERT_EQ(snapshot.finished, 0);
     for (auto &call : calls) ASSERT_EQ(call.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
   };
@@ -205,12 +214,14 @@ TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControl
   net::UserRequestOptions options;
   options.timeout = 2_s;
   options.sendRetryTimes = 0;
-  auto extra = directRequest(values.back());
-  ASSERT_OK(extra);
-  auto rejected = blockingWait(messenger_->executeEcHelperDirect(address_, *extra, &options));
-  ASSERT_OK(rejected);  // Actual RPC50 response, not the SDK's own helper limit or a network timeout.
-  ASSERT_ERROR(rejected->result, StorageClientCode::kResourceBusy);
-  ASSERT_NO_FATAL_FAILURE(expectHeld());
+  if (fillBudget) {
+    auto extra = directRequest(values.back());
+    ASSERT_OK(extra);
+    auto rejected = blockingWait(messenger_->executeEcHelperDirect(address_, *extra, &options));
+    ASSERT_OK(rejected);
+    ASSERT_ERROR(rejected->result, StorageClientCode::kResourceBusy);
+    ASSERT_NO_FATAL_FAILURE(expectHeld());
+  }
 
   const auto &plan = values.front().plan->input();
   const auto &source = plan.sources[0];
@@ -268,7 +279,7 @@ TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControl
   // Released children can race for admission and fail conservatively. Joining
   // frontend calls alone is insufficient; observe the actual tracked bodies.
   ASSERT_TRUE(hold->waitFor([](const auto &state) { return state.entered == state.finished; }));
-  EXPECT_EQ(hold->snapshot().duplicatePositionFour, 0);
+  EXPECT_EQ(hold->snapshot().duplicateAtBarrier, 0);
   claims.nonce = Uuid::random();
   auto finalQuery = signEcScopeControl(**key, claims, claims.issuedAtSeconds);
   ASSERT_OK(finalQuery);
@@ -279,15 +290,15 @@ TEST_F(TestEcNativeRepairService, HelperDirectGlobalBudgetSaturationKeepsControl
   EXPECT_EQ(drained->result->claims.state, EcScopeControlState::Drained);
   EXPECT_TRUE(drained->result->claims.durable);
   EXPECT_EQ(drained->result->claims.inflight, 0);
-  // Same seventeenth plan/allocation, now with a fresh finite call deadline.
-  // Its earlier refusal was before dispatch; it is outside the revoked scope.
+  // An independent plan outside the revoked scope can now use the permits.
   auto admitted = directRequest(values.back());
   ASSERT_OK(admitted);
   ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*admitted, control())));
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(values.back()));
-  RecordProperty("coverage", "16 independent Storage50 chains hold 64 real upstream permits and 80 defaultPool128 "
-                             "frames; real RPC50 ResourceBusy; signed TCP control25/26 Pending then locally Drained; "
-                             "permit reuse; one Engine and twelve logical targets, not distributed T2");
+  RecordProperty("held_rpc_frames", fillBudget ? 80 : 64);
+  RecordProperty("upstream_permits", fillBudget ? 64 : 56);
+  RecordProperty("default_dispatch_slots", static_cast<int>(dispatchSlots_));
+  RecordProperty("coverage", "independent TCP chains, signed control25/26 Pending then Drained, permit reuse");
 }
 
 TEST_F(TestEcNativeRepairService, HelperDirectW1W2W4WriteOriginalTargetsWithSmallReplies) {
