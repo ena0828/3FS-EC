@@ -268,6 +268,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
         cases, test_filter, fuse = RUNNER.selection("repair")
         self.assertEqual(cases, (
             "TestEcFileTree.RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage",
+            "TestEcFileTree.RealFdbSharedRepairRetainsSourceConflictsOnRenewal",
             "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
             "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
             "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",

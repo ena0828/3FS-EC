@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common/kv/mem/MemKVEngine.h"
 #include "fbs/meta/EcRequestDigest.h"
@@ -26,6 +27,7 @@
 #include "meta/store/EcFileTreeGcGuard.h"
 #include "meta/store/EcFileTreeReadCatalog.h"
 #include "meta/store/EcGcCompletionCatalog.h"
+#include "meta/store/EcSharedRepairCatalog.h"
 #include "meta/store/EcTreeGcCatalog.h"
 #include "meta/store/EcTreeSourcePinCatalog.h"
 #include "meta/store/detail/EcSourceEvidenceTxn.h"
@@ -1597,6 +1599,49 @@ TEST_F(TestEcFileTree, ExclusiveSharedRepairChoiceSurvivesConflictsAndLostCommit
   }
 }
 
+void checkIssuanceConflicts(Fixture &f, const EcFileRepairIntent &intent, const detail::EcTreeTestMetadata &original,
+                            auto issue, auto sequence) {
+  const auto pin = idKey(kv::KeyPrefix::EcTreeSourcePin, intent.object, intent.sourcePin);
+  const auto output = idKey(kv::KeyPrefix::EcFileExecution, intent.object, intent.child);
+  std::vector<String> keys{pin, output, manifestKey(kv::KeyPrefix::EcManifest, intent.object, intent.stripe,
+                                                   original.manifest.revision)};
+  // Even the two originals outside the selected ten are pinned until release.
+  for (const auto &a : original.allocations) {
+    auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, a.fragment.identity);
+    ASSERT_OK(key);
+    keys.push_back(*key);
+  }
+  for (const auto mode : {Tx::SourceAccountReads::Points, Tx::SourceAccountReads::BoundedSpan}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    for (const auto &key : keys) {
+      SCOPED_TRACE(&key - keys.data());
+      auto value = f.runProfile([&](Tx &t) { return t.get(key); });
+      ASSERT_OK(value);
+      ASSERT_TRUE(*value);
+      auto inner = f.engine->createReadWriteTransaction();
+      Tx tx(*inner, Tx::Profile::Repair, mode);
+      auto pending = blockingWait(issue(tx));
+      ASSERT_OK(pending);
+      ASSERT_EQ(sequence(*pending), 2);
+      ASSERT_OK(f.runProfile([&](Tx &t) { return t.clear(key); }));
+      ASSERT_ERROR(blockingWait(tx.commit()), TransactionCode::kConflict);
+      tx.reset();
+      // A retry while the key is missing must never reuse the previous read.
+      ASSERT_FALSE(blockingWait(issue(tx)));
+      ASSERT_OK(f.runProfile([&](Tx &t) { return t.set(key, **value); }));
+    }
+  }
+}
+
+void recordRepairBudget(const std::string &prefix, const Tx::Usage &usage) {
+  ::testing::Test::RecordProperty(prefix + "key_operations", std::to_string(usage.keyOperations));
+  ::testing::Test::RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
+  ::testing::Test::RecordProperty(prefix + "mutation_bytes", std::to_string(usage.mutationBytes));
+  ::testing::Test::RecordProperty(prefix + "conflict_bytes", std::to_string(usage.conflictBytes));
+  EXPECT_LE(usage.totalBytes(), 2u << 20);
+  EXPECT_LE(usage.keyOperations, 8192);
+}
+
 TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   using Execution = EcFileExecutionCatalog;
@@ -1610,14 +1655,6 @@ TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetri
   for (size_t n = 0; n < fresh.size(); ++n)
     fresh[n] = {{storage::ChainId(300 + n), storage::TargetId(400 + n), flat::NodeId(19)},
                 Uuid::random(), Uuid::random()};
-  auto measured = [&](const std::string &prefix, const Tx::Usage &usage) {
-    RecordProperty(prefix + "key_operations", std::to_string(usage.keyOperations));
-    RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
-    RecordProperty(prefix + "mutation_bytes", std::to_string(usage.mutationBytes));
-    RecordProperty(prefix + "conflict_bytes", std::to_string(usage.conflictBytes));
-    EXPECT_LE(usage.totalBytes(), 2u << 20);
-    EXPECT_LE(usage.keyOperations, 8192);
-  };
   auto first = f.runProfile(
       [&](Tx &t) -> CoTryTask<EcFileExecutionObservation> {
         auto reserved = co_await Execution::reserveExecution(
@@ -1627,41 +1664,16 @@ TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetri
       },
       Tx::Profile::Repair);
   ASSERT_OK(first);
-  measured("repair_bind_", f.lastUsage);
+  recordRepairBudget("repair_bind_", f.lastUsage);
   ASSERT_EQ(first->record.issuanceSequence, 1);
   ASSERT_EQ(first->record.endpoints.count, 22);
-  const auto pin = idKey(kv::KeyPrefix::EcTreeSourcePin, intent.object, intent.sourcePin);
-  const auto output = idKey(kv::KeyPrefix::EcFileExecution, intent.object, intent.child);
-  std::vector<String> keys{pin, output, manifestKey(kv::KeyPrefix::EcManifest, intent.object, intent.stripe,
-                                                   original.manifest.revision)};
-  // Even the two originals outside the selected ten are pinned until release.
-  for (const auto &a : original.allocations) {
-    auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, a.fragment.identity);
-    ASSERT_OK(key);
-    keys.push_back(*key);
-  }
   const auto issue = [&](Tx &t) { return Execution::reserveIssuance(t, intent.owner, intent.object, intent.child); };
-  for (const auto mode : {Tx::SourceAccountReads::Points, Tx::SourceAccountReads::BoundedSpan}) {
-    for (const auto &key : keys) {
-      auto value = f.runProfile([&](Tx &t) { return t.get(key); });
-      ASSERT_OK(value);
-      ASSERT_TRUE(*value);
-      auto inner = f.engine->createReadWriteTransaction();
-      Tx tx(*inner, Tx::Profile::Repair, mode);
-      auto pending = blockingWait(issue(tx));
-      ASSERT_OK(pending);
-      ASSERT_EQ(pending->record.issuanceSequence, 2);
-      ASSERT_OK(f.runProfile([&](Tx &t) { return t.clear(key); }));
-      ASSERT_ERROR(blockingWait(tx.commit()), TransactionCode::kConflict);
-      tx.reset();
-      // A retry while the key is missing must never reuse the previous read.
-      ASSERT_FALSE(blockingWait(issue(tx)));
-      ASSERT_OK(f.runProfile([&](Tx &t) { return t.set(key, **value); }));
-    }
-  }
+  ASSERT_NO_FATAL_FAILURE(checkIssuanceConflicts(f, intent, original, issue,
+                                                 [](const auto &o) { return o.record.issuanceSequence; }));
+  const auto pin = idKey(kv::KeyPrefix::EcTreeSourcePin, intent.object, intent.sourcePin);
   auto next = f.runProfile(issue, Tx::Profile::Repair);
   ASSERT_OK(next);
-  measured("repair_renew_", f.lastUsage);
+  recordRepairBudget("repair_renew_", f.lastUsage);
   ASSERT_EQ(next->record.issuanceSequence, 2);
   ASSERT_TRUE(same(next->record.endpoints, first->record.endpoints));
   ASSERT_EQ(next->record.planDigest, first->record.planDigest);
@@ -1677,6 +1689,49 @@ TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetri
   auto restored = f.runProfile(issue, Tx::Profile::Repair);
   ASSERT_OK(restored);
   ASSERT_EQ(restored->record.issuanceSequence, 3);
+}
+
+TEST_F(TestEcFileTree, RealFdbSharedRepairRetainsSourceConflictsOnRenewal) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  for (const auto version : {kEcSharedFileRepairVersion, kEcSharedHelperRepairVersion}) {
+    SCOPED_TRACE(version);
+    Fixture f;
+    detail::EcTreeTestMetadata original;
+    EcFileRepairIntent intent;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 1, intent, original));
+    intent.version = version;
+    intent.mode = version == kEcSharedHelperRepairVersion ? EcFileRepairMode::HelperChainDirect
+                                                         : EcFileRepairMode::ClientPipeline;
+    ASSERT_OK(f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, intent); }, Tx::Profile::Repair));
+    const auto authority = Uuid::random();
+    std::array<EcRepairLayoutProposal, 2> proposals{};
+    proposals[0].allocation = Uuid::random();
+    proposals[0].endpoint = original.allocations[0].endpoint();
+    const auto issue = [&](Tx &t) {
+      return EcSharedRepairCatalog::reserveIssuance(t, intent.owner, intent.object, intent.child, authority, proposals);
+    };
+    const auto prefix = fmt::format("shared_v{}_", version);
+    auto first = f.runProfile(issue, Tx::Profile::Repair);
+    ASSERT_OK(first);
+    recordRepairBudget(prefix + "bind_", f.lastUsage);
+    ASSERT_EQ(first->issuanceSequence, 1);
+    ASSERT_NO_FATAL_FAILURE(checkIssuanceConflicts(f, intent, original, issue,
+                                                   [](const auto &o) { return o.issuanceSequence; }));
+    // A retry's suggested allocation cannot replace the first durable choice.
+    proposals[0].allocation = Uuid::random();
+    auto renewed = f.runProfile(issue, Tx::Profile::Repair);
+    ASSERT_OK(renewed);
+    recordRepairBudget(prefix + "renew_", f.lastUsage);
+    ASSERT_EQ(renewed->issuanceSequence, 2);
+    ASSERT_EQ(renewed->layout.digest, first->layout.digest);
+    ASSERT_TRUE(same(renewed->sources, first->sources));
+    ASSERT_TRUE(same(renewed->layout.allocations, first->layout.allocations));
+    auto held = f.runProfile([&](Tx &t) {
+      return require<EcTreeSourcePinRecord>(t, idKey(kv::KeyPrefix::EcTreeSourcePin, intent.object, intent.sourcePin));
+    });
+    ASSERT_OK(held);
+    ASSERT_EQ(held->issuanceSequence, 2);
+  }
 }
 
 TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasuredBudget) {
