@@ -195,11 +195,12 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     CO_RETURN_ON_ERROR(computed);
     std::string{}.swap(readResponse->payload.data);
     const auto now = ecAuthorizationNow_();
-    if (incomingWindow) CO_RETURN_ON_ERROR(incomingWindow->check(now));
-    auto expires = verified->expires();
-    if (position != 0) expires = std::min(expires, request.predecessor.expiresAtSeconds);
+    // The issuing time itself must be covered by both local grants, even
+    // at the first helper where there is no incoming proof to constrain it.
+    CO_RETURN_ON_ERROR(check(now));
     auto packet = helperPacket(std::move(*computed));
-    auto stamp = ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, expires, budget.bootDeadlineMicros.has_value());
+    auto stamp =
+        ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, grantExpires, budget.bootDeadlineMicros.has_value());
     CO_RETURN_ON_ERROR(stamp);
     EcHelperHopResult result;
     if (position == 9) {
