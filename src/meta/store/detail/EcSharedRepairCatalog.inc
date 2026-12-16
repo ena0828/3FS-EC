@@ -179,12 +179,16 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
   auto raw = co_await t.get(idKey(KeyPrefix::EcFileExecution, repair.intent.object, repair.intent.child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound);
-  if (!hasTag(**raw)) co_return makeError(StatusCode::kTokenMismatch, "execution uses a different repair protocol");
+  co_return co_await decodeIssuance(t, std::move(repair), **raw, installing);
+}
+CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
+    Tx &t, EcFileRepairRecord repair, std::string_view raw, bool installing, Issuance *issue) {
+  if (!hasTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "execution uses a different repair protocol");
   if (!issuedSharedVersion(repair.intent.version)) co_return makeError(StatusCode::kTokenMismatch);
   const auto tag = repair.intent.version == kEcSharedHelperRepairVersion ? kIssuedHelperLayoutTag : kIssuedLayoutTag;
-  if (!std::string_view(**raw).starts_with(tag))
+  if (!raw.starts_with(tag))
     co_return makeError(StatusCode::kDataCorruption, "shared execution protocol differs from its registered repair");
-  const auto bytes = std::string_view(**raw).substr(tag.size());
+  const auto bytes = raw.substr(tag.size());
   IssuedRepairRecord r;
   if (bytes.size() > (64u << 10) || !serde::deserialize(r, bytes) || serde::serialize(r) != bytes ||
       r.version != repair.intent.version)
@@ -192,7 +196,8 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
   EcSharedRepairObservation o;
   o.repair = std::move(repair);
   o.selection_ = std::move(r.selection);
-  auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &o.sources, r.issuance);
+  EcFileRepairCatalog::SharedExecution execution{o.sources, r.issuance, issue};
+  auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &execution);
   CO_RETURN_ON_ERROR(layout);
   o.layout = std::move(*layout);
   o.authority = r.authority;
@@ -224,9 +229,10 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
   CO_RETURN_ON_ERROR(birth);
   auto prior = co_await t.get(idKey(KeyPrefix::EcFileExecution, object, child));
   CO_RETURN_ON_ERROR(prior);
+  Issuance issue{t, t.attempt(), *birth, std::nullopt};
   EcSharedRepairObservation out;
   if (*prior) {
-    auto old = co_await get(t, owner, object, child);
+    auto old = co_await decodeIssuance(t, std::move(*repair), **prior, false, &issue);
     CO_RETURN_ON_ERROR(old);
     if (old->state != SharedState::Issued || old->authority != authority) co_return makeError(StatusCode::kTokenStale);
     out = std::move(*old);
@@ -235,7 +241,8 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     for (const auto shard : out.plan->targets())
       CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, out.layout.allocations[shard].endpoint()));
   } else {
-    auto layout = co_await EcFileRepairCatalog::composeSharedLayout(t, *repair, *birth, proposals, false, &out.sources);
+    EcFileRepairCatalog::SharedExecution execution{out.sources, 0, &issue};
+    auto layout = co_await EcFileRepairCatalog::composeSharedLayout(t, *repair, *birth, proposals, false, &execution);
     CO_RETURN_ON_ERROR(layout);
     out.layout = std::move(*layout);
     out.repair = std::move(*repair);
@@ -260,7 +267,12 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     out.layout.activeNewAllocations = out.plan->input().targetCount;
   }
   if (out.issuanceSequence == UINT64_MAX) co_return makeError(StorageClientCode::kResourceBusy);
-  auto reserved = co_await EcTreeSourcePinCatalog::reserveSource(t, EcFileRepairCatalog::sourceIntent(out.repair));
+  // Only target holds and bindings can be written between the complete
+  // source read and this increment. Never carry the read over a retry.
+  if (issue.attempt != t.attempt() || !issue.pin ||
+      !same(issue.pin->intent, EcFileRepairCatalog::sourceIntent(out.repair)))
+    co_return makeError(StatusCode::kDataCorruption, "missing shared repair issuance source");
+  auto reserved = co_await EcTreeSourcePinCatalog::recordIssuance(t, std::move(*issue.pin));
   CO_RETURN_ON_ERROR(reserved);
   if (reserved->record().issuanceSequence != out.issuanceSequence + 1)
     co_return makeError(StatusCode::kDataCorruption, "shared repair source and output issuance sequences diverged");

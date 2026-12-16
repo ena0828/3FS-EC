@@ -53,5 +53,8 @@ class EcSharedRepairCatalog {
   static CoTryTask<EcSharedRepairObservation> read(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
                                                   bool installing);
   static CoTryTask<EcSharedRepairObservation> readIssuance(Tx &, EcFileRepairRecord, bool installing);
+  struct Issuance;
+  static CoTryTask<EcSharedRepairObservation> decodeIssuance(Tx &, EcFileRepairRecord, std::string_view,
+                                                            bool installing, Issuance *issue = nullptr);
 };
 }  // namespace hf3fs::meta::server

@@ -117,11 +117,9 @@ class EcTreeSourcePinCatalog {
                                                                       EcTreeSourcePinIntent);
   static CoTryTask<EcTreeSourcePinEvidence> installSource(EcTreeContext &, const EcTreeSourcePinIntent &,
                                                          EcFileTreeCatalog::LookupSource &);
-  // Counts all grants using this protected source. Only the shared catalog can
-  // reserve a helper pin for its child's WriteOperation capability.
-  static CoTryTask<EcTreeSourcePinEvidence> reserveSource(Tx &, const EcTreeSourcePinIntent &);
   // Only consume a pin just returned by query in this same transaction
   // attempt. Never accept a cached record or a caller-supplied snapshot.
+  // Only shared repair can issue the helper child's WriteOperation.
   static CoTryTask<EcTreeSourcePinEvidence> recordIssuance(Tx &, EcTreeSourcePinRecord);
 };
 }  // namespace hf3fs::meta::server

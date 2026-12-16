@@ -394,10 +394,6 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::reserveIssuance(Tx &t
                                                                            const EcTreeSourcePinIntent &intent) {
   if (intent.version == kEcSharedHelperSourcePinVersion)
     co_return makeError(StatusCode::kTokenMismatch, "helper source does not issue ReadPin grants");
-  co_return co_await reserveSource(txn, intent);
-}
-CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::reserveSource(Tx &txn,
-                                                                        const EcTreeSourcePinIntent &intent) {
   auto r = co_await query(txn, intent);
   CO_RETURN_ON_ERROR(r);
   co_return co_await recordIssuance(txn, std::move(*r));

@@ -1,6 +1,4 @@
 #include "EcFileRepairCatalog.h"
-#include "EcSharedRepairCatalog.h"
-#include "EcTerminalEvidence.h"
 
 #include <algorithm>
 #include <limits>
@@ -401,11 +399,28 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::previewSharedLayout(
   co_return co_await composeSharedLayout(t, *repair, *birth, std::move(proposals), false);
 }
 
+// One invocation owns this state. Observations returned to callers contain
+// the source bindings, never an incrementable pin or a reusable transaction.
+struct EcSharedRepairCatalog::Issuance {
+  Tx &txn;
+  uint64_t attempt;
+  const EcTreeBirth &birth;
+  std::optional<EcTreeSourcePinRecord> pin;
+};
+struct EcFileRepairCatalog::SharedExecution {
+  EcV2AllocationBindings &sources;
+  uint64_t sequence;
+  EcSharedRepairCatalog::Issuance *issue;
+};
+
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
     Tx &t, const EcFileRepairRecord &repair, const EcTreeBirth &birth, std::array<EcRepairLayoutProposal, 2> proposals,
-    bool retained, EcV2AllocationBindings *sources, uint64_t issuance) {
-  if (repair.state == EcFileRepairState::Published && !sources)
+    bool retained, SharedExecution *execution) {
+  if (repair.state == EcFileRepairState::Published && !execution)
     co_return makeError(StatusCode::kDataCorruption, "planning-only layout cannot have a publication");
+  auto *issue = execution ? execution->issue : nullptr;
+  if (issue && (&issue->txn != &t || issue->attempt != t.attempt() || &issue->birth != &birth || issue->pin))
+    co_return makeError(StatusCode::kDataCorruption, "stale shared repair issuance context");
   const auto &c = repair.child;
   const auto &object = repair.intent.object;
   const auto &owner = repair.intent.owner;
@@ -414,9 +429,8 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   CO_RETURN_ON_ERROR(source);
   // A preview, a first reservation and a planning-only selection must all
   // have an unissued source. A retained execution supplies its own count.
-  if (source->issuanceSequence != issuance)
+  if (source->issuanceSequence != (execution ? execution->sequence : 0))
     co_return makeError(StatusCode::kDataCorruption, "shared repair source and output issuance sequences diverged");
-  if (sources) *sources = source->allocations;
   if (!retained && source->state != EcTreeSourcePinState::Active) co_return makeError(StatusCode::kTokenStale);
   EcFileRepairLayout layout;
   layout.replacementMask = repair.intent.replacementMask;
@@ -497,13 +511,15 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   auto digest = storage::ec_rmw_detail::sha256(encoded);
   CO_RETURN_ON_ERROR(digest);
   layout.digest = *digest;
+  if (execution) execution->sources = source->allocations;
+  if (issue) issue->pin.emplace(std::move(*source));
   co_return layout;
 }
 
 bool EcFileRepairCatalog::hasSharedLayoutTag(std::string_view bytes) { return bytes.starts_with(kSharedLayoutTag); }
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
-    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, EcV2AllocationBindings *sources, uint64_t issuance) {
+    Tx &t, const EcFileRepairRecord &repair, std::string_view raw, SharedExecution *execution) {
   if (!hasSharedLayoutTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "child already uses W1");
   raw.remove_prefix(kSharedLayoutTag.size());
   SharedRepairChoice stored;
@@ -511,9 +527,17 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::recoverSharedLayout(
       stored.version != 1 || stored.object != repair.intent.object || stored.child != repair.intent.child ||
       stored.mask != repair.intent.replacementMask)
     co_return makeError(StatusCode::kDataCorruption, "invalid permanent repair choice");
-  auto birth = co_await EcFileTreeCatalog::getBirth(t, repair.intent.object);
-  CO_RETURN_ON_ERROR(birth);
-  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, sources, issuance);
+  // A renewal has just opened the current tree and checked the source slot.
+  // A read-only observation may instead refer to an old, closed version.
+  const auto *birth = execution && execution->issue ? &execution->issue->birth : nullptr;
+  EcTreeBirth local;
+  if (!birth) {
+    auto found = co_await EcFileTreeCatalog::getBirth(t, repair.intent.object);
+    CO_RETURN_ON_ERROR(found);
+    local = std::move(*found);
+    birth = &local;
+  }
+  auto layout = co_await composeSharedLayout(t, repair, *birth, {stored.first, stored.second}, true, execution);
   CO_RETURN_ON_ERROR(layout);
   if (layout->digest != stored.digest) co_return makeError(StatusCode::kDataCorruption, "repair choice digest changed");
   co_return layout;
