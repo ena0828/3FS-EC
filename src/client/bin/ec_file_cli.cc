@@ -19,6 +19,7 @@
 #include "client/ec/EcNamespaceClient.h"
 #include "client/ec/EcTreeReadJournal.h"
 #include "client/ec/EcTruncateJournal.h"
+#include "client/ec/detail/EcHelperSourceOrder.h"
 #include "client/mgmtd/MgmtdClientForAdmin.h"
 #include "common/logging/LogInit.h"
 #include "common/monitor/Monitor.h"
@@ -80,6 +81,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_layout, "");
   CONFIG_ITEM(repair_delivery, "");
   CONFIG_ITEM(repair_source_order, "");
+  CONFIG_ITEM(repair_read_run_dir, "");
   CONFIG_ITEM(repair_client_read_order, "");
   CONFIG_ITEM(repair_reuse_prefix, false);
   CONFIG_ITEM(repair_window_decimal, "");
@@ -184,6 +186,8 @@ int execute(int argc, char **argv) {
                  "journal_data_complete reports local progress only. Confirm publication by querying Meta.\n"
                  "New repair: accepted READ|WRITE session_run_dir + new run_dir + repair_stripe_decimal,\n"
                  "repair_mask_decimal, repair_mode=central|pipeline|helper and ten repair_source_order indices.\n"
+                 "New helper repairs may set repair_source_order=auto to rotate sources by object and stripe.\n"
+                 "With auto, repair_read_run_dir may supply a matching active read for traffic-zone grouping.\n"
                  "Optional repair_metrics=true observes this call only; default false, journal format unchanged.\n"
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
                  "Client pipeline or direct mode4-resume-repair: repair_reuse_prefix=true skips blocks verified by Reconcile (default false).\n"
@@ -224,6 +228,12 @@ int execute(int argc, char **argv) {
   // This outer guard outlives every command's manager, worker and network.
   // Arm it before start so a partial IB initialization is also cleaned up.
   const std::string command = argv[1];
+  if ((!cfg.repair_read_run_dir().empty() || cfg.repair_source_order() == "auto") &&
+      ((command != "mode4-repair" && command != "mode4-prepare-repair") || cfg.repair_mode() != "helper" ||
+       cfg.repair_source_order() != "auto")) {
+    std::cerr << "repair_read_run_dir and auto selection require a new helper repair with repair_source_order=auto\n";
+    return 2;
+  }
   if (cfg.repair_reuse_prefix() && command != "mode4-resume-repair") {
     std::cerr << "repair_reuse_prefix applies only to mode4-resume-repair\n";
     return 2;
