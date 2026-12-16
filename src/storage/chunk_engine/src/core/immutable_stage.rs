@@ -10,7 +10,7 @@ use crate::*;
 mod immutable_gc;
 #[path = "immutable_absent.rs"]
 mod immutable_absent;
-pub(crate) use immutable_absent::{EcStageAbsentClaim, EcStageAbsentReceipt};
+pub(crate) use immutable_absent::EcStageAbsentClaim;
 use immutable_gc::StageGcPending;
 pub(crate) use immutable_gc::{
     EcStageGcReceipt, IMMUTABLE_GC_ROOT_MARKER, IMMUTABLE_GC_V1_BLOCKER,
