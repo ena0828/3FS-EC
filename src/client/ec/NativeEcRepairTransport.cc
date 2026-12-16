@@ -252,15 +252,15 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
   }
   if (direct_ || unconfirmed_[target].load()) {
     // A confirmed Begin matched the full writer and the current stage record.
-    // A clean partial prefix has one reservation revision plus an intent and
-    // completion per block. Observe it directly against the mandatory barrier.
-    // Keep Query for local uncertainty, reopened stages and other transitions.
+    // Each completed block (including a short tail) has one intent and
+    // one completion after reservation. Seal advances the revision once.
+    // Reconcile still checks the allocation and reads the entire prefix.
     const bool initialReservation = result && storage::EcStageProgress::confirmedEmpty(*result);
-    const bool cleanPartial = (direct_ || reusePrefix_) && !priorUnconfirmed && result && !result->needsReconcile &&
-                              progress.state == 1 && !progress.pending && progress.prefix > 0 &&
-                              progress.prefix < request.request.integrity.wholeLength &&
-                              progress.revision == 1 + 2 * progress.nextBlock();
-    if (!initialReservation && !cleanPartial) {
+    const uint64_t activeRevision = 1 + 2 * progress.nextBlock();
+    const bool cleanPrefix = (direct_ || reusePrefix_) && !priorUnconfirmed && result && !result->needsReconcile &&
+                             (progress.state == 1 || progress.state == 2) && !progress.pending && progress.prefix > 0 &&
+                             progress.revision == activeRevision + (progress.state == 2);
+    if (!initialReservation && !cleanPrefix) {
       if (auto active = check(plan, control); !active) co_return failure(active.error());
       EcQueryStageV2Req query{request.request, request.grant};
       metric.noteInvocation();
@@ -287,7 +287,11 @@ CoTryTask<void> NativeEcRepairTransport::begin(Plan plan, uint8_t target, EcRepa
     if (!result) co_return failure(result.error());
     auto valid = validateEcStageStateV2(*result, request.request, request.grant.claims);
     if (!valid) co_return failure(valid.error());
-    if (result->needsReconcile || !progress.observe(*result))
+    // Once all bytes are present, only Seal or Abort can advance progress.
+    // A confirmed Abort is handled by stage() below.
+    const bool invalidCompletion = cleanPrefix && progress.prefix == request.request.integrity.wholeLength &&
+                                   result->revision != activeRevision + (result->state != 1);
+    if (result->needsReconcile || invalidCompletion || !progress.observe(*result))
       co_return failure(Status(StorageCode::kEcSealOutcomeUnknown, "repair reconciliation is not confirmed"));
     if (auto active = check(plan, control); !active) co_return failure(active.error());
     if (confirmWriter) {
