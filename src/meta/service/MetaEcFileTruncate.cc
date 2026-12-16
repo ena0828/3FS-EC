@@ -97,6 +97,8 @@ CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req) {
     }
     auto pin = co_await EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(*record.tail));
     CO_RETURN_ON_ERROR(pin);
+    if (!*raw && pin->issuanceSequence)
+      co_return makeError(StatusCode::kDataCorruption, "issued truncate lost its execution");
     o.sourceReleased = pin->state == EcTreeSourcePinState::Released;
     if (o.sourceReleased && !o.outputDrained) co_return makeError(StatusCode::kDataCorruption);
   }
@@ -130,8 +132,8 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
                           uint32_t sourceBatch) {
   const auto owner = ownerOf(req);
   const auto &i = req.intent;
-  // Logical fencing and missing-execution observation share the transaction.
-  // On an existing candidate, startCancelClosing fences via W3's typed resolver.
+  // Fence first. The next transaction rechecks this terminal parent before
+  // accepting a missing execution as evidence of an unused source.
   auto child = co_await transaction<EcFileTruncateRecord>(db, [&](Tx &tx) -> CoTryTask<EcFileTruncateRecord> {
     auto r = co_await retained(tx, req);
     CO_RETURN_ON_ERROR(r);
@@ -154,7 +156,12 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
         auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
         CO_RETURN_ON_ERROR(raw);
         if (!*raw) {
-          if ((**r).state != EcFileTruncateState::Aborted) co_return makeError(StatusCode::kDataCorruption);
+          if ((**r).state != EcFileTruncateState::Aborted || !(**r).tail)
+            co_return makeError(StatusCode::kDataCorruption);
+          auto pin = co_await EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(*(**r).tail));
+          CO_RETURN_ON_ERROR(pin);
+          if (pin->issuanceSequence)
+            co_return makeError(StatusCode::kDataCorruption, "issued truncate lost its execution");
           co_return std::nullopt;
         }
         auto e = co_await EcFileExecutionCatalog::get(tx, owner, i.object, i.child);

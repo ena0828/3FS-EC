@@ -107,7 +107,11 @@ CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uu
       if (c.source.kind == EcTreeSlotKind::Data) {
         auto pin = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
         CO_RETURN_ON_ERROR(pin);
+        if (!*raw && pin->issuanceSequence)
+          co_return makeError(StatusCode::kDataCorruption, "issued write lost its execution");
         rsp.progress.sourceReleased = pin->state == EcTreeSourcePinState::Released;
+        if (rsp.progress.sourceReleased && !rsp.progress.outputDrained)
+          co_return makeError(StatusCode::kDataCorruption, "write released its source before output closure");
       }
     }
   }
@@ -161,7 +165,16 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
           // Fence the still-logical parent before closing an unused source pin.
           auto current = co_await EcFileMutationCatalog::queryChild(txn, req.object, req.child, owner);
           CO_RETURN_ON_ERROR(current);
-          if (!*current) co_return makeError(StatusCode::kDataCorruption);
+          if (!*current || (**current).state == EcFileChildState::Published)
+            co_return makeError(StatusCode::kDataCorruption);
+          // Recheck the retained issuance history in the fencing transaction.
+          // The preceding observation used a different read version.
+          if ((**current).source.kind == EcTreeSlotKind::Data) {
+            auto pin = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(**current));
+            CO_RETURN_ON_ERROR(pin);
+            if (pin->issuanceSequence)
+              co_return makeError(StatusCode::kDataCorruption, "issued write lost its execution");
+          }
           if ((**current).state == EcFileChildState::Planned)
             CO_RETURN_ON_ERROR(co_await EcFileMutationCatalog::sealPrefix(txn, req.object, req.operation, owner));
           co_return std::nullopt;
