@@ -103,7 +103,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     auto made = EcRepairPlan::create(request.plan);
     CO_RETURN_ON_ERROR(made);
     auto plan = std::move(*made);
-    CO_RETURN_ON_ERROR(validateEcHelperDirectRequest(*plan, request));
+    ec_helper_direct_detail::DirectFrame frame(*ecHelpers_->key, *plan, request);
+    CO_RETURN_ON_ERROR(frame.requestCheck());
     const auto position = request.packet.nextHelper;
     const auto block = request.packet.blockIndex;
     if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
@@ -135,7 +136,6 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       RETURN_ON_ERROR(checkTarget());
       return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
     };
-    ec_helper_direct_detail::DirectFrame frame(*ecHelpers_->key, *plan, request);
     const auto predecessor = [&](uint64_t proofTime, uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(checkSource(now));
       return frame.authenticate(proofTime);

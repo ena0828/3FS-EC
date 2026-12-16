@@ -352,8 +352,9 @@ namespace {
 Result<EcSha256> authenticateContext(const EcHelperKey &key,
                                      const EcRepairPlan &plan,
                                      const EcHelperDirectHopReq &r,
+                                     const Result<Void> &requestCheck,
                                      uint64_t now) {
-  RETURN_ON_ERROR(validateEcHelperDirectRequest(plan, r));
+  RETURN_ON_ERROR(requestCheck);
   RETURN_ON_ERROR(ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(key, plan, r, now));
   if (!r.packet.nextHelper) {
     if (!ec_helper_direct_detail::Access::empty(r.predecessor))
@@ -405,7 +406,7 @@ Result<Void> verifyEcHelperDirectPredecessor(const EcHelperKey &key,
                                              const EcRepairPlan &plan,
                                              const EcHelperDirectHopReq &r,
                                              uint64_t now) {
-  RETURN_ON_ERROR(authenticateContext(key, plan, r, now));
+  RETURN_ON_ERROR(authenticateContext(key, plan, r, validateEcHelperDirectRequest(plan, r), now));
   return Void{};
 }
 
@@ -429,7 +430,7 @@ Result<Void> verifyEcHelperDirectResult(const EcHelperKey &key,
 namespace ec_helper_direct_detail {
 Result<Void> DirectFrame::authenticate(uint64_t now) {
   context_.reset();
-  CHECK_RESULT(verified, authenticateContext(key_, plan_, request_, now));
+  CHECK_RESULT(verified, authenticateContext(key_, plan_, request_, requestCheck_, now));
   context_ = verified;
   return Void{};
 }

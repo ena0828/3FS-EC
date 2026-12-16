@@ -20,10 +20,11 @@ class DirectFrame final {
                                                 const EcHelperPacket &, std::array<EcStageStateV2, 2>, uint64_t);
 
   DirectFrame(const EcHelperKey &key, const EcRepairPlan &plan, const EcHelperDirectHopReq &request)
-      : key_(key), plan_(plan), request_(request) {}
+      : key_(key), plan_(plan), request_(request), requestCheck_(validateEcHelperDirectRequest(plan, request)) {}
   DirectFrame(const DirectFrame &) = delete;
   DirectFrame &operator=(const DirectFrame &) = delete;
 
+  const Result<Void> &requestCheck() const { return requestCheck_; }
   Result<Void> authenticate(uint64_t now);
   Result<Void> current(uint64_t now) const;
   Result<EcHelperDirectStamp> forward(const EcHelperPacket &computed, uint64_t now) const;
@@ -35,6 +36,9 @@ class DirectFrame final {
   const EcHelperKey &key_;
   const EcRepairPlan &plan_;
   const EcHelperDirectHopReq &request_;
+  // The frame's owner keeps the same input intact through authentication.
+  // This receipt covers structure and commitments only, never a live grant.
+  const Result<Void> requestCheck_;
   std::optional<EcSha256> context_;
 };
 }  // namespace ec_helper_direct_detail
