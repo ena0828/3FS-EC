@@ -15,7 +15,8 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
                                  std::optional<ReadbackFault> fault = std::nullopt);
   void rejectMissingReplacement();
   enum class PeerRepair { Full, Shared, SharedDirect };
-  void publishWithPeerReceipt(PeerRepair layout);
+  enum class PeerFault { NextBatch, Timeout, Busy, Damaged, DifferentEndpoint };
+  void publishWithPeerReceipt(PeerRepair layout, PeerFault fault = PeerFault::NextBatch);
   enum class StopAfter { PendingWrite, LastCopySeal, LastCopySealWithLegacyBegin };
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
@@ -207,14 +208,20 @@ TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSou
 
 // Hold the reply for endpoint 0. A peer records the first endpoint of
 // the following batch. Its subsequent replies will not be delivered.
-void TestEcFileNativeRepair::publishWithPeerReceipt(PeerRepair layout) {
+void TestEcFileNativeRepair::publishWithPeerReceipt(PeerRepair layout, PeerFault fault) {
   using namespace hf3fs::client::ec;
   using Tx = EcFileTreeTxnBudget;
   using LayoutKind = hf3fs::client::ec::EcFileRepairLayout;
   const bool shared = layout != PeerRepair::Full;
   const bool direct = layout == PeerRepair::SharedDirect;
-  const size_t peerIndex = direct ? 4 : 1;
-  ASSERT_EQ(metaConfig_.ec_publication_ack_batch(), peerIndex);
+  const bool sameBatch = fault != PeerFault::NextBatch;
+  const size_t batch = direct ? 4 : 1;
+  ASSERT_EQ(metaConfig_.ec_publication_ack_batch(), batch);
+  // Endpoint 0 is still paused. A batch of four learns the peer's receipt
+  // at index 2 only when a withheld response forces a partial flush.
+  const size_t peerIndex = sameBatch ? 2 : batch;
+  const size_t withheld = fault == PeerFault::DifferentEndpoint ? 1 : peerIndex;
+  const bool mustStop = fault == PeerFault::Damaged || fault == PeerFault::DifferentEndpoint;
   auto open = request<OpenEcFileSessionReq>();
   open.createNew = true;
   open.path = PathAt(parent_, "peer-receipt");
@@ -304,16 +311,33 @@ void TestEcFileNativeRepair::publishWithPeerReceipt(PeerRepair layout) {
   {
     std::lock_guard lock(controlFault_.mutex);
     ASSERT_EQ(probe->calls, 2u);
-    probe->withhold = d.identity.endpoints.endpoints[peerIndex].placement.target;
+    probe->withhold = d.identity.endpoints.endpoints[withheld].placement.target;
+    if (sameBatch) {
+      probe->withheldError = fault == PeerFault::Damaged   ? StatusCode::kDataCorruption
+                           : fault == PeerFault::Timeout ? StorageClientCode::kTimeout
+                                                          : StorageClientCode::kResourceBusy;
+    }
   }
   gate->release.post();
   unblock.dismiss();
   auto completed = slow.get();
   {
     std::lock_guard lock(controlFault_.mutex);
-    EXPECT_EQ(probe->repeated, 0u);
-    EXPECT_EQ(probe->calls, count);
+    EXPECT_EQ(probe->repeated, sameBatch ? 1u : 0u);
+    EXPECT_EQ(probe->calls, mustStop ? withheld + 2 : count + size_t(sameBatch));
     controlFault_.publicationAck.reset();
+  }
+  if (mustStop) {
+    ASSERT_TRUE(completed.failure);
+    ASSERT_TRUE(probe->withheldError);
+    EXPECT_EQ(completed.failure->code(), *probe->withheldError);
+    EcV2DrainRecord interrupted;
+    ASSERT_NO_FATAL_FAILURE(load(interrupted));
+    ASSERT_EQ(interrupted.state, EcV2DrainState::Closing);
+    EXPECT_EQ(serde::serialize(interrupted.identity), serde::serialize(d.identity));
+    for (size_t n = 0; n < count; ++n)
+      EXPECT_EQ(interrupted.observations[n].has_value(), n < withheld || n == peerIndex);
+    completed = (*client)->repair(**journal, ctl());
   }
   ASSERT_FALSE(completed.failure) << (completed.failure ? completed.failure->describe() : "");
   ASSERT_TRUE(completed.progress.record);
@@ -356,6 +380,22 @@ class TestEcPublicationAckBatch : public TestEcFileNativeRepair {
 
 TEST_F(TestEcPublicationAckBatch, SharedDirectSkipsAnAlreadyCommittedSourceInTheNextBatch) {
   publishWithPeerReceipt(PeerRepair::SharedDirect);
+}
+
+TEST_F(TestEcPublicationAckBatch, UsesCommittedEvidenceForTheTimedOutEndpoint) {
+  publishWithPeerReceipt(PeerRepair::SharedDirect, PeerFault::Timeout);
+}
+
+TEST_F(TestEcPublicationAckBatch, UsesCommittedEvidenceForTheBusyEndpoint) {
+  publishWithPeerReceipt(PeerRepair::SharedDirect, PeerFault::Busy);
+}
+
+TEST_F(TestEcPublicationAckBatch, StopsOnProtocolFailureEvenWithACommittedPeerReceipt) {
+  publishWithPeerReceipt(PeerRepair::SharedDirect, PeerFault::Damaged);
+}
+
+TEST_F(TestEcPublicationAckBatch, MissingReceiptStillStopsAtTheBusyEndpoint) {
+  publishWithPeerReceipt(PeerRepair::SharedDirect, PeerFault::DifferentEndpoint);
 }
 
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {

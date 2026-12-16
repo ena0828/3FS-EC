@@ -701,6 +701,7 @@ struct ControlFailure {
     Uuid child{};
     std::shared_ptr<PublicationReadGate> first;
     std::optional<storage::TargetId> withhold;
+    std::optional<status_code_t> withheldError;
     size_t calls = 0;
     size_t repeated = 0;
   };
@@ -1050,6 +1051,10 @@ class ControlFailureStorageService : public storage::StorageService {
           ++pub->calls;
           if (pub->withhold == req.claims.targetId) {
             ++pub->repeated;
+            if (pub->withheldError) {
+              response->result = makeError(*pub->withheldError);
+              co_return response;
+            }
             co_return makeError(StatusCode::kNotImplemented, "withholding duplicate publication reply");
           }
           delayed = std::exchange(pub->first, nullptr);
