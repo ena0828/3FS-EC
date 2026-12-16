@@ -1902,6 +1902,7 @@ class TestEcNativeRepairService : public TestEcStageService {
   void exerciseStampBoundary(StageReplyDropState::StampClock::Boundary boundary, bool direct, bool clocked,
                              StageReplyDropState::StampClock::Conditions conditions =
                                  StageReplyDropState::StampClock::Conditions::CatchUp);
+  void exerciseFinalHandoff(bool direct, bool clocked, uint64_t handoff, bool catchUp = false);
   std::unique_ptr<EcHelperKey> helperKey_;
   std::array<EcScopeEndpoint, 12> endpoints_;
 };

@@ -2,6 +2,182 @@
 using StampBoundary = StageReplyDropState::StampClock::Boundary;
 using StampConditions = StageReplyDropState::StampClock::Conditions;
 
+// A single real ten-hop request. The innermost reply enables the returning
+// clock sequence on position zero only. Its predecessor is empty and its own
+// two grants remain active throughout, including at both negative boundaries.
+void TestEcNativeRepairService::exerciseFinalHandoff(bool direct, bool clocked, uint64_t handoff, bool catchUp) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes, 1);
+  ASSERT_OK(value);
+  auto claims = makeEcHelperClaims(*value->plan, 9, 1, 1000, 3);
+  ASSERT_OK(claims);
+  auto grant = signEcHelperGrant(*helperKey_, *claims, 1000);
+  ASSERT_OK(grant);
+  value->helpers[9] = *grant;
+  ASSERT_EQ(value->helpers[0].claims.issuedAtSeconds, 1000u);
+  ASSERT_EQ(value->helpers[0].claims.expiresAtSeconds, 1100u);
+  ASSERT_EQ(value->bindings.sources[0].grant.claims.issuedAtSeconds, 1000u);
+  ASSERT_EQ(value->bindings.sources[0].grant.claims.expiresAtSeconds, 1100u);
+  std::array<uint64_t, 2> before{};
+  if (direct) {
+    for (uint8_t t = 0; t < 2; ++t) {
+      auto used = committedBytes(value->plan->input().targets[t]);
+      ASSERT_OK(used);
+      before[t] = *used;
+    }
+    ASSERT_OK(beginDirect(*value));
+  }
+  armDirect(*value);
+  auto &watch = replyDrop_.stampClock;
+  auto ticks = std::make_shared<std::vector<uint64_t>>();
+  {
+    std::lock_guard lock(watch.mutex);
+    watch.operation = value->plan->input().operationId;
+    watch.selected = StampBoundary::Final;
+    watch.enabled.store(true);
+  }
+  StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [&watch, ticks, handoff, catchUp] {
+    using Node = StageReplyDropState::StampClock::Node;
+    const auto context = folly::RequestContext::try_get();
+    auto *node = context ? dynamic_cast<Node *>(context->getContextData(Node::token())) : nullptr;
+    if (!node || node->position >= 10) return uint64_t{1001};
+    std::lock_guard lock(watch.mutex);
+    if (node->position == 9) return uint64_t{1002};
+    if (!watch.observations) return uint64_t{1001};
+    if (node->position != 0) return uint64_t{1002};
+    // Optionally observe a one-tick activation, then recover to 1002,
+    // and only after proof verification step to the selected handoff time.
+    const auto i = ticks->size();
+    const uint64_t now = catchUp && !i ? 1001 : i == size_t(catchUp) ? 1002 : handoff;
+    ticks->push_back(now);
+    return now;
+  });
+  config_.storage().set_require_ec_helper_clock_handshake(clocked);
+  const bool live = handoff == 1002;
+  auto code = StatusCode::kOK;
+  size_t hops = 0;
+  if (direct) {
+    auto wire = directRequest(*value);
+    ASSERT_OK(wire);
+    bool sent = false;
+    if (clocked) {
+      wire->version = kEcHelperClockedDirectVersion;
+      wire->deadlineUnixMillis = 0;
+    }
+    auto result = clocked ? blockingWait(client_->executeClockedEcHelperDirect(*wire, control(), sent))
+                          : blockingWait(client_->executeEcHelperDirect(*wire, control()));
+    if (clocked) EXPECT_TRUE(sent);
+    code = result ? StatusCode::kOK : result.error().code();
+    if (result) {
+      EXPECT_TRUE(verifyEcHelperDirectResult(*helperKey_, *value->plan, *wire, *result, 1002));
+      EXPECT_EQ(bool(verifyEcHelperDirectResult(*helperKey_, *value->plan, *wire, *result, handoff)), live);
+      EXPECT_EQ(result->appendedTargetMask, 3u);
+    }
+    hops = clocked ? clockDirects_.load() : directTrace().entered;
+  } else {
+    auto wire = request(*value);
+    if (clocked) wire.deadlineUnixMillis = 0;
+    auto result = clocked ? blockingWait(client_->executeClockedEcHelper(std::move(wire), control()))
+                          : blockingWait(client_->executeEcHelper(std::move(wire), control()));
+    code = result ? StatusCode::kOK : result.error().code();
+    if (result) {
+      EXPECT_TRUE(verifyEcHelperFinal(*helperKey_, *value->plan, *result, 1002, clocked));
+      EXPECT_EQ(bool(verifyEcHelperFinal(*helperKey_, *value->plan, *result, handoff, clocked)), live);
+      EXPECT_EQ(result->packet.outputs[0].data, value->data.shards[0]);
+      EXPECT_EQ(result->packet.outputs[1].data, value->data.shards[11]);
+    }
+    hops = clocked ? clockReturns_.load() : helperDispatches_.load();
+  }
+
+  const auto trace = directTrace();
+  RecordProperty("business_status", code);
+  RecordProperty("helper_calls", static_cast<int>(hops));
+  RecordProperty("successful_appends", static_cast<int>(trace.appends.size()));
+  EXPECT_EQ(hops, 10u);
+  {
+    std::lock_guard lock(watch.mutex);
+    watch.enabled.store(false);
+    EXPECT_EQ(watch.observations, 1u);
+    EXPECT_EQ(watch.issued, 1002u);
+    EXPECT_EQ(watch.expires, 1003u);
+    const std::vector<uint64_t> expected = catchUp ? std::vector<uint64_t>{1001, 1002, handoff}
+                                                    : std::vector<uint64_t>{1002, handoff};
+    EXPECT_EQ(*ticks, expected);
+    RecordProperty("handoff_samples", static_cast<int>(ticks->size()));
+    if (!ticks->empty()) RecordProperty("final_tick", static_cast<int>(ticks->back()));
+  }
+  EXPECT_EQ(code, live ? StatusCode::kOK : direct ? StorageCode::kEcSealOutcomeUnknown
+                                                  : StatusCode::kAuthenticationFail);
+  if (!direct) {
+    EXPECT_TRUE(trace.appendAttempts.empty());
+    return;
+  }
+  // A rejected handoff cannot undo either already acknowledged target write.
+  // Release the actual Engine, reopen its original directory, and reconcile
+  // the same two allocations. Seal and repeat-read must not add an Append.
+  ASSERT_EQ(trace.appendAttempts.size(), 2u);
+  ASSERT_EQ(trace.appends, trace.appendAttempts);
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  for (uint8_t t = 0; t < 2; ++t) {
+    const auto &fixed = value->bindings.targets[t];
+    ASSERT_EQ(trace.appends[t].first, fixed.request.targetId);
+    ASSERT_EQ(trace.appends[t].second, 0u);
+    auto state = blockingWait(client_->queryEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+    ASSERT_OK(state);
+    ASSERT_OK(validateEcStageStateV2(*state, fixed.request, fixed.grant.claims));
+    ASSERT_EQ(state->state, 1u);
+    ASSERT_EQ(state->revision, 3u);
+    ASSERT_EQ(state->prefixBytes, kEcIntegrityBlockBytes);
+    ASSERT_TRUE(state->needsReconcile);
+    ASSERT_FALSE(state->pendingBlock);
+    auto confirmed = blockingWait(client_->reconcileEcStageV2Controlled({fixed.request, fixed.grant}, control()));
+    ASSERT_OK(confirmed);
+    ASSERT_OK(validateEcStageStateV2(*confirmed, fixed.request, fixed.grant.claims));
+    ASSERT_EQ(confirmed->state, state->state);
+    ASSERT_EQ(confirmed->revision, state->revision);
+    ASSERT_EQ(confirmed->prefixBytes, state->prefixBytes);
+    ASSERT_FALSE(confirmed->pendingBlock || confirmed->needsReconcile);
+  }
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+  ASSERT_EQ(directTrace().appendAttempts, trace.appendAttempts);
+  for (uint8_t t = 0; t < 2; ++t) {
+    auto used = committedBytes(value->plan->input().targets[t]);
+    ASSERT_OK(used);
+    EXPECT_EQ(*used, before[t] + kEcIntegrityBlockBytes);
+  }
+  RecordProperty("reopened_and_checked", 2);
+}
+
+TEST_F(TestEcNativeRepairService, ClockedReturnFinalHandoffStable) {
+  exerciseFinalHandoff(false, true, 1002);
+}
+TEST_F(TestEcNativeRepairService, ClockedDirectFinalHandoffStable) {
+  exerciseFinalHandoff(true, true, 1002);
+}
+TEST_F(TestEcNativeRepairService, ClockedReturnFinalHandoffRollback) {
+  exerciseFinalHandoff(false, true, 1001);
+}
+TEST_F(TestEcNativeRepairService, ClockedDirectFinalHandoffRollback) {
+  exerciseFinalHandoff(true, true, 1001);
+}
+TEST_F(TestEcNativeRepairService, ClockedReturnFinalHandoffRollbackAfterActivation) {
+  exerciseFinalHandoff(false, true, 1000, true);
+}
+TEST_F(TestEcNativeRepairService, ClockedDirectFinalHandoffRollbackAfterActivation) {
+  exerciseFinalHandoff(true, true, 1000, true);
+}
+TEST_F(TestEcNativeRepairService, ClockedReturnFinalHandoffExpiry) {
+  exerciseFinalHandoff(false, true, 1003);
+}
+TEST_F(TestEcNativeRepairService, ClockedDirectFinalHandoffExpiry) {
+  exerciseFinalHandoff(true, true, 1003);
+}
+TEST_F(TestEcNativeRepairService, LegacyReturnFinalHandoffRollback) {
+  exerciseFinalHandoff(false, false, 1001);
+}
+TEST_F(TestEcNativeRepairService, LegacyDirectFinalHandoffRollback) {
+  exerciseFinalHandoff(true, false, 1001);
+}
+
 void TestEcNativeRepairService::exerciseStampBoundary(StampBoundary boundary, bool direct, bool clocked,
                                                       StampConditions conditions) {
   auto value = prepare({0, 11}, 257, 1);
