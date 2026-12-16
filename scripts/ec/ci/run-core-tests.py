@@ -66,6 +66,8 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "TestEcFileOutputResolution." + name for name in (
         "PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
         "UnissuedZeroAndIssuedDataCloseBeforePermanentQualification",
+        "IssuedOverwriteKeepsItsSourceUntilTheOriginalExecutionReturns",
+        "TruncateDistinguishesUnusedAndLostTailExecutions",
         "BoundAndInconsistentPermanentEvidenceNeverQualify",
         "OriginalFenceConflictsWithLateIssuanceAndCannotReopen",
     )) + tuple("TestEcFileNativeAbsent." + name for name in (

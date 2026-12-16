@@ -23,6 +23,57 @@ class TestEcFileOutputResolution : public TestEcFileNativeWrite {
       ASSERT_OK(blockingWait(tx.commit()));
     }
   }
+  template <class Query, class Retry, class Close>
+  void checkIssuedHistory(const EcObjectRef &object, const Uuid &child, Query query, Retry retry, Close close) {
+    const auto key = ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, object, child);
+    auto raw = kv_->createReadWriteTransaction();
+    auto saved = blockingWait(raw->get(key));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    EcFileExecutionRecord execution;
+    ASSERT_TRUE(serde::deserialize(execution, **saved));
+    ASSERT_EQ(execution.child.source.kind, EcTreeSlotKind::Data);
+    ASSERT_GT(execution.issuanceSequence, 0u);
+    const auto pin = EcTreeSourcePinCatalog::forChild(execution.child);
+    auto readPin = [&] {
+      auto reader = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget tx(*reader, EcFileTreeTxnBudget::Profile::Rmw);
+      return blockingWait(EcTreeSourcePinCatalog::query(tx, pin));
+    };
+    auto issued = readPin();
+    ASSERT_OK(issued);
+    ASSERT_EQ(issued->state, EcTreeSourcePinState::Active);
+    ASSERT_EQ(issued->issuanceSequence, execution.issuanceSequence);
+    ASSERT_OK(query());
+
+    // Damage just the execution index after a real issuance commit. This
+    // models inconsistent retained metadata, not a partial FDB commit.
+    --execution.issuanceSequence;
+    ASSERT_OK(blockingWait(raw->set(key, serde::serialize(execution))));
+    ASSERT_OK(blockingWait(raw->commit()));
+    auto mismatch = query();
+    raw = kv_->createReadWriteTransaction();
+    ASSERT_OK(blockingWait(raw->clear(key)));
+    ASSERT_OK(blockingWait(raw->commit()));
+    auto missing = query();
+    auto replay = retry();
+    auto cleanup = close();
+    auto held = readPin();
+    ASSERT_OK(held);
+    ASSERT_EQ(serde::serialize(*held), serde::serialize(*issued));
+    raw = kv_->createReadWriteTransaction();
+    auto current = blockingWait(raw->get(key));
+    ASSERT_OK(current);
+    ASSERT_FALSE(*current);
+    ASSERT_OK(blockingWait(raw->set(key, **saved)));
+    ASSERT_OK(blockingWait(raw->commit()));
+    ASSERT_ERROR(mismatch, StatusCode::kDataCorruption);
+    ASSERT_ERROR(missing, StatusCode::kDataCorruption);
+    ASSERT_ERROR(replay, StatusCode::kDataCorruption);
+    ASSERT_ERROR(cleanup, StatusCode::kDataCorruption);
+    ASSERT_OK(query());
+  }
+
   void cleanupOutput(const AdvanceEcFilePwriteReq &req) {
     auto cleanup = req;
     cleanup.action = EcFileAdvanceAction::CleanupChild;
@@ -531,6 +582,117 @@ TEST_F(TestEcFileOutputResolution, UnissuedZeroAndIssuedDataCloseBeforePermanent
     EXPECT_EQ(serde::serialize(history->resolution), serde::serialize(frozen));
   }
   RecordProperty("scope", "Meta candidate reservation eligibility only; no physical collection or external debit");
+}
+
+TEST_F(TestEcFileOutputResolution, IssuedOverwriteKeepsItsSourceUntilTheOriginalExecutionReturns) {
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "write-execution-history");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = kEcSessionWrite;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq initial;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 31, 177), false, initial));
+  AdvanceEcFilePwriteReq accepted;
+  ASSERT_NO_FATAL_FAILURE(acceptPatch(*opened, 17, bytes(257, 131), accepted));
+  auto installed = blockingWait(metaClient_->advanceEcFilePwrite(accepted));
+  ASSERT_OK(installed);
+  ASSERT_TRUE(installed->progress.worker);
+  auto query = request<QueryEcFilePwriteReq>();
+  query.object = accepted.object;
+  query.operation = accepted.operation;
+  query.session = accepted.session;
+  query.child = accepted.child;
+  auto close = accepted;
+  close.action = EcFileAdvanceAction::CleanupChild;
+  close.outputRevocation = Uuid::random();
+  close.sourceRevocation = Uuid::random();
+  auto observe = [&] { return blockingWait(metaClient_->queryEcFilePwrite(query)); };
+  auto retry = [&] { return blockingWait(metaClient_->advanceEcFilePwrite(accepted)); };
+  auto cleanup = [&] { return blockingWait(metaClient_->advanceEcFilePwrite(close)); };
+  ASSERT_NO_FATAL_FAILURE(checkIssuedHistory(accepted.object, accepted.child, observe, retry, cleanup));
+  auto closed = cleanup();
+  ASSERT_OK(closed);
+  EXPECT_TRUE(closed->progress.outputDrained);
+  EXPECT_TRUE(closed->progress.sourceReleased);
+  ASSERT_TRUE(closed->progress.child);
+  EXPECT_EQ(closed->progress.child->state, EcFileChildState::Fenced);
+}
+
+TEST_F(TestEcFileOutputResolution, TruncateDistinguishesUnusedAndLostTailExecutions) {
+  using namespace hf3fs::client::ec;
+  for (bool issued : {false, true}) {
+    SCOPED_TRACE(issued);
+    auto open = request<OpenEcFileSessionReq>();
+    open.createNew = true;
+    open.path = PathAt(parent_, issued ? "issued-tail" : "unused-tail");
+    open.shardBytes = kShardBytes;
+    open.session = Uuid::random();
+    open.rights = kEcSessionWrite;
+    open.perm = Permission{0600};
+    auto opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    AdvanceEcFilePwriteReq initial;
+    ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(2 * kShardBytes + 7, 94), false, initial));
+    opened = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(opened);
+    auto run = prepareEcFileTruncate(opened->session, opened->root, "tail-history", kShardBytes + 7);
+    ASSERT_OK(run);
+    const auto &i = run->intent;
+    auto begin = request<BeginEcFileTruncateReq>();
+    begin.intent = i;
+    begin.uuid = run->beginRequest;
+    auto planned = blockingWait(metaClient_->beginEcFileTruncate(begin));
+    ASSERT_OK(planned);
+    ASSERT_TRUE(planned->progress.observed);
+    ASSERT_TRUE(planned->progress.observed->tailRequired);
+    auto close = request<CloseEcFileTruncateDebtReq>();
+    close.intent = i;
+    close.uuid = run->closeRequest;
+    close.outputRevocation = run->outputRevocation;
+    close.sourceRevocation = run->sourceRevocation;
+    auto cleanup = [&] { return blockingWait(metaClient_->closeEcFileTruncateDebt(close)); };
+    if (issued) {
+      // Stop after the issuance commit, before a worker can race this test
+      // by binding or publishing the tail. A committed grant may have escaped.
+      EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+      auto pool = coordinator.configuredPool();
+      ASSERT_OK(pool);
+      const EcOwner owner{user_.uid, metaClientId_.uuid};
+      {
+        auto raw = kv_->createReadWriteTransaction();
+        EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+        ASSERT_OK(blockingWait(EcFileExecutionCatalog::reserveExecution(
+            tx, owner, i.object, i.child, *pool, 0, EcFileExecutionOwner::TruncateTail)));
+        ASSERT_OK(blockingWait(tx.commit()));
+      }
+      {
+        auto raw = kv_->createReadWriteTransaction();
+        EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+        ASSERT_OK(blockingWait(EcFileExecutionCatalog::reserveIssuance(tx, owner, i.object, i.child)));
+        ASSERT_OK(blockingWait(tx.commit()));
+      }
+      auto query = request<QueryEcFileTruncateReq>();
+      query.intent = i;
+      query.uuid = run->queryRequest;
+      auto advance = request<AdvanceEcFileTruncateReq>();
+      advance.intent = i;
+      advance.uuid = run->advanceRequest;
+      auto observe = [&] { return blockingWait(metaClient_->queryEcFileTruncate(query)); };
+      auto retry = [&] { return blockingWait(metaClient_->advanceEcFileTruncate(advance)); };
+      ASSERT_NO_FATAL_FAILURE(checkIssuedHistory(i.object, i.child, observe, retry, cleanup));
+    }
+    auto closed = cleanup();
+    ASSERT_OK(closed);
+    ASSERT_TRUE(closed->progress.observed);
+    EXPECT_EQ(closed->progress.observed->state, EcFileTruncateState::Aborted);
+    EXPECT_FALSE(closed->progress.observed->publishedRoot);
+    EXPECT_TRUE(closed->progress.observed->outputDrained);
+    EXPECT_TRUE(closed->progress.observed->sourceReleased);
+  }
 }
 
 TEST_F(TestEcFileOutputResolution, BoundAndInconsistentPermanentEvidenceNeverQualify) {

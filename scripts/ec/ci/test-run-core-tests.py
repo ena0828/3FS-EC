@@ -337,7 +337,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 RUNNER.check_meta_receipt(invalid, binary, output, cases, test_filter)
 
     def test_fixed_sets_and_required_cli(self):
-        self.assertEqual(len(set(RUNNER.META_CASES)), 44)
+        self.assertEqual(len(set(RUNNER.META_CASES)), 46)
         self.assertIn("TestEcFileOutputResolution.PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
                       RUNNER.META_CASES)
         source = (Path(__file__).resolve().parents[3] / "tests/meta/EcRmwBindConflictNativeTests.inc").read_text(encoding="utf-8")
