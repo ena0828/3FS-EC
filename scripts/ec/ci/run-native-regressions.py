@@ -270,6 +270,9 @@ CLIENT_MANDATORY |= {
     "TestEcBlockRead.VerifiedZeroColumnHasNoSyntheticReceiptsAndCannotSkipAdmission",
 } | {
     "TestEcTreeReadClient." + name for name in (
+        "HelperRotationBalancesEverySourcePositionForEachRepairMask",
+        "HelperGroupingMinimizesCrossingsWithFixedEnds",
+        "HelperOrderUsesOnlyMatchingActiveReadAndCurrentRoutes",
         "VerifiedPaddingSelectsOnlyIndependentRowsForEveryLossUpToThree",
         "VerifiedPaddingUsesDifferentRanksAtTheSameFileOffset",
         "VerifiedPaddingCannotSubstituteAnExplicitZeroOrAnyParity",

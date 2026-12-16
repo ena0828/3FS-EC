@@ -20,6 +20,7 @@
 #include "client/ec/EcAllocationExport.h"
 #include "client/ec/EcFileRunFactory.h"
 #include "client/ec/detail/EcFileValidation.h"
+#include "client/ec/detail/EcHelperSourceOrder.h"
 #include "client/storage/StorageClientInMem.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/meta/MockService.h"
@@ -1036,6 +1037,123 @@ TEST_F(TestEcTreeReadClient, UnknownAndMissingResumeNeverCreateAnotherSnapshot) 
   ++calls_->record.root.sequence;
   EXPECT_FALSE(blockingWait(client_->readTree(journal_, control())));
   EXPECT_EQ(calls_->acquire, 1);
+}
+
+TEST_F(TestEcTreeReadClient, HelperRotationBalancesEverySourcePositionForEachRepairMask) {
+  auto object = Uuid::from(1234, 5678);
+  meta::EcTreeRoot root;
+  root.object.incarnation = object;
+  for (uint16_t mask = 1; mask < 4096; ++mask) {
+    if (std::popcount(mask) > 2) continue;
+    std::array<uint16_t, 10> seen{};
+    for (int stripe = 0; stripe < 12 - std::popcount(mask); ++stripe) {
+      auto choice = detail::selectHelperSources(root, stripe, mask, nullptr, nullptr);
+      ASSERT_OK(choice);
+      uint16_t used = mask;
+      for (size_t i = 0; i < choice->size(); ++i) {
+        ASSERT_LT((*choice)[i], 12);
+        const uint16_t bit = 1u << (*choice)[i];
+        ASSERT_FALSE(used & bit);
+        used |= bit;
+        seen[i] |= bit;
+      }
+    }
+    for (auto column : seen) ASSERT_EQ(column, 0xfff ^ mask);
+  }
+  for (uint16_t mask : {0, 7, 4096, 65535})
+    ASSERT_ERROR(detail::selectHelperSources(root, 0, mask, nullptr, nullptr), StatusCode::kInvalidArg);
+  ASSERT_OK(detail::selectHelperSources(root, UINT64_MAX, 3, nullptr, nullptr));
+}
+
+TEST_F(TestEcTreeReadClient, HelperGroupingMinimizesCrossingsWithFixedEnds) {
+  const detail::HelperOrder initial{11, 4, 8, 2, 6, 5, 10, 3, 1, 7};
+  detail::HelperZones zones{};
+  const std::array<std::string_view, 3> names{"A", "B", "C"};
+  for (size_t pattern = 0; pattern < 59049; ++pattern) {
+    auto code = pattern;
+    unsigned used = 0;
+    for (uint8_t shard : initial) {
+      used |= 1u << (code % 3);
+      zones[shard] = names[code % 3];
+      code /= 3;
+    }
+    auto cost = [&](const detail::HelperOrder &order) {
+      int changes = 0;
+      for (size_t i = 1; i < order.size(); ++i) changes += zones[order[i]] != zones[order[i - 1]];
+      return changes;
+    };
+    auto plan = detail::groupHelperZones(initial, zones);
+    ASSERT_TRUE(std::is_permutation(initial.begin(), initial.end(), plan.begin()));
+    ASSERT_EQ(plan.front(), initial.front());
+    ASSERT_EQ(plan.back(), initial.back());
+    const auto z = std::popcount(used);
+    const auto minimum = z - 1 + int(z > 1 && zones[initial.front()] == zones[initial.back()]);
+    ASSERT_EQ(cost(plan), minimum) << pattern;
+    if (cost(initial) == minimum) {
+      ASSERT_EQ(plan, initial);
+    }
+  }
+}
+
+TEST_F(TestEcTreeReadClient, HelperOrderUsesOnlyMatchingActiveReadAndCurrentRoutes) {
+  create(0, 80, 80);
+  installData();
+  ASSERT_OK(blockingWait(client_->readTree(journal_, control())));
+  const auto root = calls_->record.root;
+  auto routing = mgmtd_->cloneRoutingInfo();
+  auto &table = *routing->raw();
+  const auto before = storage_->calls.load();
+  auto plan = [&](const meta::EcTreeRoot &at, uint16_t mask = 2049) {
+    return detail::planHelperSources(at, 0, mask, "tree-client-test", *journal_, &table);
+  };
+  auto baseline = detail::selectHelperSources(root, 0, 2049, nullptr, nullptr);
+  ASSERT_OK(baseline);
+  auto untagged = plan(root);
+  ASSERT_OK(untagged);
+  ASSERT_EQ(*untagged, *baseline);
+  auto &rows = calls_->data->manifest.fragments;
+  auto tags = [&](uint8_t shard) -> auto & { return table.nodes.at(rows[shard].placement.node).tags; };
+  for (size_t i = 0; i < 10; ++i)
+    tags((*baseline)[i]).emplace_back(flat::kTrafficZoneTagKey, i % 2 ? "east" : "west");
+  auto grouped = plan(root);
+  ASSERT_OK(grouped);
+  for (size_t i = 0; i < 10; ++i) ASSERT_EQ((*grouped)[i], (*baseline)[i % 5 * 2 + i / 5]);
+  auto &ambiguous = tags((*baseline)[3]);
+  ambiguous.emplace_back(flat::kTrafficZoneTagKey, "west");
+  auto duplicate = plan(root);
+  ASSERT_OK(duplicate);
+  EXPECT_EQ(*duplicate, *baseline);
+  ambiguous.clear();
+  auto incomplete = plan(root);
+  ASSERT_OK(incomplete);
+  EXPECT_EQ(*incomplete, *baseline);
+  auto other = root;
+  ++other.sequence;
+  ASSERT_ERROR(plan(other), StatusCode::kTokenStale);
+  other = root;
+  ++other.epoch;
+  ASSERT_ERROR(plan(other), StatusCode::kTokenStale);
+  other = root;
+  other.birth = Uuid::random();
+  ASSERT_ERROR(plan(other), StatusCode::kTokenStale);
+  ASSERT_ERROR(detail::planHelperSources(root, 1, 2049, "tree-client-test", *journal_, &table), StatusCode::kInvalidArg);
+  ASSERT_ERROR(detail::planHelperSources(root, 0, 2049, "other", *journal_, &table), StatusCode::kInvalidArg);
+  table.bootstrapping = true;
+  ASSERT_ERROR(plan(root), MgmtdClientCode::kRoutingInfoNotReady);
+  table.bootstrapping = false;
+  setHeartbeat(table, 5, false);
+  ASSERT_ERROR(plan(root), StorageClientCode::kNotAvailable);
+  auto ten = plan(root, 1);
+  ASSERT_OK(ten);
+  for (auto n : *ten) ASSERT_TRUE(n != 0 && n != 5);
+  setHeartbeat(table, 5, true);
+  auto &target = table.targets.at(rows[5].placement.target);
+  target.nodeId = rows[6].placement.node;
+  ASSERT_ERROR(plan(root, 1), StorageClientCode::kNotInitialized);
+  target.nodeId = rows[5].placement.node;
+  ASSERT_EQ(storage_->calls.load(), before);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  ASSERT_ERROR(plan(root), StatusCode::kInvalidArg);
 }
 
 TEST_F(TestEcTreeReadClient, DataUsesNativeQuorumParityAndZeroFillsLogicalTail) {
