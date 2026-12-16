@@ -282,14 +282,106 @@ TEST_F(TestEcMountedOpenRecovery, RestartPublishesOnlyCompleteAcceptanceJournals
   }
 }
 
+TEST_F(TestEcMountedOpenRecovery, ContendedRingBatchesKeepAdmissionUntilClose) {
+  using hf3fs::fuse::EcMountReadResult;
+  using hf3fs::fuse::EcRingReadBatch;
+  expectedWork_ = ExpectedWork::SessionReadWrite;
+  ASSERT_NO_FATAL_FAILURE(startMount());
+  auto written = blockingWait(mount_->write(handle_, user_, 0, sample_));
+  ASSERT_OK(written);
+  ASSERT_EQ(*written, sample_.size());
+  auto raw = kv_->createReadWriteTransaction();
+  auto inode = blockingWait(Inode::load(*raw, handle_.object.inode));
+  ASSERT_OK(inode);
+  ASSERT_TRUE(*inode);
+  auto initial = state_->sessions();
+  ASSERT_OK(initial);
+  ASSERT_EQ(initial->size(), 1u);
+  dir_ = initial->front();
+  auto held = blockingWait(mount_->read(handle_, user_, 0, sample_.size(), true));
+  ASSERT_OK(held);
+  ASSERT_TRUE(held->allReleased);
+
+  // Four jobs, each with two disjoint destinations in reverse address
+  // order. The second entry crosses EOF. The preceding output forces
+  // contention before any ring session can be created.
+  constexpr size_t jobs = 4;
+  std::array<std::array<uint8_t, 9>, jobs> buffers{};
+  std::array<EcRingReadBatch, jobs> batches;
+  std::array<std::optional<CoTryTask<EcMountReadResult>>, jobs> competing;
+  std::array<std::optional<uint64_t>, jobs> lengths;
+  std::array<unsigned, jobs> maintenance{};
+  std::promise<void> posted;
+  folly::CPUThreadPoolExecutor executor(1);
+  std::vector<folly::SemiFuture<ssize_t>> pending;
+  for (size_t i = 0; i < jobs; ++i) {
+    buffers[i].fill(0xab);
+    auto dst = std::span<uint8_t>(buffers[i]);
+    ASSERT_TRUE(batches[i].append(i + 1, dst.last(1), kShardBytes));
+    ASSERT_TRUE(batches[i].append(i + 2, dst.first(7), kShardBytes));
+    ASSERT_TRUE(batches[i].shouldBatch());
+  }
+  for (size_t i = 0; i < jobs; ++i) {
+    auto observe = [&, i](std::optional<uint64_t> length) {
+      lengths[i] = length;
+      // A Try call between copy-out and close must not take the read's
+      // slot, nor force the successful ring close into deferred cleanup.
+      competing[i].emplace(mount_->read(handle_, user_, 0, 1, true));
+    };
+    pending.push_back(hf3fs::fuse::runEcRingSqe(*mount_, **inode, user_, true, i + 1,
+                                               std::span<uint8_t>(buffers[i]).last(1), false, observe,
+                                               [&, i] { ++maintenance[i]; }, &batches[i])
+                          .scheduleOn(&executor)
+                          .start());
+  }
+  // The sole executor thread must stay free while the output is held.
+  executor.add([&] { posted.set_value(); });
+  EXPECT_EQ(posted.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  for (auto &f : pending) EXPECT_FALSE(f.isReady());
+  *held = EcMountReadResult{};
+  std::array<ssize_t, jobs> results{};
+  for (size_t i = 0; i < jobs; ++i) results[i] = std::move(pending[i]).get();
+  for (size_t i = 0; i < jobs; ++i) {
+    ASSERT_EQ(results[i], ssize_t(sample_.size() - i - 1));
+    EXPECT_EQ(lengths[i], sample_.size());
+    EXPECT_EQ(maintenance[i], 0u);
+    ASSERT_TRUE(competing[i]);
+    ASSERT_ERROR(blockingWait(std::move(*competing[i])), StorageClientCode::kResourceBusy);
+    std::array<ssize_t, 2> counts{};
+    batches[i].complete(results[i], counts);
+    EXPECT_EQ(counts[0], 1);
+    EXPECT_EQ(counts[1], results[i] - 1);
+    std::array<uint8_t, 9> expected;
+    expected.fill(0xab);
+    expected.back() = sample_[i + 1];
+    std::copy(sample_.begin() + i + 2, sample_.end(), expected.begin());
+    EXPECT_EQ(buffers[i], expected);
+  }
+  auto remaining = state_->sessions();
+  ASSERT_OK(remaining);
+  EXPECT_EQ(*remaining, *initial);
+  ASSERT_NO_FATAL_FAILURE(checkReadBacklog(0, 0, EcFileSessionState::Open));
+  auto count = [&]() -> Result<uint64_t> {
+    auto read = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*read);
+    CHECK_RESULT(index, blockingWait(ec_tree_detail::require<EcFileSessionIndex>(
+                            tx, ec_tree_detail::objectKey(kv::KeyPrefix::EcFileSessionIndex, handle_.object))));
+    return index.openCount;
+  };
+  auto beforeClose = count();
+  ASSERT_OK(beforeClose);
+  EXPECT_EQ(*beforeClose, 1u);
+  ASSERT_OK(blockingWait(mount_->release(handle_, user_)));
+  auto afterClose = count();
+  ASSERT_OK(afterClose);
+  EXPECT_EQ(*afterClose, 0u);
+}
+
 TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
   expectedWork_ = ExpectedWork::SessionReadWrite;
   using hf3fs::fuse::EcMountReadResult;
   ASSERT_NO_FATAL_FAILURE(startMount());
   const std::array<uint8_t, 3> expected{31, 0, 255};
-  auto written = blockingWait(mount_->write(handle_, user_, 0, expected));
-  ASSERT_OK(written);
-  ASSERT_EQ(*written, expected.size());
   auto raw = kv_->createReadWriteTransaction();
   auto inode = blockingWait(Inode::load(*raw, handle_.object.inode));
   ASSERT_OK(inode);
@@ -298,16 +390,17 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingCloseRetiresOnlyItsOwnSession) {
   ASSERT_OK(initial);
   ASSERT_EQ(initial->size(), 1u);
   std::optional<CoTryTask<EcMountReadResult>> competing;
-  std::array<uint8_t, 3> buffer{};
+  // Ring writes retain the original Try behavior at the close boundary.
+  auto buffer = expected;
   unsigned maintenance = 0;
   auto observe = [&](std::optional<uint64_t> length) {
-    EXPECT_EQ(length, expected.size());
-    // Acquire the slot after copy-out and before the SQE releases its handle.
+    EXPECT_FALSE(length);
+    // Acquire the slot after publication and before the SQE releases its handle.
     // Hold the other read's result without blocking the ring executor.
     competing.emplace(mount_->read(handle_, user_, 0, expected.size(), true));
   };
   auto count = blockingWait(hf3fs::fuse::runEcRingSqe(
-      *mount_, **inode, user_, true, 0, buffer, false, observe, [&] { ++maintenance; }));
+      *mount_, **inode, user_, false, 0, buffer, false, observe, [&] { ++maintenance; }));
   ASSERT_EQ(count, ssize_t(expected.size()));
   EXPECT_EQ(buffer, expected);
   ASSERT_TRUE(competing);
