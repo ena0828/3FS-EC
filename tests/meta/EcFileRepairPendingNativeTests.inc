@@ -262,6 +262,55 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   client = std::move(*connected);
+  if (copy && reusePrefix && !loseSeal) {
+    // The same target still holds one completed block and an intent for block 1.
+    // When reuse is disabled even block 0 must be read. With it enabled a
+    // missing block 1 must still stop the copy before touching the target.
+    auto reject = [&](uint32_t block, bool reuse) {
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        auto &error = controlFault_.copyReadError.emplace(ControlFailure::CopyReadError{});
+        error.source = fixed.sources[shard].fragment.identity.allocation;
+        error.blocked = block;
+      }
+      auto denied = client->repair(*journal, ctl(), true, 1, EcClientSourceOrder::BlockFirst, reuse);
+      ASSERT_TRUE(denied.failure);
+      EXPECT_EQ(denied.failure->code(), StatusCode::kIOError);
+      ASSERT_TRUE(denied.progress.record);
+      EXPECT_EQ(denied.progress.record->state, EcFileRepairState::Planned);
+      EXPECT_FALSE(denied.progress.outputDrained);
+      EXPECT_FALSE(denied.progress.sourceReleased);
+      ASSERT_TRUE(journal->latest());
+      EXPECT_FALSE(journal->latest()->dataComplete);
+      const auto &attempt = denied.metrics;
+      ASSERT_TRUE(attempt.available);
+      EXPECT_FALSE(attempt.overflow);
+      EXPECT_EQ(attempt.at(EcRepairPoint::SelectedRepair).succeeded, 1u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopyRead).apiInvocations, 1u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopyRead).succeeded, 0u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopyBegin).entered, 0u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopyReconcile).entered, 0u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopyAppend).entered, 0u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::CopySeal).entered, 0u);
+      EXPECT_EQ(attempt.at(EcRepairPoint::Publish).entered, 0u);
+      auto unchanged = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
+      ASSERT_OK(unchanged);
+      ASSERT_OK(storage::validateEcStageStateV2(*unchanged, target, recoveredWrite.claims));
+      EXPECT_EQ(unchanged->revision, reopened->revision);
+      EXPECT_EQ(unchanged->prefixBytes, blockBytes);
+      EXPECT_TRUE(unchanged->pendingBlock);
+      std::lock_guard lock(controlFault_.mutex);
+      ASSERT_TRUE(controlFault_.copyReadError);
+      EXPECT_EQ(controlFault_.copyReadError->attempts, std::vector<uint32_t>{block});
+    };
+    ASSERT_NO_FATAL_FAILURE(reject(0, false));
+    ASSERT_NO_FATAL_FAILURE(reject(1, true));
+    // Leave block 0 unavailable on the old allocation. The new allocation
+    // must verify it on disk and consume the original intent for block 1.
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.copyReadError->attempts.clear();
+    controlFault_.copyReadError->blocked = 0;
+  }
   if (loseSeal) {
     // Same plan and read order. With reuse disabled the selected repairs must
     // finish before the old source refuses the final copy's ReadPin request.
@@ -314,7 +363,13 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
     EXPECT_EQ(controlFault_.confirmedCopyBegins, 2u);
     EXPECT_EQ(controlFault_.unknownCopyProbes, reusePrefix ? 1u : 0u);
     EXPECT_EQ(completed.metrics.healthyCopyRpc.at(EcRpcMethod::Query).messengerInvocations, reusePrefix ? 10u : 0u);
-    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyRead).succeeded, 20u);
+    EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyRead).succeeded, reusePrefix ? 19u : 20u);
+    EXPECT_EQ(completed.metrics.healthyCopyRpc.at(EcRpcMethod::Read).messengerInvocations, reusePrefix ? 19u : 20u);
+    if (reusePrefix) {
+      ASSERT_TRUE(controlFault_.copyReadError);
+      EXPECT_EQ(controlFault_.copyReadError->attempts, std::vector<uint32_t>{1});
+      controlFault_.copyReadError.reset();
+    }
     // One reopened pending slot, one lost Begin, and eight fresh reservations.
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyBegin).apiInvocations, 11u);
     EXPECT_EQ(completed.metrics.at(EcRepairPoint::CopyReconcile).succeeded, 2u);

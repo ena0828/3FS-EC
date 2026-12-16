@@ -691,6 +691,12 @@ struct ControlFailure {
     size_t priorSlots = 0, rebound = 0;
   };
   std::optional<HealthySealLoss> healthySealLoss;
+  struct CopyReadError {
+    Uuid source = Uuid::zero();
+    uint32_t blocked = 0;
+    std::vector<uint32_t> attempts;
+  };
+  std::optional<CopyReadError> copyReadError;
   Uuid obscureCopyBegin = Uuid::zero();
   size_t confirmedCopyBegins = 0;
   size_t unknownCopyProbes = 0;
@@ -754,6 +760,16 @@ class ControlFailureStorageService : public storage::StorageService {
       std::lock_guard lock(fault_.mutex);
       // A pipeline read of the same source has a WriteOperation grant. Let the
       // control run finish reconstruction and fail only on its healthy copy.
+      if (auto &error = fault_.copyReadError; error && req.request.identity.allocation == error->source &&
+          req.grant.claims.scopeKind == storage::EcGrantScope::ReadPin) {
+        error->attempts.push_back(req.blockIndex);
+        if (req.blockIndex == error->blocked) {
+          storage::EcReadBlockV2Rsp denied;
+          denied.tag = req.request.tag;
+          denied.result = makeError(StatusCode::kIOError, "unavailable block of the original healthy shard");
+          co_return denied;
+        }
+      }
       if (auto &loss = fault_.healthySealLoss; loss && loss->denyRead &&
           req.request.identity.allocation == loss->source &&
           req.grant.claims.scopeKind == storage::EcGrantScope::ReadPin) {
