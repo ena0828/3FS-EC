@@ -56,10 +56,11 @@ pub struct Engine {
     // Failed log replacements may leave any earlier candidate on disk. Keep
     // their positions referenced until a later synchronous replacement wins.
     retained_writing: Arc<Mutex<RetainedWriting>>,
-    // An uncertain delete must retain cache references without allowing a
-    // stale reader or background relocation to republish them. Reopening
-    // the engine rebuilds ownership from the actual committed records.
-    uncertain_removals: Arc<OnceLock<dashmap::DashSet<Bytes>>>,
+    // Failed replica batches leave their old positions in the cache and
+    // their pending positions in the writing list. Background copies have
+    // no writing holder, so the fence must own those destinations as well.
+    // Only reopening the engine resolves which positions are authoritative.
+    uncertain_prefixes: Arc<OnceLock<dashmap::DashMap<Bytes, Vec<Chunk>>>>,
     immutable_namespace: Arc<ImmutableNamespace>,
     pub(crate) ec_scope_bootstrap: Arc<crate::ec_scope::EcScopeBootstrap>,
 }
@@ -181,7 +182,7 @@ impl Engine {
             prefix_len: config.prefix_len,
             writing_list: Default::default(),
             retained_writing: Default::default(),
-            uncertain_removals: Default::default(),
+            uncertain_prefixes: Default::default(),
             ec_scope_bootstrap: Arc::new(match staging_provision {
                 Some(provision) => crate::ec_scope::EcScopeBootstrap::for_staging(provision),
                 None => crate::ec_scope::EcScopeBootstrap::new(ec_scope_create),
@@ -369,7 +370,7 @@ impl Engine {
         chunk_id: &[u8],
         entry: &mut EntryByRef<Bytes, [u8], ChunkArc>,
     ) -> Result<Option<ChunkArc>> {
-        self.check_removal_status(chunk_id)?;
+        self.check_prefix_status(chunk_id)?;
         match entry.get() {
             Some(chunk) => Ok(Some(chunk.clone())),
             None => {
@@ -418,13 +419,48 @@ impl Engine {
             .is_some_and(|pending| pending.contains_key(chunk_id))
     }
 
-    fn check_removal_status(&self, id: &[u8]) -> Result<()> {
-        if let Some(prefixes) = self.uncertain_removals.get() {
-            if id.len() < self.prefix_len || prefixes.contains(&id[..self.prefix_len]) {
+    fn fence_prefix(&self, id: &[u8], destination: Option<Chunk>) {
+        // Publish under the cache key lock. Concurrent failures in one
+        // prefix must never replace a previously retained destination.
+        let mut held = self
+            .uncertain_prefixes
+            .get_or_init(Default::default)
+            .entry(Bytes::from(&id[..self.prefix_len]))
+            .or_default();
+        if let Some(chunk) = destination {
+            held.push(chunk);
+        }
+    }
+
+    fn check_prefix_status(&self, id: &[u8]) -> Result<()> {
+        if let Some(prefixes) = self.uncertain_prefixes.get() {
+            if id.len() < self.prefix_len || prefixes.contains_key(&id[..self.prefix_len]) {
                 return Err(Error::MetaError(
-                    "uncertain batch removal; reopen engine before reusing prefix".into(),
+                    "uncertain metadata write; reopen engine before reusing prefix".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn check_scan_status(&self, begin: &[u8], end: &[u8]) -> Result<()> {
+        let Some(prefixes) = self.uncertain_prefixes.get() else {
+            return Ok(());
+        };
+        // Service scans stay within one prefix. Generic engine scans can
+        // span prefixes or use a short end key (including the empty key).
+        // Even an empty result can hide a delete with an unknown outcome.
+        let lower = &begin[..begin.len().min(self.prefix_len)];
+        if lower.len() == self.prefix_len && end.starts_with(lower) {
+            return self.check_prefix_status(lower);
+        }
+        if prefixes.iter().any(|entry| {
+            let prefix = entry.key().as_slice();
+            prefix >= lower && (prefix <= end || prefix.starts_with(end))
+        }) {
+            return Err(Error::MetaError(
+                "inventory intersects an uncertain prefix; reopen engine".into(),
+            ));
         }
         Ok(())
     }
@@ -457,11 +493,16 @@ impl Engine {
         // new prepare during the copy leaves the committed Arc unchanged
         // but owns the log that move_chunk would otherwise clear.
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
-        self.check_removal_status(chunk_id)?;
+        self.check_prefix_status(chunk_id)?;
         match entry.get() {
             Some(chunk) if Arc::ptr_eq(chunk, old_chunk) && !self.has_pending_write(chunk_id) => {
-                self.meta_store
-                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)?;
+                if let Err(error) = self
+                    .meta_store
+                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), true)
+                {
+                    self.fence_prefix(chunk_id, Some(new_chunk));
+                    return Err(error);
+                }
                 let new_chunk = Arc::new(new_chunk);
                 entry.insert(new_chunk.clone());
                 Ok(Some(new_chunk))
@@ -561,7 +602,7 @@ impl Engine {
         // Do not call get/update_chunk/commit_chunk while this lock is held:
         // those public entry points acquire the same non-reentrant key lock.
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
-        self.check_removal_status(chunk_id)?;
+        self.check_prefix_status(chunk_id)?;
         // A lost final write acknowledgement can leave a committed record
         // and a writing holder for the same position. An existence check
         // needs no allocator reference, in particular no first reference.
@@ -586,7 +627,9 @@ impl Engine {
                 Self::sync_immutable_data(&chunk.chunk)?;
                 self.sync_immutable_namespace()?;
             }
-            self.commit_chunk_with_entry(&mut chunk, sync, &mut entry)
+            // Immutable create has a separate reconciliation API. It can
+            // validate the actual committed record without trusting cache.
+            self.commit_chunk_with_entry(&mut chunk, sync, &mut entry, || {})
         })();
         // WritingChunk::drop takes writing_list; release the key guard first.
         drop(entry);
@@ -1123,7 +1166,9 @@ impl Engine {
     pub fn commit_chunk(&self, mut chunk: WritingChunk, sync: bool) -> Result<ChunkArc> {
         let chunk_id = chunk.chunk_id.clone();
         let mut entry = self.meta_cache.entry_by_ref(&chunk_id);
-        let result = self.commit_chunk_with_entry(&mut chunk, sync, &mut entry);
+        let result = self.commit_chunk_with_entry(&mut chunk, sync, &mut entry, || {
+            self.fence_prefix(&chunk_id, None);
+        });
         drop(entry);
         result
     }
@@ -1133,40 +1178,29 @@ impl Engine {
         chunk: &mut WritingChunk,
         sync: bool,
         entry: &mut EntryByRef<Bytes, [u8], ChunkArc>,
+        on_write_failure: impl FnOnce(),
     ) -> Result<ChunkArc> {
         chunk.set_committed();
         let chunk_id = &chunk.chunk_id;
         let new_chunk = Arc::new(chunk.chunk.try_clone()?);
-
+        let result = match (chunk.is_remove, self.get_with_entry(chunk_id, entry)?) {
+            (true, Some(old)) => self.meta_store.remove(chunk_id, old.meta(), sync),
+            (true, None) => self.meta_store.remove_writing_chunk(chunk_id, sync),
+            (false, Some(old)) => {
+                self.meta_store
+                    .move_chunk(chunk_id, old.meta(), new_chunk.meta(), sync)
+            }
+            (false, None) => self.meta_store.add_chunk(chunk_id, new_chunk.meta(), sync),
+        };
+        if let Err(error) = result {
+            on_write_failure();
+            return Err(error);
+        }
         if chunk.is_remove {
-            match self.get_with_entry(chunk_id, entry)? {
-                Some(old_chunk) => {
-                    self.meta_store
-                        .remove(&chunk.chunk_id, old_chunk.meta(), sync)?
-                }
-                None => self.meta_store.remove_writing_chunk(chunk_id, sync)?,
-            }
             entry.remove();
-            if sync {
-                self.release_retained_writing(chunk_id);
-            }
-            chunk.commit_succ();
-            return Ok(new_chunk);
+        } else {
+            entry.insert(new_chunk.clone());
         }
-
-        // update rocksdb under lock protection.
-        match self.get_with_entry(chunk_id, entry)? {
-            Some(old_chunk) => {
-                self.meta_store
-                    .move_chunk(chunk_id, old_chunk.meta(), new_chunk.meta(), sync)?;
-            }
-            None => {
-                self.meta_store
-                    .add_chunk(chunk_id, new_chunk.meta(), sync)?;
-            }
-        }
-        entry.insert(new_chunk.clone());
-
         if sync {
             self.release_retained_writing(chunk_id);
         }
@@ -1226,7 +1260,12 @@ impl Engine {
                 }
             }
         }
-        self.meta_store.write(write_batch, sync)?;
+        if let Err(error) = self.meta_store.write(write_batch, sync) {
+            for id in &chunk_ids {
+                self.fence_prefix(id, None);
+            }
+            return Err(error);
+        }
 
         for (chunk, next) in chunks.iter_mut().zip(cache) {
             if sync {
@@ -1249,6 +1288,7 @@ impl Engine {
         for (chunk_id, holder) in writing_list.iter() {
             uncommitted_chunks.push((chunk_id.clone(), holder.chunk.meta().clone()));
         }
+        self.check_prefix_status(prefix)?;
         Ok(uncommitted_chunks)
     }
 
@@ -1278,7 +1318,7 @@ impl Engine {
         if prefix.len() != self.prefix_len {
             return Err(Error::InvalidArg("wrong recovery prefix length".into()));
         }
-        self.check_removal_status(prefix)?;
+        self.check_prefix_status(prefix)?;
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
         // Bind the recovery owners to one healthy snapshot. Replacement
         // takes these locks in the same order.
@@ -1350,7 +1390,9 @@ impl Engine {
         end: impl AsRef<[u8]>,
         max_count: u64,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
+        let (begin, end) = (begin.as_ref(), end.as_ref());
         let mut chunks = self.meta_store.query_chunks(begin, end, max_count)?;
+        self.check_scan_status(begin, end)?;
         for (_, meta) in &mut chunks {
             meta.set_default_etag_if_need();
         }
@@ -1380,6 +1422,7 @@ impl Engine {
             }
         }
         chunks.extend(writing_list);
+        self.check_prefix_status(prefix)?;
         Ok(chunks)
     }
 
@@ -1393,6 +1436,7 @@ impl Engine {
         let chunk_ids = self
             .meta_store
             .query_chunks_by_timestamp(prefix, begin, end, max_count)?;
+        self.check_prefix_status(prefix)?;
         let mut chunks = Vec::with_capacity(chunk_ids.len());
         for chunk_id in chunk_ids {
             if let Some(chunk) = self.get(&chunk_id)? {
@@ -1410,7 +1454,7 @@ impl Engine {
                 "expected a complete target prefix".into(),
             ));
         }
-        self.check_removal_status(prefix)?;
+        self.check_prefix_status(prefix)?;
         // The active target has been retired before this check. Do not
         // acquire a cache key or touch RocksDB under the writing-list lock.
         if self
@@ -1517,9 +1561,8 @@ impl Engine {
         if let Err(error) = commit(write_batch) {
             // Publish the fence before releasing any affected key. An old
             // copy may already be waiting in install_relocation.
-            let prefixes = self.uncertain_removals.get_or_init(Default::default);
             for id in ids.iter() {
-                prefixes.insert(Bytes::from(&id[..self.prefix_len]));
+                self.fence_prefix(id, None);
             }
             return Err(error);
         }
@@ -1550,6 +1593,7 @@ impl Engine {
             .map(|(chunk_id, _)| chunk_id)
             .collect::<Vec<Bytes>>();
 
+        self.check_scan_status(begin, end)?;
         for batch in chunk_ids.chunks_mut(Self::REMOVE_BATCH_SIZE) {
             self.remove_batch(batch)?;
         }
