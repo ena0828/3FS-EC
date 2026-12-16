@@ -163,6 +163,7 @@ CLIENT_MANDATORY |= set(RPC_FRAME_CASES) | set(RPC_OBSERVER_CASES)
 CLIENT_MANDATORY.add("TestEcPackedFrame.HeadersAndTimestampsRoundTripAtEveryByteOffset")
 CLIENT_MANDATORY |= {
     "TestEcStripeFragmentRecovery.ExplicitConflictsNeverAuthorizeAWrite",
+    "TestEcStripeFragmentRecovery.MutationRejectsMismatchedRecordsBeforeBegin",
     "TestEcStripeFragmentRecovery.UnknownBeginRequiresSameWriterAndProgress",
     "TestEcBlockRead.QuorumFirstReadsTenHealthySourcesAndReplacesCorruption",
     "TestEcBlockRead.BatchBuildsTheSameRequestsAsIndividualReadsWithFreshTags",
@@ -357,6 +358,7 @@ SERVICE_MANDATORY |= {
     "TestEcNativeRepairService.BothHelperProtocolsHonorAnEarlierLocalBootDeadline",
     "TestEcNativeRepairService.LegacyDirectWireStopsAtEarlierBootDeadlineAfterDispatch",
     "TestEcDefaultRepairClock.DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen",
+    "TestEcDefaultRepairClock.RejectsConflictingHelperRoutesAndRetriesTheSamePlan",
     "TestEcDefaultRepairClock.DirectResumeUsesOnlyConfirmedBlocksPerAllocation",
     "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
     "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",

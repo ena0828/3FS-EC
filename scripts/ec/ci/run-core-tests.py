@@ -145,6 +145,7 @@ RECOVERY_CASES = (
     "TestEcSharedReadWindow.OneBlockWindowStopsAtBadBlockAndReopens",
     "TestEcSharedReadWindow.SingleReplacementStopsAtBadBlockAndReopens",
     "TestEcFileNativeRepair.SharedFileClientPublishesOnlyOneOrTwoNewAllocations",
+    "TestEcFileNativeRepair.RejectsInconsistentLastHelperRouteAndResumesIssuedPlan",
     "TestEcFileNativeRepair.SharedHelperReturnPublishesOneReplacement",
     "TestEcFileNativeRepair.SharedHelperReturnPublishesTwoReplacements",
     "TestEcFileNativeRepair.SharedHelperDirectPublishesOneReplacement",

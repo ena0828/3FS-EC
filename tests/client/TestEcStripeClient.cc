@@ -524,6 +524,43 @@ class TestEcStripeFragmentRecovery : public ::testing::Test {
   CancellationSource cancelled_;
 };
 
+TEST_F(TestEcStripeFragmentRecovery, MutationRejectsMismatchedRecordsBeforeBegin) {
+  const auto endpoint = allocation_.endpoint().controlEndpoint();
+  const auto good = mgmtd_->getRoutingInfo();
+  auto reject = [&](const char *what, auto corrupt) {
+    SCOPED_TRACE(what);
+    mgmtd_->setRoutingInfo(good);
+    auto bad = mgmtd_->cloneRoutingInfo();
+    auto &table = *bad->raw();
+    corrupt(table);
+    mgmtd_->setRoutingInfo(bad);
+    ASSERT_ERROR(run(), StorageClientCode::kNotInitialized);
+    EXPECT_TRUE(storage_->calls.empty());
+    ASSERT_ERROR(Core::route(table, endpoint, Core::RouteUse::ReadCandidate), StorageClientCode::kNotInitialized);
+  };
+  reject("chain", [&](auto &r) { r.chains.at(endpoint.chainId).chainId = flat::ChainId(302); });
+  reject("target", [&](auto &r) { r.targets.at(endpoint.targetId).targetId = flat::TargetId(202); });
+  reject("node", [&](auto &r) { r.nodes.at(endpoint.nodeId).app.nodeId = flat::NodeId(102); });
+  reject("version", [&](auto &r) { r.chains.at(endpoint.chainId).chainVersion = flat::ChainVersion(0); });
+
+  mgmtd_->setRoutingInfo(good);
+  auto fresh = mgmtd_->cloneRoutingInfo();
+  auto &table = *fresh->raw();
+  table.bootstrapping = false;
+  table.nodes.at(endpoint.nodeId).status = flat::NodeStatus::HEARTBEAT_FAILED;
+  ASSERT_ERROR(Core::route(table, endpoint, Core::RouteUse::ReadCandidate), StorageClientCode::kNotAvailable);
+  ASSERT_ERROR(Core::route(table, endpoint, Core::RouteUse::Mutation), StorageClientCode::kNotInitialized);
+  table.bootstrapping = true;
+  ASSERT_ERROR(Core::route(table, endpoint, Core::RouteUse::ReadCandidate), StorageClientCode::kNotInitialized);
+  table.nodes.at(endpoint.nodeId).status = flat::NodeStatus::HEARTBEAT_CONNECTED;
+  table.chains.at(endpoint.chainId).chainVersion = flat::ChainVersion(2);
+  mgmtd_->setRoutingInfo(fresh);
+  auto stage = run();
+  ASSERT_OK(stage);
+  EXPECT_EQ(stage->receipt.vChainId.chainVer, flat::ChainVersion(2));
+  EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "append", "seal"}));
+}
+
 TEST_F(TestEcStripeFragmentRecovery, BeginUnknownSurvivesQueryTimeoutAndRetryExhaustion) {
   storage_->onBegin = [](const auto &) -> Result<ScriptedStageClient::State> {
     return makeError(StorageCode::kEcSealOutcomeUnknown, "unknown Begin");

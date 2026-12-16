@@ -238,6 +238,95 @@ class TestEcDefaultRepairClock : public TestEcNativeRepairService {
   bool legacyHelperProtocol() const override { return false; }
 };
 
+TEST_F(TestEcDefaultRepairClock, RejectsConflictingHelperRoutesAndRetriesTheSamePlan) {
+  auto value = prepare({0, 11}, 31, 1);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto wire = request(*value);
+  wire.deadlineUnixMillis = 0;
+  auto direct = directRequest(*value);
+  ASSERT_OK(direct);
+  direct->version = kEcHelperClockedDirectVersion;
+  direct->deadlineUnixMillis = 0;
+
+  // Isolate the forwarder's view. The SDK must still dispatch to the first
+  // helper, and neither the local target map nor the plan changes.
+  const auto original = components_->mgmtdClient.load();
+  const auto view = std::make_shared<hf3fs::test::FakeMgmtdClient>(routing_);
+  SCOPE_EXIT { components_->mgmtdClient.store(original); };
+  components_->mgmtdClient.store(std::shared_ptr<hf3fs::client::IMgmtdClientForServer>(view));
+  const auto &first = wire.plan.sources[0].endpoint;
+  const auto &second = wire.plan.sources[1].endpoint;
+  ASSERT_NE(first.chainId, second.chainId);
+  ASSERT_NE(first.targetId, second.targetId);
+  ASSERT_NE(second.nodeId, flat::NodeId{9999});
+  const auto reject = [&](const char *name, auto corrupt) {
+    SCOPED_TRACE(name);
+    auto bad = std::make_shared<flat::RoutingInfo>(*routing_);
+    corrupt(*bad);
+    view->setRoutingInfo(bad);
+    auto returns = clockReturns_.load();
+    ASSERT_ERROR(blockingWait(client_->executeClockedEcHelper(wire, control())),
+                 StorageClientCode::kRoutingVersionMismatch);
+    EXPECT_EQ(clockReturns_.load(), returns + 1);
+    bool sent = false;
+    auto calls = clockDirects_.load();
+    ASSERT_ERROR(blockingWait(client_->executeClockedEcHelperDirect(*direct, control(), sent)),
+                 StorageCode::kEcSealOutcomeUnknown);
+    EXPECT_TRUE(sent);
+    EXPECT_EQ(clockDirects_.load(), calls + 1);
+    EXPECT_TRUE(directTrace().prefixQueries.empty());
+    EXPECT_TRUE(directTrace().appendAttempts.empty());
+  };
+  reject("chain", [&](auto &r) { r.chains.at(second.chainId).chainId = first.chainId; });
+  reject("target", [&](auto &r) { r.targets.at(second.targetId).targetId = first.targetId; });
+  reject("node", [&](auto &r) { r.nodes.at(second.nodeId).app.nodeId = flat::NodeId{9999}; });
+
+  auto zero = std::make_shared<flat::RoutingInfo>(*routing_);
+  zero->chains.at(second.chainId).chainVersion = ChainVer{};
+  view->setRoutingInfo(zero);
+  auto noVersion = wire;
+  noVersion.routeVersions[1] = ChainVer{};
+  const auto returns = clockReturns_.load();
+  ASSERT_ERROR(blockingWait(client_->executeClockedEcHelper(std::move(noVersion), control())),
+               StorageClientCode::kRoutingVersionMismatch);
+  EXPECT_EQ(clockReturns_.load(), returns + 1);
+
+  // Reach the last helper with intact source routes. The first target's
+  // Query must succeed before the second target is rejected without Append.
+  auto bad = std::make_shared<flat::RoutingInfo>(*routing_);
+  const auto a = wire.plan.targets[0].endpoint.targetId;
+  const auto b = wire.plan.targets[1].endpoint.targetId;
+  ASSERT_NE(a, b);
+  bad->targets.at(b).targetId = a;
+  view->setRoutingInfo(bad);
+  const auto calls = clockDirects_.load();
+  bool sent = false;
+  ASSERT_ERROR(blockingWait(client_->executeClockedEcHelperDirect(*direct, control(), sent)),
+               StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_TRUE(sent);
+  EXPECT_EQ(clockDirects_.load(), calls + 10);
+  const auto trace = directTrace();
+  ASSERT_EQ(trace.prefixQueries.size(), 1u);
+  EXPECT_EQ(trace.prefixQueries.front().first, a);
+  EXPECT_EQ(trace.prefixQueries.front().second, 0u);
+  EXPECT_TRUE(trace.appendAttempts.empty());
+
+  view->setRoutingInfo(routing_);
+  ASSERT_OK(beginDirect(*value));
+  auto returned = blockingWait(client_->executeClockedEcHelper(wire, control()));
+  ASSERT_OK(returned);
+  ASSERT_OK(verifyEcHelperFinal(*helperKey_, *value->plan, *returned, 1000, true));
+  for (size_t i = 0; i < 2; ++i)
+    EXPECT_EQ(returned->packet.outputs[i].data, value->data.shards[wire.plan.targets[i].identity.shard]);
+  auto retry = blockingWait(client_->executeClockedEcHelperDirect(*direct, control(), sent));
+  ASSERT_OK(retry);
+  EXPECT_TRUE(sent);
+  EXPECT_EQ(directTrace().appends.size(), 2u);
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
 TEST_F(TestEcDefaultRepairClock, DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines) {
   ASSERT_TRUE(client_->useEcHelperClockHandshake());
   ASSERT_TRUE(config_.storage().require_ec_helper_clock_handshake());

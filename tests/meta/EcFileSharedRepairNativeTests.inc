@@ -745,6 +745,88 @@ TEST_F(TestEcFileNativeRepair, SharedFileClientPublishesOnlyOneOrTwoNewAllocatio
   exerciseSharedFileRepairs({{1, EcFileRepairMode::CentralSerial}, {2049, EcFileRepairMode::ClientPipeline}});
 }
 
+TEST_F(TestEcFileNativeRepair, RejectsInconsistentLastHelperRouteAndResumesIssuedPlan) {
+  using namespace hf3fs::client::ec;
+  storageClientConfig_.set_ec_helper_clock_handshake(true);
+  storageConfig_.storage().set_require_ec_helper_clock_handshake(true);
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "repair-route-identity");
+  open.session = Uuid::random();
+  open.shardBytes = kShardBytes;
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 17, 101), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "repair-route", 0, 2049,
+                                 EcFileRepairMode::HelperChain, {10, 9, 8, 7, 6, 5, 4, 3, 2, 1});
+  ASSERT_OK(run);
+  run->intent.version = kEcSharedHelperRepairVersion;
+  const auto path = std::filesystem::path(traces_.path().string()) / "route-identity";
+  auto journal = EcTreeRepairJournal::create(path, *run);
+  ASSERT_OK(journal);
+  EcTreeRepairState sent;
+  sent.issued = true;
+  ASSERT_OK((*journal)->append(sent));
+  auto begin = request<BeginEcFileRepairReq>();
+  begin.intent = run->intent;
+  begin.uuid = run->intent.request;
+  ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+  auto prepare = request<PrepareEcSharedHelperRepairReq>();
+  prepare.intent = run->intent;
+  prepare.uuid = run->prepareRequest;
+  auto issued = blockingWait(metaClient_->prepareEcSharedHelperRepair(prepare));
+  ASSERT_OK(issued);
+  ASSERT_TRUE(issued->access);
+
+  // Only the repair facade sees this inconsistent record. The map key, chain
+  // membership, owning node and all service-side routing snapshots stay intact.
+  const auto &sources = issued->access->base.plan.sources;
+  const auto last = sources.back().endpoint.targetId;
+  ASSERT_NE(last, sources.front().endpoint.targetId);
+  auto bad = std::make_shared<flat::RoutingInfo>(*routing_);
+  ASSERT_EQ(bad->targets.at(last).targetId, last);
+  bad->targets.at(last).targetId = sources.front().endpoint.targetId;
+  auto view = std::make_shared<hf3fs::test::FakeMgmtdClient>(bad);
+  auto local = std::shared_ptr<hf3fs::client::ICommonMgmtdClient>(view, view->asCommon());
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, local, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  auto denied = (*client)->repair(**journal, ctl(), true);
+  ASSERT_TRUE(denied.failure);
+  EXPECT_EQ(denied.failure->code(), StorageClientCode::kRoutingError);
+  ASSERT_TRUE(denied.progress.record);
+  EXPECT_EQ(denied.progress.record->state, EcFileRepairState::Planned);
+  ASSERT_TRUE(denied.metrics.available);
+  EXPECT_EQ(denied.metrics.at(EcRepairPoint::Prepare).succeeded, 1u);
+  EXPECT_EQ(denied.metrics.at(EcRepairPoint::SelectedRepair).entered, 0u);
+  EXPECT_EQ(denied.metrics.at(EcRepairPoint::Publish).entered, 0u);
+  for (const auto &method : denied.metrics.storageRpc.methods) EXPECT_EQ(method.entered, 0u);
+  ASSERT_TRUE((*journal)->latest());
+  EXPECT_FALSE((*journal)->latest()->dataComplete);
+
+  journal->reset();
+  view->setRoutingInfo(routing_);
+  journal = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(journal);
+  ASSERT_EQ(serde::serialize((*journal)->record()), serde::serialize(*run));
+  auto resumed = (*client)->repair(**journal, ctl(), true);
+  ASSERT_FALSE(resumed.failure) << (resumed.failure ? resumed.failure->describe() : "");
+  ASSERT_TRUE(resumed.progress.record);
+  EXPECT_EQ(resumed.progress.record->state, EcFileRepairState::Published);
+  EXPECT_EQ(resumed.progress.record->intent.selection.sourceOrder, run->intent.selection.sourceOrder);
+  EXPECT_EQ(resumed.progress.record->intent.selection.planId, run->intent.selection.planId);
+  EXPECT_EQ(resumed.metrics.at(EcRepairPoint::SelectedRepair).succeeded, 1u);
+  auto closed = (*client)->closeDebt(**journal, ctl(), true);
+  ASSERT_FALSE(closed.failure);
+  EXPECT_TRUE(closed.progress.sourceReleased);
+}
+
 TEST_F(TestEcFileNativeRepair, SharedHelperReturnPublishesOneReplacement) {
   exerciseSharedFileRepairs({{1, EcFileRepairMode::HelperChain}});
 }
