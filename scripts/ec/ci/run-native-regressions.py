@@ -64,6 +64,23 @@ MANDATORY = {
         "ShutdownAllowsTheSecondCandidateToWinWithoutPublishingTheFirst",
         "FirstBindingChecksUnroutedAndReservedPrefixesBeforeWritingConfig",
         "StartupPreviewCannotPauseOrCommitTheSharedEngine",
+        "EngineRemovalRequiresQuiescentAndSettledPrefix",
+        "RecreateRejectsOrphanLogButAllowsReopeningItsOwner",
+        "FreshReplicaCannotInheritUnownedCommittedChunks",
+        "FirstBindingRejectsAnOrphanedPrefixAfterEngineReopen",
+        "PrepareCannotUseAnotherPhysicalPrefixOnTheSameDisk",
+        "RetiringMarkerReopensOfflineWithPartialPrefix",
+        "PrefixOnlyRetirementRetainsMarkerThroughRestart",
+        "ActiveAndRetiringConfigsBlockRemoval",
+        "RetiringMarkerNeverOverridesAnUnsettledPrefix",
+        "ForceNeverDropsPendingWritesOrTargetConfiguration",
+        "RetireAndRecreateUsesTheIdLockThroughMapRemoval",
+        "RemovingOneTargetPreservesPendingWritesOnItsNeighbour",
+        "ExistingReplicaReplayRequiresItsPhysicalPrefix",
+        "CachedReplicaReplayRequiresAnActiveConfig",
+        "CachedReplicaReplayChecksTheChainOnDisk",
+        "OfflineKeepsFirstBindingAfterRoutingFailsOnAnotherTarget",
+        "BoundReplicaRejectsMissingEngineBeforeRecreation",
     )
 }
 
