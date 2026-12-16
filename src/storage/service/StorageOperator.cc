@@ -1080,6 +1080,10 @@ CoTryTask<TargetSyncInfo> StorageOperator::syncStart(const SyncStartReq &req) {
     co_return makeError(std::move(targetResult.error()));
   }
 
+  if ((*targetResult)->storageTarget != target->storageTarget ||
+      !target->storageTarget->recordSyncStart(req.vChainId.chainVer)) {
+    co_return makeError(StorageCode::kSyncStartFailed, "sync target changed during enumeration");
+  }
   recordGuard.succ();
   co_return Result<TargetSyncInfo>(std::move(info));
 }

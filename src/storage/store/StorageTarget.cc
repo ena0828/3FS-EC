@@ -1,5 +1,6 @@
 #include "storage/store/StorageTarget.h"
 
+#include <algorithm>
 #include <boost/filesystem/operations.hpp>
 #include <fcntl.h>
 #include <folly/ScopeGuard.h>
@@ -452,6 +453,64 @@ Result<Void> StorageTarget::aioFinishRead(AioReadJob &job) {
   return ChunkReplica::aioFinishRead(chunkStore_, job);
 }
 
+bool StorageTarget::pausePrepares() {
+  auto state = prepares_.lock();
+  state->paused = true;
+  return state->inFlight == 0;
+}
+
+void StorageTarget::resumePrepares(ChainVer version, bool syncOnly) {
+  auto state = prepares_.lock();
+  if (!syncOnly || !state->syncOnly || version != state->minimumVersion) state->syncStarted = false;
+  state->minimumVersion = std::max(state->minimumVersion, version);
+  state->syncOnly = syncOnly;
+  state->paused = false;
+}
+
+bool StorageTarget::recordSyncStart(ChainVer version) {
+  if (ecOnly()) return false;
+  if (!useChunkEngine()) return true;
+  auto state = prepares_.lock();
+  if (state->paused || !state->syncOnly || state->minimumVersion != version) return false;
+  state->syncStarted = true;
+  return true;
+}
+
+Result<Void> StorageTarget::finishRecoverySync(ChainVer version) {
+  {
+    auto state = prepares_.lock();
+    if (!state->syncStarted || state->minimumVersion != version || state->paused || state->inFlight)
+      return makeError(StorageCode::kTargetStateInvalid, "sync snapshot is absent or an update is in flight");
+    state->paused = true;
+  }
+  // A commit can finish while the map is locked. Only a successful
+  // commit removes an owner from the prefix.
+  SCOPE_EXIT { resumePrepares(version, true); };
+  CHECK_RESULT(pending, uncommitted());
+  if (!pending.empty())
+    return makeError(StorageCode::kTargetStateInvalid, "sync has not reconciled every pending write");
+  return Void{};
+}
+
+Result<uint32_t> StorageTarget::prepareEngineUpdate(UpdateJob &job) {
+  {
+    auto state = prepares_.lock();
+    if (state->paused) return makeError(StorageCode::kTargetOffline, "pending last replica recovery");
+    // A sync may commit an older version of the chunk. Compare the
+    // routing version of the request, never the chunk's commit version.
+    const auto &io = job.updateIO();
+    const auto version = io.key.vChainId.chainVer;
+    if (version < state->minimumVersion)
+      return makeError(StorageClientCode::kRoutingVersionMismatch, "update predates last replica recovery");
+    if (state->syncOnly && (version != state->minimumVersion || job.options().fromClient || !job.options().isSyncing ||
+                            job.commitChainVer() > version || !(io.isRemove() || (io.isWrite() && io.offset == 0))))
+      return makeError(StorageCode::kTargetStateInvalid, "recovering replica requires a forwarded replacement");
+    ++state->inFlight;
+  }
+  SCOPE_EXIT { --prepares_.lock()->inFlight; };
+  return ChunkEngine::update(*engine_, job);
+}
+
 // update chunk (write/remove/truncate).
 void StorageTarget::updateChunk(UpdateJob &job, folly::CPUThreadPoolExecutor &executor) {
   if (ecOnly()) {
@@ -465,8 +524,7 @@ void StorageTarget::updateChunk(UpdateJob &job, folly::CPUThreadPoolExecutor &ex
       job.setResult(ChunkReplica::commit(chunkStore_, job));
     }
   } else {
-    auto result =
-        useChunkEngine() ? ChunkEngine::update(*engine_, job) : ChunkReplica::update(chunkStore_, job, executor);
+    auto result = useChunkEngine() ? prepareEngineUpdate(job) : ChunkReplica::update(chunkStore_, job, executor);
     if (LIKELY(result.hasValue())) {
       if (job.options().isSyncing) {
         storageUpdateReplace.addSample(1);

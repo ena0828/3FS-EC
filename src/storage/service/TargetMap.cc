@@ -11,6 +11,64 @@ namespace {
 
 monitor::OperationRecorder updateRoutingRecorder{"storage.update_routing"};
 
+enum class RecoveryRole { Candidate, Leader, Replicated, Receiver, Standby, Invalid };
+
+// Use both views of the chain. A shutdown can mark more than one
+// LASTSRV, but only one serving head may commit a prefix on its own.
+RecoveryRole recoveryRole(const Target &local, const flat::RoutingInfo &routing) {
+  using PS = flat::PublicTargetState;
+  using Role = RecoveryRole;
+  const auto *chain = routing.getChain(local.chainId);
+  if (!chain || chain->targets.empty() || chain->chainId != local.vChainId.chainId ||
+      chain->chainVersion != local.vChainId.chainVer)
+    return Role::Invalid;
+
+  robin_hood::unordered_set<TargetId> members;
+  size_t serving = 0;
+  size_t candidates = 0;
+  bool syncing = false;
+  for (const auto &member : chain->targets) {
+    const auto *info = routing.getTarget(member.targetId);
+    if (!info || info->targetId != member.targetId || info->chainId != chain->chainId ||
+        info->publicState != member.publicState || !members.insert(member.targetId).second)
+      return Role::Invalid;
+    const auto index = members.size() - 1;
+    switch (member.publicState) {
+      case PS::SERVING:
+        if (index != serving) return Role::Invalid;
+        ++serving;
+        break;
+      case PS::LASTSRV:
+        if (index != candidates) return Role::Invalid;
+        ++candidates;
+        break;
+      case PS::SYNCING:
+        if (!serving || index != serving) return Role::Invalid;
+        syncing = true;
+        break;
+      case PS::WAITING:
+      case PS::OFFLINE:
+        break;
+      default:
+        return Role::Invalid;
+    }
+  }
+  if (!members.contains(local.targetId)) return Role::Invalid;
+  switch (local.publicState) {
+    case PS::LASTSRV:
+      return Role::Candidate;
+    case PS::SERVING:
+      return serving == 1 ? Role::Leader : Role::Replicated;
+    case PS::SYNCING:
+      return syncing ? Role::Receiver : Role::Invalid;
+    case PS::WAITING:
+    case PS::OFFLINE:
+      return Role::Standby;
+    default:
+      return Role::Invalid;
+  }
+}
+
 }  // namespace
 
 Result<net::Address> Target::getSuccessorAddr() const {
@@ -66,7 +124,13 @@ Result<const Target *> TargetMap::getByChainId(VersionedChainId vChainId, bool a
     XLOG(ERR, msg);
     return makeError(StorageClientCode::kRoutingVersionMismatch, std::move(msg));
   }
-  if (target->localState == flat::LocalTargetState::OFFLINE) {
+  const bool replica = target->useChunkEngine && !target->ecOnly;
+  const auto recovery = pendingResets_.find(targetId);
+  const bool withheld = recovery != pendingResets_.end() && recovery->second.next != Next::Receiving &&
+                        recovery->second.next != Next::Synced;
+  if (target->localState == flat::LocalTargetState::OFFLINE || withheld ||
+      (replica && target->publicState != flat::PublicTargetState::SERVING &&
+       target->publicState != flat::PublicTargetState::SYNCING)) {
     auto msg = fmt::format("chain {} target {} is offline", vChainId.chainId, target->targetId);
     XLOG(ERR, msg);
     return makeError(StorageCode::kTargetOffline, std::move(msg));
@@ -86,8 +150,9 @@ Result<Void> TargetMap::addStorageTarget(const std::shared_ptr<StorageTarget> &s
       return makeError(StorageCode::kTargetStateInvalid, "EC and legacy targets cannot share a target map");
     }
     const auto chainId = existing.storageTarget ? existing.storageTarget->chainId() : existing.chainId;
-    if (id != targetId && (existing.ecOnly || storageTarget->ecOnly()) && chainId == storageTarget->chainId()) {
-      return makeError(StorageCode::kTargetStateInvalid, "EC chain prefix is already owned by another physical target");
+    if (id != targetId && (existing.useChunkEngine || storageTarget->useChunkEngine()) && chainId != ChainId{} &&
+        chainId == storageTarget->chainId()) {
+      return makeError(StorageCode::kTargetStateInvalid, "chain prefix is already owned by another physical target");
     }
   }
   Target target;
@@ -106,6 +171,17 @@ Result<Void> TargetMap::addStorageTarget(const std::shared_ptr<StorageTarget> &s
       return makeError(StorageCode::kTargetStateInvalid, "physical target mode or EC identity cannot change");
     }
     if (it->second.localState == flat::LocalTargetState::OFFLINE) {
+      const auto &old = it->second;
+      if (old.useChunkEngine && !old.ecOnly) {
+        if (old.unrecoverableOffline() || old.storageTarget || !old.weakStorageTarget.expired() ||
+            !target.useChunkEngine || old.chainId != target.chainId || old.diskIndex != target.diskIndex ||
+            old.path != target.path)
+          return makeError(StorageCode::kTargetStateInvalid, "offline replica is still in use or its identity changed");
+        if (recoveryPending(targetId)) {
+          storageTarget->pausePrepares();
+          target.localState = flat::LocalTargetState::OFFLINE;
+        }
+      }
       it->second = std::move(target);
       return Void{};
     }
@@ -130,8 +206,18 @@ Result<Void> TargetMap::syncReceiveDone(VersionedChainId chainId) {
   if (constTarget->ecOnly) {
     return makeError(StatusCode::kInvalidArg, "CRAQ sync completion is forbidden on an EC target");
   }
+  if (constTarget->useChunkEngine && constTarget->publicState != flat::PublicTargetState::SYNCING)
+    return makeError(StorageCode::kTargetStateInvalid, "sync completion requires a syncing replica");
   auto targetId = constTarget->targetId;
   CHECK_RESULT(target, getMutableTarget(targetId));
+  if (target->useChunkEngine) {
+    auto it = pendingResets_.find(targetId);
+    if (it == pendingResets_.end() || it->second.version != chainId)
+      return makeError(StorageCode::kTargetStateInvalid, "no matching recovery sync");
+    if (it->second.next == Next::Synced) return Void{};
+    RETURN_ON_ERROR(target->storageTarget->finishRecoverySync(chainId.chainVer));
+    it->second.next = Next::Synced;
+  }
   XLOGF(WARNING,
         "chain {} target {} sync receive done {} -> UPTODATE",
         chainId,
@@ -141,7 +227,109 @@ Result<Void> TargetMap::syncReceiveDone(VersionedChainId chainId) {
   return Void{};
 }
 
-Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, bool log /* = true */) {
+bool TargetMap::needsRecoveryRetry() const {
+  for (const auto &[id, pending] : pendingResets_) {
+    const auto &target = targets_.at(id);
+    if (target.storageTarget && target.localState == flat::LocalTargetState::OFFLINE &&
+        (pending.next == Next::RetryGrant || pending.next == Next::AwaitSync || pending.next == Next::ElectionResult))
+      return true;
+  }
+  return false;
+}
+
+void TargetMap::cancelRecovery(Target &target) {
+  pendingResets_.erase(target.targetId);
+  if (target.useChunkEngine && !target.ecOnly && target.storageTarget) {
+    target.storageTarget->pausePrepares();
+    target.weakStorageTarget = target.storageTarget->aliveWeakPtr();
+    target.storageTarget.reset();
+  }
+}
+
+void TargetMap::recoverLastReplica(Target &target, const flat::RoutingInfo &routing) {
+  using LS = flat::LocalTargetState;
+  using PS = flat::PublicTargetState;
+  using Role = RecoveryRole;
+  const auto id = target.targetId;
+  const auto it = pendingResets_.find(id);
+  if (it == pendingResets_.end() && (target.publicState == PS::SERVING || target.publicState == PS::INVALID)) return;
+
+  const auto version = target.vChainId;
+  const auto role = recoveryRole(target, routing);
+  const auto *prior = it == pendingResets_.end() ? nullptr : &it->second;
+  const bool same = prior && version == prior->version;
+  const bool newer = prior && version.chainId == prior->version.chainId && version.chainVer > prior->version.chainVer;
+  auto &store = target.storageTarget;
+  auto withhold = [&](Next next) {
+    if (store) store->pausePrepares();
+    const auto observed = !prior || newer ? version : prior->version;
+    if (!prior || prior->next != next)
+      XLOGF(WARNING, "replica {} withheld at {}, awaiting {}", id, version, magic_enum::enum_name(next));
+    pendingResets_[id] = PendingReset{observed, next};
+    target.localState = LS::OFFLINE;
+    target.isHead = target.isTail = false;
+    target.successor.reset();
+  };
+
+  // A wrapper reload still shares the same engine and cannot repair a
+  // log mismatch or settle an ambiguous storage error.
+  if (prior && prior->next == Next::Reopen) return withhold(Next::Reopen);
+  if (same && (prior->next == Next::Receiving || prior->next == Next::Synced) && role == Role::Receiver && store)
+    return;
+  if (newer && prior->next == Next::Synced && store && (role == Role::Replicated || role == Role::Leader)) {
+    store->resumePrepares(version.chainVer);
+    pendingResets_.erase(id);
+    return;
+  }
+
+  if (role == Role::Candidate && (!prior || newer || (same && prior->next == Next::ElectionResult))) {
+    // Record the nomination even if the retired wrapper is still draining.
+    pendingResets_[id] = PendingReset{version, Next::ElectionResult};
+    if (store) {
+      store->pausePrepares();
+      target.localState = LS::ONLINE;
+    }
+    return;
+  }
+
+  const bool rejoin = !prior || newer || (same && prior->next == Next::AwaitSync);
+  if (role == Role::Standby && rejoin) {
+    // Stay eligible for a nomination or synchronization. A direct
+    // promotion which skipped both observations cannot publish data.
+    pendingResets_[id] = PendingReset{version, Next::AwaitSync};
+    if (store) {
+      store->pausePrepares();
+      target.localState = LS::ONLINE;
+    }
+    return;
+  }
+
+  const bool granted = (newer && prior->next == Next::ElectionResult) || (same && prior->next == Next::RetryGrant);
+  const bool commit = role == Role::Leader && granted;
+  if (!commit && !(role == Role::Receiver && rejoin)) return withhold(Next::NewElection);
+  const auto retry = commit ? Next::RetryGrant : Next::AwaitSync;
+  if (!store || !store->pausePrepares()) return withhold(retry);
+  // Never hold the admission lock during storage I/O. The Rust owner
+  // remains live until a prepared job commits or abandons its update.
+  const auto grant = commit ? std::optional{version.chainVer} : std::nullopt;
+  auto ready = ChunkEngine::recoverPrefix(*store->engine_, target.chainId, grant);
+  if (!ready) {
+    XLOGF(ERR, "target {} requires engine recovery: {}", id, ready.error());
+    return withhold(Next::Reopen);
+  }
+  if (!*ready) return withhold(retry);
+  store->resumePrepares(version.chainVer, !commit);
+  if (commit) {
+    pendingResets_.erase(id);
+    target.localState = LS::UPTODATE;
+  } else {
+    pendingResets_[id] = PendingReset{version, Next::Receiving};
+    target.localState = LS::ONLINE;
+  }
+}
+
+Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, RoutingMode mode) {
+  const bool log = mode == RoutingMode::Apply;
   auto recordGuard = updateRoutingRecorder.record();
 
   if (UNLIKELY(r == nullptr)) {
@@ -163,6 +351,7 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
   robin_hood::unordered_set<TargetId> headTargets;
   robin_hood::unordered_set<TargetId> tailTargets;
   robin_hood::unordered_set<TargetId> lastSrvTargets;
+  std::vector<std::shared_ptr<StorageTarget>> retired;
   for (auto &[targetId, target] : targets_) {
     if (target.isHead) {
       headTargets.insert(target.targetId);
@@ -215,10 +404,10 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     target->isHead = (targetIsServing && it == chain.targets.begin());
     target->vChainId = VersionedChainId{chain.chainId, chain.chainVersion};
     if (target->storageTarget != nullptr) {
-      if (target->storageTarget->chainId() == ChainId{}) {
+      if (mode == RoutingMode::Apply && target->storageTarget->chainId() == ChainId{}) {
         RETURN_AND_LOG_ON_ERROR(target->storageTarget->setChainId(chain.chainId));
       }
-      if (target->storageTarget->chainId() != chain.chainId) {
+      if (target->storageTarget->chainId() != ChainId{} && target->storageTarget->chainId() != chain.chainId) {
         auto msg = fmt::format("target.chain != routing.chain, target {}, chain {}", *target, chain);
         XLOG(ERR, msg);
         if (!target->ecOnly) {
@@ -241,6 +430,7 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     if (previousLocalState != flat::LocalTargetState::OFFLINE &&
         target->localState == flat::LocalTargetState::OFFLINE) {
       target->weakStorageTarget = target->storageTarget->aliveWeakPtr();
+      if (target->useChunkEngine && !target->ecOnly) retired.push_back(target->storageTarget);
       target->storageTarget = nullptr;
       continue;
     }
@@ -303,13 +493,26 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     }
   }
 
+  // Startup probes use a shallow copy. They must not change the shared
+  // engine or pause the physical target's write path.
+  if (mode == RoutingMode::Preview) {
+    recordGuard.succ();
+    return Void{};
+  }
+  for (const auto &old : retired) old->pausePrepares();
   for (auto &[targetId, target] : targets_) {
-    if (!target.ecOnly && lastSrvTargets.contains(targetId) && target.storageTarget &&
-        (target.publicState == flat::PublicTargetState::SERVING ||
-         target.publicState == flat::PublicTargetState::SYNCING ||
-         target.publicState == flat::PublicTargetState::WAITING)) {
+    if (target.ecOnly) continue;
+    if (target.useChunkEngine) {
+      if (!target.unrecoverableOffline()) recoverLastReplica(target, *routingInfo);
+    } else if (target.storageTarget && lastSrvTargets.contains(targetId) &&
+               (target.publicState == flat::PublicTargetState::SERVING ||
+                target.publicState == flat::PublicTargetState::SYNCING ||
+                target.publicState == flat::PublicTargetState::WAITING)) {
       target.storageTarget->resetUncommitted(target.vChainId.chainVer);
     }
+  }
+  if (!pendingResets_.empty()) {
+    std::erase_if(syncingChains_, [&](const auto &chain) { return recoveryPending(chainToTarget_.at(chain.chainId)); });
   }
 
   recordGuard.succ();
@@ -321,6 +524,8 @@ Result<Void> TargetMap::removeTarget(TargetId targetId) {
   if (target->ecOnly) {
     return makeError(StatusCode::kInvalidArg, "EC target removal requires a dedicated fenced reclamation protocol");
   }
+  if (recoveryPending(targetId))
+    return makeError(StorageCode::kTargetStateInvalid, "last replica recovery is still pending");
   auto succ = targets_.erase(targetId);
   if (succ != 1) {
     auto msg = fmt::format("target {} not found", targetId);
@@ -337,6 +542,7 @@ Result<Void> TargetMap::offlineTarget(TargetId targetId) {
 
   target->offlineUponUserRequest = true;
   target->localState = flat::LocalTargetState::OFFLINE;
+  cancelRecovery(*target);
   return Void{};
 }
 
@@ -345,6 +551,7 @@ Result<Void> TargetMap::offlineTargets(const Path &path) {
     if (path == target.path.parent_path() && !target.unrecoverableOffline()) {
       target.diskError = true;
       target.localState = flat::LocalTargetState::OFFLINE;
+      cancelRecovery(target);
       XLOGF(WARNING, "offline target {} because of disk error", target.path);
     }
   }

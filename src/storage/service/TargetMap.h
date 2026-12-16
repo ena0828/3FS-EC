@@ -40,17 +40,21 @@ class TargetMap {
   // [observers]
   auto &syncingChains() const { return syncingChains_; }
 
+  bool recoveryPending(TargetId id) const { return pendingResets_.contains(id); }
+  bool needsRecoveryRetry() const;
+
   // [modifiers] add a new target.
   Result<Void> addStorageTarget(const std::shared_ptr<StorageTarget> &storageTarget);
 
   // [modifiers] get target by target id.
   Result<Target *> getMutableTarget(TargetId targetId);
 
-  // [modifiers] sync receive is started.
+  // [modifiers] sync receive is done.
   Result<Void> syncReceiveDone(VersionedChainId vChainId);
 
   // [modifiers] update by routing info.
-  Result<Void> updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, bool log = true);
+  enum class RoutingMode { Apply, Preview };
+  Result<Void> updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, RoutingMode mode = RoutingMode::Apply);
 
   // [modifiers] set target as offline.
   Result<Void> removeTarget(TargetId targetId);
@@ -71,6 +75,17 @@ class TargetMap {
 
  private:
   friend struct test::TargetMapHelper;
+  void recoverLastReplica(Target &target, const flat::RoutingInfo &routing);
+  void cancelRecovery(Target &target);
+
+  // The engine is shared by a disk. A chain's election has to survive
+  // retirement and reloading of its StorageTarget wrapper.
+  enum class Next { ElectionResult, RetryGrant, AwaitSync, Receiving, Synced, NewElection, Reopen };
+  struct PendingReset {
+    VersionedChainId version;
+    Next next;
+  };
+  robin_hood::unordered_map<TargetId, PendingReset> pendingResets_;
   robin_hood::unordered_map<TargetId, Target> targets_;
   flat::RoutingInfoVersion routingInfoVersion_;
   robin_hood::unordered_map<ChainId, TargetId> chainToTarget_;

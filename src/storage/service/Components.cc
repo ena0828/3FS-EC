@@ -109,7 +109,7 @@ Result<Void> Components::waitRoutingInfo(const flat::AppInfo &appInfo, folly::CP
       XLOGF(ERR, "refresh routing info error {}", refreshResult.error());
       continue;
     }
-    auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), false);
+    auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), TargetMap::RoutingMode::Preview);
     if (UNLIKELY(!result)) {
       XLOGF(ERR, "get and parse routing info error {}", result.error());
       continue;

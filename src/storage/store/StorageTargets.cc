@@ -422,11 +422,11 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
     folly::coro::blockingWait(targetLock.lock());
   }
   const auto snapshot = targetMap_.snapshot();
-  // Check physical identities as well as the routing index: an unloaded or
-  // unrouted EC target still owns its chain prefix in the shared engine.
+  // An unloaded or unrouted target still owns its prefix in the shared
+  // engine. Check before creating a second physical configuration.
   for (const auto &[id, target] : snapshot->getTargets()) {
     const auto chainId = target.storageTarget ? target.storageTarget->chainId() : target.chainId;
-    if ((ecOnly || target.ecOnly) && chainId == req.chainId && id != req.targetId) {
+    if ((req.onlyChunkEngine || target.useChunkEngine) && chainId == req.chainId && id != req.targetId) {
       return makeError(StorageCode::kStorageInitFailed, "another physical target already owns this chain");
     }
   }

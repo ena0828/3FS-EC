@@ -157,6 +157,9 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
     }
   }
 
+  // Record the snapshot sent to a predecessor before accepting SyncDone.
+  bool recordSyncStart(ChainVer version);
+
   // reset uncommitted chunk to committed state.
   Result<Void> resetUncommitted(ChainVer chainVer) {
     if (ecOnly()) {
@@ -203,6 +206,24 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
  private:
   friend class EcGcExecutor;
   friend class EcGcAbsentExecutor;
+  friend class TargetMap;
+
+  // Only for the ordinary replica engine. An UpdateJob can outlive
+  // the routing snapshot that queued it. Commits of admitted writes
+  // retain their Rust owner and must still be able to finish.
+  struct PrepareState {
+    ChainVer minimumVersion{};
+    size_t inFlight = 0;
+    bool paused = false;
+    bool syncOnly = false;
+    bool syncStarted = false;
+  };
+  folly::Synchronized<PrepareState, std::mutex> prepares_;
+  Result<uint32_t> prepareEngineUpdate(UpdateJob &job);
+  bool pausePrepares();
+  void resumePrepares(ChainVer version, bool syncOnly = false);
+  Result<Void> finishRecoverySync(ChainVer version);
+
   Result<EcGcLocalTarget> gcLocalTarget(NodeId actualLocalNode) const;
   Result<EcGcLedgerReceipt> executeGc(const VerifiedEcGcRequest &, NodeId actualLocalNode) const;
   Result<EcGcAbsentLedgerReceipt> executeGcAbsent(const VerifiedEcGcAbsentRequest &, NodeId actualLocalNode) const;

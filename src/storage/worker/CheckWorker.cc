@@ -113,6 +113,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths, const std::vector<s
 
   RelativeTime lastCheckDiskStatusTime{};
   RelativeTime lastCleanUpExpiredClientsTime{};
+  RelativeTime lastRecoveryRetryTime{};
   RelativeTime lastTriggerHeartbeatTime{};
   RelativeTime lastUpdateTargetUsedSizeTime = RelativeTime::now();
   RelativeTime lastChunkEngineMetricsReportTime = RelativeTime::now();
@@ -127,7 +128,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths, const std::vector<s
     {
       auto snapshot = components_.targetMap.snapshot();
       for (auto &[targetId, target] : snapshot->getTargets()) {
-        if (target.unrecoverableOffline()) {
+        if (target.unrecoverableOffline() || (target.storageTarget && snapshot->recoveryPending(targetId))) {
           continue;
         }
         if (target.localState == flat::LocalTargetState::OFFLINE) {
@@ -146,8 +147,16 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths, const std::vector<s
       }
     }
 
-    // 2. check disk status.
+    // A failed reset keeps its physical target. Retry from the current
+    // routing snapshot, without reopening the engine or waiting for a bump.
     auto now = RelativeTime::now();
+    if (now - lastRecoveryRetryTime >= 1_s && components_.targetMap.snapshot()->needsRecoveryRetry()) {
+      lastRecoveryRetryTime = now;
+      auto result = components_.refreshRoutingInfo();
+      if (!result) XLOGF(ERR, "last replica routing refresh failed: {}", result.error());
+    }
+
+    // 2. check disk status.
     auto diskLowSpaceThreshold = config_.disk_low_space_threshold();
     auto diskRejectCreateChunkThreshold = config_.disk_reject_create_chunk_threshold();
     if (now - lastCheckDiskStatusTime >= 3_s) {
