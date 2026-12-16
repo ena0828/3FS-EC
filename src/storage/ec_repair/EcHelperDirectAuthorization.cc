@@ -56,10 +56,10 @@ Result<Void> time(uint64_t issued, uint64_t expires, uint64_t now) {
 }
 Result<Void> dataBinding(const EcRepairPlan &plan,
                          const EcRepairFragment &fragment,
+                         const EcSha256 &integrity,
                          const EcCapabilityV2 &grant,
                          EcGrantRightV2 right) {
   const auto &c = grant.claims;
-  CHECK_RESULT(integrity, digestEcIntegrityV2(fragment.identity, fragment.integrity));
   if (c.version != kEcGrantVersionV2 || c.rights != uint16_t(right) || c.grantId.is_nil() ||
       !same(c.identity, fragment.identity) || c.fragmentOperationId != fragment.operationId ||
       c.engineUuid != fragment.endpoint.engineUuid || c.targetIncarnation != fragment.endpoint.targetIncarnation ||
@@ -75,8 +75,11 @@ Result<Void> dataBinding(const EcRepairPlan &plan,
 Result<Void> dataSlots(const EcRepairPlan &plan, const EcHelperDirectDelegation &d) {
   for (size_t i = 0; i != 2; ++i) {
     if (i < plan.input().targetCount) {
-      RETURN_ON_ERROR(dataBinding(plan, plan.input().targets[i], d.appendGrants[i], EcGrantRightV2::Append));
-      RETURN_ON_ERROR(dataBinding(plan, plan.input().targets[i], d.queryGrants[i], EcGrantRightV2::Query));
+      const auto &target = plan.input().targets[i];
+      // Both roles bind the same immutable target. Check their claims independently.
+      CHECK_RESULT(integrity, digestEcIntegrityV2(target.identity, target.integrity));
+      RETURN_ON_ERROR(dataBinding(plan, target, integrity, d.appendGrants[i], EcGrantRightV2::Append));
+      RETURN_ON_ERROR(dataBinding(plan, target, integrity, d.queryGrants[i], EcGrantRightV2::Query));
     } else if (!same(d.appendGrants[i], EcCapabilityV2{}) || !same(d.queryGrants[i], EcCapabilityV2{})) {
       return makeError(StatusCode::kAuthenticationFail, "unused direct data authority must be empty");
     }

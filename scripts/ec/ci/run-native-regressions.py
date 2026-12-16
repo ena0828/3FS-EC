@@ -83,6 +83,7 @@ CLIENT_MANDATORY |= {
 MANDATORY |= {
     "TestEcHelperDirectAuthorization." + name for name in (
         "SingleAndDoubleDelegationRoundtripPreservesUnusedSlots",
+        "DirectRolesEachBindTheirOwnTargetDescriptor",
         "SourceCheckRetainsOnlyTheAuthenticatedReadAndItsLiveWindow",
         "TemporalRecheckIncludesAllGrantsPredecessorAndLegacyDeadline",
         "ForwardedRequestPreservesIncomingAndNextHopWireBytes",

@@ -140,6 +140,45 @@ TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreserve
   }
 }
 
+TEST(TestEcHelperDirectAuthorization, DirectRolesEachBindTheirOwnTargetDescriptor) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(kEcIntegrityBlockBytes + 13, {0, 11}, 4);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  auto wire = request(data, **key);
+  ASSERT_OK(wire);
+  const auto &d = wire->delegation;
+  ASSERT_OK(verifyEcHelperDirectDelegation(**key, **plan, d, 1, 1001));
+  ASSERT_NE(d.appendGrants[0].claims.integrityDigest, d.appendGrants[1].claims.integrityDigest);
+
+  // Issue a fresh delegation so no stale aggregate commitment can mask a missing role check.
+  std::array<uint8_t, 32> secret;
+  secret.fill(61);
+  EcCapabilityKey dataKey(secret);
+  for (size_t i = 0; i != 2; ++i) {
+    SCOPED_TRACE(i);
+    auto wrongDescriptor = [&](const EcCapabilityV2 &grant) {
+      auto claims = grant.claims;
+      claims.integrityDigest = d.appendGrants[1 - i].claims.integrityDigest;
+      return signEcGrantV2(dataKey, claims, 1000);
+    };
+    auto append = wrongDescriptor(d.appendGrants[i]);
+    auto query = wrongDescriptor(d.queryGrants[i]);
+    ASSERT_OK(append);
+    ASSERT_OK(query);
+    for (unsigned roles : {1u, 2u, 3u}) {
+      SCOPED_TRACE(roles);
+      auto a = d.appendGrants;
+      auto q = d.queryGrants;
+      if (roles & 1u) a[i] = *append;
+      if (roles & 2u) q[i] = *query;
+      ASSERT_ERROR(issueEcHelperDirectDelegation(**key, **plan, a, q, 3, 1000, 30), StatusCode::kAuthenticationFail);
+    }
+  }
+}
+
 TEST(TestEcHelperDirectAuthorization, SourceCheckRetainsOnlyTheAuthenticatedReadAndItsLiveWindow) {
   folly::test::TemporaryDirectory directory;
   auto key = keyFile(directory.path());
