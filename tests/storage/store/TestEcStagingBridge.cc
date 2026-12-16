@@ -232,6 +232,61 @@ TEST_F(TestEcStagingBridge, InconsistentWholeCrcCannotReserveTheAllocation) {
   EXPECT_EQ(sealed->sealed->length, data.size());
 }
 
+TEST_F(TestEcStagingBridge, SealRechecksEveryBlockAndReadPayloadSurvivesReopen) {
+  data.resize((kEcIntegrityMaxBlocks - 1) * kEcIntegrityBlockBytes + 7);
+  for (size_t i = 0; i != data.size(); ++i) data[i] = static_cast<char>((i * 37 + i / kEcIntegrityBlockBytes) & 255);
+  auto descriptor = computeEcIntegrity(request.identity, data);
+  ASSERT_OK(descriptor);
+  request.integrity = *descriptor;
+  ASSERT_EQ(request.integrity.blockCount, kEcIntegrityMaxBlocks);
+  ASSERT_NO_FATAL_FAILURE(writeAll());
+
+  // In reflected bit order the leading one injects the Castagnoli
+  // polynomial; its 32 bits then cancel the difference, leaving both
+  // CRCs unchanged. Only the trusted block SHA-256 distinguishes the data.
+  constexpr uint8_t mask[] = {0xf1, 0x76, 0xec, 0x05, 0x01};
+  for (uint8_t index = 0; index != request.integrity.blockCount; ++index) {
+    SCOPED_TRACE(static_cast<unsigned>(index));
+    auto different = data;
+    const auto offset = size_t(index) * kEcIntegrityBlockBytes;
+    ASSERT_GE(different.size() - offset, sizeof(mask));
+    for (size_t i = 0; i != sizeof(mask); ++i) different[offset + i] ^= mask[i];
+    auto other = computeEcIntegrity(request.identity, different);
+    ASSERT_OK(other);
+    ASSERT_EQ(other->wholeCrc32c, request.integrity.wholeCrc32c);
+    ASSERT_EQ(other->blocks[index].crc32c, request.integrity.blocks[index].crc32c);
+    ASSERT_NE(other->blocks[index].sha256, request.integrity.blocks[index].sha256);
+
+    // Includes the first durable Seal and subsequent idempotent retries.
+    auto seal = op(EcStageOperation::Seal);
+    seal.integrity = *other;
+    ASSERT_OK(seal.validate());
+    ASSERT_ERROR(run(seal), StorageCode::kEcSealOutcomeUnknown);
+    auto read = op(EcStageOperation::ReadBlock);
+    read.integrity = *other;
+    read.blockIndex = index;
+    ASSERT_ERROR(run(read), StatusCode::kDataCorruption);
+  }
+
+  auto sealed = run(op(EcStageOperation::Seal));
+  ASSERT_OK(sealed);
+  ASSERT_TRUE(sealed->sealed);
+  EXPECT_TRUE(sealed->data.empty());
+  auto held = run(op(EcStageOperation::ReadBlock));
+  ASSERT_OK(held);
+  const auto first = data.substr(0, kEcIntegrityBlockBytes);
+  ASSERT_EQ(held->data, first);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_OK(run(op(EcStageOperation::Reconcile)));
+  ASSERT_OK(run(op(EcStageOperation::Seal)));
+  ASSERT_EQ(held->data, first);
+  held->data.front() ^= 1;
+  auto fresh = run(op(EcStageOperation::ReadBlock));
+  ASSERT_OK(fresh);
+  EXPECT_EQ(fresh->data, first);
+  EXPECT_NE(held->data, fresh->data);
+}
+
 TEST_F(TestEcStagingBridge, ExactTailAndTrustedBlockProofAreRequired) {
   ASSERT_OK(run(request));
   ASSERT_OK(append(0));
@@ -316,7 +371,9 @@ TEST_F(TestEcStagingBridge, EmptyStageSealsWithoutInventingReadableBlock) {
   ASSERT_OK(result);
   ASSERT_TRUE(result->sealed);
   EXPECT_EQ(result->sealed->length, 0);
-  EXPECT_FALSE(run(op(EcStageOperation::ReadBlock)));
+  EXPECT_TRUE(result->data.empty());
+  ASSERT_OK(run(op(EcStageOperation::Seal)));
+  ASSERT_ERROR(run(op(EcStageOperation::ReadBlock)), StatusCode::kInvalidArg);
 }
 
 TEST_F(TestEcStagingBridge, V1AndLegacyModesRejectV2RootBeforeOpeningData) {
