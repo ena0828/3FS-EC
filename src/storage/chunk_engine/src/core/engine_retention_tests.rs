@@ -3,6 +3,9 @@ use super::*;
 #[path = "engine_intent_tests.rs"]
 mod remove_replay;
 
+#[path = "engine_uncertain_tests.rs"]
+mod uncertain;
+
 fn config(path: &std::path::Path) -> EngineConfig {
     EngineConfig {
         path: path.into(),
@@ -1051,4 +1054,75 @@ fn relocation_keeps_the_exact_timestamp_index_entry() {
     assert_ne!(moved.meta().pos, committed.meta().pos);
     assert_eq!(moved.meta().timestamp, t);
     assert_eq!(lookup(), before);
+}
+
+fn assert_lost_batch<T>(result: Result<T>) {
+    assert!(matches!(
+        result,
+        Err(Error::RocksDBError(ref s)) if s == "injected lost batch status"
+    ));
+}
+
+fn lost_immutable_publication(applied: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    let key = b"ec-create";
+    let data = [0x73; 4097];
+    let checksum = crc32c::crc32c(&data);
+    let tag = b"original-creation";
+    let context = ImmutableCreateContext {
+        desired_etag: tag,
+        ..Default::default()
+    };
+    let charge;
+    {
+        let engine = Engine::open(&cfg).unwrap();
+        MetaStore::lose_next_batch_for_test(applied);
+        assert_lost_batch(engine.create_immutable_with_context(key, &data, checksum, true, &context));
+        assert_eq!(engine.meta_store.get_chunk_meta(key).unwrap().is_some(), applied);
+        assert_eq!(engine.meta_store.pending_write(key).unwrap().is_none(), applied);
+        assert_eq!(engine.used_size().position_count, 1);
+        if !applied {
+            engine
+                .create_immutable_with_context(key, &data, checksum, true, &context)
+                .unwrap();
+        }
+        // A duplicate create can arrive before any read or reconciliation.
+        // The first attempt may still hold the committed position.
+        charge = engine.meta_store.query_used_size(b"ec").unwrap();
+        let before = engine.used_size();
+        for candidate in [data.as_slice(), b"different"] {
+            assert!(matches!(
+                engine.create_immutable_with_context(
+                    key,
+                    candidate,
+                    crc32c::crc32c(candidate),
+                    true,
+                    &context
+                ),
+                Err(Error::ChunkAlreadyExists)
+            ));
+        }
+        assert_eq!(engine.used_size(), before);
+        assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), charge);
+        engine
+            .reconcile_immutable(key, data.len() as u32, checksum, tag)
+            .unwrap();
+        assert_eq!(committed_bytes(&engine, key), data);
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    assert_eq!(committed_bytes(&engine, key), data);
+    assert_eq!(engine.meta_store.query_used_size(b"ec").unwrap(), charge);
+    assert!(engine.query_uncommitted_chunks(b"ec").unwrap().is_empty());
+}
+
+#[test]
+fn lost_batch_applied_immutable_create_rejects_replay_before_read() {
+    lost_immutable_publication(true);
+}
+
+#[test]
+fn lost_batch_unapplied_immutable_create_retries_before_read() {
+    lost_immutable_publication(false);
 }

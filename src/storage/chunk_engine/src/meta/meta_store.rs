@@ -33,6 +33,18 @@ impl MetaStore {
         static BYTES: RefCell<DownwardBytes> = RefCell::new(DownwardBytes::with_capacity(Size::MB.into()));
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static LOST_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    // Affect one write batch on the test thread only. Prepared-log puts,
+    // WAL barriers and worker threads keep their real behavior.
+    #[cfg(test)]
+    pub(crate) fn lose_next_batch_for_test(applied: bool) {
+        Self::LOST_BATCH.with(|slot| assert!(slot.replace(Some(applied)).is_none()));
+    }
+
     pub fn open(config: &MetaStoreConfig) -> Result<Self> {
         Self::open_with_validation(config, |_| Ok(())).map(|(store, ())| store)
     }
@@ -178,6 +190,13 @@ impl MetaStore {
 
     #[inline(always)]
     pub fn write(&self, write_batch: rocksdb::WriteBatch, sync: bool) -> Result<()> {
+        #[cfg(test)]
+        if let Some(applied) = Self::LOST_BATCH.with(|slot| slot.take()) {
+            if applied {
+                self.rocksdb.write(write_batch, sync)?;
+            }
+            return Err(Error::RocksDBError("injected lost batch status".into()));
+        }
         self.rocksdb.write(write_batch, sync)
     }
 
