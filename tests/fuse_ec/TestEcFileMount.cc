@@ -79,6 +79,19 @@ struct EcFileMountTestAccess {
       return r;
     });
   }
+  static CoTryTask<Void> ringSlot(std::shared_ptr<EcFileMount> core,
+                                  std::vector<unsigned> *order = nullptr,
+                                  unsigned id = 0) {
+    auto slot = co_await core->admitRingRead();
+    CO_RETURN_ON_ERROR(slot);
+    if (order) order->push_back(id);
+    co_return Void{};
+  }
+  static CoTryTask<Void> borrowRingSlot(EcFileMount &core) {
+    auto slot = co_await core.admitRingRead();
+    CO_RETURN_ON_ERROR(slot);
+    co_return Void{};
+  }
   static bool recordOrder(const std::shared_ptr<EcFileMount> &core, unsigned id, std::vector<unsigned> &order) {
     auto lease = core->admit(EcFileMount::AdmissionMode::Wait);
     if (!lease) return false;
@@ -249,6 +262,130 @@ TEST(TestEcFileMount, RingReadWaitsForThePriorPayloadBeforeOpening) {
   EXPECT_TRUE(sessions->empty());
 }
 
+TEST(TestEcFileMount, RingAndSynchronousWaitersKeepOneQueue) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  std::vector<unsigned> order;
+  std::promise<void> posted;
+  folly::CPUThreadPoolExecutor executor(1);
+  auto first = Access::ringSlot(core, &order, 1).scheduleOn(&executor).start();
+  EXPECT_TRUE(Access::queued(core, 1));
+  auto second = std::async(std::launch::async, [&] { return Access::recordOrder(core, 2, order); });
+  EXPECT_TRUE(Access::queued(core, 2));
+  auto third = Access::ringSlot(core, &order, 3).scheduleOn(&executor).start();
+  EXPECT_TRUE(Access::queued(core, 3));
+  auto fourth = std::async(std::launch::async, [&] { return Access::recordOrder(core, 4, order); });
+  EXPECT_TRUE(Access::queued(core, 4));
+  executor.add([&] { posted.set_value(); });
+  EXPECT_EQ(posted.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+  EXPECT_FALSE(first.isReady());
+  EXPECT_FALSE(third.isReady());
+  EXPECT_FALSE(Access::accepts(core));
+  *output = EcMountReadResult{};
+  ASSERT_OK(std::move(first).get());
+  EXPECT_TRUE(second.get());
+  ASSERT_OK(std::move(third).get());
+  EXPECT_TRUE(fourth.get());
+  EXPECT_EQ(order, (std::vector<unsigned>{1, 2, 3, 4}));
+  EXPECT_TRUE(Access::queued(core, 0));
+  EXPECT_TRUE(Access::accepts(core));
+}
+
+TEST(TestEcFileMount, CancellingQueuedRingReadUnblocksTheNextWaiter) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  folly::CPUThreadPoolExecutor executor(1);
+  folly::CancellationSource source;
+  auto first = folly::coro::co_withCancellation(source.getToken(), Access::ringSlot(core))
+                   .scheduleOn(&executor)
+                   .start();
+  EXPECT_TRUE(Access::queued(core, 1));
+  auto next = std::async(std::launch::async, Access::waitForSlot, core);
+  EXPECT_TRUE(Access::queued(core, 2));
+  source.requestCancellation();
+  ASSERT_ERROR(std::move(first).get(), StorageClientCode::kRequestCanceled);
+  EXPECT_TRUE(Access::queued(core, 1));
+  EXPECT_FALSE(Access::accepts(core));
+  EXPECT_EQ(next.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  EXPECT_EQ(output->data.bytes()[0], 17);
+  *output = EcMountReadResult{};
+  EXPECT_TRUE(next.get());
+  EXPECT_TRUE(Access::queued(core, 0));
+  ASSERT_ERROR(blockingWait(folly::coro::co_withCancellation(source.getToken(), Access::ringSlot(core))),
+               StorageClientCode::kRequestCanceled);
+  ASSERT_OK(blockingWait(Access::ringSlot(core)));
+}
+
+TEST(TestEcFileMount, RingTimeoutDoesNotStealOrLeakTheSlot) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto start = std::chrono::steady_clock::now();
+  auto first = Access::ringSlot(core).scheduleOn(&executor).start();
+  EXPECT_TRUE(Access::queued(core, 1));
+  ASSERT_ERROR(std::move(first).get(), StorageClientCode::kResourceBusy);
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
+  EXPECT_TRUE(Access::queued(core, 0));
+  EXPECT_FALSE(Access::accepts(core));
+  *output = EcMountReadResult{};
+  ASSERT_OK(blockingWait(Access::ringSlot(core)));
+}
+
+TEST(TestEcFileMount, ShutdownWakesMixedWaitersBeforeReclaimingThePayload) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  auto output = blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  folly::CPUThreadPoolExecutor executor(1);
+  auto first = Access::ringSlot(core).scheduleOn(&executor).start();
+  auto second = std::async(std::launch::async, Access::waitForSlot, core);
+  auto third = Access::ringSlot(core).scheduleOn(&executor).start();
+  EXPECT_TRUE(Access::queued(core, 3));
+  ASSERT_OK(core->stop());
+  EXPECT_TRUE(Access::queued(core, 0));
+  ASSERT_ERROR(std::move(first).get(), StorageClientCode::kResourceBusy);
+  EXPECT_FALSE(second.get());
+  ASSERT_ERROR(std::move(third).get(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(output->data.bytes()[0], 17);
+  *output = EcMountReadResult{};
+  ASSERT_ERROR(blockingWait(Access::ringSlot(core)), StorageClientCode::kResourceBusy);
+  EXPECT_FALSE(Access::accepts(core));
+}
+
 TEST(TestEcFileMount, SynchronousWaitersRespectPayloadLifetimeAndQueueOrder) {
   using Access = EcFileMountTestAccess;
   folly::test::TemporaryDirectory temporary;
@@ -315,6 +452,101 @@ TEST(TestEcFileMount, TimeoutDoesNotStealTheSlotOrLeaveAWaiter) {
   *output = EcMountReadResult{};
   EXPECT_TRUE(Access::waitForSlot(core));
 }
+TEST(TestEcFileMount, StalledRingExecutorCannotKeepAnExpiredTurn) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  for (bool cancel : {true, false}) {
+    SCOPED_TRACE(cancel ? "cancel" : "deadline");
+    auto output = blockingWait(Access::output(core));
+    ASSERT_OK(output);
+    folly::CancellationSource source;
+    std::promise<void> parked, resume;
+    auto gate = resume.get_future().share();
+    folly::CPUThreadPoolExecutor executor(1);
+    auto first = folly::coro::co_withCancellation(source.getToken(), Access::ringSlot(core))
+                     .scheduleOn(&executor)
+                     .start();
+    EXPECT_TRUE(Access::queued(core, 1));
+    executor.add([&] {
+      parked.set_value();
+      gate.wait();
+    });
+    auto unpark = folly::makeGuard([&] { resume.set_value(); });
+    ASSERT_EQ(parked.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    // Stagger two real two-second deadlines. The head must withdraw
+    // without depending on its stalled executor to resume the coroutine.
+    if (!cancel) std::this_thread::sleep_for(std::chrono::seconds(1));
+    auto next = std::async(std::launch::async, Access::waitForSlot, core);
+    EXPECT_TRUE(Access::queued(core, 2));
+    *output = EcMountReadResult{};  // Signal the head before cancellation.
+    if (cancel) source.requestCancellation();
+    EXPECT_EQ(next.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_TRUE(next.get());
+    EXPECT_FALSE(first.isReady());
+    EXPECT_TRUE(Access::queued(core, 0));
+    EXPECT_TRUE(Access::accepts(core));
+    resume.set_value();
+    unpark.dismiss();
+    ASSERT_ERROR(std::move(first).get(),
+                 cancel ? StorageClientCode::kRequestCanceled : StorageClientCode::kResourceBusy);
+    ASSERT_OK(blockingWait(Access::ringSlot(core)));
+  }
+}
+
+TEST(TestEcFileMount, StopKeepsBorrowedRingWaitAliveThroughCancellation) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { if (core) (void)core->stop(); });
+  auto output = blockingWait(Access::output(core));
+  ASSERT_OK(output);
+  std::weak_ptr<EcFileMount> weak = core;
+  folly::CancellationSource source;
+  std::promise<void> parked, resume;
+  auto gate = resume.get_future().share();
+  {
+    folly::CPUThreadPoolExecutor executor(1);
+    auto first = folly::coro::co_withCancellation(source.getToken(), Access::borrowRingSlot(*core))
+                     .scheduleOn(&executor)
+                     .start();
+    EXPECT_TRUE(Access::queued(core, 1));
+    executor.add([&] {
+      parked.set_value();
+      gate.wait();
+    });
+    auto unpark = folly::makeGuard([&] { resume.set_value(); });
+    ASSERT_EQ(parked.get_future().wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    ASSERT_OK(core->stop());
+    EXPECT_EQ(output->data.bytes()[0], 17);
+    *output = EcMountReadResult{};
+    core.reset();
+    EXPECT_FALSE(weak.expired());
+    source.requestCancellation();
+    EXPECT_FALSE(first.isReady());
+    auto retained = weak.lock();
+    ASSERT_TRUE(retained);
+    EXPECT_TRUE(Access::queued(retained, 0));
+    EXPECT_FALSE(Access::accepts(retained));
+    retained.reset();
+    resume.set_value();
+    unpark.dismiss();
+    ASSERT_ERROR(std::move(first).get(), StorageClientCode::kRequestCanceled);
+  }
+  EXPECT_TRUE(weak.expired());
+}
+
 TEST(TestEcFileMount, TerminalHistoryDoesNotConsumeActiveQuotaAndNamesNeverRepeat) {
   // Exercise real exclusive files/fsync/index updates, with synthetic terminal
   // observations. Actual Meta/TCP cleanup is covered by the mount acceptance.

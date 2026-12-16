@@ -8,8 +8,10 @@
 #include <optional>
 #include <span>
 #include <sys/types.h>
+#include <type_traits>
 
 #include "EcFileMount.h"
+#include "EcFuseRead.h"
 #include "fbs/storage/EcIntegrity.h"
 
 namespace hf3fs::fuse {
@@ -239,10 +241,44 @@ class EcRingReadBatch {
   bool hasGaps_ = false;
 };
 
+// One ring read, possibly serving several SQEs, holds a single mount
+// admission from open through close. A write keeps its original Try path.
+// The queue owns no user buffer, SQE, or mount job while waiting.
+class EcRingOperation {
+ public:
+  explicit EcRingOperation(EcFileMount &mount)
+      : mount_(mount) {}
+  EcRingOperation(const EcRingOperation &) = delete;
+  CoTryTask<EcMountOpenResult> open(const meta::Inode &inode, const flat::UserInfo &user, int flags) {
+    if (flags != O_RDONLY) co_return co_await mount_.open(inode, user, flags);
+    CO_RETURN_ON_ERROR(validateEcMountOpenFlags(flags, false));
+    auto object = ecReadObject(inode);
+    CO_RETURN_ON_ERROR(object);
+    auto held = co_await mount_.admitRingRead();
+    CO_RETURN_ON_ERROR(held);
+    slot_ = std::move(*held);
+    co_return co_await mount_.postOpen(slot_, *object, user, flags);
+  }
+  CoTryTask<EcMountReadResult> read(EcMountHandle h, flat::UserInfo user, uint64_t off, uint64_t len, bool shorten) {
+    return mount_.postRead(slot_, h, std::move(user), off, len, shorten, true);
+  }
+  CoTryTask<uint64_t> write(EcMountHandle h, flat::UserInfo user, uint64_t off, std::span<const uint8_t> bytes) {
+    return mount_.write(h, std::move(user), off, bytes);
+  }
+  CoTryTask<Void> releaseRing(EcMountHandle h, flat::UserInfo user) {
+    if (!slot_) return mount_.releaseRing(h, std::move(user));
+    return mount_.postClose(std::move(slot_), h, std::move(user));
+  }
+
+ private:
+  EcFileMount &mount_;
+  std::shared_ptr<EcFileMount::Admission> slot_;
+};
+
 // The default independently opens each SQE. A read batch explicitly shares
 // one open, snapshot and close. Both retain registered buffers through join.
 template <class Mount, class ObserveLength, class ReportCloseFailure>
-CoTask<ssize_t> runEcRingSqe(Mount &mount,
+CoTask<ssize_t> runEcRingSqe(Mount &source,
                             const meta::Inode &inode,
                             const flat::UserInfo &user,
                             bool forRead,
@@ -254,6 +290,7 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
                             const EcRingReadBatch *batch = nullptr) {
   if (batch && (!forRead || batch->stopsAtHole() != forbidReadHoles || batch->count() < 2 || batch->offset() != offset))
     co_return -ssize_t(StatusCode::kInvalidArg);
+  std::conditional_t<std::is_same_v<Mount, EcFileMount>, EcRingOperation, Mount &> mount(source);
   auto opened = co_await mount.open(inode, user, forRead ? O_RDONLY : O_WRONLY);
   if (!opened) co_return -ssize_t(opened.error().code());
   ssize_t result;

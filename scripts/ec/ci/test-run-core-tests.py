@@ -359,7 +359,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             next(case for case in failed["cases"] if case["name"] == name)["failed"] = True
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
-        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 44)
+        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 50)
         self.assertIn("TestEcFileMount.RingReadWaitsForThePriorPayloadBeforeOpening", RUNNER.FUSE_CASES)
         for cases, test_filter in ((RUNNER.META_CASES, RUNNER.META_FILTER),
                                    (RUNNER.FUSE_CASES, RUNNER.FUSE_FILTER)):

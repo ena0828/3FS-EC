@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <folly/experimental/coro/Timeout.h>
 #include <folly/logging/xlog.h>
 
 #include "EcFuseRead.h"
@@ -127,13 +128,13 @@ Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit(AdmissionMode
   auto pos = waiters_.end();
   auto remove = folly::makeGuard([&] {
     if (pos != waiters_.end()) waiters_.erase(pos);
-    if (!active_ && !waiters_.empty()) waiters_.front().notify_one();
+    wakeNext(lock);
   });
   if (active_ || !deferredCloses_.empty() || !waiters_.empty()) {
     if (mode != AdmissionMode::Wait) return makeError(StorageClientCode::kResourceBusy);
     const auto deadline = std::chrono::steady_clock::now() + time_;
     pos = waiters_.emplace(waiters_.end());
-    pos->wait_until(lock, deadline, [&] {
+    pos->sync.wait_until(lock, deadline, [&] {
       return closing_ || (!active_ && deferredCloses_.empty() && pos == waiters_.begin());
     });
     if (closing_ || std::chrono::steady_clock::now() >= deadline) return makeError(StorageClientCode::kResourceBusy);
@@ -145,19 +146,100 @@ Result<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admit(AdmissionMode
   active_ = true;
   return lease;
 }
-void EcFileMount::relinquish() noexcept {
-  std::lock_guard lock(mutex_);
-  active_ = false;
-  if (!deferredCloses_.empty())
+// The timer and the caller can cancel while the ring executor is busy,
+// even after the head has been signalled. Withdraw here so that a stalled
+// continuation cannot keep a free slot past its deadline. The callback
+// unregisters before this child task returns to the queue owner's frame.
+CoTask<void> EcFileMount::waitRing(Waiters::iterator &pos, std::shared_ptr<folly::coro::Baton> ready) {
+  const auto token = co_await folly::coro::co_current_cancellation_token;
+  folly::CancellationCallback withdraw(token, [this, &pos, &ready] {
+    auto signal = ready;  // post() may resume us inline and destroy the frame.
+    {
+      std::unique_lock lock(mutex_);
+      waiters_.erase(pos);
+      pos = waiters_.end();
+      wakeNext(lock);
+    }
+    signal->post();
+  });
+  co_await *ready;
+}
+CoTryTask<std::shared_ptr<EcFileMount::Admission>> EcFileMount::admitRingRead() {
+  auto self = shared_from_this();  // stop() may complete while the executor is parked.
+  const auto cancel = co_await folly::coro::co_current_cancellation_token;
+  const auto deadline = std::chrono::steady_clock::now() + time_;
+  std::unique_lock lock(mutex_);
+  if (closing_) co_return makeError(StorageClientCode::kResourceBusy);
+  auto pos = waiters_.end();
+  auto remove = folly::makeGuard([&] {
+    if (!lock.owns_lock()) lock.lock();
+    if (pos != waiters_.end()) waiters_.erase(pos);
+    wakeNext(lock);
+  });
+  if (active_ || !deferredCloses_.empty() || !waiters_.empty()) {
+    // Each claimed ring worker can own at most one waiting read. No
+    // additional job, payload or durable session is created while waiting.
+    pos = waiters_.emplace(waiters_.end());
+    while (!closing_ && (active_ || !deferredCloses_.empty() || pos != waiters_.begin())) {
+      if (cancel.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+      auto ready = pos->async = std::make_shared<folly::coro::Baton>();
+      lock.unlock();
+      const auto left = deadline - std::chrono::steady_clock::now();
+      if (left <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kResourceBusy);
+      try {
+        co_await folly::coro::timeout(waitRing(pos, std::move(ready)), std::chrono::ceil<folly::HighResDuration>(left));
+      } catch (const folly::FutureTimeout &) {
+        co_return makeError(StorageClientCode::kResourceBusy);
+      } catch (const OperationCancelled &) {
+        co_return makeError(StorageClientCode::kRequestCanceled);
+      }
+      // A deferred close can take priority while the executor resumes us.
+      lock.lock();
+      if (cancel.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+      if (pos == waiters_.end()) co_return makeError(StorageClientCode::kResourceBusy);
+    }
+  }
+  if (cancel.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  if (closing_ || state_->poisoned() || std::chrono::steady_clock::now() >= deadline)
+    co_return makeError(StorageClientCode::kResourceBusy);
+  auto lease = std::make_shared<Admission>(std::move(self));
+  active_ = true;
+  co_return lease;
+}
+void EcFileMount::wakeNext(std::unique_lock<std::mutex> &lock) noexcept {
+  if (active_ || closing_) return;
+  if (!deferredCloses_.empty()) {
     changed_.notify_one();
-  else if (!waiters_.empty())
-    waiters_.front().notify_one();
+  } else if (!waiters_.empty()) {
+    auto &next = waiters_.front();
+    if (!next.async) return next.sync.notify_one();
+    // A continuation may run inline. Never resume it under mutex_ or
+    // retain a reference to its list node after releasing the lock.
+    auto signal = std::move(next.async);
+    lock.unlock();
+    signal->post();
+  }
+}
+void EcFileMount::relinquish() noexcept {
+  std::unique_lock lock(mutex_);
+  active_ = false;
+  wakeNext(lock);
 }
 void EcFileMount::beginShutdown() noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   closing_ = true;
-  for (auto &waiter : waiters_) waiter.notify_one();
+  for (auto &waiter : waiters_) waiter.sync.notify_one();
   changed_.notify_all();
+  // No further enrollment is possible. Extract one signal at a time
+  // without allocating or keeping an iterator across a callback.
+  for (;;) {
+    auto it = std::find_if(waiters_.begin(), waiters_.end(), [](auto &w) { return bool(w.async); });
+    if (it == waiters_.end()) break;
+    auto signal = std::move(it->async);
+    lock.unlock();
+    signal->post();
+    lock.lock();
+  }
 }
 void EcFileMount::drainClose(DeferredClose &pending) {
   // Neither FUSE nor the ring can retry this handle. Use the same session
@@ -460,6 +542,12 @@ CoTryTask<EcMountOpenResult> EcFileMount::open(meta::Inode inode, flat::UserInfo
   if (!object) return failed<EcMountOpenResult>(std::move(object.error()));
   auto held = admit(mode);
   if (!held) return failed<EcMountOpenResult>(std::move(held.error()));
+  return postOpen(std::move(*held), *object, std::move(u), flags);
+}
+CoTryTask<EcMountOpenResult> EcFileMount::postOpen(std::shared_ptr<Admission> held,
+                                                   meta::EcObjectRef object,
+                                                   flat::UserInfo u,
+                                                   int flags) {
   EcMountOpenRecord r;
   r.flags = flags;
   r.request.user = u;
@@ -467,11 +555,11 @@ CoTryTask<EcMountOpenResult> EcFileMount::open(meta::Inode inode, flat::UserInfo
   r.request.client = ClientId(state_->clientNamespace());
   r.request.uuid = Uuid::random();
   r.request.session = Uuid::random();
-  r.request.object = *object;
+  r.request.object = object;
   r.request.resolveBirth = true;
   r.request.rights = rights(flags);
   auto self = shared_from_this();
-  return post<EcMountOpenResult>(*held, [self, r = std::move(r), u = std::move(u)](auto) mutable {
+  return post<EcMountOpenResult>(std::move(held), [self, r = std::move(r), u = std::move(u)](auto) mutable {
     return self->openOwned(std::move(r), std::move(u));
   });
 }
@@ -510,10 +598,26 @@ CoTryTask<EcMountReadResult> EcFileMount::read(EcMountHandle h,
                                                AdmissionMode mode) {
   auto held = admit(mode);
   if (!held) return failed<EcMountReadResult>(std::move(held.error()));
+  return postRead(std::move(*held), h, std::move(u), off, len, shortWindow, false);
+}
+CoTryTask<EcMountReadResult> EcFileMount::postRead(std::shared_ptr<Admission> held,
+                                                   EcMountHandle h,
+                                                   flat::UserInfo u,
+                                                   uint64_t off,
+                                                   uint64_t len,
+                                                   bool shortWindow,
+                                                   bool ring) {
   auto self = shared_from_this();
   return post<EcMountReadResult>(
-      *held,
-      [self, h, u = std::move(u), off, len, shortWindow](auto lease) mutable -> Result<EcMountReadResult> {
+      std::move(held),
+      [self, h, u = std::move(u), off, len, shortWindow, ring](auto admission) mutable -> Result<EcMountReadResult> {
+        // The ring keeps admission through close. The output therefore
+        // needs its own lifetime marker for reapCompleted() before close.
+        struct Delivery {
+          std::shared_ptr<Admission> slot;
+        };
+        std::shared_ptr<void> lease = admission;
+        if (ring) lease = std::make_shared<Delivery>(Delivery{std::move(admission)});
         CHECK_RESULT(s, self->find(h, u));
         if (!(h.rights & meta::kEcSessionRead)) return makeError(MetaCode::kNoPermission);
         if (s->debt) return makeError(StorageClientCode::kResourceBusy);
@@ -771,8 +875,11 @@ CoTryTask<Void> EcFileMount::releaseImpl(EcMountHandle h, flat::UserInfo u, Admi
     }
     return failed<Void>(std::move(held.error()));
   }
+  return postClose(std::move(*held), h, std::move(u));
+}
+CoTryTask<Void> EcFileMount::postClose(std::shared_ptr<Admission> held, EcMountHandle h, flat::UserInfo u) {
   auto self = shared_from_this();
-  return post<Void>(*held, [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
+  return post<Void>(std::move(held), [self, h, u = std::move(u)](auto) mutable -> Result<Void> {
     CHECK_RESULT(s, self->find(h, u));
     return self->closeSession(*s, std::move(u));
   });

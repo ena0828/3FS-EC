@@ -114,6 +114,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
 
  private:
   friend struct EcFileMountTestAccess;
+  friend class EcRingOperation;
   struct Session {
     EcMountOpenRecord original;
     std::filesystem::path directory;
@@ -162,6 +163,16 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
     ~Admission() { core->relinquish(); }
   };
   Result<std::shared_ptr<Admission>> admit(AdmissionMode = AdmissionMode::Try);
+  // Both kinds of waiter share arrival order. A wakeup transfers no
+  // ownership. Only the head may claim a free slot under mutex_.
+  struct Waiter {
+    std::condition_variable sync;
+    std::shared_ptr<folly::coro::Baton> async;
+  };
+  using Waiters = std::list<Waiter>;
+  CoTask<void> waitRing(Waiters::iterator &, std::shared_ptr<folly::coro::Baton>);
+  CoTryTask<std::shared_ptr<Admission>> admitRingRead();
+  void wakeNext(std::unique_lock<std::mutex> &) noexcept;
   void relinquish() noexcept;
   void beginShutdown() noexcept;
   struct DeferredClose {
@@ -170,6 +181,15 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   };
   void drainClose(DeferredClose &);
   CoTryTask<Void> releaseImpl(EcMountHandle, flat::UserInfo, AdmissionMode, bool consumed);
+  CoTryTask<EcMountOpenResult> postOpen(std::shared_ptr<Admission>, meta::EcObjectRef, flat::UserInfo, int);
+  CoTryTask<EcMountReadResult> postRead(std::shared_ptr<Admission>,
+                                         EcMountHandle,
+                                         flat::UserInfo,
+                                         uint64_t offset,
+                                         uint64_t length,
+                                         bool shortWindow,
+                                         bool ring);
+  CoTryTask<Void> postClose(std::shared_ptr<Admission>, EcMountHandle, flat::UserInfo);
   template <class T>
   static CoTryTask<T> failed(Status s) {
     co_return makeError(std::move(s));
@@ -263,7 +283,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
   std::mutex mutex_, stopMutex_;
   // mutex_ protects admission, shutdown and job publication together.
   bool active_ = false, closing_ = false;
-  std::list<std::condition_variable> waiters_;
+  Waiters waiters_;
   std::list<DeferredClose> deferredCloses_;
   std::condition_variable changed_;
   std::shared_ptr<JobBase> queued_;
