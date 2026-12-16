@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "fuse/EcFileMount.h"
+#include "fuse/EcRingIo.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::fuse {
@@ -208,6 +209,46 @@ TEST(TestEcFileMount, DroppedWaiterStillJoinsOwnedWorkerAndHeldOutputKeepsAdmiss
   EXPECT_EQ(output->data.bytes()[0], 17);
   secondCleanup.dismiss();
 }
+TEST(TestEcFileMount, RingReadWaitsForThePriorPayloadBeforeOpening) {
+  using Access = EcFileMountTestAccess;
+  using folly::coro::blockingWait;
+  folly::test::TemporaryDirectory temporary;
+  ASSERT_EQ(::chmod(temporary.path().c_str(), 0700), 0);
+  auto state = EcFileMountState::open(
+      {std::filesystem::path(temporary.path().string()) / "state", "cluster", true, 2, Uuid::zero()});
+  ASSERT_OK(state);
+  auto core = Access::local(*state);
+  auto cleanup = folly::makeGuard([&] { (void)core->stop(); });
+  // A valid EC layout reaches mount admission. The reserved inode makes
+  // the worker reject the open locally, before reserving a session or RPC.
+  flat::UserInfo user{flat::Uid(123), flat::Gid(321)};
+  meta::EcManifestLayoutV1 ec;
+  ec.incarnation = Uuid::random();
+  meta::Layout layout;
+  layout.chains = ec;
+  meta::Inode inode{meta::InodeId::root(), {meta::File{layout}, meta::Acl{user.uid, user.gid, meta::Permission{0600}}}};
+  std::array<uint8_t, 2> destination{17, 19};
+  auto run = [&] {
+    return blockingWait(runEcRingSqe(*core, inode, user, true, 0, destination, false,
+                                     [](std::optional<uint64_t>) { ADD_FAILURE() << "unexpected delivery"; },
+                                     [] { ADD_FAILURE() << "unexpected cleanup"; }));
+  };
+  ASSERT_EQ(run(), -ssize_t(StatusCode::kInvalidArg));
+  auto held = blockingWait(Access::output(core));
+  ASSERT_OK(held);
+  auto second = std::async(std::launch::async, run);
+  EXPECT_TRUE(Access::queued(core, 1));
+  EXPECT_EQ(second.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  EXPECT_EQ(held->data.bytes()[0], 17);
+  *held = EcMountReadResult{};
+  EXPECT_EQ(second.get(), -ssize_t(StatusCode::kInvalidArg));
+  EXPECT_EQ(destination, (std::array<uint8_t, 2>{17, 19}));
+  EXPECT_TRUE(Access::accepts(core));
+  auto sessions = (*state)->sessions();
+  ASSERT_OK(sessions);
+  EXPECT_TRUE(sessions->empty());
+}
+
 TEST(TestEcFileMount, SynchronousWaitersRespectPayloadLifetimeAndQueueOrder) {
   using Access = EcFileMountTestAccess;
   folly::test::TemporaryDirectory temporary;

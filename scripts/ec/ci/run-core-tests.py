@@ -213,6 +213,7 @@ FUSE_CASES = (
     "TestEcFuseShutdown.FullClaimedBatchDrainsBeforeOwnedJoinAndStopsFurtherClaims",
     "TestEcFileMount.DurableNamespaceExclusiveStateAndUnsupportedFlags",
     "TestEcFileMount.DroppedWaiterStillJoinsOwnedWorkerAndHeldOutputKeepsAdmission",
+    "TestEcFileMount.RingReadWaitsForThePriorPayloadBeforeOpening",
     "TestEcFileMount.SynchronousWaitersRespectPayloadLifetimeAndQueueOrder",
     "TestEcFileMount.ShutdownWakesAllWaitersWithoutReclaimingHeldOutput",
     "TestEcFileMount.TimeoutDoesNotStealTheSlotOrLeaveAWaiter",
