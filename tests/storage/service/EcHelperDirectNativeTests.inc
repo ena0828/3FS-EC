@@ -851,6 +851,65 @@ TEST_F(TestEcNativeRepairService, HelperDirectMissingPredecessorAndDuplicateHave
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcNativeRepairService, DirectRejectsMalformedRetriesAndDamagedOutputsBeforeTargetContact) {
+  auto value = prepare({0, 11}, kEcIntegrityBlockBytes);
+  ASSERT_OK(value);
+  ASSERT_OK(beginDirect(*value));
+  armDirect(*value);
+  auto wire = directRequest(*value);
+  ASSERT_OK(wire);
+
+  // Enter the server directly. Client-side request checks must not account
+  // for these rejections. No rejected request may seed a subsequent attempt.
+  auto &op = components_->storageOperator;
+  for (int n = 0; n != 3; ++n) {
+    auto malformed = *wire;
+    if (n == 0) malformed.activeTargetMask = 0;
+    if (n == 1) malformed.sourceRouteVersions[9] = ChainVer{};
+    if (n == 2) malformed.packet.outputs[1].data.front() ^= 1;
+    auto rejected = blockingWait(op.executeEcHelperDirect(malformed, net::Address::TCP));
+    ASSERT_OK(rejected);
+    ASSERT_ERROR(rejected->result, StatusCode::kInvalidArg);
+  }
+
+  // A valid predecessor proves who supplied the partial sum. The tenth
+  // contribution must still expose a wrong result, even for a masked target.
+  for (uint8_t mask : {1, 2, 3}) {
+    auto input = *wire;
+    input.activeTargetMask = mask;
+    for (uint8_t i = 0; i != 9; ++i) {
+      auto step = EcRepairBlockCore::advance(*value->plan, i, repairBlock(input.packet),
+          repair_test::blockBytes(value->data, value->plan->input().sources[i], 0));
+      ASSERT_OK(step);
+      auto packet = helperPacket(std::move(*step));
+      if (i == 8) {
+        for (uint8_t j = 0; j != 2; ++j) {
+          auto bad = input;
+          bad.packet = packet;
+          bad.packet.outputs[j].data.back() ^= 1;
+          auto proof = ec_helper_direct_detail::stamp(*helperKey_, *value->plan, input, bad.packet, 1000);
+          ASSERT_OK(proof);
+          bad.predecessor = std::move(*proof);
+          ASSERT_OK(verifyEcHelperDirectPredecessor(*helperKey_, *value->plan, bad, 1000));
+          auto rejected = blockingWait(op.executeEcHelperDirect(bad, net::Address::TCP));
+          ASSERT_OK(rejected);
+          ASSERT_ERROR(rejected->result, StatusCode::kDataCorruption);
+        }
+        break;
+      }
+      auto proof = ec_helper_direct_detail::stamp(*helperKey_, *value->plan, input, packet, 1000);
+      ASSERT_OK(proof);
+      input.packet = std::move(packet);
+      input.predecessor = std::move(*proof);
+    }
+  }
+  EXPECT_TRUE(directTrace().prefixQueries.empty());
+  EXPECT_TRUE(directTrace().appendAttempts.empty());
+  ASSERT_OK(blockingWait(client_->executeEcHelperDirect(*wire, control())));
+  EXPECT_EQ(directTrace().appends.size(), 2u);
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+}
+
 TEST_F(TestEcNativeRepairService, DirectSameBlockRetriesRequireTheirOwnContextAndTargetMask) {
   auto value = prepare({0, 11}, 31);
   ASSERT_OK(value);

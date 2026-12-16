@@ -140,6 +140,58 @@ TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreserve
   }
 }
 
+TEST(TestEcHelperDirectAuthorization, OptionalDelegationSlotsMatchFullBinaryComparison) {
+  const auto reference = [](const EcHelperDirectDelegation &delegation) {
+    serde::Out<DownwardBytes<net::Allocator<>>> out;
+    const auto slots = [&](const auto &grants) {
+      out.arrayBegin();
+      for (auto it = grants.rbegin(); it != grants.rend(); ++it) {
+        std::optional<EcCapabilityV2> slot;
+        if (serde::serialize(*it) != serde::serialize(EcCapabilityV2{})) slot = *it;
+        serde::serialize(slot, out);
+      }
+      out.arrayEnd(2);
+    };
+    out.arrayBegin();
+    serde::serialize(delegation.directGrant, out);
+    slots(delegation.queryGrants);
+    slots(delegation.appendGrants);
+    out.arrayEnd(3);
+    return out.bytes().toString();
+  };
+  const auto check = [&](const EcHelperDirectDelegation &d) {
+    const auto encoded = serde::serialize(d);
+    EXPECT_TRUE(encoded == reference(d));
+    EXPECT_EQ(serde::serializeLength(d), encoded.size());
+  };
+  check(EcHelperDirectDelegation{});
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  for (auto missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    auto data = repair_test::makeData(31, missing, 2);
+    auto r = request(data, **key);
+    ASSERT_OK(r);
+    check(r->delegation);
+    for (size_t index = 0; index != 2; ++index) {
+      for (bool append : {false, true}) {
+        auto copy = r->delegation;
+        auto &slot = (append ? copy.appendGrants : copy.queryGrants)[index];
+        // Preserve a non-empty opaque signature with entirely default claims.
+        slot = r->delegation.appendGrants[0];
+        slot.claims = {};
+        check(copy);
+        slot = {};
+        slot.claims.grantId = Uuid::random();
+        check(copy);
+        slot = {};
+        ++slot.claims.expiresAtSeconds;
+        check(copy);
+      }
+    }
+  }
+}
+
 TEST(TestEcHelperDirectAuthorization, DirectRolesEachBindTheirOwnTargetDescriptor) {
   folly::test::TemporaryDirectory directory;
   auto key = keyFile(directory.path());
