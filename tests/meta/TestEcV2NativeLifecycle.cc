@@ -692,7 +692,7 @@ struct ControlFailure {
     EcTreeSourcePinIntent pin;
     EcFileTreeTxnBudget::Profile profile = EcFileTreeTxnBudget::Profile::Repair;
     std::shared_ptr<PublicationReadGate> delayNext;
-    bool timeout = false;
+    std::optional<status_code_t> withheldError;
     size_t withhold = 12;
     std::vector<std::pair<size_t, size_t>> beforeReply;
     std::optional<EcV2DrainObservation> withheld;
@@ -1086,8 +1086,8 @@ class ControlFailureStorageService : public storage::StorageService {
         delayed = std::exchange(probe->delayNext, nullptr);
         if (index == probe->withhold) {
           probe->withheld = EcV2DrainObservation{req, *response->result};
-          if (probe->timeout) {
-            response->result = makeError(StorageClientCode::kTimeout);
+          if (probe->withheldError) {
+            response->result = makeError(*probe->withheldError);
             co_return response;
           }
           co_return makeError(StatusCode::kNotImplemented, "test withholding a real source revoke ACK");

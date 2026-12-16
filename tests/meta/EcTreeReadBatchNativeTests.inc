@@ -7,9 +7,27 @@ class TestEcTreeReadBatch : public TestEcFileNativeWrite {
     TestEcFileNativeWrite::SetUp();
     expectedWork_ = ExpectedWork::SessionReadWrite;
   }
+  void releaseWithPeer(std::optional<status_code_t> endpointFault);
 };
 
 TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersReceipts) {
+  releaseWithPeer(std::nullopt);
+}
+
+TEST_F(TestEcTreeReadBatch, UsesTheCommittedPeerReceiptAfterALostReply) {
+  releaseWithPeer(StorageClientCode::kTimeout);
+}
+
+TEST_F(TestEcTreeReadBatch, UsesTheCommittedPeerReceiptAfterBusy) {
+  releaseWithPeer(StorageClientCode::kResourceBusy);
+}
+
+TEST_F(TestEcTreeReadBatch, PeerReceiptDoesNotMaskCorruption) {
+  releaseWithPeer(StatusCode::kDataCorruption);
+}
+
+void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointFault) {
+  SCOPED_TRACE(endpointFault.value_or(0));
   using Catalog = EcFileTreeReadCatalog;
   using Fault = ReceiptCommitEngine::Fault;
   using Events = std::vector<std::pair<size_t, size_t>>;
@@ -84,6 +102,7 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
     return std::exchange(probe->beforeReply, Events{});
   };
   std::array<std::string, 12> saved;
+  std::optional<EcV2DrainObservation> lostAtTen;
   auto check = [&](size_t count) {
     const bool done = count == 12;
     auto raw = kv_->createReadWriteTransaction();
@@ -112,9 +131,15 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
     if (count == 10 || done) {
       std::lock_guard lock(controlFault_.mutex);
       ASSERT_TRUE(probe->withheld);
-      const auto &lost = *probe->withheld;
+      if (!lostAtTen) lostAtTen = *probe->withheld;
+      const auto &lost = *lostAtTen;
       ASSERT_OK(EcVerifiedDrainAck::verify(**key, d, 10, lost.request, lost.ack));
       if (done) EXPECT_NE(lost.request.claims.nonce, d.observations[10]->request.claims.nonce);
+      if (done && endpointFault) {
+        const auto &duplicate = *probe->withheld;
+        ASSERT_OK(EcVerifiedDrainAck::verify(**key, d, 5, duplicate.request, duplicate.ack));
+        EXPECT_NE(duplicate.request.claims.nonce, d.observations[5]->request.claims.nonce);
+      }
     }
     auto session = blockingWait(EcFileSessionCatalog::get(tx, close.object, open.session, intent.owner));
     ASSERT_OK(session);
@@ -160,7 +185,7 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
     std::lock_guard lock(controlFault_.mutex);
     probe->delayNext = gate;
     probe->withhold = 10;
-    probe->timeout = true;
+    probe->withheldError = StorageClientCode::kTimeout;
   }
   auto slow = std::async(std::launch::async, [&] { return blockingWait(meta_->releaseEcTreeRead(release)); });
   auto unblock = folly::makeGuard([&] { gate->release.post(); });
@@ -171,16 +196,29 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
   ASSERT_NO_FATAL_FAILURE(check(10));
   {
     std::lock_guard lock(controlFault_.mutex);
-    probe->withhold = 12;
+    probe->withhold = endpointFault ? 5 : 12;
+    probe->withheldError = endpointFault;
   }
   gate->release.post();
   unblock.dismiss();
   auto result = slow.get();
+  if (endpointFault == StatusCode::kDataCorruption) {
+    ASSERT_ERROR(result, StatusCode::kDataCorruption);
+    ASSERT_EQ(takeEvents(), (Events{{5, 10}}));
+    ASSERT_NO_FATAL_FAILURE(check(10));
+    result = blockingWait(meta_->releaseEcTreeRead(release));
+  }
   ASSERT_OK(result);
   ASSERT_EQ(result->record.state, EcTreeReadState::Released);
-  // 4..7 overlap. Refresh from the committed batch, skip 8 and 9, and
-  // obtain a new observation for 10. Never overwrite the peer's receipts.
-  ASSERT_EQ(takeEvents(), (Events{{5, 10}, {6, 10}, {7, 10}, {10, 10}, {11, 10}}));
+  // The first flush sees the peer's 4..9. Even after a lost ACK at 5,
+  // no reply for 10 is durable and a new exchange is still necessary.
+  Events expected{{10, 10}, {11, 10}};
+  if (!endpointFault) {
+    expected.insert(expected.begin(), {{5, 10}, {6, 10}, {7, 10}});
+  } else if (endpointFault != StatusCode::kDataCorruption) {
+    expected.emplace(expected.begin(), 5, 10);
+  }
+  ASSERT_EQ(takeEvents(), expected);
   ASSERT_NO_FATAL_FAILURE(check(12));
   release.uuid = Uuid::random();
   auto replay = blockingWait(metaClient_->releaseEcTreeRead(release));
@@ -198,4 +236,5 @@ TEST_F(TestEcTreeReadBatch, ReplaysAmbiguousCommitsAndKeepsTheOtherReleasersRece
     ASSERT_LT(now, grant.expiresAtSeconds);
   }
   RecordProperty("tree_read_receipts", "discard 0, lost commit 4, concurrent timeout 10, released 12");
+  RecordProperty("tree_read_peer_status", static_cast<int>(endpointFault.value_or(0)));
 }
