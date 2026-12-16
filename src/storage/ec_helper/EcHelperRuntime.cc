@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 
+#include "common/utils/LogCommands.h"
+
 namespace hf3fs::storage {
 
 Result<std::unique_ptr<EcHelperRuntime>> EcHelperRuntime::create(const net::Client::Config &config,
@@ -10,12 +12,24 @@ Result<std::unique_ptr<EcHelperRuntime>> EcHelperRuntime::create(const net::Clie
   if (!key) return makeError(StatusCode::kInvalidConfig, "helper key is missing");
   auto result = std::unique_ptr<EcHelperRuntime>(new EcHelperRuntime(config, std::move(key)));
   RETURN_ON_ERROR(result->messenger.start("EcHelper"));
+  // Each admitted RPC can await a child on this very server. Leave room
+  // for one child per parent to reach the nonblocking admission check.
+  // Clock probes, storage I/O and revocation never use these frames.
+  auto &dispatch = result->dispatchConfig_;
+  dispatch.set_threads_num(2);
+  dispatch.set_coroutines_num(2 * kMaxAdmitted);
+  dispatch.set_queue_size(4096);  // default Processor::max_processing_requests_num
+  result->dispatchPool_ = std::make_unique<DynamicCoroutinesPool>(dispatch, "EcHelperRpc");
+  RETURN_ON_ERROR(result->dispatchPool_->start());
   return result;
 }
 EcHelperRuntime::~EcHelperRuntime() { stopAndJoin(); }
 void EcHelperRuntime::stopAndJoin() {
   if (stopped_.test_and_set()) return;
   sessions->closeAndWait();
+  if (dispatchPool_) {
+    LOG_COMMAND(INFO, "Stop helper RPC dispatch", dispatchPool_->stopAndJoin());
+  }
   executor.join();
   messenger.stopAndJoin();
 }
@@ -30,7 +44,7 @@ Result<Void> EcHelperRuntime::enterBlock(const std::string &key, uint16_t bit, u
   // admission here. Direct delivery's bounded prefix waits yield the executor
   // outside this mutex; they never occupy a disk-worker resource.
   if (it == activeBlocks_.end()) {
-    if (activeBlocks_.size() >= 64) return makeError(StorageClientCode::kResourceBusy);
+    if (activeBlocks_.size() >= kMaxAdmitted) return makeError(StorageClientCode::kResourceBusy);
     activeBlocks_.emplace(key, Window{bit});
   } else
     it->second.blocks |= bit;

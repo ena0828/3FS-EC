@@ -90,6 +90,15 @@ struct Components {
     if (methodId == StorageSerde<>::syncStartMethodId || methodId == StorageSerde<>::getAllChunkMetadataMethodId) {
       return syncPool;
     }
+    // Awaiting a recursive helper retains a dispatch frame even while the
+    // CPU thread is free. It must not consume the last frame for its own
+    // probe, Query/Append or a concurrent scope drain.
+    if (methodId == StorageSerde<>::executeEcHelperMethodId ||
+        methodId == StorageSerde<>::executeEcHelperDirectMethodId ||
+        methodId == StorageSerde<>::executeClockedEcHelperMethodId ||
+        methodId == StorageSerde<>::executeClockedEcHelperDirectMethodId) {
+      if (auto *pool = storageOperator.ecHelperDispatchPool()) return *pool;
+    }
     return defaultPool;
   }
 

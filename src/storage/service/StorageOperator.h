@@ -110,6 +110,9 @@ class StorageOperator {
   Result<Void> init(uint32_t numberOfDisks);
 
   Result<Void> stopAndJoin();
+  DynamicCoroutinesPool *ecHelperDispatchPool() const {
+    return ecHelpers_ ? ecHelpers_->dispatchPool() : nullptr;
+  }
 
   CoTryTask<BatchReadRsp> batchRead(ServiceRequestContext &requestCtx,
                                     const BatchReadReq &req,

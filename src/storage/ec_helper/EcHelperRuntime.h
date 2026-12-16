@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "client/storage/StorageMessenger.h"
+#include "common/utils/DynamicCoroutinesPool.h"
 #include "common/utils/Semaphore.h"
 #include "fbs/storage/EcIntegrity.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
@@ -22,10 +23,12 @@ namespace hf3fs::storage {
 // admission or drain while occupying a disk worker or the control executor.
 class EcHelperRuntime {
  public:
+  static constexpr uint32_t kMaxAdmitted = 64;
   static Result<std::unique_ptr<EcHelperRuntime>> create(const net::Client::Config &config,
                                                          std::unique_ptr<EcHelperKey> key);
   ~EcHelperRuntime();
   void stopAndJoin();  // Call outside this executor and the network proc pool.
+  DynamicCoroutinesPool *dispatchPool() const { return dispatchPool_.get(); }
   Result<Void> enterBlock(const std::string &planAndHop, uint16_t blockBit, uint8_t limit);
   void leaveBlock(const std::string &planAndHop, uint16_t blockBit) noexcept;
   // The successor watches its fixed active mask throughout one admission.
@@ -41,7 +44,7 @@ class EcHelperRuntime {
 
   const std::unique_ptr<const EcHelperKey> key;
   EcHelperClockSamples clockSamples;
-  Semaphore budget{64, 64};
+  Semaphore budget{kMaxAdmitted, kMaxAdmitted};
   std::shared_ptr<EcWorkerSessions> sessions = std::make_shared<EcWorkerSessions>();
   folly::CPUThreadPoolExecutor executor{2};
   client::StorageMessenger messenger;
@@ -51,6 +54,8 @@ class EcHelperRuntime {
       : key(std::move(value)),
         messenger(config) {}
   std::atomic_flag stopped_{};
+  DynamicCoroutinesPool::Config dispatchConfig_;
+  std::unique_ptr<DynamicCoroutinesPool> dispatchPool_;
   std::mutex windowMutex_;
   struct Window {
     uint16_t blocks;
