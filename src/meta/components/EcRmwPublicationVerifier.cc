@@ -14,6 +14,7 @@
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "meta/store/EcSharedRepairCatalog.h"
+#include "meta/store/EcV2LifecycleUtils.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 #include "storage/ec_codec/EcCodec.h"
 
@@ -75,7 +76,7 @@ struct EcRmwPublicationVerifier::State {
   // cannot drain, persist the verified prefix before returning its error.
   // A lost commit response is resolved by reloading the same Closing record.
   template <typename Persist>
-  CoTryTask<Void> drainForPublication(const EcV2DrainRecord &record, const Control &control, Persist persist) {
+  CoTryTask<Void> drainForPublication(EcV2DrainRecord &record, const Control &control, Persist persist) {
     if (record.identity.endpoints.count > record.observations.size()) co_return makeError(StatusCode::kDataCorruption);
     EcDrainRound round;
     std::vector<EcIndexedDrainAck> pending;
@@ -84,6 +85,18 @@ struct EcRmwPublicationVerifier::State {
       if (!pending.empty()) {
         auto saved = co_await persist(std::span<const EcIndexedDrainAck>(pending));
         if (!saved) co_return makeError(std::move(saved.error()));
+        // A peer can durably drain a later endpoint while we wait for a reply.
+        // Learn only from a successful commit for this exact publication.
+        // finishDrain still reloads and verifies every receipt before use.
+        bool matched = false;
+        for (size_t n = pending.back().index + 1; n < record.identity.endpoints.count; ++n) {
+          if (record.observations[n] || !saved->observations[n]) continue;
+          if (!matched && (saved->version != kEcV2LifecycleVersion ||
+                           !ec_v2_lifecycle::same(record.identity, saved->identity)))
+            co_return makeError(StatusCode::kTokenMismatch);
+          matched = true;
+          record.observations[n] = std::move(saved->observations[n]);
+        }
         pending.clear();
       }
       co_return Void{};
@@ -98,6 +111,17 @@ struct EcRmwPublicationVerifier::State {
       auto reply = co_await round.revoke(*storage, record, i, *controlKey, config.now, control);
       if (!reply || reply->ack.claims.state != EcScopeControlState::Drained) {
         CO_RETURN_ON_ERROR(co_await flush());
+        // Flushing a nonempty prefix can reveal a peer's durable receipt for
+        // this very endpoint. Do not override a signed pending response,
+        // cancellation, an expired request or a protocol failure.
+        if (!reply && record.observations[i] &&
+            (reply.error().code() == StorageClientCode::kResourceBusy ||
+             reply.error().code() == StorageClientCode::kTimeout)) {
+          CO_RETURN_ON_ERROR(ready(control));
+          const auto &ack = *record.observations[i];
+          CO_RETURN_ON_ERROR(EcVerifiedDrainAck::verify(*controlKey, record, i, ack.request, ack.ack));
+          continue;
+        }
         if (!reply) co_return makeError(std::move(reply.error()));
         co_return makeError(StorageClientCode::kResourceBusy);
       }
@@ -239,13 +263,13 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       co_return makeError(StatusCode::kTokenStale);
     irreversible = true;
     if (observed.record.state == EcFileExecutionState::Closing) {
-      const auto record = *observed.record.drain;
+      auto &record = *observed.record.drain;
       if (observed.record.ownerKind == EcFileExecutionOwner::Repair
               ? (record.identity.endpoints.count < 12 || record.identity.endpoints.count > 22)
               : record.identity.endpoints.count != 12)
         co_return makeError(StatusCode::kDataCorruption);
       bool probeSpans = true;
-      auto persist = [&](std::span<const EcIndexedDrainAck> replies) -> CoTryTask<Void> {
+      auto persist = [&](std::span<const EcIndexedDrainAck> replies) -> CoTryTask<EcV2DrainRecord> {
         for (;;) {
           auto ackRaw = s->db->createReadWriteTransaction();
           if (!ackRaw) co_return makeError(StatusCode::kKVStoreNotFound);
@@ -262,7 +286,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
           }
           RMW_TRY(persisted);
           RMW_TRY(co_await ackTx.commit());
-          co_return Void{};
+          co_return std::move(*persisted);
         }
       };
       RMW_TRY(co_await s->drainForPublication(record, control, persist));

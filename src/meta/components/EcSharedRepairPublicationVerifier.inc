@@ -154,7 +154,7 @@ class EcSharedRepairPublicationVerifier {
           current->repair.state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
       irreversible = true;
       if (current->state == EcSharedRepairState::Closing) {
-        const auto &drain = *current->drain;
+        auto &drain = *current->drain;
         bool probeSourceAccounts = true;
         auto persist = [&](std::span<const EcIndexedDrainAck> replies) {
           return transaction<EcV2DrainRecord>(*s, [&, replies](Tx &tx) {
