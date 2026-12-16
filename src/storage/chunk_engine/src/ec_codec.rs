@@ -345,8 +345,18 @@ pub(crate) fn ec_codec_encode(
         }
         // The bridge already owns the systematic rows. Borrow them for parity
         // and transfer the same buffers to the caller.
-        let rows: [&[u8]; K] = std::array::from_fn(|i| shards[i].as_slice());
-        let parity = codec.encode_parity(&rows).map_err(codec_error)?;
+        // When even the first row is partial, all sources have zeros in
+        // columns beyond it. A linear transform leaves those columns zero.
+        let width = size.min(data.len());
+        let rows: [&[u8]; K] = std::array::from_fn(|i| &shards[i][..width]);
+        let mut parity = codec.encode_parity(&rows).map_err(codec_error)?;
+        if width < size {
+            for row in &mut parity {
+                row.try_reserve_exact(size - width)
+                    .map_err(|_| (NO_MEMORY, "cannot allocate EC parity".into()))?;
+                row.resize(size, 0);
+            }
+        }
         shards.extend(parity);
         Ok(output(shards, 0..N))
     })
