@@ -187,7 +187,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
                                             EcCapabilityV2 read,
                                             EcCapabilityV2 write,
                                             EcStripeControl c, EcRepairObservation *observation,
-                                            bool probeComplete) {
+                                            bool probePrefix) {
   CO_RETURN_ON_ERROR(active(c));
   auto tr = route(*mgmtd_, t.fragment.placement);
   CO_RETURN_ON_ERROR(tr);
@@ -200,11 +200,10 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
   begin.grant = write;
   storage::EcStageProgress progress;
   bool probeUnconfirmed = false;
-  if (probeComplete) {
-    // A lost Seal ACK can leave all copies durable but no transfer journal
-    // entry. Query is only a hint to omit the source read. Begin must still
-    // match the writer, Reconcile must confirm this prefix and Seal must
-    // actually verify the contents before the caller can record success.
+  if (probePrefix) {
+    // Query can only reduce prefetch. Begin must still match the writer,
+    // Reconcile must attest to this prefix, and Seal must return a valid
+    // receipt before the caller can record success.
     CO_RETURN_ON_ERROR(active(c));
     auto observed = co_await storage_->queryEcStageV2Controlled({begin.request, write}, options(c, observation));
     if (observed) {
@@ -221,9 +220,11 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     // and the original Begin/Reconcile writer check in that case.
   }
   std::array<EcSlicePayloadV2, kEcIntegrityMaxBlocks> blocks;
-  if (progress.prefix != descriptor.wholeLength) {
-    // A new or partial reservation retains the full source verification
-    // before Begin. A shorter prefix can never replace an observed full one.
+  const auto firstRead = progress.nextBlock();
+  if (firstRead < descriptor.blockCount) {
+    // A pending block is outside the durable prefix. Verify every required
+    // source block before Begin, including the one named by its intent.
+    // Later observations cannot move the accepted prefix backwards.
     auto sr = route(*mgmtd_, s.fragment.placement);
     CO_RETURN_ON_ERROR(sr);
     // Only blockIndex varies for this immutable source. Each RPC owns its
@@ -233,10 +234,10 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
         {s.fragment.identity, s.fragment.operation, s.endpoint().controlEndpoint(), s.fragment.integrity},
         read,
         *sr,
-        0);
+        firstRead);
     CO_RETURN_ON_ERROR(q);
     if (q->request.integrity != descriptor) co_return makeError(StatusCode::kTokenMismatch);
-    for (uint32_t b = 0; b < descriptor.blockCount; ++b) {
+    for (uint32_t b = firstRead; b < descriptor.blockCount; ++b) {
       CO_RETURN_ON_ERROR(active(c));
       q->blockIndex = b;
       EcRepairObservation::Scope readMetric(observation, EcRepairPoint::CopyRead);
@@ -383,12 +384,12 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
   // The selected erasures use the requested real strategy; surviving fragments
   // are separately copied into fresh allocations. This is deliberately visible.
   // These copies cannot have started until every selected target was complete.
-  const bool probeComplete = (*transport)->reconciledPrefix() == plan->blockCount();
+  const bool probePrefix = (*transport)->reconciledPrefix() == plan->blockCount();
   co_return co_await detail::copyHealthyShards(r.intent.replacementMask, healthyCopyWindow,
       [&](size_t n) -> CoTryTask<Void> {
         EcRepairObservation::Scope copied(observation, EcRepairPoint::HealthyCopy);
         CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation,
-                                           probeComplete));
+                                           probePrefix));
         copied.success();
         co_return Void{};
       });

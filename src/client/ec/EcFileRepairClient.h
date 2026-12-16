@@ -66,7 +66,7 @@ class EcFileRepairClient final {
                           const meta::EcV2AllocationBinding &,
                           storage::EcCapabilityV2,
                           storage::EcCapabilityV2,
-                          EcStripeControl, EcRepairObservation *, bool probeComplete);
+                          EcStripeControl, EcRepairObservation *, bool probePrefix);
   std::shared_ptr<meta::client::MetaClient> meta_;
   std::shared_ptr<storage::client::StorageClient> storage_;
   std::shared_ptr<hf3fs::client::ICommonMgmtdClient> mgmtd_;
