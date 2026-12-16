@@ -2,6 +2,7 @@
 """Check acceptance parsing without executing Cargo or a native service."""
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 
 
@@ -21,6 +22,19 @@ class AcceptanceOutput(unittest.TestCase):
         self.assertTrue(codec.isdisjoint(scope))
         with self.assertRaises(ValueError):
             RUNNER.test_inventory("all")
+
+    def test_worker_inventory_is_separate_and_matches_rust_declarations(self):
+        root = Path(__file__).resolve().parents[3] / "src/storage/chunk_engine/src"
+        names = []
+        for source, module in (("core/engine_retention_tests.rs", "core::engine::retention_tests"),
+                               ("utils/worker.rs", "utils::worker::tests")):
+            declarations = re.findall(r"^\s*#\[test\]\s+fn\s+(\w+)\s*\(",
+                                      (root / source).read_text(encoding="utf-8"), re.M)
+            names.extend(module + "::" + name for name in declarations if "worker" in name)
+        self.assertEqual(len(names), 5)
+        self.assertCountEqual(names, RUNNER.WORKER_EXPECTED)
+        self.assertEqual(RUNNER.WORKER_FILTER, "worker")
+        self.assertTrue(RUNNER.WORKER_EXPECTED.isdisjoint(RUNNER.EXPECTED | RUNNER.SCOPE_EXPECTED))
 
     def test_listing_rejects_missing_duplicate_and_unrelated_cases(self):
         expected = {"scope::first", "scope::second"}

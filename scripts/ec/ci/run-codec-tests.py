@@ -83,6 +83,18 @@ SCOPE_EXPECTED.update(
 )
 
 
+# An opt-in second inventory on the already built library test executable.
+# A successful codec or scope invocation alone is never worker evidence.
+WORKER_FILTER = "worker"
+WORKER_EXPECTED = {
+    "core::engine::retention_tests::worker_failure_joins_peers_before_reporting_the_original_panic",
+    "core::engine::retention_tests::worker_registry_poison_can_be_drained_on_drop",
+    "utils::worker::tests::worker_stop_before_park_cannot_lose_its_wakeup",
+    "utils::worker::tests::test_worker",
+    "utils::worker::tests::test_worker_2",
+}
+
+
 def test_inventory(suite):
     if suite == "scope":
         return "ec_scope::", SCOPE_EXPECTED
@@ -134,6 +146,8 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--backend", choices=("scalar", "isal"), default="scalar")
     parser.add_argument("--cxx-probe", action="store_true")
+    parser.add_argument("--check-workers", action="store_true",
+                        help="also verify allocation worker shutdown using the same test executable")
     parser.add_argument("--suite", choices=("codec", "scope"), default="codec")
     args = parser.parse_args()
     require(args.suite == "codec" or (args.backend == "scalar" and not args.cxx_probe),
@@ -176,11 +190,11 @@ def main():
     })
     commands = []
 
-    def run(label, argv, show=False):
+    def run(label, argv, show=False, timeout=None):
         stdout, stderr = work / (label + ".stdout"), work / (label + ".stderr")
         print(json.dumps({"phase": label, "argv": argv}), flush=True)
         with stdout.open("xb") as out, stderr.open("xb") as err:
-            result = subprocess.run(argv, cwd=root, env=env, stdout=out, stderr=err)
+            result = subprocess.run(argv, cwd=root, env=env, stdout=out, stderr=err, timeout=timeout)
         record = {"phase": label, "exit_code": result.returncode,
                   "stdout_sha256": digest(stdout), "stderr_sha256": digest(stderr)}
         commands.append(record)
@@ -215,6 +229,11 @@ def main():
             ".github/workflows/ec-hosted-target-retirement.yml",
             "scripts/ec/ci/test-run-codec-tests.py",
         )
+    if args.check_workers:
+        inputs += tuple("src/storage/chunk_engine/src/" + path for path in (
+            "core/mod.rs", "core/engine.rs", "core/engine_retention_tests.rs",
+            "utils/mod.rs", "utils/worker.rs",
+        ))
     before = {path: digest(root / path) for path in inputs}
     receipt = {"schema": 1, "revision": args.revision, "inputs_sha256": before,
                "profile": "test, opt-level=0, debug=0", "backend": args.backend,
@@ -279,6 +298,13 @@ def main():
         if args.suite == "codec":
             marker = "EC_CODEC_BACKEND=" + args.backend
             require(marker in result, "Actual Rust backend marker differs from the requested backend")
+        if args.check_workers:
+            receipt["worker_tests"] = {"filter": WORKER_FILTER, "expected": sorted(WORKER_EXPECTED)}
+            worker = [str(executable), WORKER_FILTER]
+            inventory = run("worker-list", worker + ["--list", "--format", "terse"], show=True, timeout=30)
+            validate_listing(inventory, WORKER_EXPECTED)
+            output = run("worker-test", worker + ["--test-threads=1"], show=True, timeout=120)
+            receipt["worker_tests"]["passed"] = validate_results(output, WORKER_EXPECTED)
         if args.cxx_probe:
             (work / "cargo-target").mkdir(exist_ok=True)
             source_target.symlink_to(work / "cargo-target", target_is_directory=True)

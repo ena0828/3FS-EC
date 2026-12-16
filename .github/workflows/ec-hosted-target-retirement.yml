@@ -44,10 +44,10 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           python3 -B scripts/ec/ci/test-run-codec-tests.py -v
 
-      - name: Build production Rust and verify scope and target retirement
+      - name: Build production Rust and verify scope, target retirement and worker shutdown
         # Real RocksDB/WAL tests; this primitive is not yet a public RPC or an
         # external fencing certificate, and does not prove a whole-system drain.
         timeout-minutes: 100
         shell: bash
         run: |
-          exec /usr/bin/python3 -B scripts/ec/ci/run-codec-tests.py --suite scope --work "$RUNNER_TEMP/ec-scope" --revision "$GITHUB_SHA"
+          exec /usr/bin/python3 -B scripts/ec/ci/run-codec-tests.py --suite scope --check-workers --work "$RUNNER_TEMP/ec-scope" --revision "$GITHUB_SHA"
