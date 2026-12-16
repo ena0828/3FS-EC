@@ -145,7 +145,11 @@ struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcHelperDirectDelegation> {
     out.arrayBegin();
     for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
       std::optional<storage::EcCapabilityV2> slot;
-      if (serde::serialize(*it) != serde::serialize(storage::EcCapabilityV2{})) slot = *it;
+      // grantId is always encoded, and the default capability has a nil ID.
+      // Nil alone cannot prove absence: preserve malformed claims and signatures.
+      if (!it->claims.grantId.is_nil() || serde::serialize(*it) != serde::serialize(storage::EcCapabilityV2{})) {
+        slot = *it;
+      }
       serde::serialize(slot, out);
     }
     out.arrayEnd(2);
