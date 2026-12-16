@@ -224,7 +224,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcTreeReadClient.RangeQuorum", "TestEcTreeReadClient.LargeRangeFallback",
                 "TestEcTreeRepairJournal.FailedInitialWrite", "TestEcTreeRepairJournal.NeverReplaces",
                 "TestEcTreeRepairJournal.UnpublishedDirectory", "TestEcTreeRepairJournal.OnlyCanonical")),
-            "storage/store": (regression.MANDATORY, 12, (
+            "storage/store": (regression.MANDATORY, 13, (
+                "TestEcHelperDirectAuthorization.OptionalDelegationSlots",
                 "TestEcStagingBridge.InconsistentWholeCrc", "TestEcStagingBridge.SealRechecksEveryBlock",
                 "TestEcRmw.ReconstructedDataMustMatch", "TestEcRmw.CrossRowPatch",
                 "TestEcRmw.SparseVisibleSuffix", "TestEcRmw.FullOverwriteStillRejects",
