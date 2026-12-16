@@ -112,23 +112,26 @@ impl MetaStore {
             if !it.valid() {
                 break;
             }
-
-            if it.key().unwrap()[0] != MetaKey::CHUNK_META_KEY_PREFIX {
+            let key = it.checked_key()?;
+            if key[0] != MetaKey::CHUNK_META_KEY_PREFIX {
                 break;
             }
-
-            let chunk_id = MetaKey::parse_chunk_meta_key(it.key().unwrap());
-            if begin.as_ref() <= chunk_id.as_ref() {
-                let chunk_meta = ChunkMeta::deserialize(it.value().unwrap())
-                    .map_err(Error::SerializationError)?;
-                out.push((chunk_id, chunk_meta))
-            } else {
+            let chunk_id = MetaKey::parse_chunk_meta_key(key);
+            if begin.as_ref() > chunk_id.as_ref() {
                 break;
             }
-
+            self.check_chunk_id(&chunk_id)?;
+            let value = it
+                .value()
+                .ok_or_else(|| Error::MetaError("missing chunk metadata".into()))?;
+            let chunk_meta = ChunkMeta::deserialize(value).map_err(Error::SerializationError)?;
+            out.push((chunk_id, chunk_meta));
             it.next();
         }
 
+        // An error on advance also ends iteration. A partial inventory
+        // cannot establish that all chunks of a replica were reconciled.
+        it.status()?;
         Ok(out)
     }
 
@@ -139,6 +142,7 @@ impl MetaStore {
         end: u64,
         max_count: u64,
     ) -> Result<Vec<Bytes>> {
+        self.check_prefix(prefix)?;
         let mut it = self.iterator();
         let mut out = Vec::<Bytes>::with_capacity(4096);
 
@@ -150,11 +154,11 @@ impl MetaStore {
                 break;
             }
 
-            let key = it.key().unwrap();
+            let key = it.checked_key()?;
             if key[0] != MetaKey::TIMESTAMP_KEY_PREFIX {
                 break;
             }
-            if key.len() <= prefix.len() || &key[1..1 + self.config.prefix_len] != prefix {
+            if !key[1..].starts_with(prefix) {
                 break;
             }
 
@@ -168,6 +172,7 @@ impl MetaStore {
             it.next();
         }
 
+        it.status()?;
         Ok(out)
     }
 

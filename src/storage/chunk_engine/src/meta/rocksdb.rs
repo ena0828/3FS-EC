@@ -188,6 +188,12 @@ impl RocksDBIterator<'_> {
         self.0.next();
     }
 
+    pub(super) fn checked_key(&self) -> Result<&[u8]> {
+        self.key()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| Error::MetaError("missing metadata key".into()))
+    }
+
     pub fn key(&self) -> Option<&[u8]> {
         #[cfg(test)]
         if self.1 == IterationFault::Failed {
