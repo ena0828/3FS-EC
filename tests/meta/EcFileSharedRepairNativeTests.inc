@@ -612,7 +612,9 @@ void TestEcFileNativeRepair::exerciseSharedFileRepairs(
       {
         auto release = folly::makeGuard([&] { gate->release.post(); });
         std::unique_lock lock(controlFault_.mutex);
-        EXPECT_TRUE(gate->changed.wait_for(lock, std::chrono::seconds(5), [&] { return gate->completed == mask; }));
+        EXPECT_TRUE(gate->changed.wait_for(lock, std::chrono::seconds(5), [&, expected = mask] {
+          return gate->completed == expected;
+        }));
         controlFault_.firstAppends.reset();
       }
       completed = attempt.get();
