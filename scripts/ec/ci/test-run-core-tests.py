@@ -243,9 +243,11 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.SourceEvidenceDoesNotReplayInvalidContextOrConflictingCommit",
             "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
             "TestEcFileTree.MutationAndRepairRecoverTheIdenticalSourceIntent",
+            "TestEcFileTree.RealFdbTreeReadAckBatchPreservesRevisionConflictsAndRecovery",
+            "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 65)
+        self.assertEqual(len(cases), 67)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())

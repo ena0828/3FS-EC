@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "client/ec/EcBlockRead.h"
+#include "client/ec/detail/EcQuorumRead.h"
 
 namespace hf3fs::client::ec::test {
 namespace {
@@ -345,6 +346,106 @@ TEST(TestEcBlockRead, CleanupFirstRetainsOnlyTenOutputBlocksIncludingShortTail) 
       EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 10 * expected);
     }
     EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0);
+  }
+}
+
+template <class Selection, class CheckCharges>
+void checkNonemptySelectionReplacement(Selection &dst, Selection &src, size_t bytes, CheckCharges checkCharges) {
+  ASSERT_EQ(dst.responseCount, 10u);
+  ASSERT_EQ(src.responseCount, 10u);
+  std::array<size_t, 10> capacities{};
+  std::array<uint16_t, 10> indices{};
+  for (size_t i = 0; i != src.shards.size(); ++i) {
+    capacities[i] = src.shards[i].result.payload.data.capacity();
+    indices[i] = src.shards[i].index;
+    ASSERT_GT(dst.shards[i].result.payload.data.capacity(), capacities[i]);
+  }
+  dst = std::move(src);
+  auto check = [&] {
+    checkCharges();
+    EXPECT_EQ(dst.responseCount, 10u);
+    for (size_t i = 0; i != dst.shards.size(); ++i) {
+      SCOPED_TRACE(i);
+      const auto &value = dst.shards[i].result.payload.data;
+      EXPECT_EQ(dst.shards[i].index, indices[i]);
+      EXPECT_TRUE(value == BlockTransport::bytes(indices[i], bytes));
+      EXPECT_EQ(value.capacity(), capacities[i]);
+      EXPECT_LE(src.shards[i].result.payload.data.capacity(), std::string{}.capacity());
+    }
+  };
+  check();
+  auto &alias = dst;
+  dst = std::move(alias);
+  check();
+}
+
+TEST(TestEcBlockRead, ReplacingOwnedBlocksDiscardsOriginalStorage) {
+  folly::CPUThreadPoolExecutor executor(2);
+  auto transport = std::make_shared<BlockTransport>();
+  transport->blocked = 0;
+  transport->releaseAfterStarts = 0;
+  EcBlockRead first(transport, executor, {}), second(transport, executor, {});
+  SCOPE_EXIT {
+    blockingWait(first.close());
+    blockingWait(second.close());
+  };
+  for (const auto row : {std::array<uint32_t, 3>{65543, 1, 7}, {4096, 0, 4096}}) {
+    const auto length = row[0], block = row[1], bytes = row[2];
+    SCOPED_TRACE(bytes);
+    auto incoming = second.start(input(length, block), options(10s));
+    ASSERT_TRUE(incoming);
+    auto src = blockingWait(incoming->takeReady());
+    ASSERT_TRUE(src);
+    blockingWait(incoming->waitLocalCleanup());
+    const auto pin = src->pinned.snapshot.pin;
+    ASSERT_EQ(second.snapshot().reservedPayloadBytes, 10u * bytes);
+    {
+      auto prior = first.start(input(65536), options(10s));
+      ASSERT_TRUE(prior);
+      auto dst = blockingWait(prior->takeReady());
+      ASSERT_TRUE(dst);
+      blockingWait(prior->waitLocalCleanup());
+      ASSERT_EQ(first.snapshot().reservedPayloadBytes, 10u * 65536);
+      ASSERT_NO_FATAL_FAILURE(checkNonemptySelectionReplacement(*dst, *src, bytes, [&] {
+        EXPECT_EQ(first.snapshot().reservedPayloadBytes, 0u);
+        EXPECT_EQ(second.snapshot().reservedPayloadBytes, 10u * bytes);
+        EXPECT_EQ(dst->pinned.snapshot.pin, pin);
+        EXPECT_EQ(dst->blockIndex, block);
+      }));
+    }
+    EXPECT_EQ(first.snapshot().reservedPayloadBytes, 0u);
+    EXPECT_EQ(second.snapshot().reservedPayloadBytes, 0u);
+  }
+}
+
+TEST(TestEcBlockRead, ReplacingInternalSelectionDiscardsOriginalStorage) {
+  using Selection = detail::EcQuorumSelection<storage::EcReadBlockResultV2>;
+  auto make = [](const std::shared_ptr<detail::EcReadBudget> &budget, size_t bytes) {
+    Selection result;
+    result.responseCount = result.shards.size();
+    result.reservation = std::make_shared<detail::EcReadReservation>(budget, result.responseCount * bytes);
+    for (uint16_t i = 0; i != result.shards.size(); ++i) {
+      result.shards[i].index = i;
+      result.shards[i].result.payload.data = BlockTransport::bytes(i, bytes);
+    }
+    return result;
+  };
+  auto first = std::make_shared<detail::EcReadBudget>();
+  auto second = std::make_shared<detail::EcReadBudget>();
+  for (size_t bytes : {7u, 4096u}) {
+    SCOPED_TRACE(bytes);
+    auto src = make(second, bytes);
+    {
+      auto dst = make(first, 65536);
+      ASSERT_EQ(first->bytes.load(), 10u * 65536);
+      ASSERT_EQ(second->bytes.load(), 10u * bytes);
+      ASSERT_NO_FATAL_FAILURE(checkNonemptySelectionReplacement(dst, src, bytes, [&] {
+        EXPECT_EQ(first->bytes.load(), 0u);
+        EXPECT_EQ(second->bytes.load(), 10u * bytes);
+      }));
+    }
+    EXPECT_EQ(first->bytes.load(), 0u);
+    EXPECT_EQ(second->bytes.load(), 0u);
   }
 }
 

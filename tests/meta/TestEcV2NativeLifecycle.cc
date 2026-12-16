@@ -3110,6 +3110,103 @@ TEST_F(TestEcV2NativeLifecycle, StripeManagerOwnsWriteAndReadsThroughTwoMissingR
   RecordProperty("actual_missing_route_candidates", "0,1,2; all decoded through real Storage TCP");
 }
 
+TEST_F(TestEcV2NativeLifecycle, ManagerReadReplacementKeepsOnlyTheIncomingAllocation) {
+  using namespace hf3fs::client::ec;
+  folly::CPUThreadPoolExecutor pool(4);
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto connect = [&] {
+    return blockingWait(EcStripeClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid, pool, {}));
+  };
+  auto first = connect();
+  ASSERT_OK(first);
+  auto retired = *first;
+  SCOPE_EXIT { blockingWait(retired->close()); };
+  auto second = connect();
+  ASSERT_OK(second);
+  auto incoming = *second;
+  SCOPE_EXIT { blockingWait(incoming->close()); };
+  ASSERT_NE(retired.get(), incoming.get());
+  auto control = [] { return EcStripeControl{std::chrono::steady_clock::now() + std::chrono::seconds(120), {}}; };
+
+  auto publish = [&](EcStripeWrite &write, const char *name, uint32_t width, size_t length, uint32_t seed) {
+    auto create = request<CreateEcFileV2Req>();
+    create.path = PathAt(parent_, name);
+    create.shardBytes = width;
+    auto created = blockingWait(retired->createFile(create, control()));
+    ASSERT_OK(created);
+    write.object = created->object;
+    write.ids = {Uuid::random(), Uuid::random(), Uuid::random(), Uuid::random(), Uuid::random(), Uuid::random()};
+    write.logicalData = bytes(length, seed);
+    auto result = blockingWait(retired->write(write, control()));
+    ASSERT_TRUE(result.published()) << (result.failure ? result.failure->describe() : "write not published");
+  };
+  auto read = [&](EcStripeClient &client, const EcStripeWrite &write, std::optional<EcStripeReadOutput> &out) {
+    ASSERT_EQ(client.snapshot().reservedApplicationBytes, 0u);
+    EcStripePinIds pin{write.object.object, 0, Uuid::random(), Uuid::random(), Uuid::random()};
+    auto session = client.startRead(pin, control());
+    ASSERT_OK(session);
+    auto result = blockingWait(session->takeReady());
+    blockingWait(session->waitLocalCleanup());
+    auto released = blockingWait(client.release(*session, control()));
+    ASSERT_OK(result);
+    ASSERT_OK(released);
+    ASSERT_EQ(released->drain.state, EcV2DrainState::ReadReleased);
+    ASSERT_EQ(released->drain.acknowledgedEndpoints, released->drain.expectedEndpoints);
+    out.emplace(std::move(*result));
+    ASSERT_TRUE(out->verifiedWholeStripe);
+    ASSERT_EQ(out->pinned.snapshot.pin, pin.pin);
+    ASSERT_TRUE(out->logicalData == write.logicalData);
+    ASSERT_EQ(client.snapshot().activeOperations, 0u);
+    ASSERT_EQ(client.snapshot().reservedApplicationBytes, out->logicalData.capacity());
+  };
+
+  EcStripeWrite large, small, medium;
+  ASSERT_NO_FATAL_FAILURE(publish(large, "read-replace-large", 2 * storage::kEcIntegrityBlockBytes, 1u << 20, 31));
+  ASSERT_NO_FATAL_FAILURE(publish(small, "read-replace-small", kShardBytes, 8, 51));
+  ASSERT_NO_FATAL_FAILURE(publish(medium, "read-replace-medium", kShardBytes, 4096, 73));
+  for (const auto *next : {&small, &medium}) {
+    SCOPED_TRACE(next->logicalData.size());
+    const auto label = "read_replace_" + std::to_string(next->logicalData.size()) + "_";
+    std::optional<EcStripeReadOutput> dst, src;
+    ASSERT_NO_FATAL_FAILURE(read(*retired, large, dst));
+    ASSERT_NO_FATAL_FAILURE(read(*incoming, *next, src));
+    const auto oldCapacity = dst->logicalData.capacity();
+    const auto newCapacity = src->logicalData.capacity();
+    const auto pin = src->pinned.snapshot.pin;
+    const auto digest = src->contentSha256;
+    const auto elapsed = src->readyElapsed;
+    ASSERT_GT(oldCapacity, newCapacity);
+    *dst = std::move(*src);
+    // Both objects stay alive. Capacity can otherwise hide in the moved-from string.
+    RecordProperty(label + "old_capacity", std::to_string(oldCapacity));
+    RecordProperty(label + "new_capacity", std::to_string(newCapacity));
+    RecordProperty(label + "destination_capacity", std::to_string(dst->logicalData.capacity()));
+    RecordProperty(label + "source_capacity", std::to_string(src->logicalData.capacity()));
+    RecordProperty(label + "old_charge", std::to_string(retired->snapshot().reservedApplicationBytes));
+    RecordProperty(label + "new_charge", std::to_string(incoming->snapshot().reservedApplicationBytes));
+    auto check = [&] {
+      EXPECT_EQ(retired->snapshot().reservedApplicationBytes, 0u);
+      EXPECT_EQ(incoming->snapshot().reservedApplicationBytes, newCapacity);
+      EXPECT_EQ(dst->logicalData.capacity(), newCapacity);
+      EXPECT_LE(src->logicalData.capacity(), std::string{}.capacity());
+      EXPECT_TRUE(dst->logicalData == next->logicalData);
+      EXPECT_EQ(dst->pinned.manifest.object, next->object.object);
+      EXPECT_EQ(dst->pinned.snapshot.pin, pin);
+      EXPECT_EQ(dst->contentSha256, digest);
+      EXPECT_EQ(dst->readyElapsed, elapsed);
+      EXPECT_TRUE(dst->verifiedWholeStripe);
+    };
+    check();
+    auto &alias = *dst;
+    *dst = std::move(alias);
+    check();
+    dst.reset();
+    EXPECT_EQ(retired->snapshot().reservedApplicationBytes, 0u);
+    EXPECT_EQ(incoming->snapshot().reservedApplicationBytes, 0u);
+    EXPECT_LE(src->logicalData.capacity(), std::string{}.capacity());
+  }
+}
+
 // Inspect the final sample from real Meta/FDB + Storage TCP work. Flat repair
 // has no healthy-copy phase: all first-hop samples belong to selected repair.
 void expectFlatRepairMetrics(const hf3fs::client::ec::EcRepairSample &metrics, const ExpectedRepairRpcs &expected) {
