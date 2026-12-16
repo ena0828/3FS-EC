@@ -105,7 +105,8 @@ uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec,
     // before a subsequent frame can hit a socket error.
     if (p->guarded) {
       if (!batchGuards && n) break;
-      const auto status = offset ? StatusCode::kOK : Waiter::instance().firstWriteStatus(p->uuid);
+      const auto status = offset ? StatusCode::kOK
+                                 : Waiter::instance().firstWriteStatus(p->uuid, Waiter::FirstWriteCheck::Socket);
       if (status != StatusCode::kOK) {
         if (previous) previous->next.store(next, std::memory_order_release);
         else head_ = next;

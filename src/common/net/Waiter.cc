@@ -73,12 +73,10 @@ void Waiter::clearPendingRequestsOnTransportFailure(Transport *tr) {
   }
 }
 
-status_code_t Waiter::firstWriteStatus(size_t uuid) {
-  std::chrono::steady_clock::time_point end;
+status_code_t Waiter::firstWriteStatus(size_t uuid, FirstWriteCheck check) {
   auto budget = shards_.withLock([&](Map &map) -> std::shared_ptr<const FirstWriteBudget> {
     auto it = map.find(uuid);
     if (it == map.end()) return {};
-    end = it->second.sendBy;
     return it->second.firstWrite;
   }, uuid);
   if (!budget) return RPCCode::kSendFailed;
@@ -86,8 +84,17 @@ status_code_t Waiter::firstWriteStatus(size_t uuid) {
   // can already have destroyed the Item by the time we sample the clocks.
   auto left = budget->remaining();
   if (!left) return left.error().code();
-  if (*left <= Duration::zero() || std::chrono::steady_clock::now() >= end) return RPCCode::kTimeout;
-  return contains(uuid) ? StatusCode::kOK : RPCCode::kSendFailed;
+  if (*left <= Duration::zero()) return RPCCode::kTimeout;
+  return shards_.withLock(
+      [&](Map &map) -> status_code_t {
+        auto it = map.find(uuid);
+        if (it == map.end()) return RPCCode::kSendFailed;
+        auto &item = it->second;
+        if (std::chrono::steady_clock::now() >= item.sendBy) return RPCCode::kTimeout;
+        if (check == FirstWriteCheck::Socket) item.admittedToSocket = true;
+        return StatusCode::kOK;
+      },
+      uuid);
 }
 
 void Waiter::schedule(uint64_t uuid, std::chrono::milliseconds timeout) {

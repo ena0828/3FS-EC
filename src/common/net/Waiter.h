@@ -40,6 +40,8 @@ class Waiter {
     // observer pointer can outlive the awaiting frame through this Item.
     bool collectFrameSizes = false;
     bool rejectedBeforeSend = false;
+    // Monotonic for this UUID. A socket attempt can have unobserved progress.
+    bool admittedToSocket = false;
     serde::RpcFrameSize responseFrame{};
     std::shared_ptr<const FirstWriteBudget> firstWrite{};
     std::chrono::steady_clock::time_point sendBy{};
@@ -112,7 +114,14 @@ class Waiter {
     return shards_.withLock([&](Map &map) { return map.contains(uuid); }, uuid);
   }
 
-  void timeout(size_t uuid) { error(find(uuid), Status(RPCCode::kTimeout)); }
+  void timeout(size_t uuid) {
+    if (auto *item = find(uuid)) {
+      // If the timer wins before admission, the writer can no longer
+      // commit the UUID. A slow local queue is not a broken connection.
+      item->rejectedBeforeSend = item->firstWrite && !item->admittedToSocket;
+      error(item, Status(RPCCode::kTimeout));
+    }
+  }
   void sendFail(size_t uuid) { error(find(uuid), Status(RPCCode::kSendFailed)); }
 
   void rejectBeforeSend(size_t uuid, status_code_t code) {
@@ -125,8 +134,9 @@ class Waiter {
 
   void clearPendingRequestsOnTransportFailure(Transport *tr);
 
-  // Pure admission only. Never post a baton while collecting iovecs.
-  status_code_t firstWriteStatus(size_t uuid);
+  // Neither check posts a baton. Only the socket path commits admission.
+  enum class FirstWriteCheck { Preview, Socket };
+  status_code_t firstWriteStatus(size_t uuid, FirstWriteCheck check);
   void schedule(uint64_t uuid, std::chrono::milliseconds timeout);
   void scheduleAt(uint64_t uuid, std::chrono::steady_clock::time_point deadline);
 

@@ -226,6 +226,17 @@ TEST(TestEcHelperDeadline, QueuedMixedBatchDefersCancellationAndKeepsOrder) {
 }
 
 TEST(TestEcHelperDeadline, QueuedZeroProgressRechecksAndHonorsTheWinningTimeout) {
+  auto &waiter = net::Waiter::instance();
+  QueueFrame before(queueBudget());
+  auto list = before.encode();
+  ASSERT_FALSE(list.empty());
+  ASSERT_EQ(waiter.firstWriteStatus(before.uuid, net::Waiter::FirstWriteCheck::Preview), StatusCode::kOK);
+  ASSERT_FALSE(before.item.admittedToSocket);
+  waiter.timeout(before.uuid);
+  EXPECT_TRUE(before.item.rejectedBeforeSend);
+  EXPECT_EQ(waiter.firstWriteStatus(before.uuid, net::Waiter::FirstWriteCheck::Socket), RPCCode::kSendFailed);
+  EXPECT_FALSE(before.item.admittedToSocket);
+
   CancellationSource source;
   QueueFrame entry(queueBudget(source.getToken()));
   net::WriteListWithProgress queue;
@@ -233,6 +244,7 @@ TEST(TestEcHelperDeadline, QueuedZeroProgressRechecksAndHonorsTheWinningTimeout)
   {
     QueueBatch batch(queue);
     ASSERT_EQ(batch.count, 1u);
+    ASSERT_TRUE(entry.item.admittedToSocket);
     queue.advance(0);
   }
   source.requestCancellation();
@@ -382,7 +394,7 @@ TEST(TestEcHelperDeadline, QueuedRetryPreservesLimitsAndCancellation) {
   net::Waiter::instance().timeout(retired.uuid);
   EXPECT_TRUE(expired.extractForRetry().empty());
   EXPECT_EQ(retired.item.status.code(), RPCCode::kTimeout);
-  EXPECT_FALSE(retired.item.rejectedBeforeSend);
+  EXPECT_TRUE(retired.item.rejectedBeforeSend);
 
   CancellationSource source;
   QueueFrame read(queueBudget(source.getToken()));

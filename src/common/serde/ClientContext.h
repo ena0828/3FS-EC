@@ -102,7 +102,7 @@ class ClientContext {
     // encoding evidence, not evidence of enqueue, socket write, or remote commit.
     if (sizes) sizes->request = {uint64_t(requestLength), true, writeItem->buf->header().isCompressed()};
     if (writeItem->guarded) {
-      const auto code = net::Waiter::instance().firstWriteStatus(uuid);
+      const auto code = net::Waiter::instance().firstWriteStatus(uuid, net::Waiter::FirstWriteCheck::Preview);
       if (code != StatusCode::kOK) co_return makeError(code);
     }
     if (UNLIKELY(std::holds_alternative<net::sync::ConnectionPool *>(connectionSource_))) {
