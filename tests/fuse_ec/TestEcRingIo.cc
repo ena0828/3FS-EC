@@ -538,6 +538,7 @@ TEST(TestEcRingIo, BatchRejectsUnverifiedRangesBeforeAnyCopy) {
   EXPECT_EQ(job.mount.releases, 8u);
 }
 
+// A conventional zero-fill batch is incompatible with a prefix-only job.
 TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   RingJob job;
   EcRingReadBatch group;
@@ -556,6 +557,77 @@ TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   EXPECT_EQ(job.batch(group), (std::vector<ssize_t>{4, 4}));
   EXPECT_EQ(job.buffer, (std::array<uint8_t, 8>{}));
 }
+
+TEST(TestEcRingIo, PrefixBatchClipsEveryCompletionAndCopyAtTheSameByte) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t start = block - 8;
+  RingJob job;
+  job.mount.shard = 2 * block;
+  job.mount.sequence = true;
+  auto dst = std::span(job.buffer);
+  // The destination spans alias. The first source byte is an explicit zero.
+  const std::array<RingItem, 3> items{
+      {{block, dst.first(4)}, {start, dst.subspan(1, 4)}, {block + 1, dst.subspan(2, 4)}}};
+  EcRingReadBatch group(true, true, EcRingReadBatch::Holes::Stop);
+  group.collectGroups(job.mount.shard, 16, items.size(), true, [&](size_t i) { return std::optional{items[i]}; });
+  ASSERT_EQ(group.count(), 3u);
+  ASSERT_EQ(group.offset(), start);
+  ASSERT_EQ(group.bytes(), 13u);
+  for (size_t visible = 0; visible <= group.bytes(); ++visible) {
+    SCOPED_TRACE(visible);
+    job.mount.fileLength = start + visible;
+    job.mount.returnedBytes = visible;
+    for (size_t data = 0; data <= visible; ++data) {
+      SCOPED_TRACE(data);
+      job.mount.trailingDataLimit = data;
+      job.buffer.fill(77);
+      auto expected = job.buffer;
+      std::vector<ssize_t> counts;
+      for (const auto &item : items) {
+        size_t n = 0;
+        while (n < item.out.size() && item.pos + n < start + data) {
+          expected[item.out.data() - dst.data() + n] = uint8_t(item.pos + n);
+          ++n;
+        }
+        counts.push_back(n);
+      }
+      EXPECT_EQ(job.batch(group, true), counts);
+      EXPECT_EQ(job.buffer, expected);
+      EXPECT_TRUE(job.mount.closedAfterPayload);
+      EXPECT_EQ(job.length, job.mount.fileLength);
+    }
+  }
+  EXPECT_EQ(job.mount.opens, 105u);
+  EXPECT_EQ(job.mount.reads, 105u);
+  EXPECT_EQ(job.mount.releases, 105u);
+}
+
+TEST(TestEcRingIo, PrefixBatchRejectsInconsistentEvidenceBeforeCopy) {
+  RingJob job;
+  EcRingReadBatch group(false, false, EcRingReadBatch::Holes::Stop);
+  ASSERT_TRUE(group.append(4, std::span(job.buffer).first(4), job.mount.shard));
+  ASSERT_TRUE(group.append(8, std::span(job.buffer).last(4), job.mount.shard));
+  job.buffer.fill(9);
+  const auto before = job.buffer;
+  EXPECT_EQ(job.batch(group, false), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.batch(group, true, false), std::vector<ssize_t>(2, -ssize_t(StatusCode::kInvalidArg)));
+  EXPECT_EQ(job.mount.opens, 0u);
+  job.mount.interiorHole = true;
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(ClientAgentCode::kHoleInIoOutcome)));
+  job.mount.interiorHole = false;
+  job.mount.trailingDataLimit = 9;
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kDataCorruption)));
+  job.mount.trailingDataLimit = 3;
+  job.mount.returnedBytes = 7;
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kDataCorruption)));
+  job.mount.returnedBytes = 8;
+  job.mount.fileLength = 11;
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kDataCorruption)));
+  EXPECT_EQ(job.buffer, before);
+  EXPECT_EQ(job.mount.releases, 4u);
+  EXPECT_EQ(job.observed, 0u);
+}
+
 TEST(TestEcRingIo, OpenDenialHasNoTransferOrRelease) {
   RingJob job;
   job.mount.dataFault = RingMount::RejectOpen;

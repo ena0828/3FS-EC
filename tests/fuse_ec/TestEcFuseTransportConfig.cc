@@ -61,6 +61,10 @@ TEST(TestEcFuseTransportConfig, EcReadAndWaitPoliciesHaveSeparateFixedLimits) {
   ASSERT_OK(set("ec_usrbio_merge_read_groups = true"));
   EXPECT_FALSE(set("ec_usrbio_merge_read_groups = false", true));
   EXPECT_TRUE(config.ec_usrbio_merge_read_groups());
+  EXPECT_FALSE(config.ec_usrbio_batch_prefix_reads());
+  ASSERT_OK(set("ec_usrbio_batch_prefix_reads = true"));
+  EXPECT_FALSE(set("ec_usrbio_batch_prefix_reads = false", true));
+  EXPECT_TRUE(config.ec_usrbio_batch_prefix_reads());
   ASSERT_OK(set("ec_recover_read_blocks = true"));
   ASSERT_OK(set("ec_verified_padding = true"));
   EXPECT_TRUE(config.ec_verified_padding());

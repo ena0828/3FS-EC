@@ -222,6 +222,8 @@ FUSE_CASES = (
     "TestEcRingIo.InteriorHoleReturnsNoDataWithoutTouchingDestinationOrLosingClose",
     "TestEcRingIo.TrailingHoleCopiesOnlyTheDataPrefixAndAllHoleCopiesNothing",
     "TestEcRingIo.BatchStopsAtGapsOverflowLimitsAndStripeBoundaries",
+    "TestEcRingIo.JoinsOnlyCompleteGroupsWithoutSplittingTheNextBlock",
+    "TestEcRingIo.JoinedGapsRespectShortShardsEofAndCumulativeSpan",
     "TestEcRingIo.CoveredPrefixRequiresCompleteCoverageAndOptIn",
     "TestEcRingIo.CoveredPrefixMatchesByteCoverageForOverlappingIntervals",
     "TestEcRingIo.CoveredPrefixKeepsStripeByteAndItemLimits",
@@ -231,6 +233,8 @@ FUSE_CASES = (
     "TestEcRingIo.BatchSharesOneSnapshotButReauthorizesTheNextGroup",
     "TestEcRingIo.BatchRejectsUnverifiedRangesBeforeAnyCopy",
     "TestEcRingIo.BatchNeverCoalescesWritesOrHoleSensitiveReads",
+    "TestEcRingIo.PrefixBatchClipsEveryCompletionAndCopyAtTheSameByte",
+    "TestEcRingIo.PrefixBatchRejectsInconsistentEvidenceBeforeCopy",
 )
 COMMAND_TIMEOUT = 1800
 META_DEADLINE = 4200  # Two commands plus bounded FDB bootstrap and owned cleanup.

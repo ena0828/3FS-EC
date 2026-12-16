@@ -58,6 +58,9 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // With merge_block_gaps, join complete groups without adding integrity
   // blocks to healthy range reads. Bound added span by one block per batch.
   CONFIG_ITEM(ec_usrbio_merge_read_groups, false);
+  // Permit FORBID_READ_HOLES reads in one stripe to share a snapshot.
+  // Each completion stops at the end of its own intersection with data.
+  CONFIG_ITEM(ec_usrbio_batch_prefix_reads, false);
   CONFIG_SECT(ec_read, {
     CONFIG_ITEM(enable, false);
     // Flat V2 only. Verify the intersecting blocks against the pinned

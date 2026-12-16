@@ -33,13 +33,14 @@ class EcRingReadBatch {
  public:
   static constexpr size_t kMaxItems = 16;
   static constexpr size_t kMaxBytes = 1u << 20;
+  enum class Holes { ZeroFill, Stop };
   struct Item {
     uint64_t pos;
     std::span<uint8_t> out;
   };
 
-  explicit EcRingReadBatch(bool mergeOverlaps = false, bool mergeBlockGaps = false)
-      : mergeOverlaps_(mergeOverlaps), mergeBlockGaps_(mergeBlockGaps) {}
+  explicit EcRingReadBatch(bool mergeOverlaps = false, bool mergeBlockGaps = false, Holes holes = Holes::ZeroFill)
+      : mergeOverlaps_(mergeOverlaps), mergeBlockGaps_(mergeBlockGaps), holes_(holes) {}
 
   // Look only at a claimed same-file prefix. A missing entry is a hard
   // boundary. A later SQE may fill a temporary gap, e.g. pages 0, 2, 1.
@@ -66,7 +67,7 @@ class EcRingReadBatch {
     if (!mergeBlockGaps_ || !count_) return;
     size_t extra = 0;
     while (count_ < limit && count_ < available) {
-      EcRingReadBatch next(mergeOverlaps_, true);
+      EcRingReadBatch next(mergeOverlaps_, true, holes_);
       next.collect(shard, std::min(limit, available - count_), mergeCovered,
                    [&](size_t i) { return lookup(count_ + i); });
       if (!next.count_ || next.count_ > limit - count_ || !join(next, extra)) break;
@@ -107,6 +108,7 @@ class EcRingReadBatch {
   size_t bytes() const { return end_ - start_; }
   uint64_t offset() const { return start_; }
   uint32_t shardBytes() const { return shard_; }
+  bool stopsAtHole() const { return holes_ == Holes::Stop; }
 
   // The whole range has passed verification before the first copy. Scatter
   // in SQ order even if destinations overlap. Short reads leave tails intact.
@@ -221,6 +223,7 @@ class EcRingReadBatch {
   uint32_t shard_ = 0;
   bool mergeOverlaps_;
   bool mergeBlockGaps_;
+  Holes holes_;
   bool hasGaps_ = false;
 };
 
@@ -237,7 +240,7 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
                             ObserveLength observe,
                             ReportCloseFailure report,
                             const EcRingReadBatch *batch = nullptr) {
-  if (batch && (!forRead || forbidReadHoles || batch->count() < 2 || batch->offset() != offset))
+  if (batch && (!forRead || batch->stopsAtHole() != forbidReadHoles || batch->count() < 2 || batch->offset() != offset))
     co_return -ssize_t(StatusCode::kInvalidArg);
   auto opened = co_await mount.open(inode, user, forRead ? O_RDONLY : O_WRONLY);
   if (!opened) co_return -ssize_t(opened.error().code());
@@ -259,8 +262,10 @@ CoTask<ssize_t> runEcRingSqe(Mount &mount,
         result = -ssize_t(ClientAgentCode::kHoleInIoOutcome);
       } else {
         const auto count = forbidReadHoles ? *read->contiguousDataBytes : read->data.size();
+        // A single tree stripe has at most a data prefix followed by a
+        // hole. Use the same verified prefix for scatter and every CQE.
         if (batch)
-          batch->scatter(read->data.bytes());
+          batch->scatter(read->data.bytes().first(count));
         else if (count)
           std::memcpy(buffer.data(), read->data.bytes().data(), count);
         observedLength = read->length;

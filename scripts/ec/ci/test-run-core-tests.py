@@ -348,7 +348,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             next(case for case in failed["cases"] if case["name"] == name)["failed"] = True
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
-        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 37)
+        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 41)
         for cases, test_filter in ((RUNNER.META_CASES, RUNNER.META_FILTER),
                                    (RUNNER.FUSE_CASES, RUNNER.FUSE_FILTER)):
             for name in cases:

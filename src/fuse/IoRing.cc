@@ -170,10 +170,13 @@ CoTask<void> IoRing::process(
             res[i] = -static_cast<ssize_t>(StatusCode::kNotImplemented);
             continue;
           }
+          const bool forbidHoles = flags_ & HF3FS_IOR_FORBID_READ_HOLES;
+          using Holes = EcRingReadBatch::Holes;
           EcRingReadBatch group(clients.config->ec_usrbio_merge_overlaps(),
-                                clients.config->ec_usrbio_merge_block_gaps());
+                                clients.config->ec_usrbio_merge_block_gaps(),
+                                forbidHoles ? Holes::Stop : Holes::ZeroFill);
           const auto limit = clients.config->ec_usrbio_read_batch();
-          if (forRead_ && limit > 1 && !(flags_ & HF3FS_IOR_FORBID_READ_HOLES)) {
+          if (forRead_ && limit > 1 && (!forbidHoles || clients.config->ec_usrbio_batch_prefix_reads())) {
             const auto *layout = inodes[i]->inode.asFile().layout.ecLayout();
             if (layout) {
               const auto lookup = [&](size_t n) -> std::optional<EcRingReadBatch::Item> {
@@ -198,7 +201,7 @@ CoTask<void> IoRing::process(
                                            forRead_,
                                            batch ? batch->offset() : args.fileOff,
                                            {bufs[i]->ptr(), args.ioLen},
-                                           flags_ & HF3FS_IOR_FORBID_READ_HOLES,
+                                           forbidHoles,
                                            [&](std::optional<uint64_t> length) {
                                              inodes[i]->dynamicAttr.wlock()->ecObservedLength = length;
                                            },
