@@ -1980,6 +1980,119 @@ TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalP
   ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
 }
 
+TEST_F(TestEcDefaultRepairClock, DirectEmptyBeginCanBeOvertakenByARealPeerSeal) {
+  using namespace hf3fs::client::ec;
+  using client::EcRpcMethod;
+  constexpr uint32_t bytes = kEcIntegrityBlockBytes + 37;
+  folly::CPUThreadPoolExecutor executor(2);
+  for (bool duplicate : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "duplicate=" << duplicate);
+    auto value = prepare({0, 11}, bytes, 1);
+    ASSERT_OK(value);
+    if (duplicate) {
+      ASSERT_OK(beginDirect(*value));
+    }
+    const auto &left = value->bindings.targets[0];
+    const auto &right = value->bindings.targets[1];
+    const auto &fragment = value->plan->input().targets[0];
+    std::array<uint64_t, 2> before{};
+    for (uint8_t i = 0; i != 2; ++i) {
+      auto used = committedBytes(value->plan->input().targets[i]);
+      ASSERT_OK(used);
+      before[i] = *used;
+    }
+    auto wire = directRequest(*value);
+    ASSERT_OK(wire);
+    EcRepairObservation observation;
+    auto adapter = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+        &observation, wire->delegation, EcStorageTransportPolicy::TcpOnly, true);
+    ASSERT_OK(adapter);
+    // Pause only the first successful Begin response. No stage reply is
+    // replaced, and the other calls use their own real TCP requests.
+    auto delay = std::make_shared<StageReplyDropState::ReadDelay>();
+    auto arrived = delay->entered.get_future();
+    std::optional<EcStageStateV2> delayed;
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.delayedBegins = {delay};
+      replyDrop_.observeBegin = [&](const auto &request, auto &reply, auto &) {
+        if (!delayed && request.request.targetId == left.request.targetId && reply.result)
+          delayed = *reply.result;
+      };
+    }
+    SCOPE_EXIT {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = {};
+      replyDrop_.delayedBegins.clear();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    auto running = std::async(std::launch::async, [&] {
+      return blockingWait(EcRepairPipeline::run(value->plan, *adapter, EcRepairMode::HelperChain,
+          {deadline, {}}, executor, &observation, EcRepairDelivery::HelperDirect));
+    });
+    SCOPE_EXIT {
+      delay->unblock();
+      if (running.valid()) running.wait();
+    };
+    ASSERT_EQ(arrived.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      ASSERT_TRUE(delayed);
+      replyDrop_.observeBegin = {};
+      ASSERT_EQ(delayed->state, 1);
+      ASSERT_EQ(delayed->revision, 1u);
+      ASSERT_EQ(delayed->prefixBytes, 0u);
+      ASSERT_FALSE(delayed->pendingBlock);
+      ASSERT_FALSE(delayed->needsReconcile);
+      ASSERT_TRUE(serde::equals(delayed->receipt, repair_test::receipt(fragment)));
+    }
+    // Another valid invocation with the same writer and fixed allocation
+    // finishes target zero before the original caller can see its empty ACK.
+    auto peer = blockingWait(client_->beginEcStageV2Controlled({left.request, left.grant}, control()));
+    ASSERT_OK(peer);
+    ASSERT_TRUE(serde::equals(*peer, *delayed));
+    for (uint32_t b = 0; b != value->plan->blockCount(); ++b) {
+      EcAppendStageV2Req append{left.request, b, {}, left.grant};
+      append.payload.data = repair_test::blockBytes(value->data, fragment, b);
+      auto added = blockingWait(client_->appendEcStageV2Controlled(std::move(append), control()));
+      ASSERT_OK(added);
+      ASSERT_EQ(added->revision, 3 + 2 * b);
+      ASSERT_FALSE(added->pendingBlock || added->needsReconcile);
+    }
+    auto receipt = blockingWait(client_->sealEcStageV2Controlled({left.request, left.grant}, control()));
+    ASSERT_OK(receipt);
+    ASSERT_TRUE(serde::equals(*receipt, repair_test::receipt(fragment)));
+    auto remote = blockingWait(client_->queryEcStageV2Controlled({left.request, left.grant}, control()));
+    ASSERT_OK(remote);
+    ASSERT_EQ(remote->state, 2);
+    ASSERT_EQ(remote->revision, 2 + 2 * value->plan->blockCount());
+    ASSERT_EQ(remote->prefixBytes, bytes);
+    ASSERT_FALSE(remote->pendingBlock || remote->needsReconcile);
+    ASSERT_EQ(running.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    // Exclude the peer's actual appends from the direct chain trace.
+    armDirect(*value);
+    delay->unblock();
+    auto result = running.get();
+    ASSERT_OK(result);
+    const auto rpc = observation.snapshot().storageRpc;
+    EXPECT_EQ(rpc.at(EcRpcMethod::Begin).entered, 2u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Query).entered, 0u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Reconcile).entered, 2u);
+    EXPECT_EQ(rpc.at(EcRpcMethod::Seal).entered, 2u);
+    const auto trace = directTrace();
+    const std::vector<std::pair<TargetId, uint32_t>> writes{
+        {right.request.targetId, 0}, {right.request.targetId, 1}};
+    EXPECT_EQ(trace.appendAttempts, writes);
+    EXPECT_EQ(trace.appends, writes);
+    ASSERT_EQ(trace.prefixQueries.size(), 2u);
+    for (const auto &query : trace.prefixQueries) EXPECT_EQ(query.first, right.request.targetId);
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *result, before, bytes));
+    ASSERT_NO_FATAL_FAILURE(reopenStorage());
+    ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+    ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *result, before, bytes));
+  }
+}
+
 TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocation) {
   using namespace hf3fs::client::ec;
   using client::EcRpcMethod;
@@ -2127,6 +2240,82 @@ TEST_F(TestEcDefaultRepairClock, DirectResumeUsesOnlyConfirmedBlocksPerAllocatio
     EXPECT_EQ(trace.appends, expected);
     ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *sealed, before, bytes));
   }
+}
+
+TEST_F(TestEcDefaultRepairClock, DirectPeerSealAfterTheBarrierStillRequiresExplicitRecovery) {
+  using namespace hf3fs::client::ec;
+  constexpr uint32_t bytes = kEcIntegrityBlockBytes + 37;
+  auto value = prepare({0, 11}, bytes, 1);
+  ASSERT_OK(value);
+  std::array<uint64_t, 2> before{};
+  for (uint8_t i = 0; i != 2; ++i) {
+    auto used = committedBytes(value->plan->input().targets[i]);
+    ASSERT_OK(used);
+    before[i] = *used;
+  }
+  auto wire = directRequest(*value);
+  ASSERT_OK(wire);
+  auto adapter = NativeEcRepairTransport::create(value->plan, client_, value->bindings, value->helpers,
+      nullptr, wire->delegation, EcStorageTransportPolicy::TcpOnly, true);
+  ASSERT_OK(adapter);
+  for (uint8_t i = 0; i != 2; ++i) {
+    ASSERT_OK(blockingWait((*adapter)->begin(value->plan, i, {control().deadline, {}})));
+  }
+  const auto &left = value->bindings.targets[0];
+  const auto &right = value->bindings.targets[1];
+  const auto &fragment = value->plan->input().targets[0];
+  // The same legitimate write now happens after both Begin/Reconcile
+  // calls. The original active-target mask is allowed to become stale.
+  auto peer = blockingWait(client_->beginEcStageV2Controlled({left.request, left.grant}, control()));
+  ASSERT_OK(peer);
+  ASSERT_EQ(peer->state, 1);
+  ASSERT_EQ(peer->revision, 1u);
+  ASSERT_EQ(peer->prefixBytes, 0u);
+  ASSERT_FALSE(peer->pendingBlock || peer->needsReconcile);
+  for (uint32_t b = 0; b != value->plan->blockCount(); ++b) {
+    EcAppendStageV2Req append{left.request, b, {}, left.grant};
+    append.payload.data = repair_test::blockBytes(value->data, fragment, b);
+    ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(std::move(append), control())));
+  }
+  auto receipt = blockingWait(client_->sealEcStageV2Controlled({left.request, left.grant}, control()));
+  ASSERT_OK(receipt);
+  ASSERT_TRUE(serde::equals(*receipt, repair_test::receipt(fragment)));
+  armDirect(*value);
+  ASSERT_ERROR(blockingWait((*adapter)->helperDirectBlock(value->plan, 0, {control().deadline, {}})),
+               StorageCode::kEcSealOutcomeUnknown);
+  const auto stale = directTrace();
+  ASSERT_EQ(stale.prefixQueries.size(), 1u);
+  EXPECT_EQ(stale.prefixQueries[0].first, left.request.targetId);
+  EXPECT_EQ(stale.prefixQueries[0].second, bytes);
+  EXPECT_TRUE(stale.appendAttempts.empty());
+  EXPECT_TRUE(stale.appends.empty());
+  CancellationSource stop;
+  stop.requestCancellation();
+  for (uint8_t i = 0; i != 2; ++i) {
+    ASSERT_ERROR(blockingWait((*adapter)->begin(value->plan, i, {control().deadline, stop.getToken()})),
+                 StorageCode::kEcSealOutcomeUnknown);
+  }
+  auto untouched = blockingWait(client_->queryEcStageV2Controlled({right.request, right.grant}, control()));
+  ASSERT_OK(untouched);
+  ASSERT_EQ(untouched->state, 1);
+  ASSERT_EQ(untouched->revision, 1u);
+  ASSERT_EQ(untouched->prefixBytes, 0u);
+  ASSERT_FALSE(untouched->pendingBlock || untouched->needsReconcile);
+  armDirect(*value);
+  folly::CPUThreadPoolExecutor executor(2);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  auto result = blockingWait(EcRepairPipeline::run(value->plan, *adapter, EcRepairMode::HelperChain,
+      {deadline, {}}, executor, nullptr, EcRepairDelivery::HelperDirect));
+  ASSERT_OK(result);
+  const auto recovered = directTrace();
+  const std::vector<std::pair<TargetId, uint32_t>> writes{
+      {right.request.targetId, 0}, {right.request.targetId, 1}};
+  EXPECT_EQ(recovered.appendAttempts, writes);
+  EXPECT_EQ(recovered.appends, writes);
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *result, before, bytes));
+  ASSERT_NO_FATAL_FAILURE(reopenStorage());
+  ASSERT_NO_FATAL_FAILURE(expectDirectSealedBytes(*value));
+  ASSERT_NO_FATAL_FAILURE(expectRecovered(*value, *result, before, bytes));
 }
 
 TEST_F(TestEcNativeRepairService, PinnedTransferWritesOnlySelectedReplacements) {
