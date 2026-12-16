@@ -784,9 +784,14 @@ impl Engine {
             &[]
         };
 
-        // 2. get old chunk.
-        let old_chunk = self.get(chunk_id)?;
-        self.prepare_update_chunk(chunk_id, req, data, old_chunk, None)
+        // Serialize preparation for this key, including the transition to a
+        // writing owner. Otherwise two appenders can both modify the tail
+        // before one of them loses the writing-list reservation.
+        let mut entry = self.meta_cache.entry_by_ref(chunk_id);
+        let old_chunk = self.get_with_entry(chunk_id, &mut entry)?;
+        let prepared = self.prepare_update_chunk(chunk_id, req, data, old_chunk, None);
+        drop(entry);
+        prepared
     }
 
     // The caller validates data and supplies the previously loaded chunk.
@@ -861,11 +866,31 @@ impl Engine {
             )));
         }
 
+        // A failed append may still have a durable log naming the tail of
+        // this very position. Keep its data intact until a replacement log
+        // is durable. The final reservation still checks the owner under
+        // the prefix lock in case recovery claimed it during data I/O.
+        let may_write_tail = !req.is_remove
+            && old_chunk.as_ref().is_some_and(|old| !data.is_empty() || req.offset > old.meta().len);
+        let retry = if may_write_tail {
+            let list = self.writing_list.get(&chunk_id[..self.prefix_len]);
+            match list.as_ref().and_then(|map| map.get(chunk_id)) {
+                Some(holder) if !holder.abort => {
+                    return Err(Error::InvalidArg(format!("chunk {chunk_id:?} is in writing")));
+                }
+                Some(_) => true,
+                None => false,
+            }
+        } else {
+            false
+        };
+
         // 4. do update.
         let mut new_chunk = match old_chunk {
             Some(old_chunk) if req.is_remove => old_chunk.as_ref().try_clone()?,
             Some(old_chunk)
-                if req.is_syncing
+                if retry
+                    || req.is_syncing
                     || (req.length > 0 && req.offset < old_chunk.meta().len)
                     || req.offset + req.length > old_chunk.capacity() =>
             {

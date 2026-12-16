@@ -18,13 +18,33 @@ fn poison<T>(mutex: &Mutex<T>) {
 }
 
 fn prepare(engine: &Engine, key: &[u8], bytes: &[u8]) -> Result<WritingChunk> {
+    prepare_at(engine, key, bytes, 0)
+}
+
+fn prepare_at(engine: &Engine, key: &[u8], bytes: &[u8], offset: u32) -> Result<WritingChunk> {
     let mut req = UpdateReq {
+        offset,
         length: bytes.len() as u32,
         checksum: crc32c::crc32c(bytes),
         data: bytes.as_ptr() as u64,
         ..Default::default()
     };
     engine.update_chunk(key, &mut req)
+}
+
+fn readonly_store(path: &std::path::Path, prefix_len: usize) -> Arc<MetaStore> {
+    let mut alternate = MetaStoreConfig {
+        rocksdb: RocksDBConfig {
+            path: path.join("readonly-meta"),
+            create: true,
+            ..Default::default()
+        },
+        prefix_len,
+    };
+    drop(MetaStore::open(&alternate).unwrap());
+    alternate.rocksdb.create = false;
+    alternate.rocksdb.read_only = true;
+    Arc::new(MetaStore::open(&alternate).unwrap())
 }
 
 fn committed_bytes(engine: &Engine, key: &[u8]) -> Vec<u8> {
@@ -84,20 +104,9 @@ fn poisoned_retention_keeps_the_position_named_in_the_durable_writing_log() {
         let original = prepare(&engine, key, &bytes).unwrap();
         old_position = original.meta().pos;
         drop(original);
-        let mut alternate = MetaStoreConfig {
-            rocksdb: RocksDBConfig {
-                path: dir.path().join("readonly-meta"),
-                create: true,
-                ..Default::default()
-            },
-            prefix_len: cfg.prefix_len,
-        };
-        drop(MetaStore::open(&alternate).unwrap());
-        alternate.rocksdb.create = false;
-        alternate.rocksdb.read_only = true;
         let store = std::mem::replace(
             &mut engine.meta_store,
-            Arc::new(MetaStore::open(&alternate).unwrap()),
+            readonly_store(dir.path(), cfg.prefix_len),
         );
         assert!(matches!(
             prepare(&engine, key, &[0x92; 65]),
@@ -303,4 +312,65 @@ fn interrupted_cache_reference_precedes_single_and_batch_publication() {
     for id in [b"ec-last".as_slice(), b"ec-single"] {
         assert_eq!(committed_bytes(&engine, id), large);
     }
+}
+
+#[test]
+fn a_rejected_append_cannot_change_the_pending_writers_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&config(dir.path())).unwrap();
+    for (index, offset) in [4093, 4096].into_iter().enumerate() {
+        let key = format!("ec-tail-{index}");
+        let key = key.as_bytes();
+        let mut expected = vec![0x37; offset as usize];
+        let base = prepare(&engine, key, &expected).unwrap();
+        let committed = engine.commit_chunk(base, true).unwrap();
+        let data = vec![0x64; 4097];
+        let pending = prepare_at(&engine, key, &data, offset).unwrap();
+        assert_eq!(committed.meta().pos, pending.meta().pos);
+        assert!(matches!(
+            prepare_at(&engine, key, &[0x91; 4097], offset),
+            Err(Error::InvalidArg(_))
+        ));
+        expected.extend_from_slice(&data);
+        let published = engine.commit_chunk(pending, true).unwrap();
+        assert_eq!(published.meta().checksum, crc32c::crc32c(&expected));
+        assert_eq!(committed_bytes(&engine, key), expected);
+    }
+}
+
+#[test]
+fn failed_replacement_preserves_the_exact_logged_append_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine");
+    std::fs::create_dir(&path).unwrap();
+    let mut cfg = config(&path);
+    let key = b"ec-tail";
+    let head = vec![0x22; 4093];
+    let tail = vec![0x48; 4097];
+    let position;
+    {
+        let mut engine = Engine::open(&cfg).unwrap();
+        let base = prepare(&engine, key, &head).unwrap();
+        position = engine.commit_chunk(base, true).unwrap().meta().pos;
+        let original = prepare_at(&engine, key, &tail, head.len() as u32).unwrap();
+        assert_eq!(original.meta().pos, position);
+        drop(original);
+        let store = std::mem::replace(&mut engine.meta_store, readonly_store(dir.path(), cfg.prefix_len));
+        let result = prepare_at(&engine, key, &[0xb2; 4097], head.len() as u32);
+        engine.meta_store = store;
+        assert!(matches!(result, Err(Error::RocksDBError(_))));
+        assert_eq!(committed_bytes(&engine, key), head);
+        assert!(matches!(
+            engine.handle_uncommitted_chunks(b"ec", 4),
+            Err(Error::MetaError(_))
+        ));
+    }
+    cfg.create = false;
+    let engine = Engine::open(&cfg).unwrap();
+    let recovered = engine.handle_uncommitted_chunks(b"ec", 4).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].1.pos, position);
+    let expected = [head, tail].concat();
+    assert_eq!(committed_bytes(&engine, key), expected);
+    assert_eq!(recovered[0].1.checksum, crc32c::crc32c(&expected));
 }
