@@ -114,19 +114,7 @@ class Waiter {
   void timeout(size_t uuid) { error(find(uuid), Status(RPCCode::kTimeout)); }
   void sendFail(size_t uuid, status_code_t code = RPCCode::kSendFailed) { error(find(uuid), Status(code)); }
 
-  void clearPendingRequestsOnTransportFailure(Transport *tr) {
-    shards_.iterate([tr](Map &map) {
-      for (auto it = map.begin(); it != map.end();) {
-        Item *item = &it->second;
-        if (item->transport.get() == tr) {
-          error(item, Status(RPCCode::kTimeout));
-          it = map.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    });
-  }
+  void clearPendingRequestsOnTransportFailure(Transport *tr);
 
   // Pure admission only. Never post a baton while collecting iovecs.
   status_code_t firstWriteStatus(size_t uuid);

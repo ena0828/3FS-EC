@@ -45,6 +45,34 @@ void Waiter::TaskShard::exchangeTasks(std::vector<Task> &out) {
   }
 }
 
+void Waiter::clearPendingRequestsOnTransportFailure(Transport *tr) {
+  // Removing a UUID transfers its only completion to this thread. A posted
+  // coroutine may immediately re-enter this shard or destroy its Item.
+  // Keep teardown allocation-free even if many requests share the connection.
+  std::array<Item *, 64> pending;
+  for (size_t shard = 0; shard < kShardsSize; ++shard) {
+    bool more;
+    do {
+      size_t count = 0;
+      more = shards_.withLockAt(
+          [&](Map &map) {
+            auto it = map.begin();
+            while (it != map.end() && count < pending.size()) {
+              if (it->second.transport.get() == tr) {
+                pending[count++] = &it->second;
+                it = map.erase(it);
+              } else {
+                ++it;
+              }
+            }
+            return it != map.end();
+          },
+          shard);
+      for (size_t i = 0; i < count; ++i) error(pending[i], Status(RPCCode::kTimeout));
+    } while (more);
+  }
+}
+
 status_code_t Waiter::firstWriteStatus(size_t uuid) {
   std::chrono::steady_clock::time_point end;
   auto budget = shards_.withLock([&](Map &map) -> std::shared_ptr<const FirstWriteBudget> {
