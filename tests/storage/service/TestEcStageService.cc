@@ -335,6 +335,7 @@ struct StageReplyDropState {
   std::vector<std::shared_ptr<ReadDelay>> delayedBegins;
   std::function<void(const EcBeginStageV2Req &, EcStageV2Rsp &, serde::CallContext &)> observeBegin;
   std::function<void(const EcHelperClockBinding &)> observeConfirmedClock;
+  std::function<void(const EcHelperClockBinding &, status_code_t)> observeProbeReply;
   size_t beginCalls = 0;
   size_t queryCalls = 0;
   size_t reconcileCalls = 0;
@@ -378,9 +379,11 @@ class StageReplyDropStorageService : public StorageService {
   CoTryTask<EcHelperClockPrepareRsp> prepareEcHelperClock(serde::CallContext &ctx, const EcHelperClockPrepareReq &r) {
     StageReplyDropState::StampClock::ScopedNode node(fault_.stampClock, r.binding.position);
     auto result = co_await StorageService::prepareEcHelperClock(ctx, r);
-    if (result && result->result) {
+    if (result) {
       std::lock_guard lock(fault_.mutex);
-      if (fault_.observeConfirmedClock) fault_.observeConfirmedClock(result->result->binding);
+      if (result->result && fault_.observeConfirmedClock) fault_.observeConfirmedClock(result->result->binding);
+      if (fault_.observeProbeReply)
+        fault_.observeProbeReply(r.binding, result->result ? StatusCode::kOK : result->result.error().code());
     }
     co_return result;
   }
@@ -1871,6 +1874,7 @@ class TestEcNativeRepairService : public TestEcStageService {
 #include "EcHelperDirectNativeTests.inc"
 #include "EcHelperTransportNativeTests.inc"
 #include "EcHelperStampNativeTests.inc"
+#include "EcHelperInteriorPrepareTests.inc"
 #include "EcHelperQueueNativeTests.inc"
 
 TEST_F(TestEcDefaultRepairClock, DirectFragmentAdmissionFailureRecoversOriginalPrefixAfterReopen) {

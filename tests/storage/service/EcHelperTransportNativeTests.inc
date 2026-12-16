@@ -236,7 +236,26 @@ TEST_F(TestEcNativeRepairService, HelperTransportRdmaPolicyNeverFallsBackToTcp) 
 class TestEcDefaultRepairClock : public TestEcNativeRepairService {
  protected:
   bool legacyHelperProtocol() const override { return false; }
+  enum class Action { Continue, Rollback, Close };
+  void exerciseInteriorPrepare(bool direct, bool ceiling, Action action);
 };
+
+TEST_F(TestEcDefaultRepairClock, RejectsZeroChainVersionBeforeClockPreparation) {
+  auto value = prepare({0, 11}, 31, 1);
+  ASSERT_OK(value);
+  auto wire = request(*value);
+  wire.deadlineUnixMillis = 0;
+  const auto &source = wire.plan.sources[0].endpoint;
+  auto bad = std::make_shared<flat::RoutingInfo>(*routing_);
+  bad->chains.at(source.chainId).chainVersion = ChainVer{};
+  wire.routeVersions[0] = ChainVer{};
+  SCOPE_EXIT { mgmtd_->setRoutingInfo(routing_); };
+  mgmtd_->setRoutingInfo(bad);
+  ASSERT_ERROR(blockingWait(client_->executeClockedEcHelper(std::move(wire), control())),
+               StorageClientCode::kRoutingVersionMismatch);
+  EXPECT_EQ(clockProbes_.load(), 0u);
+  EXPECT_EQ(clockReturns_.load(), 0u);
+}
 
 TEST_F(TestEcDefaultRepairClock, RejectsConflictingHelperRoutesAndRetriesTheSamePlan) {
   auto value = prepare({0, 11}, 31, 1);
