@@ -2757,6 +2757,17 @@ struct EcFragmentAttempt {
     }
   }
 
+  // The reply won the network waiter, but this coroutine can resume much
+  // later. Preserve correlated application failures as returned. Only an
+  // otherwise successful authorized mutation needs this final budget check.
+  Result<Void> checkMutationReceipt() const {
+    if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero())
+      return makeError(ecSealOutcomeUnknown(Status(StorageClientCode::kTimeout, "V1 receipt exceeded its local deadline")));
+    if (control.cancellation.isCancellationRequested())
+      return makeError(ecSealOutcomeUnknown(Status(StorageClientCode::kRequestCanceled)));
+    return Void{};
+  }
+
   Result<Void> beforeDispatch(ClientRequestContext &ctx) const {
     const auto left = ecTimeLeft(control);
     if (left <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
@@ -2892,6 +2903,7 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::createEcFragmentImpl(const WireR
                                         static_cast<uint32_t>(request.payload.data.size()),
                                         request.checksum);
   if (!validReceipt) co_return makeError(ecSealOutcomeUnknown(validReceipt.error()));
+  if (attempt) CO_RETURN_ON_ERROR(attempt->checkMutationReceipt());
   co_return std::move(*response->result);
 }
 
@@ -3069,6 +3081,7 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragmentImpl(const Wi
                                         request.expectedLength,
                                         request.checksum);
   if (!validReceipt) co_return makeError(ecSealOutcomeUnknown(validReceipt.error()));
+  if (attempt) CO_RETURN_ON_ERROR(attempt->checkMutationReceipt());
   co_return std::move(*response->result);
 }
 
