@@ -1255,7 +1255,9 @@ impl Engine {
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
         match self.recover_prefix(prefix, Some(chain_ver))? {
             PrefixRecovery::Ready(chunks) => Ok(chunks),
-            PrefixRecovery::Busy => Err(Error::InvalidArg("prefix still has active writers".into())),
+            PrefixRecovery::Busy => {
+                Err(Error::InvalidArg("prefix still has active writers".into()))
+            }
             PrefixRecovery::NeedsSync => Err(Error::MetaError(
                 "untagged pending write requires predecessor synchronization".into(),
             )),
@@ -1400,7 +1402,9 @@ impl Engine {
 
     pub(crate) fn check_retiring_prefix(&self, prefix: &[u8]) -> Result<()> {
         if prefix.is_empty() || prefix.len() != self.prefix_len {
-            return Err(Error::InvalidArg("expected a complete target prefix".into()));
+            return Err(Error::InvalidArg(
+                "expected a complete target prefix".into(),
+            ));
         }
         self.check_removal_status(prefix)?;
         // The active target has been retired before this check. Do not
@@ -1427,7 +1431,9 @@ impl Engine {
         let mut it = self.meta_store.iterator();
         it.seek(&first)?;
         if it.key().is_some_and(|key| key.starts_with(first.as_ref())) {
-            return Err(Error::MetaError("prefix has a persistent writing log".into()));
+            return Err(Error::MetaError(
+                "prefix has a persistent writing log".into(),
+            ));
         }
         Ok(())
     }
@@ -1440,7 +1446,9 @@ impl Engine {
         if it.key().is_some_and(|key| key.starts_with(first.as_ref()))
             || self.meta_store.query_used_size(prefix)? != 0
         {
-            return Err(Error::MetaError("prefix has committed data or a nonzero charge".into()));
+            return Err(Error::MetaError(
+                "prefix has committed data or a nonzero charge".into(),
+            ));
         }
         self.meta_store.sync_wal()
     }

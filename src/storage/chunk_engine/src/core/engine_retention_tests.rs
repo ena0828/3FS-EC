@@ -69,9 +69,7 @@ fn retire(engine: &Engine, prefix: &[u8]) -> Result<u64> {
 }
 
 fn seed_retirement(engine: &Engine, key: &[u8], data: &[u8]) {
-    engine
-        .write(key, data, 0, crc32c::crc32c(data))
-        .unwrap();
+    engine.write(key, data, 0, crc32c::crc32c(data)).unwrap();
 }
 
 fn uncertain_retirement(applied: bool) {
@@ -100,7 +98,10 @@ fn uncertain_retirement(applied: bool) {
         assert!(matches!(error, Err(Error::RocksDBError(ref s)) if s == "lost remove status"));
         assert!(peer.install_relocation(first, &old, moving).is_err());
         for id in [first, last] {
-            assert_eq!(peer.meta_store.get_chunk_meta(id).unwrap().is_none(), applied);
+            assert_eq!(
+                peer.meta_store.get_chunk_meta(id).unwrap().is_none(),
+                applied
+            );
             assert!(peer.get(id).is_err());
             assert!(peer.move_chunk(id).is_err());
         }
@@ -120,7 +121,10 @@ fn uncertain_retirement(applied: bool) {
             assert_eq!(committed_bytes(&engine, first), b"first");
             assert_eq!(committed_bytes(&engine, last), b"last");
         }
-        assert_eq!(retire(&engine, prefix).unwrap(), if applied { 0 } else { 2 });
+        assert_eq!(
+            retire(&engine, prefix).unwrap(),
+            if applied { 0 } else { 2 }
+        );
         engine.check_fresh_prefix(prefix).unwrap();
         seed_retirement(&engine, first, b"rebound");
         engine.meta_store.sync_wal().unwrap();
@@ -169,13 +173,19 @@ fn retire_pending_new_chunk_never_crosses_prefix_reuse() {
         assert!(retire(&engine, b"rp").is_err());
         assert_eq!(retirement_log(&engine, id).as_ref(), Some(&log));
         assert!(engine.get(id).unwrap().is_none());
-        assert_eq!(engine.handle_uncommitted_chunks(b"rp", 20).unwrap().len(), 1);
+        assert_eq!(
+            engine.handle_uncommitted_chunks(b"rp", 20).unwrap().len(),
+            1
+        );
         assert_eq!(committed_bytes(&engine, id), b"unpublished");
         assert_eq!(retire(&engine, b"rp").unwrap(), 1);
         assert_eq!(retire(&engine, b"rp").unwrap(), 0);
     }
     let engine = Engine::open(&cfg).unwrap();
-    assert!(engine.handle_uncommitted_chunks(b"rp", 21).unwrap().is_empty());
+    assert!(engine
+        .handle_uncommitted_chunks(b"rp", 21)
+        .unwrap()
+        .is_empty());
     assert!(engine.get(id).unwrap().is_none());
     assert!(retirement_log(&engine, id).is_none());
     assert_eq!(engine.meta_store.query_used_size(b"rp").unwrap(), 0);
