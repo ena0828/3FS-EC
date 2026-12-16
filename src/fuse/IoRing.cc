@@ -193,7 +193,7 @@ CoTask<void> IoRing::process(
                 group.collect(layout->shardBytes, std::min<size_t>(limit, toProc - i), covered, lookup);
             }
           }
-          const auto *batch = group.count() > 1 ? &group : nullptr;
+          const auto *batch = group.shouldBatch() ? &group : nullptr;
           try {
             res[i] = co_await runEcRingSqe(*clients.ecFiles,
                                            inodes[i]->inode,

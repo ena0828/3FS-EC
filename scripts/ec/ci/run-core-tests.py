@@ -233,6 +233,8 @@ FUSE_CASES = (
     "TestEcRingIo.BatchSharesOneSnapshotButReauthorizesTheNextGroup",
     "TestEcRingIo.BatchRejectsUnverifiedRangesBeforeAnyCopy",
     "TestEcRingIo.BatchNeverCoalescesWritesOrHoleSensitiveReads",
+    "TestEcRingIo.StripeOriginRequiresOneRequestCoveringTheEntireGroup",
+    "TestEcRingIo.JoinedPrefixSharesErrorsBeforeCopyAndReportsCloseFailure",
     "TestEcRingIo.PrefixBatchClipsEveryCompletionAndCopyAtTheSameByte",
     "TestEcRingIo.PrefixBatchRejectsInconsistentEvidenceBeforeCopy",
 )

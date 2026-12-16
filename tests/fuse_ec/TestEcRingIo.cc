@@ -558,6 +558,83 @@ TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   EXPECT_EQ(job.buffer, (std::array<uint8_t, 8>{}));
 }
 
+TEST(TestEcRingIo, StripeOriginRequiresOneRequestCoveringTheEntireGroup) {
+  constexpr uint32_t shard = storage::kEcIntegrityBlockBytes;
+  constexpr uint64_t stripe = uint64_t(shard) * 10;
+  using Holes = EcRingReadBatch::Holes;
+  RingJob job;
+  auto out = std::span(job.buffer);
+  for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
+    for (auto start : {uint64_t{0}, stripe}) {
+      SCOPED_TRACE(start);
+      EcRingReadBatch adjacent(false, false, holes);
+      EXPECT_FALSE(adjacent.shouldBatch());
+      ASSERT_TRUE(adjacent.append(start, out.first(1), shard));
+      EXPECT_FALSE(adjacent.shouldBatch());
+      ASSERT_TRUE(adjacent.append(start + 1, out.first(2), shard));
+      EXPECT_FALSE(adjacent.shouldBatch());
+
+      const std::array<RingItem, 4> items{{{start + 2, out.first(1)},
+                                           {start, out.first(1)},
+                                           {start + 1, out.first(1)},
+                                           {start, out.first(3)}}};
+      for (size_t count : {3u, 4u}) {
+        EcRingReadBatch covered(true, true, holes);
+        covered.collectGroups(shard, 16, count, true, [&](size_t i) { return std::optional{items.at(i)}; });
+        ASSERT_EQ(covered.count(), count);
+        EXPECT_EQ(covered.bytes(), 3u);
+        EXPECT_EQ(covered.shouldBatch(), count == 4);
+      }
+
+      EcRingReadBatch interior(true, false, holes);
+      ASSERT_TRUE(interior.append(start + 2, out.first(1), shard));
+      ASSERT_TRUE(interior.append(start + 1, out.first(1), shard));
+      EXPECT_TRUE(interior.shouldBatch());
+    }
+  }
+}
+
+TEST(TestEcRingIo, JoinedPrefixSharesErrorsBeforeCopyAndReportsCloseFailure) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  RingJob job;
+  job.mount.shard = 2 * block;
+  job.mount.sequence = true;
+  job.mount.fileLength = block;
+  job.mount.returnedBytes = 3;
+  job.mount.trailingDataLimit = 1;
+  job.buffer.fill(0x5a);
+  const auto before = job.buffer;
+  auto out = std::span(job.buffer);
+  const std::array<RingItem, 2> items{{{block, out.first(2)}, {block - 3, out.subspan(1, 1)}}};
+  EcRingReadBatch group(true, true, EcRingReadBatch::Holes::Stop);
+  group.collectGroups(job.mount.shard, 16, 3, true, [&](size_t n) -> std::optional<RingItem> {
+    EXPECT_LE(n, items.size());
+    if (n >= items.size()) return std::nullopt;  // descriptor boundary
+    return items[n];
+  });
+  ASSERT_EQ(group.count(), 2u);
+  ASSERT_EQ(group.offset(), block - 3);
+  ASSERT_EQ(group.bytes(), 5u);
+  job.mount.dataFault = RingMount::ReadCorrupt;
+  EXPECT_EQ(job.batch(group, true), std::vector<ssize_t>(2, -ssize_t(StatusCode::kDataCorruption)));
+  EXPECT_EQ(job.observed, 0u);
+  EXPECT_EQ(job.buffer, before);
+  EXPECT_EQ(job.mount.releases, 1u);
+
+  job.mount.dataFault = RingMount::None;
+  job.mount.closeFault = RingMount::CloseFail;
+  EXPECT_EQ(job.batch(group, true), (std::vector<ssize_t>{0, 1}));
+  auto expected = before;
+  expected[1] = uint8_t(block - 3);
+  EXPECT_EQ(job.buffer, expected);
+  EXPECT_EQ(job.observed, 1u);
+  EXPECT_EQ(job.maintenance, 1u);
+  EXPECT_EQ(job.mount.opens, 2u);
+  EXPECT_EQ(job.mount.reads, 2u);
+  EXPECT_EQ(job.mount.releases, 2u);
+  EXPECT_TRUE(job.mount.closedAfterPayload);
+}
+
 TEST(TestEcRingIo, PrefixBatchClipsEveryCompletionAndCopyAtTheSameByte) {
   constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
   constexpr uint32_t start = block - 8;

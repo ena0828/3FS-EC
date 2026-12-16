@@ -110,6 +110,18 @@ class EcRingReadBatch {
   uint32_t shardBytes() const { return shard_; }
   bool stopsAtHole() const { return holes_ == Holes::Stop; }
 
+  // Clipping at the pinned logical end can turn a prefix into a full
+  // stripe read. Never introduce that verification (and its extra failure
+  // dependencies) solely by batching. Check the final span after any
+  // backward extensions or SQEs filling a gap, without sampling file size.
+  bool shouldBatch() const {
+    if (count_ < 2) return false;
+    if (start_ % (uint64_t(shard_) * 10) != 0) return true;
+    return std::any_of(outputs_.begin(), outputs_.begin() + count_, [&](const Item &item) {
+      return item.pos == start_ && item.out.size() == bytes();
+    });
+  }
+
   // The whole range has passed verification before the first copy. Scatter
   // in SQ order even if destinations overlap. Short reads leave tails intact.
   void scatter(std::span<const uint8_t> data) const {
