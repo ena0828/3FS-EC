@@ -123,7 +123,7 @@ mod tests {
                 intent.encode(id, &meta, &mut out).unwrap();
                 assert_eq!(original.len() + 6, out.len());
                 assert_eq!(WriteIntent::decode(id, &out).unwrap(), (intent, meta.clone()));
-                assert!(ChunkMeta::deserialize(&out).is_err());
+                assert!(ChunkMeta::deserialize(out.as_slice()).is_err());
                 assert!(WriteIntent::decode(b"ab-other", &out).is_err());
                 if n <= 128 {
                     let mut bytes = out.as_slice().to_vec();
