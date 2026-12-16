@@ -7,6 +7,7 @@
 
 #include "EcBlockRead.h"
 #include "detail/EcHealthyCopy.h"
+#include "detail/EcStripeClientCore.h"
 #include "fbs/storage/EcStageProgress.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_repair/EcHelperDirectAuthorization.h"
@@ -36,19 +37,13 @@ storage::client::EcRequestControl options(EcStripeControl c, EcRepairObservation
   return {c.deadline, c.cancellation, c.transport,
           observation ? &observation->healthyCopyRpc() : nullptr};
 }
-Result<VersionedChainId> route(hf3fs::client::ICommonMgmtdClient &mgmtd, const meta::EcPlacement &p) {
+Result<VersionedChainId> route(hf3fs::client::ICommonMgmtdClient &mgmtd, const EcScopeEndpoint &endpoint) {
+  using Core = detail::EcStripeClientCore;
   auto r = mgmtd.getRoutingInfo();
   if (!r || !r->raw()) return makeError(MgmtdClientCode::kRoutingInfoNotReady);
-  auto chain = r->raw()->getChain(p.chain);
-  auto target = r->raw()->getTarget(p.target);
-  auto node = r->raw()->getNode(p.node);
-  if (!chain || !target || !node || chain->targets.size() != 1 || chain->targets.front().targetId != p.target ||
-      chain->targets.front().publicState != flat::PublicTargetState::SERVING ||
-      target->publicState != flat::PublicTargetState::SERVING || target->chainId != p.chain || !target->nodeId ||
-      *target->nodeId != p.node || node->type != flat::NodeType::STORAGE ||
-      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED)
-    return makeError(StorageClientCode::kRoutingError);
-  return VersionedChainId{p.chain, chain->chainVersion};
+  auto current = Core::route(*r->raw(), endpoint, Core::RouteUse::Mutation);
+  if (!current) return makeError(StorageClientCode::kRoutingError);
+  return current;
 }
 EcRepairFragment fragment(const meta::EcV2AllocationBinding &a) {
   EcRepairFragment f;
@@ -189,7 +184,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
                                             EcStripeControl c, EcRepairObservation *observation,
                                             bool probePrefix) {
   CO_RETURN_ON_ERROR(active(c));
-  auto tr = route(*mgmtd_, t.fragment.placement);
+  auto tr = route(*mgmtd_, t.endpoint().controlEndpoint());
   CO_RETURN_ON_ERROR(tr);
   // checkedFileRepairPlan bound both allocations to the same content. Check
   // the independent whole CRC before any target RPC, including a retry.
@@ -225,7 +220,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     // A pending block is outside the durable prefix. Verify every required
     // source block before Begin, including the one named by its intent.
     // Later observations cannot move the accepted prefix backwards.
-    auto sr = route(*mgmtd_, s.fragment.placement);
+    auto sr = route(*mgmtd_, s.endpoint().controlEndpoint());
     CO_RETURN_ON_ERROR(sr);
     // Only blockIndex varies for this immutable source. Each RPC owns its
     // request, and each reply still has to match the exact requested block.
@@ -349,7 +344,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
   EcRepairNativeBindings bindings;
   for (size_t n = 0; n < 10; ++n) {
     const auto &s = a.sources[r.intent.selection.sourceOrder[n]];
-    auto v = route(*mgmtd_, s.fragment.placement);
+    auto v = route(*mgmtd_, s.endpoint().controlEndpoint());
     CO_RETURN_ON_ERROR(v);
     auto q = makeEcReadBlockRequest(
         {s.fragment.identity, s.fragment.operation, s.endpoint().controlEndpoint(), s.fragment.integrity},
@@ -362,7 +357,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
   size_t index = 0;
   for (size_t n = 0; n < 12; ++n)
     if (r.intent.replacementMask & (uint16_t{1} << n)) {
-      auto v = route(*mgmtd_, a.targets[n].fragment.placement);
+      auto v = route(*mgmtd_, a.targets[n].endpoint().controlEndpoint());
       CO_RETURN_ON_ERROR(v);
       bindings.targets[index++] = {access(a.targets[n], *v), a.writes[n]};
     }
@@ -423,9 +418,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
       access.secondWrite.has_value() != (p.targetCount == 2))
     co_return makeError(StatusCode::kTokenMismatch);
   EcRepairNativeBindings bindings;
-  const auto currentRoute = [&](const EcRepairFragment &f) {
-    return route(*mgmtd_, {f.endpoint.chainId, f.endpoint.targetId, f.endpoint.nodeId});
-  };
+  const auto currentRoute = [&](const EcRepairFragment &f) { return route(*mgmtd_, f.endpoint); };
   for (size_t n = 0; n < p.sources.size(); ++n) {
     const auto &s = p.sources[n];
     if (s.identity.shard != i.selection.sourceOrder[n]) co_return makeError(StatusCode::kTokenMismatch);

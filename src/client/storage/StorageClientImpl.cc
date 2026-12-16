@@ -552,8 +552,8 @@ static Result<flat::NodeInfo> getEcNodeInfo(const std::shared_ptr<hf3fs::client:
   }
   auto chainInfo = getChainInfo(routingInfo, vChainId.chainId);
   RETURN_ON_ERROR(chainInfo);
-  if (chainInfo->chainVersion != vChainId.chainVer) {
-    return makeError(StorageClientCode::kRoutingVersionMismatch, "EC chain version differs from current routing");
+  if (vChainId.chainVer == ChainVer{} || chainInfo->chainVersion != vChainId.chainVer) {
+    return makeError(StorageClientCode::kRoutingVersionMismatch, "EC chain version is absent or stale");
   }
   if (chainInfo->targets.size() != 1 || chainInfo->targets.front().targetId != targetId) {
     return makeError(StorageClientCode::kRoutingError, "EC target must be the sole member of its chain");

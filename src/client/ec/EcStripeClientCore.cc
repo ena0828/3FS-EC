@@ -58,10 +58,9 @@ Result<storage::VersionedChainId> EcStripeClientCore::route(const flat::RoutingI
       chain->targets[0].publicState != target->publicState) {
     return makeError(StorageClientCode::kNotInitialized, "fixed EC endpoint absent or inconsistent in routing");
   }
-  if (use == RouteUse::ReadCandidate &&
-      (chain->chainVersion == 0 || chain->chainId != endpoint.chainId || target->targetId != endpoint.targetId ||
-       node->app.nodeId != endpoint.nodeId))
-    return makeError(StorageClientCode::kNotInitialized, "invalid fixed EC read route version or identity");
+  if (chain->chainVersion == 0 || chain->chainId != endpoint.chainId || target->targetId != endpoint.targetId ||
+      node->app.nodeId != endpoint.nodeId)
+    return makeError(StorageClientCode::kNotInitialized, "invalid fixed EC route version or identity");
   const auto state = target->publicState;
   const auto status = node->status;
   if (state != PS::SERVING || status != NS::HEARTBEAT_CONNECTED) {

@@ -25,14 +25,19 @@ Result<net::Address> StorageOperator::ecHelperAddress(const EcScopeEndpoint &end
   auto mgmtd = components_.mgmtdClient.load();
   if (!mgmtd) return makeError(StorageClientCode::kRoutingError);
   auto routing = mgmtd->getRoutingInfo();
-  if (!routing) return makeError(StorageClientCode::kRoutingError);
-  const auto node = routing->getNode(endpoint.nodeId);
-  const auto target = routing->getTarget(endpoint.targetId);
-  const auto chain = routing->getChain(endpoint.chainId);
-  if (!node || node->type != flat::NodeType::STORAGE || node->status != flat::NodeStatus::HEARTBEAT_CONNECTED ||
-      !target || target->nodeId != endpoint.nodeId || target->chainId != endpoint.chainId ||
-      target->publicState != flat::PublicTargetState::SERVING || !chain || chain->chainVersion != version ||
-      chain->targets.size() != 1 || chain->targets.front().targetId != endpoint.targetId ||
+  if (!routing || !routing->raw()) return makeError(StorageClientCode::kRoutingError);
+  const auto &table = routing->raw();
+  if (version == ChainVer{}) return makeError(StorageClientCode::kRoutingVersionMismatch);
+  // Borrow from this snapshot only. A lookup by key does not verify the
+  // identity inside the record, even when its membership and state match.
+  const auto *node = table->getNode(endpoint.nodeId);
+  const auto *target = table->getTarget(endpoint.targetId);
+  const auto *chain = table->getChain(endpoint.chainId);
+  if (!node || node->app.nodeId != endpoint.nodeId || node->type != flat::NodeType::STORAGE ||
+      node->status != flat::NodeStatus::HEARTBEAT_CONNECTED || !target || target->targetId != endpoint.targetId ||
+      target->nodeId != endpoint.nodeId || target->chainId != endpoint.chainId ||
+      target->publicState != flat::PublicTargetState::SERVING || !chain || chain->chainId != endpoint.chainId ||
+      chain->chainVersion != version || chain->targets.size() != 1 || chain->targets.front().targetId != endpoint.targetId ||
       chain->targets.front().publicState != flat::PublicTargetState::SERVING)
     return makeError(StorageClientCode::kRoutingVersionMismatch);
   for (const auto &group : node->app.serviceGroups) {
