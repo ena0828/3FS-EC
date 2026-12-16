@@ -109,6 +109,26 @@ Result<EcVerifiedDrainAck> EcVerifiedDrainAck::verify(const storage::EcScopeCont
   return EcVerifiedDrainAck(record.identity, index, EcV2DrainObservation{issued, observed});
 }
 
+Result<bool> mergeEcDrainAcks(EcV2DrainRecord &record,
+                              const storage::EcScopeControlKey &key,
+                              std::span<const EcIndexedDrainAck> replies) {
+  std::array<bool, std::tuple_size_v<decltype(record.observations)>> seen{};
+  if (replies.empty() || replies.size() > EcIndexedDrainAck::kMaxBatch) return makeError(StatusCode::kInvalidArg);
+  for (const auto &[index, observation] : replies) {
+    if (index >= seen.size() || seen[index]) return makeError(StatusCode::kInvalidArg);
+    seen[index] = true;
+    // Even a replay must match the endpoint, revocation and exact request.
+    RETURN_ON_ERROR(EcVerifiedDrainAck::verify(key, record, index, observation.request, observation.ack));
+  }
+  bool changed = false;
+  for (const auto &[index, observation] : replies) {
+    if (ecTerminalAt(record, index)) continue;
+    record.observations[index] = observation;
+    changed = true;
+  }
+  return changed;
+}
+
 Result<storage::EcScopeControlRequest> EcV2DrainCatalog::makeRequest(const EcV2DrainRecord &record,
                                                                      size_t index,
                                                                      storage::EcScopeControlAction action,

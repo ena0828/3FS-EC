@@ -692,14 +692,20 @@ CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordAck(
     Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, size_t index,
     const storage::EcScopeControlKey &control, const storage::EcScopeControlRequest &request,
     const storage::EcScopeControlAck &ack, AckReads mode) {
+  const EcIndexedDrainAck one{index, {request, ack}};
+  co_return co_await recordAcks(txn, owner, object, child, control, std::span(&one, 1), mode);
+}
+
+CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordAcks(
+    Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child,
+    const storage::EcScopeControlKey &control, std::span<const EcIndexedDrainAck> replies, AckReads mode) {
   auto o = co_await getWithAllocationReads(txn, owner, object, child, mode == AckReads::BoundedSpan);
   CO_RETURN_ON_ERROR(o);
   if (!o->record.drain) co_return makeError(StatusCode::kTokenStale);
-  auto verified = EcVerifiedDrainAck::verify(control, *o->record.drain, index, request, ack);
-  CO_RETURN_ON_ERROR(verified);
-  if (ecTerminalAt(*o->record.drain, index)) co_return *o->record.drain;
+  auto changed = mergeEcDrainAcks(*o->record.drain, control, replies);
+  CO_RETURN_ON_ERROR(changed);
+  if (!*changed) co_return *o->record.drain;
   if (o->record.state != State::Closing) co_return makeError(StatusCode::kDataCorruption);
-  o->record.drain->observations[index] = EcV2DrainObservation{request, ack};
   CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), o->record));
   co_return *o->record.drain;
 }

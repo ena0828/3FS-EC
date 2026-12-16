@@ -324,14 +324,19 @@ CoTryTask<EcV2DrainRecord> EcSharedRepairCatalog::recordAck(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, size_t index,
     const storage::EcScopeControlKey &control, const storage::EcScopeControlRequest &request,
     const storage::EcScopeControlAck &ack) {
+  const EcIndexedDrainAck one{index, {request, ack}};
+  co_return co_await recordAcks(t, owner, object, child, control, std::span(&one, 1));
+}
+CoTryTask<EcV2DrainRecord> EcSharedRepairCatalog::recordAcks(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child,
+    const storage::EcScopeControlKey &control, std::span<const EcIndexedDrainAck> replies) {
   auto o = co_await get(t, owner, object, child);
   CO_RETURN_ON_ERROR(o);
   if (!o->drain) co_return makeError(StatusCode::kTokenStale);
-  auto verified = EcVerifiedDrainAck::verify(control, *o->drain, index, request, ack);
-  CO_RETURN_ON_ERROR(verified);
-  if (ecTerminalAt(*o->drain, index)) co_return *o->drain;
+  auto changed = mergeEcDrainAcks(*o->drain, control, replies);
+  CO_RETURN_ON_ERROR(changed);
+  if (!*changed) co_return *o->drain;
   if (o->state != SharedState::Closing) co_return makeError(StatusCode::kTokenStale);
-  o->drain->observations[index] = EcV2DrainObservation{request, ack};
   CO_RETURN_ON_ERROR(co_await save(t, *o));
   co_return *o->drain;
 }

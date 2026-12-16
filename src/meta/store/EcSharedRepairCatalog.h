@@ -37,6 +37,9 @@ class EcSharedRepairCatalog {
   static CoTryTask<EcV2DrainRecord> recordAck(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, size_t,
                                               const storage::EcScopeControlKey &, const storage::EcScopeControlRequest &,
                                               const storage::EcScopeControlAck &);
+  static CoTryTask<EcV2DrainRecord> recordAcks(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                               const storage::EcScopeControlKey &,
+                                               std::span<const EcIndexedDrainAck>);
   static CoTryTask<EcV2DrainRecord> recordRetirement(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
                                                     size_t, const storage::EcScopeControlKey &);
   static CoTryTask<EcSharedRepairObservation> finishDrain(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,

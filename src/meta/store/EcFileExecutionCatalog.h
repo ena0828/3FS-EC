@@ -99,6 +99,9 @@ class EcFileExecutionCatalog {
                                               size_t index, const storage::EcScopeControlKey &,
                                               const storage::EcScopeControlRequest &, const storage::EcScopeControlAck &,
                                               AckReads);
+  static CoTryTask<EcV2DrainRecord> recordAcks(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
+                                               const storage::EcScopeControlKey &,
+                                               std::span<const EcIndexedDrainAck>, AckReads);
   static CoTryTask<EcV2DrainRecord> recordRetirement(Tx &, const EcOwner &, const EcObjectRef &,
                                                      const Uuid &child, size_t index,
                                                      const storage::EcScopeControlKey &);

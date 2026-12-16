@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include "meta/store/EcV2ReservationCatalog.h"
 
 namespace hf3fs::meta::server {
@@ -24,6 +26,18 @@ class EcV2PublishEvidence {
   EcManifest manifest_;
   storage::EcSha256 contentSha256_;
 };
+
+struct EcIndexedDrainAck {
+  static constexpr size_t kMaxBatch = 8;
+  size_t index;
+  EcV2DrainObservation observation;
+};
+
+// Verify the complete input against a single loaded record before installing
+// any observations. The caller owns state checks, persistence and commit.
+Result<bool> mergeEcDrainAcks(EcV2DrainRecord &,
+                              const storage::EcScopeControlKey &,
+                              std::span<const EcIndexedDrainAck>);
 
 class EcVerifiedDrainAck {
  public:

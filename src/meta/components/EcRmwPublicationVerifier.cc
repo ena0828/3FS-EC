@@ -9,6 +9,7 @@
 #include <folly/ScopeGuard.h>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
@@ -69,6 +70,44 @@ struct EcRmwPublicationVerifier::State {
     std::lock_guard lock(admissionMutex);
     active[slot].reset();
   }
+
+  // Never hold an FDB transaction across a Storage RPC. If the next endpoint
+  // cannot drain, persist the verified prefix before returning its error.
+  // A lost commit response is resolved by reloading the same Closing record.
+  template <typename Persist>
+  CoTryTask<Void> drainForPublication(const EcV2DrainRecord &record, const Control &control, Persist persist) {
+    if (record.identity.endpoints.count > record.observations.size()) co_return makeError(StatusCode::kDataCorruption);
+    EcDrainRound round;
+    std::vector<EcIndexedDrainAck> pending;
+    pending.reserve(config.ackBatch);
+    auto flush = [&]() -> CoTryTask<Void> {
+      if (!pending.empty()) {
+        auto saved = co_await persist(std::span<const EcIndexedDrainAck>(pending));
+        if (!saved) co_return makeError(std::move(saved.error()));
+        pending.clear();
+      }
+      co_return Void{};
+    };
+    for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
+      if (record.observations[i]) continue;
+      auto allowed = ready(control);
+      if (!allowed) {
+        CO_RETURN_ON_ERROR(co_await flush());
+        co_return makeError(std::move(allowed.error()));
+      }
+      auto reply = co_await round.revoke(*storage, record, i, *controlKey, config.now, control);
+      if (!reply || reply->ack.claims.state != EcScopeControlState::Drained) {
+        CO_RETURN_ON_ERROR(co_await flush());
+        if (!reply) co_return makeError(std::move(reply.error()));
+        co_return makeError(StorageClientCode::kResourceBusy);
+      }
+      pending.push_back({i, std::move(*reply)});
+      if (pending.size() == config.ackBatch) {
+        CO_RETURN_ON_ERROR(co_await flush());
+      }
+    }
+    co_return co_await flush();
+  }
 };
 Result<std::shared_ptr<EcRmwPublicationVerifier>> EcRmwPublicationVerifier::create(
     Config c,
@@ -77,7 +116,8 @@ Result<std::shared_ptr<EcRmwPublicationVerifier>> EcRmwPublicationVerifier::crea
     std::shared_ptr<storage::client::StorageClient> storage,
     std::shared_ptr<const EcScopeControlKey> key) {
   if (!db || !issuer || !storage || !key || !key->fileIdentity() || c.authority.is_nil() || !c.now || !c.route ||
-      !c.publicationSlots || c.publicationSlots > State::kMaxSlots)
+      !c.publicationSlots || c.publicationSlots > State::kMaxSlots || !c.ackBatch ||
+      c.ackBatch > EcIndexedDrainAck::kMaxBatch)
     return makeError(StatusCode::kInvalidConfig);
   auto s = std::make_shared<State>();
   s->config = std::move(c);
@@ -205,34 +245,27 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
               : record.identity.endpoints.count != 12)
         co_return makeError(StatusCode::kDataCorruption);
       bool probeSpans = true;
-      EcDrainRound round;
-      for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
-        if (record.observations[i]) continue;
-        RMW_TRY(ready(control));
-        auto observation = co_await round.revoke(*s->storage, record, i, *s->controlKey, s->config.now, control);
-        RMW_TRY(observation);
-        if (observation->ack.claims.state != EcScopeControlState::Drained)
-          co_return makeError(StorageClientCode::kResourceBusy);
-        for (const bool prefetch : {probeSpans, false}) {
+      auto persist = [&](std::span<const EcIndexedDrainAck> replies) -> CoTryTask<Void> {
+        for (;;) {
           auto ackRaw = s->db->createReadWriteTransaction();
           if (!ackRaw) co_return makeError(StatusCode::kKVStoreNotFound);
           EcFileTreeTxnBudget ackTx(*ackRaw, EcFileTreeTxnBudget::Profile::Rmw);
           using Reads = EcFileExecutionCatalog::AckReads;
-          auto persisted = co_await EcFileExecutionCatalog::recordAck(
-              ackTx, owner, object, child, i, *s->controlKey, observation->request, observation->ack,
-              prefetch ? Reads::BoundedSpan : Reads::Points);
+          auto persisted = co_await EcFileExecutionCatalog::recordAcks(
+              ackTx, owner, object, child, *s->controlKey, replies, probeSpans ? Reads::BoundedSpan : Reads::Points);
           // History in the probed span may have consumed the transaction's
           // byte budget. Discard the uncommitted attempt and persist the same
           // authenticated response with point reads, without another revoke.
-          if (!persisted && prefetch && ackTx.poisoned() && persisted.error().code() == StatusCode::kInvalidArg) {
+          if (!persisted && probeSpans && ackTx.exceededBudget()) {
             probeSpans = false;
             continue;
           }
           RMW_TRY(persisted);
           RMW_TRY(co_await ackTx.commit());
-          break;
+          co_return Void{};
         }
-      }
+      };
+      RMW_TRY(co_await s->drainForPublication(record, control, persist));
     }
     RMW_TRY(ready(control));
     auto finalRaw = s->db->createReadWriteTransaction();

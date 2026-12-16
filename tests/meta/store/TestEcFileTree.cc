@@ -6,6 +6,7 @@
 #include <limits>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <span>
 #include <sys/stat.h>
 #include <type_traits>
 #include <utility>
@@ -1642,6 +1643,100 @@ void recordRepairBudget(const std::string &prefix, const Tx::Usage &usage) {
   EXPECT_LE(usage.keyOperations, 8192);
 }
 
+template <class Catalog>
+void checkDrainAckBatches(Fixture &f, const EcFileRepairIntent &i, const Uuid &authority) {
+  folly::test::TemporaryDirectory keys;
+  const auto path = keys.path() / "control.key";
+  const std::string raw(32, 'D');
+  std::ofstream(path.string(), std::ios::binary) << raw;
+  ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+  auto key = storage::EcScopeControlKey::loadFile(path.string());
+  ASSERT_OK(key);
+  const auto revoke = Uuid::random();
+  auto closing = f.runProfile(
+      [&](Tx &t) { return Catalog::startCancelClosing(t, i.owner, i.object, i.child, authority, revoke); },
+      Tx::Profile::Repair);
+  ASSERT_OK(closing);
+  const size_t count = closing->identity.endpoints.count;
+  ASSERT_GE(count, 11);
+  std::vector<EcIndexedDrainAck> replies;
+  for (size_t n = 0; n < count; ++n) {
+    auto reply = gcBudgetObservation(*closing, n, **key, raw);
+    ASSERT_OK(reply);
+    replies.push_back({n, std::move(*reply)});
+  }
+  using Batch = std::span<const EcIndexedDrainAck>;
+  using Reads = EcFileExecutionCatalog::AckReads;
+  const auto write = [&](Tx &t, Batch batch, Reads mode = Reads::BoundedSpan) {
+    if constexpr (std::is_same_v<Catalog, EcFileExecutionCatalog>) {
+      return Catalog::recordAcks(t, i.owner, i.object, i.child, **key, batch, mode);
+    } else {
+      return Catalog::recordAcks(t, i.owner, i.object, i.child, **key, batch);
+    }
+  };
+  const auto persist = [&](Batch batch) {
+    return f.runProfile([&](Tx &t) { return write(t, batch); }, Tx::Profile::Repair);
+  };
+  const auto finish = [&] {
+    return f.runProfile([&](Tx &t) { return Catalog::finishDrain(t, i.owner, i.object, i.child, **key); },
+                        Tx::Profile::Repair);
+  };
+
+  const auto first = Batch(replies).first(8);
+  auto copy = *closing;
+  ASSERT_ERROR(persist({}), StatusCode::kInvalidArg);
+  ASSERT_ERROR(persist(Batch(replies).first(9)), StatusCode::kInvalidArg);
+  replies[7].index = 0;
+  ASSERT_ERROR(persist(first), StatusCode::kInvalidArg);
+  replies[7].index = count;
+  ASSERT_ERROR(persist(first), StatusCode::kInvalidArg);
+  replies[7].index = 8;
+  ASSERT_ERROR(mergeEcDrainAcks(copy, **key, first), StatusCode::kTokenMismatch);
+  ASSERT_TRUE(same(copy, *closing));
+  ASSERT_ERROR(persist(first), StatusCode::kTokenMismatch);
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+  replies[7].index = 7;
+
+  // Two verifiers race on 0..7 and 4..9. Only the first transaction may
+  // commit at its old read version. A retry must preserve the winner's ACKs.
+  auto rawTx = f.engine->createReadWriteTransaction();
+  Tx pending(*rawTx, Tx::Profile::Repair);
+  auto overlap = Batch(replies).subspan(4, 6);
+  ASSERT_OK(blockingWait(write(pending, overlap, Reads::Points)));
+  auto accepted = persist(first);
+  ASSERT_OK(accepted);
+  ASSERT_GT(f.lastUsage.mutationBytes, 0);
+  ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+  // Drop the commit result from the writer's perspective. Even a new valid
+  // observation with a different boot nonce cannot replace a terminal ACK.
+  auto renewed = gcBudgetObservation(*closing, 7, **key, raw);
+  ASSERT_OK(renewed);
+  replies[7].observation = *renewed;
+  auto replay = persist(first);
+  ASSERT_OK(replay);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0);
+  EXPECT_TRUE(same(*replay, *accepted));
+  replies[7].observation.ack = replies[6].observation.ack;
+  ASSERT_FALSE(persist(overlap));
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+  replies[7].observation = *renewed;
+  auto merged = persist(overlap);
+  ASSERT_OK(merged);
+  ASSERT_GT(f.lastUsage.mutationBytes, 0);
+  for (size_t n = 0; n < 10; ++n) {
+    ASSERT_TRUE(merged->observations[n]);
+    if (n < 8) {
+      ASSERT_TRUE(accepted->observations[n]);
+      EXPECT_TRUE(same(*merged->observations[n], *accepted->observations[n]));
+    }
+  }
+  for (size_t n = 10; n < count; n += 8) {
+    ASSERT_ERROR(finish(), StatusCode::kTokenStale);
+    ASSERT_OK(persist(Batch(replies).subspan(n, std::min<size_t>(8, count - n))));
+  }
+  ASSERT_OK(finish());
+}
+
 TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   using Execution = EcFileExecutionCatalog;
@@ -1689,6 +1784,7 @@ TEST_F(TestEcFileTree, RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetri
   auto restored = f.runProfile(issue, Tx::Profile::Repair);
   ASSERT_OK(restored);
   ASSERT_EQ(restored->record.issuanceSequence, 3);
+  ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<Execution>(f, intent, Uuid::random()));
 }
 
 TEST_F(TestEcFileTree, RealFdbSharedRepairRetainsSourceConflictsOnRenewal) {
@@ -1731,6 +1827,7 @@ TEST_F(TestEcFileTree, RealFdbSharedRepairRetainsSourceConflictsOnRenewal) {
     });
     ASSERT_OK(held);
     ASSERT_EQ(held->issuanceSequence, 2);
+    ASSERT_NO_FATAL_FAILURE(checkDrainAckBatches<EcSharedRepairCatalog>(f, intent, authority));
   }
 }
 

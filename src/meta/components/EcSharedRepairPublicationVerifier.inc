@@ -156,20 +156,12 @@ class EcSharedRepairPublicationVerifier {
       if (current->state == EcSharedRepairState::Closing) {
         const auto &drain = *current->drain;
         bool probeSourceAccounts = true;
-        EcDrainRound round;
-        for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
-          if (drain.observations[n]) continue;
-          CO_RETURN_ON_ERROR(ready(control));
-          auto observation = co_await round.revoke(*s->storage, drain, n, *s->controlKey, s->config.now, control);
-          CO_RETURN_ON_ERROR(observation);
-          if (observation->ack.claims.state != storage::EcScopeControlState::Drained)
-            co_return makeError(StorageClientCode::kResourceBusy);
-          auto saved = co_await transaction<EcV2DrainRecord>(*s, [&](Tx &tx) {
-            return EcSharedRepairCatalog::recordAck(
-                tx, owner, object, child, n, *s->controlKey, observation->request, observation->ack);
+        auto persist = [&](std::span<const EcIndexedDrainAck> replies) {
+          return transaction<EcV2DrainRecord>(*s, [&, replies](Tx &tx) {
+            return EcSharedRepairCatalog::recordAcks(tx, owner, object, child, *s->controlKey, replies);
           }, &probeSourceAccounts);
-          CO_RETURN_ON_ERROR(saved);
-        }
+        };
+        CO_RETURN_ON_ERROR(co_await s->drainForPublication(drain, control, persist));
         auto finished = co_await transaction<EcSharedRepairObservation>(*s, [&](Tx &tx) {
           return EcSharedRepairCatalog::finishDrain(tx, owner, object, child, *s->controlKey);
         });
