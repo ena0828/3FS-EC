@@ -483,6 +483,8 @@ mod tests {
         for result in [
             ec_codec_encode(&bad, &[], 1),
             ec_codec_encode(&format(), &[], 0),
+            ec_codec_encode(&format(), &[], MAX_SHARD as u32 + 1),
+            ec_codec_encode(&format(), &[1; K + 1], 1),
             ec_codec_recover(&format(), &[], 0, 1),
             ec_codec_recover_missing_data(&format(), &[], 0, 1),
             ec_codec_contribute(&format(), &[0; 10], &[11], 0, &[1]),
@@ -490,6 +492,42 @@ mod tests {
             assert_eq!(result.error_code, INVALID);
             assert!(result.shards.is_empty());
         }
+    }
+
+    #[test]
+    fn encoded_shards_match_full_width_scalar_at_padding_boundaries() {
+        let scalar = Codec::new(K, N - K).unwrap();
+        let check = |size: usize, len: usize| {
+            let mut logical: Vec<_> = (0..len).map(|i| (i * 29 + i / 17 + 3) as u8).collect();
+            let encoded = ec_codec_encode(&format(), &logical, size as u32);
+            assert_eq!(encoded.error_code, 0, "{}", encoded.error);
+            assert_eq!(encoded.shards.len(), N);
+
+            logical.resize(K * size, 0);
+            let rows: Vec<_> = logical.chunks_exact(size).map(<[u8]>::to_vec).collect();
+            let expected = scalar.encode(&rows).unwrap();
+            for (index, shard) in encoded.shards.iter().enumerate() {
+                assert_eq!(shard.index as usize, index);
+                assert_eq!(shard.data.len(), size);
+                assert!(
+                    shard.data == expected[index],
+                    "size={size} len={len} row={index}"
+                );
+            }
+        };
+        for size in [1, 31, 63, 64, 65, 257] {
+            for len in 0..=size + 1 {
+                check(size, len);
+            }
+            for rows in 2..=K {
+                check(size, rows * size - 1);
+                check(size, rows * size);
+            }
+        }
+        for len in [0, 31, 65535, 65536, 65537, K * 65536] {
+            check(65536, len);
+        }
+        check(MAX_SHARD, 31);
     }
 
     #[test]
