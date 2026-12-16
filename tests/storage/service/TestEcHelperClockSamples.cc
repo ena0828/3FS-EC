@@ -854,6 +854,65 @@ struct BoundCleanupWaiter {
   ~BoundCleanupWaiter() { net::Waiter::instance().sendFail(uuid); }
 };
 
+// Model the buffered socket contract only. No device, queue pair or verbs
+// operation is created, and the transport's actual event/cleanup path runs.
+class BufferedTestSocket final : public net::IBSocket {
+ public:
+  explicit BufferedTestSocket(const Config &config, bool fail) : IBSocket(config), fail_(fail) {}
+  Result<Events> poll(uint32_t) override { return kEventWritableFlag; }
+  Result<size_t> send(struct iovec *iov, uint32_t count) override {
+    size_t accepted = 0;
+    for (uint32_t i = 0; i < count; ++i) accepted += iov[i].iov_len;
+    bytes += accepted;
+    return accepted;
+  }
+  Result<Void> flush() override {
+    ++flushes;
+    if (fail_) return makeError(RPCCode::kSendFailed);
+    return Void{};
+  }
+
+  size_t bytes = 0;
+  size_t flushes = 0;
+
+ private:
+  const bool fail_;
+};
+
+class BufferedTestTransport final : public net::Transport {
+ public:
+  BufferedTestTransport(std::unique_ptr<BufferedTestSocket> socket, net::IOWorker &worker)
+      : Transport(std::move(socket), worker, net::Address{0, 0, net::Address::RDMA}) {}
+  void writable() { handleEvents(0); }
+};
+
+TEST_F(TestEcSendQueue, CleanupBufferedFlushFailureRetiresAcceptedFrames) {
+  workerConfig_.set_read_write_rdma_in_event_thread(true);
+  for (bool fail : {false, true}) {
+    auto socket = std::make_unique<BufferedTestSocket>(workerConfig_.ibsocket(), fail);
+    auto *observed = socket.get();
+    auto transport = std::make_shared<BufferedTestTransport>(std::move(socket), worker_);
+    BoundCleanupWaiter row(transport);
+    const std::string payload(37, 'x');
+    serde::MessagePacket packet(payload);
+    packet.uuid = row.uuid;
+    packet.flags = serde::EssentialFlags::IsReq;
+    net::CoreRequestOptions options;
+    options.sendRetryTimes = 0;
+    auto request = net::WriteItem::createMessage(packet, options);
+    request->uuid = row.uuid;
+    const auto size = request->buf->length();
+    ASSERT_FALSE(transport->send(net::WriteList(std::move(request))).has_value());
+    transport->writable();
+    ASSERT_EQ(observed->bytes, size);
+    ASSERT_EQ(observed->flushes, 1u);
+    EXPECT_EQ(transport->invalidated(), fail);
+    EXPECT_EQ(net::Waiter::instance().contains(row.uuid), !fail);
+    EXPECT_EQ(row.item.baton.ready(), fail);
+    if (fail) EXPECT_EQ(row.item.status.code(), RPCCode::kTimeout);
+  }
+}
+
 TEST_F(TestEcSendQueue, CleanupPublishesOutsideTheUuidShard) {
   using namespace std::chrono_literals;
   auto &waiter = net::Waiter::instance();
