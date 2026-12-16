@@ -83,6 +83,7 @@ class Config : public ConfigBase<Config> {
   CONFIG_ITEM(repair_source_order, "");
   CONFIG_ITEM(repair_read_run_dir, "");
   CONFIG_ITEM(repair_client_read_order, "");
+  CONFIG_ITEM(repair_client_append_policy, "");
   CONFIG_ITEM(repair_reuse_prefix, false);
   CONFIG_ITEM(repair_window_decimal, "");
   CONFIG_ITEM(repair_copy_window, uint32_t{1});
@@ -192,6 +193,8 @@ int execute(int argc, char **argv) {
                  "Optional repair_window_decimal=1..4 (default 2); helper repair_delivery=return|direct.\n"
                  "Client pipeline or direct mode4-resume-repair: repair_reuse_prefix=true skips blocks verified by Reconcile (default false).\n"
                  "Pipeline repair/resume: repair_client_read_order=plan|staggered|block-first (default plan, local to this call).\n"
+                 "Pipeline repair/resume: repair_client_append_policy=sequential|write-first (default sequential).\n"
+                 "write-first requires block-first and overlaps appends only for two targets with window >= 2.\n"
                  "Optional repair_layout=full|shared (default full). Shared repairs replace only the missing shards.\n"
                  "Optional repair_copy_window=1..4 limits simultaneous healthy fragment copies (default 1).\n"
                  "Resume/query/close use only original run_dir; no repair_delivery override.\n"
@@ -241,6 +244,10 @@ int execute(int argc, char **argv) {
   if (cfg.verified_padding() && command != "mode4-read" && command != "mode4-resume-read" &&
       command != "mode4-repair" && command != "mode4-resume-repair") {
     std::cerr << "verified_padding applies only to mode4 read or shared client repair, including resume\n";
+    return 2;
+  }
+  if (!cfg.repair_client_append_policy().empty() && command != "mode4-repair" && command != "mode4-resume-repair") {
+    std::cerr << "repair_client_append_policy applies only to pipeline repair or resume\n";
     return 2;
   }
   if (!cfg.repair_client_read_order().empty() && !isMode4RepairCommand(command)) {

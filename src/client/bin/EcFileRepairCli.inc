@@ -41,6 +41,9 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
   const bool autoSources = fresh && cfg.repair_mode() == "helper" &&
                            (cfg.repair_source_order().empty() || cfg.repair_source_order() == "auto");
   const bool transfers = command == "mode4-repair" || command == "mode4-resume-repair";
+  const auto &appendOption = cfg.repair_client_append_policy();
+  const auto appendPolicy = appendOption == "write-first" ? EcClientAppendPolicy::WriteFirst
+                                                          : EcClientAppendPolicy::Sequential;
   const auto &readOrderOption = cfg.repair_client_read_order();
   const auto readOrder = readOrderOption == "block-first" ? EcClientSourceOrder::BlockFirst
                         : readOrderOption == "staggered"  ? EcClientSourceOrder::Staggered
@@ -99,6 +102,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
       out["requested_healthy_copy_window"] = cfg.repair_copy_window();
     if (transfers && cfg.repair_metrics() && journal && journal->record().intent.mode == meta::EcFileRepairMode::ClientPipeline)
       out["requested_client_read_order"] = readOrderOption.empty() ? "plan" : readOrderOption;
+    if (transfers && cfg.repair_metrics() && (appendOption == "sequential" || appendOption == "write-first"))
+      out["requested_client_append_policy"] = appendOption;
     if (transfers && cfg.verified_padding()) out["requested_verified_padding"] = true;
     if (cfg.repair_reuse_prefix()) out["requested_repair_reuse_prefix"] = true;
     const auto business = folly::toJson(out);
@@ -136,6 +141,11 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
         (!transfers || (readOrderOption != "plan" && readOrderOption != "staggered" && readOrderOption != "block-first")))
       return fail(Status(StatusCode::kInvalidArg,
                          "repair_client_read_order requires repair/resume and must be plan, staggered or block-first"), 2);
+    if (!appendOption.empty() && (!transfers || (appendOption != "sequential" && appendOption != "write-first")))
+      return fail(Status(StatusCode::kInvalidArg,
+                         "repair_client_append_policy requires repair/resume and must be sequential or write-first"), 2);
+    if (appendPolicy == EcClientAppendPolicy::WriteFirst && readOrder != EcClientSourceOrder::BlockFirst)
+      return fail(Status(StatusCode::kInvalidArg, "write-first requires repair_client_read_order=block-first"), 2);
     if (transfers && (cfg.repair_copy_window() == 0 || cfg.repair_copy_window() > 4))
       return fail(Status(StatusCode::kInvalidArg, "repair_copy_window must be 1..4"), 2);
     auto runPath = EcTreeRepairJournal::validatePath(cfg.run_dir());
@@ -183,6 +193,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
         return fail(Status(StatusCode::kInvalidArg, "repair_layout must be full or shared"), 2);
       if (cfg.verified_padding() && (cfg.repair_layout() != "shared" || cfg.repair_mode() == "helper"))
         return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
+      if (!appendOption.empty() && mode != meta::EcFileRepairMode::ClientPipeline)
+        return fail(Status(StatusCode::kInvalidArg, "repair_client_append_policy requires pipeline strategy"), 2);
       if (!readOrderOption.empty() && mode != meta::EcFileRepairMode::ClientPipeline)
         return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       if (!autoSources) {
@@ -215,6 +227,8 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
         return fail(Status(StatusCode::kInvalidArg, "repair_reuse_prefix requires client pipeline or direct delivery"), 2);
       if (cfg.verified_padding() && journal->record().intent.version != meta::kEcSharedFileRepairVersion)
         return fail(Status(StatusCode::kInvalidArg, "verified_padding requires shared central or pipeline repair"), 2);
+      if (!appendOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)
+        return fail(Status(StatusCode::kInvalidArg, "repair_client_append_policy requires pipeline strategy"), 2);
       if (!readOrderOption.empty() && journal->record().intent.mode != meta::EcFileRepairMode::ClientPipeline)
         return fail(Status(StatusCode::kInvalidArg, "repair_client_read_order requires pipeline strategy"), 2);
       if (journal->latest()) result.progress = journal->latest()->progress;
@@ -305,7 +319,7 @@ int executeMode4Repair(const Config &cfg, const std::string &command) {
              : command == "mode4-close-repair-debt" ? client->closeDebt(*journal, control(cfg), cfg.repair_metrics())
                                                     : client->repair(*journal, control(cfg), cfg.repair_metrics(),
                                                                      cfg.repair_copy_window(), readOrder,
-                                                                     cfg.repair_reuse_prefix());
+                                                                     cfg.repair_reuse_prefix(), appendPolicy);
     emit();
     if (result.failure) {
       std::cerr << "repair unconfirmed: " << result.failure->describe() << "; retain the original run and IDs\n";
