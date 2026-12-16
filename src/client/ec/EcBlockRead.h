@@ -42,6 +42,7 @@ Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
 
 namespace detail {
 struct EcBlockReadState;
+struct EcPinnedReadRange;
 }
 struct EcSelectedBlock {
   uint16_t index = 0;
@@ -99,6 +100,10 @@ class EcBlockRead {
   };
   using Snapshot = EcStripeRead::Snapshot;
   EcBlockRead(std::shared_ptr<EcBlockReadTransport>, folly::CPUThreadPoolExecutor &, Limits);
+  EcBlockRead(std::shared_ptr<EcBlockReadTransport>,
+              folly::CPUThreadPoolExecutor &,
+              Limits,
+              std::shared_ptr<detail::EcPinnedReadRange> range);
   EcBlockRead(const EcBlockRead &) = delete;
   EcBlockRead &operator=(const EcBlockRead &) = delete;
   ~EcBlockRead();

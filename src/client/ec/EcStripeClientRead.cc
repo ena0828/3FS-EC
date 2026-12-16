@@ -97,7 +97,6 @@ Result<EcReadBlockAssembly> assembleEcReadBlock(std::array<storage::EcCodecShard
   return assembleColumn(sources, shardBytes, offset, length, logical, 0, nullptr);
 }
 
-namespace {
 // A missing/offline route is a failure of this one candidate, not a change to
 // its immutable physical identity and not a reason to reject the other eleven.
 // Unavailable slots carry an unsent chain-version placeholder only to validate
@@ -111,11 +110,8 @@ class RoutedReadTransport final : public EcBlockReadTransport {
       : native_(std::move(client), nullptr, transport),
         failures_(std::move(failures)), range_(std::move(range)) {}
   const std::optional<Status> &routeFailure(size_t shard) const { return failures_[shard]; }
-  CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req request, EcReadControl control) override {
-    const auto index = request.request.identity.shard;
-    if (index >= failures_.size()) co_return makeError(StatusCode::kInvalidArg);
-    if (failures_[index]) co_return makeError(*failures_[index]);
-    if (range_) range_->storageCalls.fetch_add(1, std::memory_order_relaxed);
+  CoTryTask<storage::EcReadBlockResultV2> readSlice(storage::EcReadBlockV2Req request, EcReadControl control) {
+    CO_RETURN_ON_ERROR(admit(request));
     auto value = co_await native_.read(std::move(request), control);
     if (range_ && value)
       range_->verifiedPayloadBytes.fetch_add(value->payload.data.size(), std::memory_order_relaxed);
@@ -123,11 +119,26 @@ class RoutedReadTransport final : public EcBlockReadTransport {
   }
 
  private:
+  // Only the quorum selector calls this transport entry. It validates each
+  // response against its immutable request before accounting or selection.
+  CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req request, EcReadControl control) override {
+    CO_RETURN_ON_ERROR(admit(request));
+    co_return co_await native_.readCandidate(std::move(request), control);
+  }
+  Result<Void> admit(const storage::EcReadBlockV2Req &request) const {
+    const auto index = request.request.identity.shard;
+    if (index >= failures_.size()) return makeError(StatusCode::kInvalidArg);
+    if (failures_[index]) return makeError(*failures_[index]);
+    if (range_) range_->storageCalls.fetch_add(1, std::memory_order_relaxed);
+    return Void{};
+  }
+
   NativeEcBlockTransport native_;
   std::array<std::optional<Status>, 12> failures_;
   std::shared_ptr<EcPinnedReadRange> range_;
 };
 
+namespace {
 struct BlockWork {
   std::shared_ptr<EcStripeClientCore> core;
   std::shared_ptr<EcStripeClientReadState> session;
@@ -227,7 +238,7 @@ CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
   // zero can use the tag created for the original request.
   if (block != request.blockIndex) request.request.tag = storage::MessageTag{};
   request.blockIndex = block;
-  auto data = co_await transport.read(std::move(request), control);
+  auto data = co_await transport.readSlice(std::move(request), control);
   CO_RETURN_ON_ERROR(data);
   const auto &bytes = data->payload.data;
   if (logicalBytes > bytes.size() || skip > logicalBytes || destination.size() > logicalBytes - skip)
@@ -384,8 +395,9 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   bounds.maxOperationTime = core->limits.maxOperationTime;
   auto options = foregroundEcReadOptions(failures, state->control.deadline, state->control.readQuorumFirst);
   // Only the tree reader consumes per-RPC counters.
-  auto transport = std::make_shared<RoutedReadTransport>(core->storage, std::move(failures), state->control.transport,
-                                                        state->externalRange ? state->range : nullptr);
+  auto counters = state->externalRange ? state->range : nullptr;
+  auto transport =
+      std::make_shared<RoutedReadTransport>(core->storage, std::move(failures), state->control.transport, counters);
   EcStripeReadOutput output;
   output.pinned = pinned;
   output.contentSha256 = acquired->contentSha256;
@@ -413,7 +425,7 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       std::string{}.swap(output.logicalData);
     }
   }
-  reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds);
+  reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds, std::move(counters));
   if (required.all()) output.logicalData.resize(pinned.manifest.logicalLength);
   auto work = std::make_shared<BlockWork>(core, state, *reader, std::move(*initial), options, output.logicalData);
   std::vector<CoTask<void>> tasks;

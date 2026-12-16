@@ -1,5 +1,6 @@
 #include "EcBlockRead.h"
 
+#include "detail/EcPinnedReadRange.h"
 #include "detail/EcQuorumRead.h"
 #include "detail/EcVerifiedPadding.h"
 #include "fbs/storage/EcStageValidationV2.h"
@@ -122,6 +123,7 @@ struct BlockPolicy {
   using Response = storage::EcReadBlockResultV2;
   static constexpr bool splitOutputReservation = true;
   std::shared_ptr<EcBlockReadTransport> transport;
+  std::shared_ptr<detail::EcPinnedReadRange> range;
   bool available() const { return bool(transport); }
   Result<Void> validateInput(const Input &input) const { return ec::validateInput<RequestOrigin::Caller>(input); }
   size_t required(const Input &input) const { return requiredResponses(input); }
@@ -135,7 +137,9 @@ struct BlockPolicy {
     return transport->read(input.requests[index], {deadline, cancellation});
   }
   Result<Void> validateResponse(const Input &input, uint16_t index, const Response &response) const {
-    return storage::validateEcReadBlockV2(response, input.requests[index]);
+    RETURN_ON_ERROR(storage::validateEcReadBlockV2(response, input.requests[index]));
+    if (range) range->verifiedPayloadBytes.fetch_add(response.payload.data.size(), std::memory_order_relaxed);
+    return Void{};
   }
 };
 using Kernel = detail::EcQuorumRead<BlockPolicy>;
@@ -234,15 +238,23 @@ void EcBlockReadHandle::cancel() {
 }
 struct EcBlockRead::Impl {
   Kernel kernel;
-  Impl(std::shared_ptr<EcBlockReadTransport> transport, folly::CPUThreadPoolExecutor &executor, Limits limits)
-      : kernel(std::make_shared<BlockPolicy>(BlockPolicy{std::move(transport)}),
+  Impl(std::shared_ptr<EcBlockReadTransport> transport,
+       folly::CPUThreadPoolExecutor &executor,
+       Limits limits,
+       std::shared_ptr<detail::EcPinnedReadRange> range)
+      : kernel(std::make_shared<BlockPolicy>(BlockPolicy{std::move(transport), std::move(range)}),
                executor,
                {limits.maxOperations, limits.maxPayloadBytes, limits.maxOperationTime}) {}
 };
 EcBlockRead::EcBlockRead(std::shared_ptr<EcBlockReadTransport> transport,
                          folly::CPUThreadPoolExecutor &executor,
                          Limits limits)
-    : impl_(std::make_unique<Impl>(std::move(transport), executor, limits)) {}
+    : EcBlockRead(std::move(transport), executor, limits, nullptr) {}
+EcBlockRead::EcBlockRead(std::shared_ptr<EcBlockReadTransport> transport,
+                         folly::CPUThreadPoolExecutor &executor,
+                         Limits limits,
+                         std::shared_ptr<detail::EcPinnedReadRange> range)
+    : impl_(std::make_unique<Impl>(std::move(transport), executor, limits, std::move(range))) {}
 EcBlockRead::~EcBlockRead() = default;
 Result<EcBlockReadHandle> EcBlockRead::start(EcBlockReadInput input, EcStripeReadOptions options) {
   auto pinned = input.pinned;

@@ -10,6 +10,14 @@ NativeEcBlockTransport::NativeEcBlockTransport(std::shared_ptr<storage::client::
     : client_(std::move(client)), observation_(observation), transport_(transport) {}
 CoTryTask<storage::EcReadBlockResultV2> NativeEcBlockTransport::read(storage::EcReadBlockV2Req request,
                                                                      EcReadControl control) {
+  // Keep a fixed request across the call even when the client is a test adapter.
+  auto result = co_await readCandidate(request, control);
+  CO_RETURN_ON_ERROR(result);
+  CO_RETURN_ON_ERROR(storage::validateEcReadBlockV2(*result, request));
+  co_return std::move(*result);
+}
+CoTryTask<storage::EcReadBlockResultV2> NativeEcBlockTransport::readCandidate(storage::EcReadBlockV2Req request,
+                                                                              EcReadControl control) {
   CO_RETURN_ON_ERROR(validateEcStorageTransport(transport_));
   auto client = client_;
   if (!client) co_return makeError(StorageClientCode::kNotInitialized);
@@ -18,12 +26,6 @@ CoTryTask<storage::EcReadBlockResultV2> NativeEcBlockTransport::read(storage::Ec
   options.cancellation = control.cancellation;
   options.transport = transport_;
   options.observation = observation_;
-  // Keep our own fixed request for verification; the controlled RPC receives
-  // its own value and owns it until ClientContext completion.
-  auto result = co_await client->readEcBlockV2Controlled(request, std::move(options));
-  if (!result) co_return makeError(result.error());
-  auto verified = storage::validateEcReadBlockV2(*result, request);
-  if (!verified) co_return makeError(verified.error());
-  co_return std::move(*result);
+  co_return co_await client->readEcBlockV2Controlled(std::move(request), std::move(options));
 }
 }  // namespace hf3fs::client::ec

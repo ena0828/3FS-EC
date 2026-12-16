@@ -6,6 +6,10 @@
 #include "client/storage/StorageClient.h"
 
 namespace hf3fs::client::ec {
+namespace detail {
+class RoutedReadTransport;
+}
+
 // Production StorageSerde ReadBlock40 with an owned request and a finite
 // deadline. The network client must remain running until local cleanup joins.
 class NativeEcBlockTransport final : public EcBlockReadTransport {
@@ -16,6 +20,9 @@ class NativeEcBlockTransport final : public EcBlockReadTransport {
   CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req owned, EcReadControl control) override;
 
  private:
+  friend class detail::RoutedReadTransport;
+  // Only the routed quorum reader may defer verification to BlockPolicy.
+  CoTryTask<storage::EcReadBlockResultV2> readCandidate(storage::EcReadBlockV2Req owned, EcReadControl control);
   std::shared_ptr<storage::client::StorageClient> client_;
   // Borrowed until read() and its controlled child have joined.
   storage::client::EcRpcObservation *observation_;
