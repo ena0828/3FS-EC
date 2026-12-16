@@ -108,7 +108,17 @@ struct EcRmwPublicationVerifier::State {
         CO_RETURN_ON_ERROR(co_await flush());
         co_return makeError(std::move(allowed.error()));
       }
-      auto reply = co_await round.revoke(*storage, record, i, *controlKey, config.now, control);
+      auto exchange = co_await folly::coro::co_awaitTry(
+          round.revoke(*storage, record, i, *controlKey, config.now, control));
+      if (exchange.hasException()) {
+        // T0 and the seals are already durable. Preserve earlier authenticated
+        // replies once, never replay a commit or claim this endpoint drained.
+        auto saved = co_await flush();
+        if (!saved && saved.error().code() == TransactionCode::kMaybeCommitted)
+          co_return makeError(std::move(saved.error()));
+        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+      }
+      auto &reply = exchange.value();
       if (!reply || reply->ack.claims.state != EcScopeControlState::Drained) {
         CO_RETURN_ON_ERROR(co_await flush());
         // Flushing a nonempty prefix can reveal a peer's durable receipt for
