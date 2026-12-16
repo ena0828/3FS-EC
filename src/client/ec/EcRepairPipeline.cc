@@ -223,11 +223,13 @@ CoTryTask<void> oneBlock(std::shared_ptr<Window> state, uint32_t blockIndex) {
     if (completed) actor.success();
     co_return completed;
   }
-  auto block = EcRepairBlockCore::begin(*state->plan, blockIndex);
+  // A returning helper owns its seed. Do not keep a second, unused set
+  // of zero-filled targets alive for the full duration of the chain.
+  const bool helper = state->mode == EcRepairMode::HelperChain;
+  auto block = helper ? co_await state->transport->helperBlock(state->plan, blockIndex, state->control)
+                      : EcRepairBlockCore::begin(*state->plan, blockIndex);
   CO_RETURN_ON_ERROR(block);
-  if (state->mode == EcRepairMode::HelperChain) {
-    block = co_await state->transport->helperBlock(state->plan, blockIndex, state->control);
-    CO_RETURN_ON_ERROR(block);
+  if (helper) {
     if (block->blockIndex != blockIndex)
       co_return makeError(StatusCode::kDataCorruption, "helper returned another block");
   } else {

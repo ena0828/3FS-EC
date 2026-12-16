@@ -69,6 +69,7 @@ class TestTransport final : public EcRepairTransport {
   enum class ConcurrentReadFailure { None, Timeout, ThrowAfterYield };
   ConcurrentReadFailure readFailureDuringAppend = ConcurrentReadFailure::None;
   std::function<CoTryTask<void>(uint8_t, uint32_t)> beforeRead;
+  std::function<void(EcRepairBlock &)> onHelperReturn;
   folly::coro::Baton appendWaiting, readFailureReturning;
   std::mutex mutex;
   std::array<std::string, 2> written;
@@ -170,6 +171,7 @@ class TestTransport final : public EcRepairTransport {
                                           repair_test::blockBytes(data, plan->input().sources[hop], index));
       CO_RETURN_ON_ERROR(result);
     }
+    if (onHelperReturn) onHelperReturn(*result);
     co_return std::move(*result);
   }
   CoTryTask<void> helperDirectBlock(Plan plan, uint32_t index, EcRepairControl control) override {
@@ -1155,6 +1157,53 @@ TEST(TestEcRepairPipeline, AllThreeModesMatchIndependentSingleAndDoubleTargets) 
       for (size_t target = 0; target != missing.size(); ++target)
         EXPECT_EQ(transport->written[target], data.shards[missing[target]]);
     }
+  }
+}
+
+TEST(TestEcRepairPipeline, HelperReturnChecksTheEntireReplyBeforeEitherTargetAdvances) {
+  enum class Event { Duplicate, CorruptSecond, Cancel };
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto data = repair_test::makeData(kEcIntegrityBlockBytes + 13, {0, 11}, 1);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (auto event : {Event::Duplicate, Event::CorruptSecond, Event::Cancel}) {
+    SCOPED_TRACE(int(event));
+    auto transport = std::make_shared<TestTransport>(data);
+    CancellationSource stop;
+    auto options = control();
+    options.cancellation = stop.getToken();
+    std::optional<EcRepairBlock> first;
+    transport->onHelperReturn = [&](EcRepairBlock &block) {
+      if (!block.blockIndex) {
+        first = block;
+        return;
+      }
+      ASSERT_TRUE(first);
+      if (event == Event::Duplicate) {
+        block = *first;  // Valid for the plan, but not for this invocation.
+        ASSERT_OK(EcRepairBlockCore::validateComplete(**plan, block));
+      } else if (event == Event::CorruptSecond) {
+        ASSERT_EQ(block.outputs[1].size(), 13u);
+        block.outputs[1].back() ^= 1;
+      } else {
+        stop.requestCancellation();
+      }
+    };
+    EcRepairObservation observation;
+    auto result = folly::coro::blockingWait(
+        EcRepairPipeline::run(*plan, transport, EcRepairMode::HelperChain, options, executor, &observation));
+    ASSERT_ERROR(result, event == Event::Cancel ? StorageClientCode::kRequestCanceled : StatusCode::kDataCorruption);
+    EXPECT_EQ(transport->helperCalls.load(), 2u);
+    EXPECT_EQ(transport->reads.load(), 0u);
+    EXPECT_EQ(transport->appendCalls.load(), 2u);
+    EXPECT_EQ(transport->seals.load(), 0u);
+    EXPECT_EQ(transport->active.load(), 0u);
+    for (size_t target = 0; target != 2; ++target)
+      EXPECT_EQ(transport->written[target], repair_test::blockBytes(data, data.input.targets[target], 0));
+    const auto sample = observation.snapshot();
+    EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).entered, 1u);
+    EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).finished, 2u);
+    EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 1u);
   }
 }
 

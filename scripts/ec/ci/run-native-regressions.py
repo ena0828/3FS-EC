@@ -137,6 +137,7 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.BlockFirstJoinsParkedBlocksOnFailureAndCancellation",
     "TestEcRepairPipeline.ClientSuffixKeepsOriginalBlockNumbersAndAlwaysSeals",
     "TestEcRepairPipeline.ClientSuffixRejectsInvalidCountsAndFailedRevalidation",
+    "TestEcRepairPipeline.HelperReturnChecksTheEntireReplyBeforeEitherTargetAdvances",
     "TestEcRepairPipeline.RejectsNonzeroRepairSourceTailsBeforeAppend",
     "TestEcRepairPipeline.RejectsNonzeroCompletedTailsInBothRepresentations",
     "TestEcRepairPipeline.PreservesPartialParityAndUnknownLogicalLength",
