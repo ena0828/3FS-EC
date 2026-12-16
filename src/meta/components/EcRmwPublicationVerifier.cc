@@ -195,11 +195,15 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
       manifest.logicalLength = p.targetLogicalLength;
       EcCodec::Shards bytes;
       std::array<EcCodecShardView, 12> views;
+      // Resume only refused reads, never the verified prefix. Each row has a
+      // single writer and the batch joins before any serial fallback.
+      constexpr size_t shards = std::tuple_size_v<EcCodec::Shards>;
+      std::array<uint32_t, shards> nextBlock{};
       auto readShard = [&](size_t i) -> CoTryTask<Void> {
         const auto &a = (*observed.record.allocations)[i];
         manifest.fragments[i] = a.fragment;
         EcPublicationShard shard(a.fragment.identity, a.fragment.integrity, bytes[i]);
-        for (uint32_t block = 0; block < a.fragment.integrity.blockCount; ++block) {
+        for (auto &block = nextBlock[i]; block < a.fragment.integrity.blockCount; ++block) {
           RMW_TRY(ready(control));
           auto route = s->config.route(a.endpoint());
           RMW_TRY(route);
@@ -215,8 +219,7 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
         views[i] = {uint16_t(i), bytes[i]};
         co_return Void{};
       };
-      constexpr size_t shards = std::tuple_size_v<EcCodec::Shards>;
-      RMW_TRY(co_await forEachPublicationItem(shards, readShard));
+      RMW_TRY(co_await forEachPublicationItem<PublicationRetry::ResumeBusyReads>(shards, readShard));
       RMW_TRY(EcCodec::verify(views, p.targetLogicalLength, p.shardBytes));
       std::array<std::string_view, 10> logical;
       for (size_t i = 0; i < logical.size(); ++i) logical[i] = bytes[i];

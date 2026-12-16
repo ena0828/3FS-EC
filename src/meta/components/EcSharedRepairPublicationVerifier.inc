@@ -94,13 +94,15 @@ class EcSharedRepairPublicationVerifier {
         co_return storage::validateEcReadbackV2(*measured, req);
       };
       if (pair) {
-        CO_RETURN_ON_ERROR(co_await forEachPublicationItem(targets.size(), measure));
+        CO_RETURN_ON_ERROR(
+            co_await forEachPublicationItem<PublicationRetry::ResumeBusyReads>(targets.size(), measure));
       } else {
         for (size_t n = 0; n < targets.size(); ++n) CO_RETURN_ON_ERROR(co_await measure(n));
       }
     } else if (pair && blocks >= minPairedBlocks) {
       auto paired = [&](size_t i) { return readBlock(i % 2, static_cast<uint32_t>(i / 2)); };
-      CO_RETURN_ON_ERROR(co_await forEachPublicationItem(targets.size() * blocks, paired));
+      CO_RETURN_ON_ERROR(
+          co_await forEachPublicationItem<PublicationRetry::ResumeBusyReads>(targets.size() * blocks, paired));
     } else {
       for (size_t n = 0; n < targets.size(); ++n)
         for (uint32_t block = 0; block < blocks; ++block)
