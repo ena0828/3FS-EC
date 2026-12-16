@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <utility>
 
 #include "common/serde/Serde.h"
@@ -19,6 +20,13 @@ struct CompressionOptions {
   SERDE_STRUCT_FIELD(threshold, 0_B);
 };
 
+// Local-only, read-only admission for the first byte of a frame. Implementors
+// own their inputs and must not block, invoke user code or acquire network locks.
+struct FirstWriteBudget {
+  virtual ~FirstWriteBudget() = default;
+  virtual Result<Duration> remaining() const noexcept = 0;
+};
+
 struct UserRequestOptions {
   SERDE_STRUCT_FIELD(timeout, std::optional<Duration>{});
   SERDE_STRUCT_FIELD(sendRetryTimes, std::optional<uint32_t>{});
@@ -29,6 +37,7 @@ struct UserRequestOptions {
  public:
   // Local admission only: never serialized or merged into wire/core options.
   bool requireRdma = false;
+  std::shared_ptr<const FirstWriteBudget> firstWrite{};
 };
 
 struct CoreRequestOptions {

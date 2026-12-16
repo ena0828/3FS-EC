@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "client/storage/EcHelperClockExchange.h"
+#include "client/storage/EcQueuedSend.h"
 #include "common/net/RequestOptions.h"
 #include "common/utils/Address.h"
 #include "fbs/storage/EcHelperDeadline.h"
@@ -38,6 +39,7 @@ inline Result<net::UserRequestOptions> requestOptions(const EcHelperDeadline &bu
     options.timeout = std::min(*options.timeout, Duration(std::chrono::milliseconds(left)));
   }
   options.sendRetryTimes = 0;
+  options.firstWrite = std::make_shared<client::EcQueuedSend>(budget);
   options.requireRdma = type == net::Address::RDMA;
   return options;
 }

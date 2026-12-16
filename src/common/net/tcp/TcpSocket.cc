@@ -95,6 +95,11 @@ static void updateIOVec(struct iovec iov[], uint32_t len, uint32_t &begin, size_
 }
 
 Result<size_t> TcpSocket::send(struct iovec iov[], uint32_t len) {
+  return sendBatch(iov, len, nullptr);
+}
+
+Result<size_t> TcpSocket::sendBatch(struct iovec iov[], uint32_t len, bool *rescan) {
+  if (rescan) *rescan = false;
   size_t writeSize = 0;
   uint32_t begin = 0;
 
@@ -108,6 +113,10 @@ Result<size_t> TcpSocket::send(struct iovec iov[], uint32_t len) {
 
     if (LIKELY(ret > 0)) {
       writeSize += ret;
+      if (rescan) {
+        *rescan = true;
+        return writeSize;
+      }
       updateIOVec(iov, len, begin, ret);
       continue;
     } else if (ret == 0) {
@@ -116,6 +125,10 @@ Result<size_t> TcpSocket::send(struct iovec iov[], uint32_t len) {
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
       return writeSize;
     } else if (errno == EINTR) {
+      if (rescan) {
+        *rescan = true;
+        return writeSize;
+      }
       continue;
     } else {
       XLOGF(INFO, "write error: fd {}, peer {}, errno {}", fd_, describe(), errno);

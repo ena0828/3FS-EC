@@ -39,6 +39,8 @@ class Waiter {
     // observer pointer can outlive the awaiting frame through this Item.
     bool collectFrameSizes = false;
     serde::RpcFrameSize responseFrame{};
+    std::shared_ptr<const FirstWriteBudget> firstWrite{};
+    std::chrono::steady_clock::time_point sendBy{};
   };
 
   size_t bind(Item &item) {
@@ -109,7 +111,7 @@ class Waiter {
   }
 
   void timeout(size_t uuid) { error(find(uuid), Status(RPCCode::kTimeout)); }
-  void sendFail(size_t uuid) { error(find(uuid), Status(RPCCode::kSendFailed)); }
+  void sendFail(size_t uuid, status_code_t code = RPCCode::kSendFailed) { error(find(uuid), Status(code)); }
 
   void clearPendingRequestsOnTransportFailure(Transport *tr) {
     shards_.iterate([tr](Map &map) {
@@ -125,6 +127,8 @@ class Waiter {
     });
   }
 
+  // Pure admission only. Never post a baton while collecting iovecs.
+  status_code_t firstWriteStatus(size_t uuid);
   void schedule(uint64_t uuid, std::chrono::milliseconds timeout);
 
  private:

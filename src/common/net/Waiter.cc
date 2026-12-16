@@ -45,6 +45,23 @@ void Waiter::TaskShard::exchangeTasks(std::vector<Task> &out) {
   }
 }
 
+status_code_t Waiter::firstWriteStatus(size_t uuid) {
+  std::chrono::steady_clock::time_point end;
+  auto budget = shards_.withLock([&](Map &map) -> std::shared_ptr<const FirstWriteBudget> {
+    auto it = map.find(uuid);
+    if (it == map.end()) return {};
+    end = it->second.sendBy;
+    return it->second.firstWrite;
+  }, uuid);
+  if (!budget) return RPCCode::kSendFailed;
+  // Only the value snapshot survives unlock. A response, timeout or teardown
+  // can already have destroyed the Item by the time we sample the clocks.
+  auto left = budget->remaining();
+  if (!left) return left.error().code();
+  if (*left <= Duration::zero() || std::chrono::steady_clock::now() >= end) return RPCCode::kTimeout;
+  return contains(uuid) ? StatusCode::kOK : RPCCode::kSendFailed;
+}
+
 void Waiter::schedule(uint64_t uuid, std::chrono::milliseconds timeout) {
   const int64_t runTime = nowMS() + timeout.count();
   auto idx = std::hash<std::thread::id>{}(std::this_thread::get_id()) % taskShards_.size();

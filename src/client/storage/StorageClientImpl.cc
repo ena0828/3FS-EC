@@ -12,6 +12,7 @@
 
 #include "EcGrantActivation.h"
 #include "EcHelperClockExchange.h"
+#include "EcQueuedSend.h"
 #include "EcRpcObservation.h"
 #include "TargetSelection.h"
 #include "common/logging/LogHelper.h"
@@ -246,6 +247,7 @@ class ClientRequestContext {
   Duration requestTimeout;
   // Owned by the enclosing EC call until the messenger has joined.
   const EcRequestControl *ecControl = nullptr;
+  const EcHelperDeadline *legacyEcDeadline = nullptr;
   std::unordered_map<TargetOnChain, uint32_t> numFailures;
   size_t userCallBytes = 0;
 
@@ -1064,6 +1066,7 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
     if (control->cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     requestCtx.requestTimeout = Duration(left);
     options.timeout = requestCtx.requestTimeout;
+    options.firstWrite = std::make_shared<EcQueuedSend>(*control, requestCtx.legacyEcDeadline);
   }
   // Once invoked, a communication failure cannot prove that the server did
   // not commit. Return this attempt directly; do not try another address.
@@ -2920,6 +2923,7 @@ CoTryTask<EcReadResult> StorageClientImpl::readEcFragmentImpl(const WireReq &wir
   if (control) {
     CO_RETURN_ON_ERROR(checkControl());
     requestCtx.requestTimeout = Duration(control->deadline - std::chrono::steady_clock::now());
+    requestCtx.ecControl = control;
   }
   if (attempt) CO_RETURN_ON_ERROR(attempt->beforeDispatch(requestCtx));
   auto response = co_await callMessengerMethod<WireReq, EcReadRsp, method>(
@@ -4064,6 +4068,7 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq r
   ClientRequestContext
       context(MethodType::executeEcHelper, flat::UserInfo(), debug, config_, 1, 0, Duration(remaining));
   context.ecControl = &control;
+  context.legacyEcDeadline = &*budget;
   auto response = co_await callMessengerMethod<EcHelperHopReq, EcHelperHopRsp,
       &StorageMessenger::executeEcHelper>(
           messenger_, context, *node, request, 0, nullptr, true,
@@ -4120,6 +4125,7 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
     ClientRequestContext context(MethodType::executeEcHelperDirect, flat::UserInfo(), debug, config_, 1, 0,
                                   Duration(remaining));
     context.ecControl = &control;
+    context.legacyEcDeadline = &*budget;
     // callMessengerMethod marks the boundary after endpoint/local-cancel checks.
     // After that point no error proves the last helper did not append a target.
     auto response = co_await folly::coro::co_withCancellation(

@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <exception>
+#include <folly/ScopeGuard.h>
+
 #include "common/net/IOWorker.h"
 #include "common/net/Transport.h"
 #include "common/net/Waiter.h"
@@ -55,7 +59,20 @@ class ClientContext {
 
     net::Waiter::Item item;
     item.collectFrameSizes = sizes != nullptr;
+    if (customOptions && customOptions->firstWrite) {
+      item.firstWrite = customOptions->firstWrite;
+      const auto now = std::chrono::steady_clock::now();
+      const auto left = item.firstWrite->remaining();
+      if (!left) co_return makeError(left.error());
+      const auto limit = std::min(options.timeout, *left);
+      if (limit <= Duration::zero()) co_return makeError(RPCCode::kTimeout);
+      if (limit > std::chrono::steady_clock::time_point::max() - now) co_return makeError(StatusCode::kInvalidArg);
+      item.sendBy = now + limit;
+    }
     uint64_t uuid = net::Waiter::instance().bind(item);
+    // Until publication there is no other owner able to retire this UUID if
+    // message construction fails.
+    auto unsent = folly::makeGuard([uuid] { net::Waiter::instance().sendFail(uuid); });
 
     Timestamp ts;
     if ((options.logLongRunningThreshold != 0_ms || options.reportMetrics) && timestamp == nullptr) {
@@ -79,23 +96,42 @@ class ClientContext {
 
     auto writeItem = net::WriteItem::createMessage(packet, options);
     writeItem->uuid = uuid;
+    writeItem->guarded = bool(item.firstWrite);
     auto requestLength = writeItem->buf->length();
     // The actual buffer has already selected compression and framing. This is
     // encoding evidence, not evidence of enqueue, socket write, or remote commit.
     if (sizes) sizes->request = {uint64_t(requestLength), true, writeItem->buf->header().isCompressed()};
-    if (LIKELY(std::holds_alternative<net::IOWorker *>(connectionSource_))) {
-      std::get<net::IOWorker *>(connectionSource_)->sendAsync(destAddr_, net::WriteList(std::move(writeItem)));
-    } else if (std::holds_alternative<net::Transport *>(connectionSource_)) {
-      std::get<net::Transport *>(connectionSource_)->send(net::WriteList(std::move(writeItem)));
-    } else {
-      co_return MAKE_ERROR_F(StatusCode::kFoundBug,
-                             "Sync client call async method: service id {}, method id {}",
-                             ServiceID,
-                             MethodID);
+    if (writeItem->guarded) {
+      const auto code = net::Waiter::instance().firstWriteStatus(uuid);
+      if (code != StatusCode::kOK) co_return makeError(code);
     }
+    std::exception_ptr failed;
+    try {
+      if (LIKELY(std::holds_alternative<net::IOWorker *>(connectionSource_))) {
+        std::get<net::IOWorker *>(connectionSource_)->sendAsync(destAddr_, net::WriteList(std::move(writeItem)));
+      } else if (std::holds_alternative<net::Transport *>(connectionSource_)) {
+        std::get<net::Transport *>(connectionSource_)->send(net::WriteList(std::move(writeItem)));
+      } else {
+        co_return MAKE_ERROR_F(StatusCode::kFoundBug,
+                               "Sync client call async method: service id {}, method id {}",
+                               ServiceID,
+                               MethodID);
+      }
 
-    net::Waiter::instance().schedule(uuid, options.timeout);
+      if (item.firstWrite) {
+        const auto now = std::chrono::steady_clock::now();
+        options.timeout = now < item.sendBy ? Duration(item.sendBy - now) : Duration{};
+      }
+      net::Waiter::instance().schedule(uuid, options.timeout);
+    } catch (...) {
+      // The socket or timer could already own this UUID. Compete for its
+      // single completion and join the winner before releasing the frame.
+      failed = std::current_exception();
+      net::Waiter::instance().sendFail(uuid);
+    }
+    unsent.dismiss();
     co_await item.baton;
+    if (failed) std::rethrow_exception(failed);
     // Only the joined caller touches its output; late/duplicate UUID replies
     // cannot reach it. Preserve a correlated frame even if inner Rsp decode fails.
     if (sizes) sizes->response = item.responseFrame;

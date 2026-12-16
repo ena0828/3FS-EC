@@ -15,7 +15,7 @@ monitor::CountRecorder advanceCPUTime{"common_net_advance_cpu_time"};
 void WriteList::clear() {
   while (head_ != nullptr) {
     if (head_->isReq()) {
-      Waiter::instance().sendFail(head_->uuid);
+      Waiter::instance().sendFail(head_->uuid, head_->sendFailure);
     }
     WriteItemPtr old{head_};
     head_ = head_->next.load(std::memory_order_acquire);
@@ -29,7 +29,8 @@ WriteList WriteList::extractForRetry() {
 
   while (head_ != nullptr) {
     auto next = head_->next.load(std::memory_order_acquire);
-    if (head_->isReq() && head_->retryTimes++ < head_->maxRetryTimes) {
+    if (head_->isReq() && head_->retriesLeft) {
+      --head_->retriesLeft;
       Waiter::instance().setTransport(head_->uuid, nullptr);
       if (newTail == nullptr) {
         newHead = newTail = head_;
@@ -77,7 +78,12 @@ void WriteList::setTransport(std::shared_ptr<Transport> tr) {
   }
 }
 
-uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec, uint32_t len, size_t &size) {
+uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec,
+                                        uint32_t len,
+                                        size_t &size,
+                                        bool &guarded,
+                                        bool batchGuards,
+                                        WriteList &rejected) {
   auto guard = folly::makeGuard([startTime = std::chrono::steady_clock::now()] {
     auto elapsed = std::chrono::steady_clock::now() - startTime;
     toIOVecCPUTime.addSample(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
@@ -86,11 +92,34 @@ uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec, uint32_t len, size_
   uint32_t n = 0;
   uint32_t offset = firstOffset_;
   size = 0;
-  for (auto p = head_; p != nullptr && n < len; p = p->next.load(std::memory_order_acquire)) {
+  guarded = false;
+  WriteItem *previous = nullptr;
+  auto *p = head_;
+  for (uint32_t scanned = 0; p && scanned < len; ++scanned) {
+    auto *next = p->next.load(std::memory_order_acquire);
+    // Never cut the remainder of a partially accepted stream frame.
+    if (!offset && p->guarded) {
+      if (!batchGuards && n) break;
+      const auto status = Waiter::instance().firstWriteStatus(p->uuid);
+      if (status != StatusCode::kOK) {
+        if (previous) previous->next.store(next, std::memory_order_release);
+        else head_ = next;
+        if (p == tail_) tail_ = previous;
+        p->next.store(nullptr, std::memory_order_release);
+        p->sendFailure = status;
+        rejected.concat(WriteList(p, p));
+        p = next;
+        continue;
+      }
+      guarded = true;
+    }
     auto &iov = iovec[n++];
     iov.iov_base = p->buf->buff() + offset;
     size += iov.iov_len = p->buf->length() - offset;
+    if (!batchGuards && guarded) break;
     offset = 0;
+    previous = p;
+    p = next;
   }
   return n;
 }

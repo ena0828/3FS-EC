@@ -308,8 +308,14 @@ Transport::Action Transport::writeAll() {
 
   while (!inWritingList_.empty()) {
     size_t expectedWriteSize = 0;
-    uint32_t len = inWritingList_.toIOVec(iov, kMaxBatchSize, expectedWriteSize);
-    auto result = socket_->send(iov, len);
+    bool guarded = false;
+    WriteList rejected;
+    const auto len = inWritingList_.toIOVec(iov, kMaxBatchSize, expectedWriteSize, guarded, !isRDMA(), rejected);
+    if (!len) continue;  // all scanned frames retired before their first byte
+    bool rescan = false;
+    auto result = guarded && !isRDMA()
+                      ? static_cast<TcpSocket *>(socket_.get())->sendBatch(iov, len, &rescan)
+                      : socket_->send(iov, len);
     if (result.hasError()) {
       return Action::Fail;
     }
@@ -318,6 +324,9 @@ Transport::Action Transport::writeAll() {
     batchWriteSize.addSample(result.value());
     inWritingList_.advance(result.value());
     if (result.value() < expectedWriteSize) {
+      // TCP is edge-triggered. Drain positive progress or EINTR immediately,
+      // rechecking all untouched frames. Only EAGAIN waits for a new event.
+      if (rescan) continue;
       return tryToSuspend<kWriteNewWakedFlag, kWriteAvailableFlag, "write_available">();
     }
   }

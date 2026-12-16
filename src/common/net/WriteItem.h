@@ -118,8 +118,9 @@ struct WriteItem {
   std::atomic<WriteItem *> next = nullptr;
   decltype(SerdeBuffer::create(serde::MessagePacket<>{}, {})) buf;
 
-  uint32_t retryTimes = 0;
-  uint32_t maxRetryTimes = kDefaultMaxRetryTimes;
+  uint32_t retriesLeft = kDefaultMaxRetryTimes;
+  bool guarded = false;
+  status_code_t sendFailure = RPCCode::kSendFailed;
 
   size_t uuid = std::numeric_limits<size_t>::max();
   bool isReq() const { return uuid != std::numeric_limits<size_t>::max(); }
@@ -128,7 +129,7 @@ struct WriteItem {
   static auto createMessage(const T &packet, const CoreRequestOptions &options) {
     auto item = Pool::get();
     item->buf = SerdeBuffer::create(packet, options);
-    item->maxRetryTimes = options.sendRetryTimes;
+    item->retriesLeft = options.sendRetryTimes;
     return item;
   }
 };
@@ -180,7 +181,9 @@ class WriteListWithProgress : public WriteList {
  public:
   using WriteList::WriteList;
 
-  uint32_t toIOVec(struct iovec *iovec, uint32_t len, size_t &size);
+  // The caller keeps rejected alive until after the socket attempt, then its
+  // destructor posts failures. No continuation runs in the middle of a batch.
+  uint32_t toIOVec(struct iovec *iovec, uint32_t len, size_t &size, bool &guarded, bool batchGuards, WriteList &rejected);
   void advance(size_t written);
 
  private:

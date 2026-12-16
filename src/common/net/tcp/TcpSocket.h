@@ -39,6 +39,8 @@ class TcpSocket : public Socket {
 
   // send a batch of buffers. return the send size.
   Result<size_t> send(struct iovec iov[], uint32_t len) final;
+  // A guarded batch must return to Transport before a second sendmsg.
+  Result<size_t> sendBatch(struct iovec iov[], uint32_t len, bool *rescan);
 
   // flush the write buffers. ignore for TCP.
   Result<Void> flush() final { return Void{}; }
