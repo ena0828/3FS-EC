@@ -26,7 +26,6 @@ RecoveryRole recoveryRole(const Target &local, const flat::RoutingInfo &routing)
   robin_hood::unordered_set<TargetId> members;
   size_t serving = 0;
   size_t candidates = 0;
-  bool syncing = false;
   for (const auto &member : chain->targets) {
     const auto *info = routing.getTarget(member.targetId);
     if (!info || info->targetId != member.targetId || info->chainId != chain->chainId ||
@@ -44,7 +43,6 @@ RecoveryRole recoveryRole(const Target &local, const flat::RoutingInfo &routing)
         break;
       case PS::SYNCING:
         if (!serving || index != serving) return Role::Invalid;
-        syncing = true;
         break;
       case PS::WAITING:
       case PS::OFFLINE:
@@ -60,7 +58,7 @@ RecoveryRole recoveryRole(const Target &local, const flat::RoutingInfo &routing)
     case PS::SERVING:
       return serving == 1 ? Role::Leader : Role::Replicated;
     case PS::SYNCING:
-      return syncing ? Role::Receiver : Role::Invalid;
+      return Role::Receiver;
     case PS::WAITING:
     case PS::OFFLINE:
       return Role::Standby;
@@ -143,18 +141,22 @@ Result<const Target *> TargetMap::getByChainId(VersionedChainId vChainId, bool a
   return target;
 }
 
+bool TargetMap::prefixInUse(ChainId chain, TargetId except, bool useChunkEngine) const {
+  if (chain == ChainId{}) return false;
+  for (const auto &[id, existing] : targets_) {
+    if (id == except || !(existing.useChunkEngine || useChunkEngine)) continue;
+    const auto chainId = existing.storageTarget ? existing.storageTarget->chainId() : existing.chainId;
+    if (chain == chainId) return true;
+  }
+  return false;
+}
+
 Result<Void> TargetMap::addStorageTarget(const std::shared_ptr<StorageTarget> &storageTarget) {
   auto targetId = storageTarget->targetId();
-  for (const auto &[id, existing] : targets_) {
-    if (existing.ecOnly != storageTarget->ecOnly()) {
-      return makeError(StorageCode::kTargetStateInvalid, "EC and legacy targets cannot share a target map");
-    }
-    const auto chainId = existing.storageTarget ? existing.storageTarget->chainId() : existing.chainId;
-    if (id != targetId && (existing.useChunkEngine || storageTarget->useChunkEngine()) && chainId != ChainId{} &&
-        chainId == storageTarget->chainId()) {
-      return makeError(StorageCode::kTargetStateInvalid, "chain prefix is already owned by another physical target");
-    }
-  }
+  if (!targets_.empty() && targets_.begin()->second.ecOnly != storageTarget->ecOnly())
+    return makeError(StorageCode::kTargetStateInvalid, "EC and legacy targets cannot share a target map");
+  if (prefixInUse(storageTarget->chainId(), targetId, storageTarget->useChunkEngine()))
+    return makeError(StorageCode::kTargetStateInvalid, "chain prefix is already owned by another physical target");
   Target target;
   target.storageTarget = storageTarget;
   target.targetId = targetId;
@@ -328,7 +330,9 @@ void TargetMap::recoverLastReplica(Target &target, const flat::RoutingInfo &rout
   }
 }
 
-Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, RoutingMode mode) {
+Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r,
+                                      RoutingMode mode,
+                                      const PendingCreates &creating) {
   const bool log = mode == RoutingMode::Apply;
   auto recordGuard = updateRoutingRecorder.record();
 
@@ -404,8 +408,11 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     target->isHead = (targetIsServing && it == chain.targets.begin());
     target->vChainId = VersionedChainId{chain.chainId, chain.chainVersion};
     if (target->storageTarget != nullptr) {
-      if (mode == RoutingMode::Apply && target->storageTarget->chainId() == ChainId{}) {
-        RETURN_AND_LOG_ON_ERROR(target->storageTarget->setChainId(chain.chainId));
+      if (target->storageTarget->chainId() == ChainId{}) {
+        if (creating.contains(chain.chainId) || prefixInUse(chain.chainId, targetId, target->useChunkEngine))
+          return makeError(StorageCode::kTargetStateInvalid, "cannot bind a physical prefix already in use");
+        if (mode == RoutingMode::Apply)
+          RETURN_AND_LOG_ON_ERROR(target->storageTarget->setChainId(chain.chainId));
       }
       if (target->storageTarget->chainId() != ChainId{} && target->storageTarget->chainId() != chain.chainId) {
         auto msg = fmt::format("target.chain != routing.chain, target {}, chain {}", *target, chain);
@@ -626,8 +633,26 @@ Result<Void> AtomicallyTargetMap::updateTargetMap(auto &&updateFunc) {
   return Void{};
 };
 
+Result<Void> AtomicallyTargetMap::reservePrefix(const CreateTargetReq &req) {
+  auto lock = std::unique_lock(mutex_);
+  if (snapshot()->prefixInUse(req.chainId, req.targetId, req.onlyChunkEngine) ||
+      !creating_.emplace(req.chainId, req.targetId).second)
+    return makeError(StorageCode::kStorageInitFailed, "another physical target owns this prefix");
+  return Void{};
+}
+
+void AtomicallyTargetMap::releasePrefix(ChainId id) {
+  auto lock = std::unique_lock(mutex_);
+  creating_.erase(id);
+}
+
 Result<Void> AtomicallyTargetMap::addStorageTarget(std::shared_ptr<StorageTarget> storageTarget) {
-  return updateTargetMap([&](std::shared_ptr<TargetMap> &newMap) { return newMap->addStorageTarget(storageTarget); });
+  return updateTargetMap([&](std::shared_ptr<TargetMap> &newMap) -> Result<Void> {
+    auto it = creating_.find(storageTarget->chainId());
+    if (it != creating_.end() && it->second != storageTarget->targetId())
+      return makeError(StorageCode::kTargetStateInvalid, "chain prefix is being created");
+    return newMap->addStorageTarget(storageTarget);
+  });
 }
 
 Result<Void> AtomicallyTargetMap::syncReceiveDone(VersionedChainId vChainId) {
@@ -635,7 +660,9 @@ Result<Void> AtomicallyTargetMap::syncReceiveDone(VersionedChainId vChainId) {
 }
 
 Result<Void> AtomicallyTargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r) {
-  return updateTargetMap([&](std::shared_ptr<TargetMap> &newMap) { return newMap->updateRouting(r); });
+  return updateTargetMap([&](std::shared_ptr<TargetMap> &newMap) {
+    return newMap->updateRouting(r, TargetMap::RoutingMode::Apply, creating_);
+  });
 }
 
 Result<Void> AtomicallyTargetMap::removeTarget(TargetId targetId) {

@@ -2,6 +2,7 @@
 
 #include <boost/range/adaptor/reversed.hpp>
 #include <fmt/format.h>
+#include <folly/experimental/coro/Sleep.h>
 
 #include "common/monitor/Recorder.h"
 #include "common/net/RDMAControl.h"
@@ -1096,6 +1097,14 @@ CoTryTask<SyncDoneRsp> StorageOperator::syncDone(const SyncDoneReq &req) {
     co_return makeError(StorageCode::kTargetStateInvalid, "CRAQ synchronization cannot access an EC target");
   }
   auto result = components_.targetMap.syncReceiveDone(req.vChainId);
+  // A normal foreground write can overlap SyncDone. Recheck only that
+  // transient condition, without keeping the map or admission lock held.
+  // Abandoned writes need a fresh synchronization, never a timed promotion.
+  for (auto delay = 1_ms; delay <= 32_ms && !result && result.error().code() == StorageClientCode::kResourceBusy;
+       delay *= 2) {
+    co_await folly::coro::sleep(delay);
+    result = components_.targetMap.syncReceiveDone(req.vChainId);
+  }
   if (UNLIKELY(!result)) {
     XLOGF(ERR, "sync done {} failed: {}", req, result.error());
     co_return makeError(std::move(result.error()));

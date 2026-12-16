@@ -203,6 +203,7 @@ Result<Void> StorageTarget::create(const PhysicalConfig &config) {
   }
 
   targetConfig_ = config;
+  physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
   targetConfig_.has_sentinel = true;
   auto kvPath = config_.kv_path();
   if (kvPath.empty()) {
@@ -286,6 +287,7 @@ Result<Void> StorageTarget::load(const Path &path) {
   CHECK_RESULT(config, readPhysicalConfig(path));
   RETURN_ON_ERROR(validateEcFacadeMode(config, engine_, staging_));
   targetConfig_ = std::move(config);
+  physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
 
   auto getDeviceUUIDResult = getDeviceUUID(path);
   if (!getDeviceUUIDResult) {
@@ -430,6 +432,7 @@ Result<Void> StorageTarget::setChainId(ChainId chainId) {
   }
 
   targetConfig_.chain_id = chainId;
+  physicalChain_.store(targetConfig_.chain_id, std::memory_order_release);
   return Void{};
 }
 
@@ -479,16 +482,25 @@ bool StorageTarget::recordSyncStart(ChainVer version) {
 Result<Void> StorageTarget::finishRecoverySync(ChainVer version) {
   {
     auto state = prepares_.lock();
-    if (!state->syncStarted || state->minimumVersion != version || state->paused || state->inFlight)
-      return makeError(StorageCode::kTargetStateInvalid, "sync snapshot is absent or an update is in flight");
+    if (!state->syncStarted || state->minimumVersion != version || state->paused)
+      return makeError(StorageCode::kTargetStateInvalid, "no matching sync snapshot");
+    if (state->inFlight)
+      return makeError(StorageClientCode::kResourceBusy, "a forwarded write is in preparation");
     state->paused = true;
   }
   // A commit can finish while the map is locked. Only a successful
   // commit removes an owner from the prefix.
   SCOPE_EXIT { resumePrepares(version, true); };
   CHECK_RESULT(pending, uncommitted());
-  if (!pending.empty())
-    return makeError(StorageCode::kTargetStateInvalid, "sync has not reconciled every pending write");
+  if (!pending.empty()) {
+    CHECK_RESULT(ready, ChunkEngine::recoverPrefix(*engine_, chainId(), std::nullopt));
+    if (!ready)
+      return makeError(StorageClientCode::kResourceBusy, "a forwarded write is awaiting commit");
+    // The last live owner may have committed since the first query.
+    CHECK_RESULT(remaining, uncommitted());
+    if (!remaining.empty())
+      return makeError(StorageCode::kTargetStateInvalid, "sync has not reconciled every pending write");
+  }
   return Void{};
 }
 

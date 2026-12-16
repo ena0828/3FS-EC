@@ -131,7 +131,7 @@ class TestLastSrvRecovery : public ::testing::Test {
     store_->updateChunk(replace, executor_.get(0));
     ASSERT_RESULT_EQ(io.length, replace.result().lengthInfo);
     ASSERT_NE(owner.chunk(), nullptr);
-    ASSERT_FALSE(map_.syncReceiveDone(io.key.vChainId));
+    ASSERT_ERROR(map_.syncReceiveDone(io.key.vChainId), StorageClientCode::kResourceBusy);
     CommitIO commit;
     commit.key = io.key;
     commit.commitVer = io.updateVer;
@@ -440,7 +440,7 @@ TEST_F(TestLastSrvRecovery, ReplicaMustFinishBothReplacementsBeforeItCanServe) {
   ASSERT_TRUE(store_->recordSyncStart(receiving.chainVer));
   ASSERT_OK(map_.updateRouting(sync));
   ASSERT_NO_FATAL_FAILURE(syncOne(ids_[0], UpdateType::WRITE));
-  ASSERT_FALSE(map_.syncReceiveDone(receiving));
+  ASSERT_ERROR(map_.syncReceiveDone(receiving), StorageCode::kTargetStateInvalid);
   ASSERT_NO_FATAL_FAILURE(syncOne(ids_[1], UpdateType::REMOVE));
   ASSERT_OK(map_.syncReceiveDone(receiving));
   ASSERT_OK(map_.syncReceiveDone(receiving));
@@ -563,6 +563,57 @@ TEST_F(TestLastSrvRecovery, ShutdownAllowsTheSecondCandidateToWinWithoutPublishi
   ASSERT_OK(map_.getByChainId({kChainA, ChainVer{11}}));
   ASSERT_FALSE(map_.syncReceiveDone({kChainA, ChainVer{11}}));
   ASSERT_NO_FATAL_FAILURE(checkPending());
+}
+
+TEST_F(TestLastSrvRecovery, FirstBindingChecksUnroutedAndReservedPrefixesBeforeWritingConfig) {
+  folly::test::TemporaryDirectory directory;
+  StorageTargets::Config config;
+  config.set_target_paths({directory.path()});
+  config.set_target_num_per_path(2);
+  config.set_allow_disk_without_uuid(true);
+  StorageTargets::CreateConfig batch;
+  batch.set_target_ids({kA, kB});
+  batch.set_only_chunk_engine(true);
+  batch.set_allow_disk_without_uuid(true);
+  AtomicallyTargetMap map;
+  StorageTargets targets(config, map);
+  ASSERT_OK(targets.create(batch));
+  auto route = [](TargetId id, ChainId chainId, uint32_t version) {
+    auto raw = std::make_shared<flat::RoutingInfo>();
+    raw->routingInfoVersion = flat::RoutingInfoVersion{version};
+    auto &info = raw->targets[id];
+    info.targetId = id;
+    info.chainId = chainId;
+    info.publicState = PS::SERVING;
+    auto &chain = raw->chains[chainId];
+    chain.chainId = chainId;
+    chain.chainVersion = ChainVer{1};
+    chain.targets.push_back(flat::ChainTargetInfo::create(id, PS::SERVING));
+    return std::make_shared<client::RoutingInfo>(raw, SteadyClock::now());
+  };
+  auto b = map.getByTargetId(kB);
+  ASSERT_OK(b);
+  auto check = [&](ChainId expected) {
+    const auto &store = (*b)->storageTarget;
+    ASSERT_EQ(store->chainId(), expected);
+    auto config = StorageTarget::readPhysicalConfig(store->path());
+    ASSERT_OK(config);
+    ASSERT_EQ(config->chain_id, expected.toUnderType());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(ChainId{}));
+  ASSERT_OK(map.updateRouting(route(kA, kChainA, 1)));
+  auto before = map.snapshot();
+  ASSERT_ERROR(map.updateRouting(route(kB, kChainA, 2)), StorageCode::kTargetStateInvalid);
+  ASSERT_EQ(map.snapshot().get(), before.get());
+  ASSERT_NO_FATAL_FAILURE(check(ChainId{}));
+  TargetMap::PendingCreates pending;
+  pending.emplace(kChainB, TargetId{74});
+  auto next = route(kB, kChainB, 3);
+  ASSERT_ERROR(before->clone()->updateRouting(next, TargetMap::RoutingMode::Apply, pending),
+               StorageCode::kTargetStateInvalid);
+  ASSERT_NO_FATAL_FAILURE(check(ChainId{}));
+  ASSERT_OK(map.updateRouting(next));
+  ASSERT_NO_FATAL_FAILURE(check(kChainB));
 }
 
 TEST_F(TestLastSrvRecovery, StartupPreviewCannotPauseOrCommitTheSharedEngine) {

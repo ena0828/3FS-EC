@@ -42,6 +42,7 @@ class TargetMap {
 
   bool recoveryPending(TargetId id) const { return pendingResets_.contains(id); }
   bool needsRecoveryRetry() const;
+  bool prefixInUse(ChainId chain, TargetId except, bool useChunkEngine) const;
 
   // [modifiers] add a new target.
   Result<Void> addStorageTarget(const std::shared_ptr<StorageTarget> &storageTarget);
@@ -54,7 +55,10 @@ class TargetMap {
 
   // [modifiers] update by routing info.
   enum class RoutingMode { Apply, Preview };
-  Result<Void> updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r, RoutingMode mode = RoutingMode::Apply);
+  using PendingCreates = robin_hood::unordered_map<ChainId, TargetId>;
+  Result<Void> updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo> r,
+                             RoutingMode mode = RoutingMode::Apply,
+                             const PendingCreates &creating = {});
 
   // [modifiers] set target as offline.
   Result<Void> removeTarget(TargetId targetId);
@@ -143,6 +147,12 @@ class AtomicallyTargetMap {
 
  private:
   friend struct test::TargetMapHelper;
+  friend class StorageTargets;
+  // Serialize a new physical prefix with first binding, without holding
+  // the map mutex across disk creation.
+  Result<Void> reservePrefix(const CreateTargetReq &req);
+  void releasePrefix(ChainId id);
+  TargetMap::PendingCreates creating_;
   ConstructLog<"storage::AtomicallyTargetMap"> constructLog_;
   std::mutex mutex_;  // for update operation.
   std::function<void(const TargetMap &)> updateCallback_ = [](auto) {};

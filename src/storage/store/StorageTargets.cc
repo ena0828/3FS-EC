@@ -421,15 +421,9 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req, bool ecOnly) {
   if (!targetLock.locked()) {
     folly::coro::blockingWait(targetLock.lock());
   }
+  RETURN_ON_ERROR(targetMap_.reservePrefix(req));
+  SCOPE_EXIT { targetMap_.releasePrefix(req.chainId); };
   const auto snapshot = targetMap_.snapshot();
-  // An unloaded or unrouted target still owns its prefix in the shared
-  // engine. Check before creating a second physical configuration.
-  for (const auto &[id, target] : snapshot->getTargets()) {
-    const auto chainId = target.storageTarget ? target.storageTarget->chainId() : target.chainId;
-    if ((req.onlyChunkEngine || target.useChunkEngine) && chainId == req.chainId && id != req.targetId) {
-      return makeError(StorageCode::kStorageInitFailed, "another physical target already owns this chain");
-    }
-  }
   if (auto existing = snapshot->getTarget(req.targetId)) {
     const auto *target = *existing;
     if (target->ecOnly != ecOnly ||

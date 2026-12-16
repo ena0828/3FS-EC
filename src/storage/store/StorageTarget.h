@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <folly/Synchronized.h>
 #include <unordered_map>
 
@@ -51,7 +52,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   TargetId targetId() const { return TargetId{targetConfig_.target_id}; }
 
   // get chain id. [guaranteed loaded]
-  ChainId chainId() const { return ChainId{targetConfig_.chain_id}; }
+  ChainId chainId() const { return ChainId{physicalChain_.load(std::memory_order_acquire)}; }
 
   // set chain id.
   Result<Void> setChainId(ChainId chainId);
@@ -136,7 +137,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
       return *size;
     }
     if (useChunkEngine()) {
-      return ChunkEngine::chainUsedSize(*engine_, ChainId{targetConfig_.chain_id});
+      return ChunkEngine::chainUsedSize(*engine_, chainId());
     } else {
       return chunkStore_.usedSize();
     }
@@ -247,6 +248,8 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   monitor::Recorder::TagRef<monitor::ValueRecorder> targetReservedSize_;
   monitor::Recorder::TagRef<monitor::ValueRecorder> targetUnrecycledSize_;
   PhysicalConfig targetConfig_;
+  // First binding can race a read through an earlier map snapshot.
+  std::atomic<uint32_t> physicalChain_{0};
   ChunkStore chunkStore_;
   CoLockManager<> chunkLocks_;
   CoLockManager<> channelLocks_;

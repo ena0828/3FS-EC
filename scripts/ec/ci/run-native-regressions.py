@@ -62,6 +62,7 @@ MANDATORY = {
         "ANewPredecessorMayReconcileAfterTheBusyWriterDrains",
         "AnOfflinePrefixCannotAcquireASecondPhysicalOwner",
         "ShutdownAllowsTheSecondCandidateToWinWithoutPublishingTheFirst",
+        "FirstBindingChecksUnroutedAndReservedPrefixesBeforeWritingConfig",
         "StartupPreviewCannotPauseOrCommitTheSharedEngine",
     )
 }
