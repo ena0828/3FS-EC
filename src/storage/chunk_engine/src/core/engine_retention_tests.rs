@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "engine_intent_tests.rs"]
+mod remove_replay;
+
 fn config(path: &std::path::Path) -> EngineConfig {
     EngineConfig {
         path: path.into(),

@@ -95,3 +95,79 @@ impl WriteIntent {
         Ok((intent, meta))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_records_bind_operation_key_and_all_metadata() {
+        let id = b"ab-chunk";
+        for n in [0usize, 1, 14, 69, 70, 127, 128, 16_384] {
+            let mut meta = ChunkMeta {
+                uncommitted: true,
+                chain_ver: u32::MAX,
+                ..Default::default()
+            };
+            meta.etag.resize(n, 42);
+            let original = meta.serialize::<DownwardBytes>().unwrap();
+            let mut out = DownwardBytes::new();
+            WriteIntent::Untagged.encode(id, &meta, &mut out).unwrap();
+            assert_eq!(original.as_slice(), out.as_slice());
+            assert_eq!(
+                WriteIntent::decode(id, &out).unwrap(),
+                (WriteIntent::Untagged, meta.clone())
+            );
+            for intent in [WriteIntent::Put, WriteIntent::Remove] {
+                out.clear();
+                intent.encode(id, &meta, &mut out).unwrap();
+                assert_eq!(original.len() + 6, out.len());
+                assert_eq!(WriteIntent::decode(id, &out).unwrap(), (intent, meta.clone()));
+                assert!(ChunkMeta::deserialize(&out).is_err());
+                assert!(WriteIntent::decode(b"ab-other", &out).is_err());
+                if n <= 128 {
+                    let mut bytes = out.as_slice().to_vec();
+                    for i in 0..bytes.len() {
+                        assert!(WriteIntent::decode(id, &bytes[..i]).is_err());
+                        for bit in 0..8 {
+                            bytes[i] ^= 1 << bit;
+                            assert!(WriteIntent::decode(id, &bytes).is_err());
+                            bytes[i] ^= 1 << bit;
+                        }
+                    }
+                    bytes.push(0);
+                    assert!(WriteIntent::decode(id, &bytes).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_canonical_prepared_legacy_metadata_can_be_reconciled() {
+        let meta = ChunkMeta {
+            uncommitted: true,
+            ..Default::default()
+        };
+        let original = meta.serialize::<DownwardBytes>().unwrap();
+        let mut data = original.as_slice().to_vec();
+        assert_eq!(data.len(), 59);
+        let id = b"ab-key";
+        for end in 0..data.len() {
+            assert!(WriteIntent::decode(id, &data[..end]).is_err());
+        }
+        data[58] = 0;
+        assert!(WriteIntent::decode(id, &data).is_err());
+        data[58] = 1;
+        data[57] = 127;
+        assert!(WriteIntent::decode(id, &data).is_err());
+        data[57] = 0;
+        data.insert(0, 0x80);
+        assert!(WriteIntent::decode(id, &data).is_err());
+        data = original.as_slice().to_vec();
+        data.splice(57..58, [0xff; 10]);
+        data[0] += 9;
+        assert!(WriteIntent::decode(id, &data).is_err());
+        data.fill(0xff);
+        assert!(WriteIntent::decode(id, &data).is_err());
+    }
+}
