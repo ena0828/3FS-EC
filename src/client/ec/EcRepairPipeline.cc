@@ -67,6 +67,29 @@ CoTryTask<T> mutationCall(MakeTask makeTask) {
   }
 }
 
+// A ticket represents one outstanding target write or one source read.
+// All fields except the batons are accessed under Window::mutex. Only the
+// first column without two confirmations may issue writes. No later read
+// may cross that column's W-wide interval.
+struct WriteFirstQueue {
+  explicit WriteFirstQueue(uint32_t start)
+      : front(start) {}
+
+  struct Work {
+    enum Kind { Read, Append, Wait, Done } kind;
+    uint32_t block = 0;
+    uint8_t part = 0;
+    folly::coro::Baton *wake = nullptr;
+  };
+
+  uint32_t front;
+  uint32_t nextRead = 0;
+  uint8_t issued = 0;
+  uint8_t confirmed = 0;
+  std::array<bool, kEcIntegrityMaxBlocks> ready{};
+  std::array<folly::coro::Baton, kEcIntegrityMaxBlocks> computed;
+};
+
 struct Window {
   std::shared_ptr<const EcRepairPlan> plan;
   std::shared_ptr<EcRepairTransport> transport;
@@ -77,6 +100,7 @@ struct Window {
   EcRepairControl control;
   EcRepairObservation *observation = nullptr;
   std::mutex mutex;
+  std::unique_ptr<WriteFirstQueue> writes;
   std::optional<Status> error;
   std::array<folly::coro::Baton, kEcIntegrityMaxBlocks + 1> writeTurn;
 
@@ -97,6 +121,9 @@ struct Window {
     // Wake every potential waiter. They check failure before starting writes;
     // jobs already inside a transport operation are still awaited to completion.
     for (auto &turn : writeTurn) turn.post();
+    if (writes) {
+      for (auto &ready : writes->computed) ready.post();
+    }
   }
 };
 
@@ -155,17 +182,82 @@ struct SourceQueue {
   std::atomic<uint32_t> next{0};
 };
 
+// If a second write is ready while W-1 reads are still in flight, the
+// first worker to return takes that write. A sleeping worker waits on a
+// one-shot transition. Both signals are also posted on failure.
+WriteFirstQueue::Work takeWork(Window &state) {
+  using Work = WriteFirstQueue::Work;
+  auto &q = *state.writes;
+  const auto &input = state.plan->input();
+  const uint32_t sources = input.sources.size();
+  std::lock_guard lock(state.mutex);
+  if (state.error || q.front == state.plan->blockCount()) return {Work::Done};
+  if (q.ready[q.front] && q.issued < input.targetCount) return {Work::Append, q.front, q.issued++};
+  const uint32_t block = state.firstBlock + q.nextRead / sources;
+  if (block < state.plan->blockCount() && block < q.front + input.maxBlocksInFlight) {
+    return {Work::Read, block, static_cast<uint8_t>(q.nextRead++ % sources)};
+  }
+  auto &wake = q.ready[q.front] ? state.writeTurn[q.front + 1] : q.computed[q.front];
+  return {Work::Wait, 0, 0, &wake};
+}
+
+CoTryTask<void> writeTarget(Window &state, SourceQueue::Slot &slot, uint32_t block, uint8_t target) {
+  // The two callers move disjoint strings. No one touches the complete
+  // packet after ready is published, including during duplicate recovery.
+  if (target == 0) {
+    slot.waiting->success();
+    slot.waiting->finish();
+  }
+  if (state.stopped()) co_return Void{};
+  CO_RETURN_ON_ERROR(active(state.control));
+  auto result = co_await mutationCall<void>([&] {
+    return state.transport->append(state.plan, target, block, std::move(slot.block->outputs[target]), state.control);
+  });
+  if (!result) {
+    state.fail(std::move(result.error()));
+    co_return Void{};
+  }
+  {
+    std::lock_guard lock(state.mutex);
+    auto &q = *state.writes;
+    if (state.error || ++q.confirmed != state.plan->input().targetCount) co_return Void{};
+    slot.actor->success();
+    slot.actor->finish();
+    ++q.front;
+    q.issued = q.confirmed = 0;
+  }
+  state.writeTurn[block + 1].post();
+  co_return Void{};
+}
+
 CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue &queue) {
   const uint32_t width = state->plan->input().maxBlocksInFlight;
   const uint32_t sources = state->plan->input().sources.size();
   while (!state->stopped()) {
-    const auto ticket = queue.next.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t index = state->firstBlock + ticket / sources;
-    if (index >= state->plan->blockCount()) break;
-    const uint8_t source = ticket % sources;
-    // Do not start block b until b-W has committed both target appends.
-    // The baton also wakes on failure. Check the shared result before I/O.
-    if (index >= state->firstBlock + width) co_await state->writeTurn[index + 1 - width];
+    uint32_t index;
+    uint8_t source;
+    if (state->writes) {
+      const auto work = takeWork(*state);
+      if (work.kind == WriteFirstQueue::Work::Done) break;
+      if (work.kind == WriteFirstQueue::Work::Wait) {
+        co_await *work.wake;
+        continue;
+      }
+      if (work.kind == WriteFirstQueue::Work::Append) {
+        CO_RETURN_ON_ERROR(co_await writeTarget(*state, queue.slots[work.block], work.block, work.part));
+        continue;
+      }
+      index = work.block;
+      source = work.part;
+    } else {
+      const auto ticket = queue.next.fetch_add(1, std::memory_order_relaxed);
+      index = state->firstBlock + ticket / sources;
+      if (index >= state->plan->blockCount()) break;
+      source = ticket % sources;
+      // Do not start block b until b-W has committed both target appends.
+      // The baton also wakes on failure. Check the shared result before I/O.
+      if (index >= state->firstBlock + width) co_await state->writeTurn[index + 1 - width];
+    }
     if (state->stopped()) break;
     CO_RETURN_ON_ERROR(active(state->control));
     auto &slot = queue.slots[index];
@@ -194,6 +286,15 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
     }
     if (!complete) continue;
     slot.waiting.emplace(state->observation, EcRepairPoint::OrderedAppendWait);
+    if (state->writes) {
+      CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*state->plan, *slot.block));
+      {
+        std::lock_guard lock(state->mutex);
+        state->writes->ready[index] = true;
+      }
+      state->writes->computed[index].post();
+      continue;
+    }
     // Two events arrive once each after the first block: the last contribution
     // for b and the successful append of b-1. The first publishes its work
     // and resumes reading. Only the second can append b and signal b+1.
@@ -348,9 +449,13 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
                                    EcRepairMode mode,
                                    EcRepairControl control,
                                    EcRepairObservation *observation,
-                                   EcRepairDelivery delivery, EcClientSourceOrder sourceOrder) {
+                                   EcRepairDelivery delivery,
+                                   EcClientSourceOrder sourceOrder,
+                                   EcClientAppendPolicy appendPolicy) {
   try {
     if (!plan || !transport ||
+        (appendPolicy != EcClientAppendPolicy::Sequential &&
+         (appendPolicy != EcClientAppendPolicy::WriteFirst || sourceOrder != EcClientSourceOrder::BlockFirst)) ||
         !validClientSourceOrder(sourceOrder, mode == EcRepairMode::ClientPipeline) ||
         (mode != EcRepairMode::CentralSerial && mode != EcRepairMode::ClientPipeline &&
          mode != EcRepairMode::HelperChain) ||
@@ -390,6 +495,8 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
     } else if (state->firstBlock < state->plan->blockCount()) {
       const auto width = state->plan->input().maxBlocksInFlight;
       auto queue = sourceOrder == EcClientSourceOrder::BlockFirst ? std::make_unique<SourceQueue>() : nullptr;
+      if (appendPolicy == EcClientAppendPolicy::WriteFirst && width >= 2 && state->plan->input().targetCount == 2)
+        state->writes = std::make_unique<WriteFirstQueue>(state->firstBlock);
       const uint32_t count = queue ? width : state->plan->blockCount() - state->firstBlock;
       std::vector<CoTask<void>> tasks;
       tasks.reserve(count);
@@ -459,6 +566,19 @@ CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::E
                                                 EcRepairObservation *observation,
                                                 EcRepairDelivery delivery,
                                                 EcClientSourceOrder sourceOrder) {
+  return run(std::move(plan), std::move(transport), mode, control, executor, observation, delivery, sourceOrder,
+             EcClientAppendPolicy::Sequential);
+}
+
+CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::EcRepairPlan> plan,
+                                                std::shared_ptr<EcRepairTransport> transport,
+                                                EcRepairMode mode,
+                                                EcRepairControl control,
+                                                folly::CPUThreadPoolExecutor &executor,
+                                                EcRepairObservation *observation,
+                                                EcRepairDelivery delivery,
+                                                EcClientSourceOrder sourceOrder,
+                                                EcClientAppendPolicy appendPolicy) {
   // This entry is eager. Capture once before enqueueing work or returning a
   // lazy task: a later block may start after the entire system was suspended.
   // Legacy sends must also charge time suspended before a later block is
@@ -467,7 +587,9 @@ CoTryTask<EcRepairSealed> EcRepairPipeline::run(std::shared_ptr<const storage::E
     const auto bootDeadline = storage::client::ecHelperOriginBootDeadline(control.deadline);
     control.helperBootDeadlineMicros = std::min(bootDeadline, control.helperBootDeadlineMicros.value_or(bootDeadline));
   }
-  return runJoined(runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery, sourceOrder), executor);
+  return runJoined(
+      runOwned(std::move(plan), std::move(transport), mode, control, observation, delivery, sourceOrder, appendPolicy),
+      executor);
 }
 
 }  // namespace hf3fs::client::ec

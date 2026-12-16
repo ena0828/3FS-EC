@@ -22,6 +22,10 @@ constexpr bool validClientSourceOrder(EcClientSourceOrder order, bool pipeline) 
 }
 enum class EcRepairDelivery { ClientAppend, HelperDirect };
 
+// Local scheduling only. WriteFirst requires a transport that supports
+// concurrent appends to different targets. Each target remains ordered.
+enum class EcClientAppendPolicy { Sequential, WriteFirst };
+
 struct EcRepairControl {
   std::chrono::steady_clock::time_point deadline;
   CancellationToken cancellation;
@@ -89,6 +93,18 @@ class EcRepairPipeline {
                                        EcRepairObservation *observation,
                                        EcRepairDelivery delivery,
                                        EcClientSourceOrder sourceOrder);
+
+  // BlockFirst may overlap two independent writes of one column. Older
+  // overloads retain sequential delivery. The read and write budget is W.
+  static CoTryTask<EcRepairSealed> run(std::shared_ptr<const storage::EcRepairPlan> plan,
+                                       std::shared_ptr<EcRepairTransport> transport,
+                                       EcRepairMode mode,
+                                       EcRepairControl control,
+                                       folly::CPUThreadPoolExecutor &executor,
+                                       EcRepairObservation *observation,
+                                       EcRepairDelivery delivery,
+                                       EcClientSourceOrder sourceOrder,
+                                       EcClientAppendPolicy appendPolicy);
 };
 
 }  // namespace hf3fs::client::ec
