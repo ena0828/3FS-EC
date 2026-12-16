@@ -207,6 +207,27 @@ TEST_F(TestEcMountedTruncateRecovery, DrainedTailCannotPublishDuringFailedTrunca
   ASSERT_OK(saved);
   ASSERT_NO_FATAL_FAILURE(checkTrace(trace, **saved));
   ASSERT_EQ(trace.conflicts, 8u);
+  // Every attempt still polls before advancing. The persistent log has
+  // two boundaries per attempt, four states for the initial missing
+  // Query, Begin intent, accepted plan and first Advance intent, and at
+  // most two additional changes (outputDrained and sourceReleased).
+  ASSERT_TRUE((*saved)->latest());
+  const auto &last = *(*saved)->latest();
+  ASSERT_TRUE(last.progress && last.progress->observed);
+  ASSERT_TRUE(last.progress->observed->tailRequired);
+  ASSERT_EQ(last.progress->observed->state, EcFileTruncateState::Planned);
+  ASSERT_TRUE(last.localComplete);
+  ASSERT_EQ(last.errorCode, TransactionCode::kConflict);
+  const uint64_t attempts = last.attempt + 1;
+  ASSERT_GE(attempts, 8u);
+  EXPECT_EQ(calls(trace, Method::Query), attempts);
+  EXPECT_EQ(calls(trace, Method::Begin), 1u);
+  EXPECT_EQ(calls(trace, Method::Advance), attempts);
+  EXPECT_EQ(calls(trace, Method::Close), 0u);
+  EXPECT_GE(last.sequence + 1, 2 * attempts + 4);
+  EXPECT_LE(last.sequence + 1, 2 * attempts + 6);
+  RecordProperty("truncate_attempts", std::to_string(attempts));
+  RecordProperty("truncate_persisted_states", std::to_string(last.sequence + 1));
   const auto record = (*saved)->record();
   saved->reset();
   auto verify = [&](EcFileTruncateState state, EcFileExecutionState executionState) {

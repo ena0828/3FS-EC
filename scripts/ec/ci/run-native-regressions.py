@@ -314,6 +314,14 @@ CLIENT_MANDATORY |= {
         "UnpublishedDirectoryCannotBecomeAnExplicitRun",
         "OnlyCanonicalRandomUuidStagingNamesAreReserved",
     )
+} | {
+    "TestEcTruncateJournal." + name for name in (
+        "FixedCasAndTerminalProgressSurviveExclusiveResume",
+        "PendingOnlyWithinTheSameDurableAttempt",
+        "FailedPublishPoisonsEvenAnIdenticalPendingAppend",
+        "ExitAndCloseObservationsRemainDurable",
+        "ReuseDoesNotGrantMoreObservationsToTheLiveHandle",
+    )
 }
 SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.ShortenedForwardIntervalsKeepTheFirstSampleIncludingRounding",
@@ -585,6 +593,7 @@ def main():
         source / "tests/client/TestEcHealthyCopy.cc", source / "tests/client/TestEcReadSpool.cc",
         source / "tests/client/TestEcBlockRead.cc", source / "tests/client/TestEcFilePwriteClient.cc",
         source / "tests/client/TestEcTreeRepairJournal.cc",
+        source / "tests/client/TestEcTruncateJournal.cc",
         source / "tests/storage/service/TestEcGcDiscoveryService.cc",
         source / "tests/storage/service/TestEcHelperClockSamples.cc",
         source / "tests/storage/service/TestEcHelperDeadline.cc",
