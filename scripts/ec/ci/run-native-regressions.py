@@ -165,6 +165,22 @@ RPC_OBSERVER_CASES = (
 CLIENT_MANDATORY |= set(RPC_FRAME_CASES) | set(RPC_OBSERVER_CASES)
 CLIENT_MANDATORY.add("TestEcPackedFrame.HeadersAndTimestampsRoundTripAtEveryByteOffset")
 CLIENT_MANDATORY |= {
+    "TestEcRepairPipeline." + name for name in (
+        "WriteFirstRejectsIncompatibleStrategiesBeforeBegin",
+        "WriteFirstRespectsEverySuffixAndSingleTargetFallback",
+        "WriteFirstTakesTheNextFreeReaderBeforeRefillingAndWaitsForBothTargets",
+        "WriteFirstWakesParkedWorkersAndJoinsConcurrentReplies",
+        "WriteFirstRejectsNewWorkAfterCancellationOrExpiryButJoinsTheWriter",
+        "WriteFirstLaterMutatingExceptionOutranksReadOrWriteFailure",
+        "WriteFirstFactoryThrowStillJoinsAnEnteredPeer",
+        "WriteFirstCanReenterOnTheSameSingleThreadExecutor",
+        "WriteFirstFailedSecondColumnWakesIdleWorkersWithoutAdvancing",
+        "WriteFirstKeepsBothSequentialEntryPointsOrdered",
+        "WriteFirstReschedulesAcrossTheFullBlockTableAndOneByteTail",
+        "WriteFirstConservesTheWholeBudgetAcrossMixedOperations",
+    )
+}
+CLIENT_MANDATORY |= {
     "TestEcStripeFragmentRecovery.ExplicitConflictsNeverAuthorizeAWrite",
     "TestEcStripeFragmentRecovery.MutationRejectsMismatchedRecordsBeforeBegin",
     "TestEcStripeFragmentRecovery.UnknownBeginRequiresSameWriterAndProgress",
@@ -411,6 +427,8 @@ SERVICE_MANDATORY |= {
     "TestEcDefaultRepairClock.DirectResumeUsesOnlyConfirmedBlocksPerAllocation",
     "TestEcDefaultRepairClock.DirectSeedCompressionUsesExistingFramesAndExcludesShortTails",
     "TestEcDefaultRepairClock.DirectSeedHonorsAnExistingNetworkThreshold",
+    "TestEcDefaultRepairClock.DirectEmptyBeginCanBeOvertakenByARealPeerSeal",
+    "TestEcDefaultRepairClock.DirectPeerSealAfterTheBarrierStillRequiresExplicitRecovery",
     "TestEcHelperDeadline.QueueDelayAndClockStepsDoNotRenewAdmittedDeadline",
     "TestEcNativeRepairService.VerifiedPaddingCountsOnlyRemoteSourceReadsAndReopensBothTargets",
     "TestEcNativeRepairService.PinnedRepairSkipsParityReadsOnlyForEntirelyPaddedColumns",

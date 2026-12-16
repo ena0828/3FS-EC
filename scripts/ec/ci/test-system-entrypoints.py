@@ -214,7 +214,8 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 40, (
+            "client": (regression.CLIENT_MANDATORY, 52, (
+                "TestEcRepairPipeline.WriteFirst",
                 "TestEcRepairPipeline.VerifiedPrefix", "TestEcTreeReadClient.ReadAndReleasePersist",
                 "TestEcTreeReadClient.UnchangedPhase",
                 "TestEcNativeTransportPolicy.PendingIntentResumes", "TestEcNativeTransportPolicy.ClientResumeUses",
@@ -232,7 +233,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcAuthorizationV2.OwnedStageRechecks",
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 45, (
+            "storage/service": (regression.SERVICE_MANDATORY, 47, (
+                "TestEcDefaultRepairClock.DirectEmptyBegin", "TestEcDefaultRepairClock.DirectPeerSeal",
                 "TestEcSendQueue.", "TestEcHelperDeadline.Queued",
                 "TestEcNativeRepairService.DirectRejectsMalformedRetries",
                 "TestEcNativeRepairService.ClockedReturnFinalHandoff",
