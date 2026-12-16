@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "fbs/storage/EcStageValidationV2.h"
+
 namespace hf3fs::storage {
 namespace {
 rust::Slice<const uint8_t> bytes(std::string_view value) {
@@ -130,6 +132,10 @@ Result<EcStageResult> EcStagingEngine::execute(const EcStageRequest &request) co
   };
   switch (request.operation) {
     case EcStageOperation::Begin: {
+      // The descriptor root binds the claimed whole CRC but does not
+      // establish that the block CRCs actually combine to that value.
+      // Check once before fixing it in the durable reservation.
+      RETURN_ON_ERROR(validateEcCombinedCrc32c(request.integrity));
       std::array<uint8_t, 16> writer{};
       std::copy(std::begin(request.writerNamespace.data), std::end(request.writerNamespace.data), writer.begin());
       return stateResult(chunk_engine::stage_begin(*handle_, bytes(key), binding, writer));
