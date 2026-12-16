@@ -4,6 +4,7 @@
 
 #include <folly/experimental/coro/WithCancellation.h>
 
+#include "client/storage/EcQueuedSend.h"
 #include "common/serde/ClientContext.h"
 #include "fbs/meta/Service.h"
 #include "fbs/storage/Service.h"
@@ -19,8 +20,9 @@ Result<Void> ready(const net::Address &a, const EcRequestControl &c, bool metaCo
       c.deadline == std::chrono::steady_clock::time_point::max())
     return makeError(StatusCode::kInvalidArg);
   if (c.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
-  if (std::chrono::steady_clock::now() >= c.deadline) return makeError(StorageClientCode::kTimeout);
-  if (c.deadline - std::chrono::steady_clock::now() > std::chrono::seconds(300))
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= c.deadline) return makeError(StorageClientCode::kTimeout);
+  if (c.deadline - now > std::chrono::seconds(300))
     return makeError(StatusCode::kInvalidArg);
   return Void{};
 }
@@ -30,6 +32,20 @@ Status normalized(Status error, bool unknown) {
   return error;
 }
 }  // namespace
+
+Result<net::UserRequestOptions> ec_rmw_detail::requestOptions(const net::Address &address,
+                                                              const EcRequestControl &control,
+                                                              bool metaControl) {
+  RETURN_ON_ERROR(ready(address, control, metaControl));
+  net::UserRequestOptions options;
+  options.firstWrite = std::make_shared<EcQueuedSend>(control);
+  CHECK_RESULT(remaining, options.firstWrite->remaining());
+  options.timeout = remaining;
+  options.sendRetryTimes = 0;
+  options.requireRdma = address.type == net::Address::RDMA;
+  return options;
+}
+
 template <class Req, class Rsp, auto Method>
 CoTryTask<Rsp> EcRmwTransport::call(std::shared_ptr<EcRmwTransport> self,
                                     net::Address address,
@@ -38,21 +54,16 @@ CoTryTask<Rsp> EcRmwTransport::call(std::shared_ptr<EcRmwTransport> self,
                                     bool irreversible) {
   bool dispatched = false;
   try {
-    auto checked = ready(address, control, std::is_same_v<Req, meta::BindEcRmwOutputReq>);
-    if (!checked) co_return makeError(std::move(checked.error()));
-    const auto remaining = control.deadline - std::chrono::steady_clock::now();
-    if (remaining <= std::chrono::steady_clock::duration::zero()) co_return makeError(StorageClientCode::kTimeout);
-    net::UserRequestOptions options;
-    options.timeout = Duration(remaining);
-    options.sendRetryTimes = 0;
-    options.requireRdma = address.type == net::Address::RDMA;
+    constexpr bool metaControl = std::is_same_v<Req, meta::BindEcRmwOutputReq>;
+    auto options = ec_rmw_detail::requestOptions(address, control, metaControl);
+    if (!options) co_return makeError(normalized(std::move(options.error()), false));
     auto context = self->client_.serdeCtx(address);
     dispatched = true;
     // Native finite Waiter completes before the frame/request/control dies.
     // Cancellation cannot abandon a borrowed request or falsely report drain.
-    auto result = co_await folly::coro::co_withCancellation({}, Method(context, request, &options, nullptr));
+    auto result = co_await folly::coro::co_withCancellation({}, Method(context, request, &*options, nullptr));
     if (!result) co_return makeError(normalized(std::move(result.error()), irreversible));
-    checked = ready(address, control, std::is_same_v<Req, meta::BindEcRmwOutputReq>);
+    auto checked = ready(address, control, metaControl);
     if (!checked) co_return makeError(normalized(std::move(checked.error()), irreversible));
     co_return std::move(*result);
   } catch (const std::bad_alloc &) {

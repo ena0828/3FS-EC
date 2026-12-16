@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "client/storage/EcHelperClockExchange.h"
+#include "client/storage/EcRmwTransport.h"
 #include "common/net/IOWorker.h"
 #include "common/net/Transport.h"
 #include "common/net/Waiter.h"
@@ -22,6 +23,7 @@
 #include "common/serde/Serde.h"
 #include "common/utils/FdWrapper.h"
 #include "common/utils/RobinHoodUtils.h"
+#include "fbs/meta/Service.h"
 #include "fbs/storage/Service.h"
 #include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_helper/EcHelperForward.h"
@@ -815,6 +817,46 @@ TEST_F(TestEcSendQueue, LegacyRetiredUuidCannotStartEvenWithTimeLeft) {
   ASSERT_FALSE(budget->expired());
   held_->drain();
   ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+}
+
+TEST_F(TestEcSendQueue, RmwSubmitAndBindRetireBeforeFirstByte) {
+  using namespace std::chrono_literals;
+  using Policy = client::EcRequestControl::TransportPolicy;
+  const net::Address tcp{0, 0, net::Address::TCP};
+  const net::Address rdma{0, 0, net::Address::RDMA};
+  CancellationSource source;
+  client::EcRequestControl control{std::chrono::steady_clock::now() + 30s, source.getToken(), Policy::TcpOnly};
+  serde::ClientContext context(held_);
+  for (bool metaControl : {false, true}) {
+    auto opts = client::ec_rmw_detail::requestOptions(tcp, control, metaControl);
+    ASSERT_OK(opts);
+    ASSERT_FALSE(opts->requireRdma);
+    ASSERT_TRUE(opts->firstWrite);
+    ASSERT_EQ(opts->sendRetryTimes, 0u);
+    opts->timeout = 25_ms;
+    if (metaControl) {
+      meta::BindEcRmwOutputReq bind{};
+      ASSERT_ERROR(folly::coro::blockingWait(meta::MetaSerde<>::bindEcRmwOutput(context, bind, &*opts, nullptr)),
+                   RPCCode::kTimeout);
+    } else {
+      EcRmwActionReq submit{};
+      submit.action = EcRmwActionRequest::Submit;
+      ASSERT_ERROR(folly::coro::blockingWait(StorageSerde<>::actionEcRmw(context, submit, &*opts, nullptr)),
+                   RPCCode::kTimeout);
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+  held_->drain();
+  ASSERT_NO_FATAL_FAILURE(assertNoBytes());
+
+  control.transport = Policy::RdmaOnly;
+  ASSERT_ERROR(client::ec_rmw_detail::requestOptions(tcp, control, false), StatusCode::kInvalidArg);
+  ASSERT_ERROR(client::ec_rmw_detail::requestOptions(rdma, control, true), StatusCode::kInvalidArg);
+  auto storage = client::ec_rmw_detail::requestOptions(rdma, control, false);
+  ASSERT_OK(storage);
+  ASSERT_TRUE(storage->requireRdma && storage->firstWrite);
+  source.requestCancellation();
+  ASSERT_ERROR(storage->firstWrite->remaining(), StorageClientCode::kRequestCanceled);
 }
 
 TEST_F(TestEcSendQueue, DefaultOptionsKeepOriginalQueueSemantics) {

@@ -364,6 +364,7 @@ CLIENT_MANDATORY |= {
 }
 SERVICE_MANDATORY |= {
     "TestEcSendQueue.ClockedAppendRetiresBeforeFirstByte",
+    "TestEcSendQueue.RmwSubmitAndBindRetireBeforeFirstByte",
     "TestEcSendQueue.LegacyRetiredUuidCannotStartEvenWithTimeLeft",
     "TestEcSendQueue.DefaultOptionsKeepOriginalQueueSemantics",
     "TestEcSendQueue.CleanupPublishesOutsideTheUuidShard",

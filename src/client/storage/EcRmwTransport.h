@@ -2,9 +2,14 @@
 
 #include "client/storage/EcRequestControl.h"
 #include "common/net/Client.h"
+#include "common/net/RequestOptions.h"
 #include "fbs/meta/EcRmw.h"
 
 namespace hf3fs::storage::client {
+namespace ec_rmw_detail {
+Result<net::UserRequestOptions> requestOptions(const net::Address &, const EcRequestControl &, bool metaControl);
+}
+
 // Dedicated real serde transport shared by Meta, Storage's internal binder,
 // and the ordinary patch client. No callback can synthesize an RPC result.
 // Config and network runtime outlive all owned calls; stop after callers join.
