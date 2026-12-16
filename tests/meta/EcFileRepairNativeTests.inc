@@ -17,6 +17,191 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
 };
+class TestEcMutationSourceBatch : public TestEcFileNativeRepair {
+ protected:
+  uint32_t mutationSourceBatch() const override { return 4; }
+};
+
+TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSource) {
+  using namespace hf3fs::client::ec;
+  ASSERT_EQ(metaConfig_.ec_mutation_source_ack_batch(), 4u);
+  ASSERT_EQ(metaConfig_.ec_publication_ack_batch(), 1u);
+  ASSERT_EQ(metaConfig_.ec_tree_read_ack_batch(), 1u);
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "source-prefix");
+  open.session = Uuid::random();
+  open.shardBytes = kShardBytes;
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 17, 51), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "source-prefix", 0, 1,
+                                 EcFileRepairMode::ClientPipeline, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1,
+                                 hf3fs::client::ec::EcFileRepairLayout::Shared);
+  ASSERT_OK(run);
+  auto journal = EcTreeRepairJournal::create(std::filesystem::path(traces_.path().string()) / "prefix", *run);
+  ASSERT_OK(journal);
+  auto begin = request<BeginEcFileRepairReq>();
+  begin.intent = run->intent;
+  begin.uuid = run->intent.request;
+  ASSERT_OK(blockingWait(metaClient_->beginEcFileRepair(begin)));
+  auto prepare = request<PrepareEcSharedFileRepairReq>();
+  prepare.uuid = run->prepareRequest;
+  prepare.intent = run->intent;
+  auto issued = blockingWait(metaClient_->prepareEcSharedFileRepair(prepare));
+  ASSERT_OK(issued);
+  ASSERT_TRUE(issued->access);
+  auto published = (*client)->repair(**journal, ctl());
+  ASSERT_FALSE(published.failure);
+  ASSERT_TRUE(published.progress.record && published.progress.record->state == EcFileRepairState::Published);
+  ASSERT_TRUE(published.progress.outputDrained);
+  ASSERT_FALSE(published.progress.sourceReleased);
+  auto scopeKey = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(scopeKey);
+  const auto pin = EcFileRepairCatalog::sourceIntent(*published.progress.record);
+  const auto observe = [&] {
+    auto raw = kv_->createReadWriteTransaction();
+    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+    return blockingWait(EcTreeSourcePinCatalog::query(tx, pin));
+  };
+  auto source = observe();
+  ASSERT_OK(source);
+  ASSERT_EQ(source->state, EcTreeSourcePinState::Active);
+  ASSERT_EQ(source->endpoints.count, 12);
+  auto close = request<CloseEcFileRepairDebtReq>();
+  close.intent = run->intent;
+  close.uuid = run->closeRequest;
+  close.outputRevocation = run->outputRevocation;
+  close.sourceRevocation = run->sourceRevocation;
+  auto probe = std::make_shared<ControlFailure::SourceBatchProbe>();
+  probe->pin = pin;
+  probe->db = kv_;
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.sourceBatch = probe;
+  }
+  std::array<std::string, 12> durable{};
+  auto checkpoint = [&](size_t first, size_t stop, bool released) {
+    auto saved = observe();
+    ASSERT_OK(saved);
+    ASSERT_TRUE(saved->drain);
+    ASSERT_EQ(saved->state, released ? EcTreeSourcePinState::Released : EcTreeSourcePinState::Closing);
+    const auto &drain = *saved->drain;
+    EXPECT_EQ(drain.identity.scopeId, pin.pin);
+    EXPECT_EQ(drain.identity.revocationId, close.sourceRevocation);
+    EXPECT_EQ(drain.identity.endpoints.digest, source->endpoints.digest);
+    for (size_t n = 0; n < 12; ++n) {
+      ASSERT_FALSE(drain.retirements[n]);
+      const auto &observation = drain.observations[n];
+      ASSERT_EQ(observation.has_value(), n < stop);
+      if (!observation) continue;
+      ASSERT_OK(EcVerifiedDrainAck::verify(**scopeKey, drain, n, observation->request, observation->ack));
+      if (n < first) EXPECT_EQ(serde::serialize(*observation), durable[n]);
+      else durable[n] = serde::serialize(*observation);
+    }
+    std::lock_guard lock(controlFault_.mutex);
+    auto &events = probe->beforeReply;
+    const auto count = stop - first + (released ? 0 : 1);
+    ASSERT_GE(events.size(), count);
+    for (size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(events[i].first, first + i);
+      EXPECT_EQ(events[i].second, first + (i / 4) * 4);
+    }
+    // A retry may only contact the endpoint whose reply was unavailable.
+    for (size_t i = count; i < events.size(); ++i) {
+      ASSERT_FALSE(released);
+      EXPECT_EQ(events[i].first, stop);
+      const auto beforeFlush = first + ((stop - first) / 4) * 4;
+      EXPECT_TRUE(events[i].second == stop || events[i].second == beforeFlush);
+    }
+    events.clear();
+  };
+
+  // Hold an actual admission on the sixth source. The V2 child is already
+  // terminal, but it has not revoked these independent ReadPin grants.
+  const auto &reads = issued->access->sourceReads;
+  auto held = std::find_if(reads.begin(), reads.end(), [&](const auto &g) {
+    return g.claims.targetId == source->endpoints.endpoints[5].placement.target;
+  });
+  ASSERT_NE(held, reads.end());
+  ASSERT_EQ(held->claims.scopeKind, storage::EcGrantScope::ReadPin);
+  ASSERT_EQ(held->claims.scopeId, pin.pin);
+  storage::EcReadBlockV2Req oldRead;
+  oldRead.request = access(source->allocations[held->claims.identity.shard]);
+  oldRead.grant = *held;
+  oldRead.blockIndex = 0;
+  ASSERT_OK(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())));
+  {
+    auto target = components_->targetMap.getByTargetId(held->claims.targetId);
+    ASSERT_OK(target);
+    auto state = (*target)->storageTarget->ecScopeState();
+    ASSERT_OK(state);
+    storage::EcScopeBinding ticketKey{};
+    ticketKey.target = state->second;
+    ticketKey.kind = static_cast<uint8_t>(held->claims.scopeKind);
+    ticketKey.owner_uid = pin.owner.uid.toUnderType();
+    std::copy(std::begin(pin.object.incarnation.data), std::end(pin.object.incarnation.data), ticketKey.object.begin());
+    std::copy(std::begin(pin.pin.data), std::end(pin.pin.data), ticketKey.scope.begin());
+    std::copy(std::begin(pin.owner.client.data), std::end(pin.owner.client.data), ticketKey.client_namespace.begin());
+    auto ticket = state->first->tryAdmit(ticketKey);
+    ASSERT_OK(ticket);
+    ASSERT_ERROR(blockingWait(metaClient_->closeEcFileRepairDebt(close)), StorageClientCode::kResourceBusy);
+    ASSERT_NO_FATAL_FAILURE(checkpoint(0, 5, false));
+  }
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    probe->withhold = 10;
+  }
+  auto interrupted = blockingWait(metaClient_->closeEcFileRepairDebt(close));
+  ASSERT_FALSE(interrupted);
+  ASSERT_NO_FATAL_FAILURE(checkpoint(5, 10, false));
+  auto afterLoss = observe();
+  ASSERT_OK(afterLoss);
+  ASSERT_TRUE(afterLoss->drain);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    ASSERT_TRUE(probe->withheld);
+    const auto &proof = *probe->withheld;
+    ASSERT_OK(EcVerifiedDrainAck::verify(**scopeKey, *afterLoss->drain, 10, proof.request, proof.ack));
+    probe->withhold = 12;
+  }
+  auto unchanged = (*client)->query(**journal, ctl());
+  ASSERT_FALSE(unchanged.failure);
+  ASSERT_TRUE(unchanged.progress.record);
+  EXPECT_EQ(unchanged.progress.record->state, EcFileRepairState::Published);
+  EXPECT_TRUE(unchanged.progress.outputDrained);
+  EXPECT_FALSE(unchanged.progress.sourceReleased);
+  ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+  auto done = (*client)->closeDebt(**journal, ctl());
+  ASSERT_FALSE(done.failure);
+  ASSERT_TRUE(done.progress.outputDrained && done.progress.sourceReleased);
+  ASSERT_NO_FATAL_FAILURE(checkpoint(10, 12, true));
+  auto replayed = blockingWait(metaClient_->closeEcFileRepairDebt(close));
+  ASSERT_OK(replayed);
+  ASSERT_TRUE(replayed->progress.sourceReleased);
+  ASSERT_NO_FATAL_FAILURE(checkpoint(12, 12, true));
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  ASSERT_GE(now, held->claims.issuedAtSeconds);
+  ASSERT_LT(now, held->claims.expiresAtSeconds);
+  ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())), StatusCode::kTokenStale);
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = run->intent.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+  RecordProperty("source_receipt_prefixes", "batch 4: pending at 5, lost ACK at 10, reopened to 12, replay 12");
+}
+
 TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndClose) {
   using namespace hf3fs::client::ec;
   auto open = request<OpenEcFileSessionReq>();

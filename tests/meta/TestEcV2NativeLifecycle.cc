@@ -54,6 +54,7 @@
 #include "meta/components/NativeEcGcTransport.h"
 #include "meta/components/EcV2Coordinator.h"
 #include "meta/components/EcDrainExchange.h"
+#include "meta/components/EcMutationSourceDrain.h"
 #include "meta/service/MetaSerdeService.h"
 #include "meta/store/EcCatalog.h"
 #include "meta/store/DirEntry.h"
@@ -680,6 +681,14 @@ struct ControlFailure {
   std::optional<storage::EcScopeTicket> releaseOnPendingQuery;
   status_code_t failureCode = StatusCode::kNotImplemented;
   size_t actualRevokes = 0;
+  struct SourceBatchProbe {
+    std::shared_ptr<kv::IKVEngine> db;
+    EcTreeSourcePinIntent pin;
+    size_t withhold = 12;
+    std::vector<std::pair<size_t, size_t>> beforeReply;
+    std::optional<EcV2DrainObservation> withheld;
+  };
+  std::shared_ptr<SourceBatchProbe> sourceBatch;
   Uuid observedRepair = Uuid::zero();
   struct HealthySealLoss {
     Uuid source = Uuid::zero();
@@ -999,6 +1008,39 @@ class ControlFailureStorageService : public storage::StorageService {
     auto response = co_await storage::StorageService::revokeEcScope(ctx, req);
     if (response && response->result) {
       if (fault_.rmwClock) fault_.rmwClock->observeRevokeAck(req.claims, response->result->claims);
+      std::shared_ptr<ControlFailure::SourceBatchProbe> probe;
+      {
+        std::lock_guard lock(fault_.mutex);
+        if (fault_.sourceBatch && fault_.sourceBatch->pin.pin == req.claims.scopeId)
+          probe = fault_.sourceBatch;
+      }
+      if (probe) {
+        // The real Storage revoke has returned. Inspect only the already
+        // committed source record, before Meta can receive this next reply.
+        auto raw = probe->db->createReadWriteTransaction();
+        if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+        EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
+        auto current = co_await EcTreeSourcePinCatalog::query(tx, probe->pin);
+        CO_RETURN_ON_ERROR(current);
+        if (!current->drain || current->state != EcTreeSourcePinState::Closing ||
+            current->endpoints.count != 12 || req.claims.scopeKind != storage::EcGrantScope::ReadPin)
+          co_return makeError(StatusCode::kDataCorruption);
+        size_t index = 12, prior = 0;
+        for (size_t i = 0; i < 12; ++i) {
+          if (current->endpoints.endpoints[i].placement.target == req.claims.targetId) index = i;
+          if (current->drain->observations[i]) {
+            if (i != prior) co_return makeError(StatusCode::kDataCorruption);
+            ++prior;
+          }
+        }
+        if (index >= 12) co_return makeError(StatusCode::kDataCorruption);
+        std::lock_guard lock(fault_.mutex);
+        probe->beforeReply.emplace_back(index, prior);
+        if (index == probe->withhold) {
+          probe->withheld = EcV2DrainObservation{req, *response->result};
+          co_return makeError(StatusCode::kNotImplemented, "test withholding a real source revoke ACK");
+        }
+      }
       std::lock_guard lock(fault_.mutex);
       ++fault_.actualRevokes;
       if (fault_.fail && fault_.scope == req.claims.scopeId)
@@ -1142,6 +1184,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   virtual uint32_t clientReadLimit() const { return 2; }
   virtual uint32_t metaRequestLimit() const { return 4; }
   virtual uint32_t publicationSlots() const { return 1; }
+  virtual uint32_t mutationSourceBatch() const { return 1; }
   virtual bool localReadback() const { return false; }
   virtual bool enableHelperIssuance() const { return false; }
   virtual bool enableExactGc() const { return false; }
@@ -1556,6 +1599,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     if (enableFileRmw()) {
       metaConfig_.set_enable_ec_rmw(true);
       metaConfig_.set_ec_publication_slots(publicationSlots());
+      metaConfig_.set_ec_mutation_source_ack_batch(mutationSourceBatch());
       metaConfig_.set_ec_shared_repair_local_readback(localReadback());
       metaConfig_.set_ec_rmw_key_file(rmwKeyPath_);
       metaConfig_.set_enable_ec_file_ranges(true);
@@ -4595,6 +4639,184 @@ class RangeCountingTransaction : public kv::IReadWriteTransaction {
  private:
   kv::IReadWriteTransaction &inner_;
 };
+
+// One direct invocation of the production source drain per fault. No
+// transaction retry in the RPC client can hide a second receipt commit.
+class SourceReceiptCommitEngine final : public kv::IKVEngine {
+ public:
+  enum class Fault { Discard, Conflict, LoseReply };
+  SourceReceiptCommitEngine(kv::IKVEngine &db, const EcTreeSourcePinIntent &pin, Fault fault)
+      : db_(db), pinKey_(ec_tree_detail::idKey(kv::KeyPrefix::EcTreeSourcePin, pin.object, pin.pin)), fault_(fault) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw) return nullptr;
+    return std::make_unique<ReceiptTransaction>(*this, std::move(raw));
+  }
+  size_t attempts = 0;
+  size_t committed = 0;
+  size_t conflicts = 0;
+
+ private:
+  class ReceiptTransaction final : public RangeCountingTransaction {
+   public:
+    ReceiptTransaction(SourceReceiptCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : RangeCountingTransaction(*raw), parent_(parent), raw_(std::move(raw)) {}
+    CoTryTask<void> set(std::string_view k, std::string_view v) override {
+      if (k != parent_.pinKey_) co_return makeError(StatusCode::kDataCorruption);
+      co_return co_await RangeCountingTransaction::set(k, v);
+    }
+    CoTryTask<void> commit() override {
+      // Retirement lookup does not write in this test.
+      if (!sets && !clears) co_return co_await RangeCountingTransaction::commit();
+      if (sets != 1 || clears || ++parent_.attempts != 1) co_return makeError(StatusCode::kDataCorruption);
+      if (parent_.fault_ == Fault::Discard) co_return makeError(TransactionCode::kMaybeCommitted);
+      if (parent_.fault_ == Fault::Conflict) {
+        // Write the original bytes from a second FDB transaction after
+        // the first has read the source. No fabricated conflict status.
+        auto racing = parent_.db_.createReadWriteTransaction();
+        if (!racing) co_return makeError(StatusCode::kKVStoreNotFound);
+        auto before = co_await racing->get(parent_.pinKey_);
+        CO_RETURN_ON_ERROR(before);
+        if (!*before) co_return makeError(StatusCode::kDataCorruption);
+        CO_RETURN_ON_ERROR(co_await racing->set(parent_.pinKey_, **before));
+        CO_RETURN_ON_ERROR(co_await racing->commit());
+      }
+      auto outcome = co_await RangeCountingTransaction::commit();
+      if (!outcome) {
+        if (outcome.error().code() == TransactionCode::kConflict) ++parent_.conflicts;
+        co_return makeError(std::move(outcome.error()));
+      }
+      ++parent_.committed;
+      if (parent_.fault_ != Fault::LoseReply) co_return makeError(StatusCode::kDataCorruption);
+      co_return makeError(TransactionCode::kMaybeCommitted);
+    }
+
+   private:
+    SourceReceiptCommitEngine &parent_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+  };
+  kv::IKVEngine &db_;
+  const std::string pinKey_;
+  const Fault fault_;
+};
+
+TEST_F(TestEcFileNativeRepair, SourceBatchUnknownCommitRecoversOnlyDurableAcks) {
+  using namespace hf3fs::client::ec;
+  using Tx = EcFileTreeTxnBudget;
+  using Fault = SourceReceiptCommitEngine::Fault;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "receipt-commit");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(3 * kShardBytes + 17, 49), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "receipt-commit", 0, 1,
+                                 EcFileRepairMode::ClientPipeline, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1,
+                                 hf3fs::client::ec::EcFileRepairLayout::Shared);
+  ASSERT_OK(run);
+  auto journal = EcTreeRepairJournal::create(std::filesystem::path(traces_.path().string()) / "source-commit", *run);
+  ASSERT_OK(journal);
+  auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  auto published = (*client)->repair(**journal, ctl());
+  ASSERT_FALSE(published.failure);
+  ASSERT_TRUE(published.progress.record && published.progress.record->state == EcFileRepairState::Published);
+  ASSERT_TRUE(published.progress.outputDrained);
+  ASSERT_FALSE(published.progress.sourceReleased);
+  auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(key);
+  const auto pin = EcFileRepairCatalog::sourceIntent(*published.progress.record);
+  {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx tx(*raw, Tx::Profile::Repair);
+    auto closing = blockingWait(EcTreeSourcePinCatalog::startClosing(tx, pin, authority_, run->sourceRevocation));
+    ASSERT_OK(closing);
+    ASSERT_EQ(closing->identity.endpoints.count, 12);
+    ASSERT_OK(blockingWait(tx.commit()));
+  }
+  auto observe = [&] {
+    auto raw = kv_->createReadWriteTransaction();
+    Tx tx(*raw, Tx::Profile::Repair);
+    return blockingWait(EcTreeSourcePinCatalog::query(tx, pin));
+  };
+  auto revokes = [&] {
+    std::lock_guard lock(controlFault_.mutex);
+    return controlFault_.actualRevokes;
+  };
+  auto now = +[]() -> uint64_t {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+  };
+  std::array<std::string, 4> durable{};
+  for (const auto fault : {Fault::Discard, Fault::Conflict, Fault::LoseReply}) {
+    auto initial = observe();
+    ASSERT_OK(initial);
+    ASSERT_TRUE(initial->drain);
+    ASSERT_EQ(initial->state, EcTreeSourcePinState::Closing);
+    for (size_t n = 0; n < 12; ++n) ASSERT_FALSE(ecTerminalAt(*initial->drain, n));
+    SourceReceiptCommitEngine engine(*kv_, pin, fault);
+    const auto before = revokes();
+    auto result = blockingWait(ec_tree_detail::drainMutationSource(
+        engine, Tx::Profile::Repair, *storageClient_, **key, pin, *initial->drain, now, control(), 4));
+    ASSERT_ERROR(result, fault == Fault::Conflict ? TransactionCode::kConflict : TransactionCode::kMaybeCommitted);
+    ASSERT_EQ(engine.attempts, 1u);
+    ASSERT_EQ(engine.committed, fault == Fault::LoseReply ? 1u : 0u);
+    ASSERT_EQ(engine.conflicts, fault == Fault::Conflict ? 1u : 0u);
+    ASSERT_EQ(revokes() - before, 4u);
+    auto saved = observe();
+    ASSERT_OK(saved);
+    ASSERT_TRUE(saved->drain);
+    ASSERT_EQ(saved->state, EcTreeSourcePinState::Closing);
+    ASSERT_EQ(saved->drain->identity.revocationId, run->sourceRevocation);
+    for (size_t n = 0; n < 12; ++n) {
+      ASSERT_FALSE(saved->drain->retirements[n]);
+      const auto &receipt = saved->drain->observations[n];
+      ASSERT_EQ(receipt.has_value(), fault == Fault::LoseReply && n < 4);
+      if (!receipt) continue;
+      ASSERT_OK(EcVerifiedDrainAck::verify(**key, *saved->drain, n, receipt->request, receipt->ack));
+      durable[n] = serde::serialize(*receipt);
+    }
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx tx(*raw, Tx::Profile::Repair);
+    ASSERT_ERROR(blockingWait(EcTreeSourcePinCatalog::finishRelease(tx, pin, **key)), StatusCode::kTokenStale);
+  }
+  ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+  const auto before = revokes();
+  auto done = (*client)->closeDebt(**journal, ctl());
+  ASSERT_FALSE(done.failure);
+  ASSERT_TRUE(done.progress.outputDrained && done.progress.sourceReleased);
+  ASSERT_EQ(revokes() - before, 8u);
+  auto released = observe();
+  ASSERT_OK(released);
+  ASSERT_EQ(released->state, EcTreeSourcePinState::Released);
+  ASSERT_TRUE(released->drain);
+  ASSERT_EQ(released->drain->identity.revocationId, run->sourceRevocation);
+  for (size_t n = 0; n < 12; ++n) {
+    const auto &receipt = released->drain->observations[n];
+    ASSERT_TRUE(receipt);
+    ASSERT_OK(EcVerifiedDrainAck::verify(**key, *released->drain, n, receipt->request, receipt->ack));
+    if (n < 4) EXPECT_EQ(serde::serialize(*receipt), durable[n]);
+  }
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = run->intent.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+  RecordProperty("source_commit_attempts", "uncommitted 0, conflict 0, committed 4, resume 8, total 12");
+}
 
 class TestEcV2NativeFileRange : public TestEcV2NativeRetirement {
  protected:
