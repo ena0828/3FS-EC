@@ -410,6 +410,7 @@ SERVICE_MANDATORY |= {
     "TestEcHelperClockSamples.ConfirmedCrossingPreservesTheOriginalBudgetAndAttemptLimit",
     "TestEcHelperClockSamples.ShortProofBudgetMayCatchUpButNeverExtends",
     "TestEcHelperClockSamples.ProofClockRollbackCancellationAndNewFenceStopAdmission",
+    "TestEcHelperClockSamples.FinalHandoffSamplesAfterLocalFencesAndPreservesTheDeadline",
     "TestEcDefaultRepairClock.DefaultHelperTransportDeclinesBothAbsoluteWallDeadlines",
     "TestEcNativeRepairService.BothHelperProtocolsHonorAnEarlierLocalBootDeadline",
     "TestEcNativeRepairService.LegacyDirectWireStopsAtEarlierBootDeadlineAfterDispatch",
@@ -439,6 +440,9 @@ SERVICE_MANDATORY |= {
     "TestEcNativeRepairService.PinnedRepairSkipsParityReadsOnlyForEntirelyPaddedColumns",
     "TestEcNativeRepairService.HelperReadsRespectDeadlineAndRevocationInDiskQueue",
     "TestEcRmwNative.ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit",
+    "TestEcRmwNative.WorkerLifetimeCrossedInTargetRouteDoesNotBegin",
+    "TestEcRmwNative.LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOutputs",
+    "TestEcRmwNative.ChecksEveryRequiredRightOfLastTargetBeforeFirstBegin",
 }
 
 # Strict transport policy cases are functional checks, not RDMA hardware acceptance.

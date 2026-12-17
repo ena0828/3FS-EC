@@ -234,7 +234,7 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcAuthorizationV2.OwnedStageRechecks",
                 "TestEcGcExecutor.AdjacentSecond", "TestEcGcExecutor.ClosingDuringAdjacentSecond",
                 "TestEcGcAbsentExecutor.AdjacentSecond", "TestEcRmw.CompletionNotification")),
-            "storage/service": (regression.SERVICE_MANDATORY, 51, (
+            "storage/service": (regression.SERVICE_MANDATORY, 55, (
                 "TestEcAuthorizedService.LegacyDurableReceipts",
                 "TestEcDefaultRepairClock.AppendGrantAtWorker",
                 "TestEcDefaultRepairClock.DirectEmptyBegin", "TestEcDefaultRepairClock.DirectPeerSeal",
@@ -251,6 +251,8 @@ class SystemEntrypoints(unittest.TestCase):
                 "TestEcStageService.AdmissionUsesOne", "TestEcStageService.ReplacingBorrowedGrant",
                 "TestEcNativeRepairFullWindow.BlockFirstReusesReconciledPrefix",
                 "TestEcNativeRepairService.HelperReadsRespectDeadline", "TestEcRmwNative.ReceivingRenewal",
+                "TestEcRmwNative.WorkerLifetimeCrossed", "TestEcRmwNative.LostSealReplyReopens",
+                "TestEcRmwNative.ChecksEveryRequiredRight", "TestEcHelperClockSamples.FinalHandoffSamples",
                 "TestEcGcDiscoveryService.AdjacentSeconds", "TestEcGcDiscoveryService.NeitherFrozen",
                 "TestEcGcAbsentDiscoveryService.AdjacentSeconds", "TestEcNativeRepairService.DirectSameBlock",
                 "TestEcHelperClockSamples.ActivationDelay", "TestEcHelperClockSamples.ShortProofBudget",
