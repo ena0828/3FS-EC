@@ -74,8 +74,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
 
     def test_target_meta_profile_requires_all_cases_and_exact_commands(self):
         cases, test_filter, fuse = RUNNER.selection("target-meta")
-        self.assertEqual(len(cases), 13)
-        self.assertEqual(len(set(cases)), 13)
+        self.assertEqual(len(cases), 19)
+        self.assertEqual(len(set(cases)), 19)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
         binary, output = Path("/build/tests/test_meta"), Path("/work/meta")
@@ -136,6 +136,10 @@ class TestCoreAcceptanceContract(unittest.TestCase):
         retry = "RealFdbReadDrainKeepsOneControlKeyAcrossRetries"
         self.assertIn(f"TEST_F(TestEcV2DrainPersistence, {retry})", drain)
         names.append("TestEcV2DrainPersistence." + retry)
+        tree = (source / "tests/meta/store/TestEcFileTree.cc").read_text(encoding="utf-8")
+        progress = re.findall(r"TEST_F\(\s*TestEcProgressReads\s*,\s*(\w+)\s*\)", tree)
+        self.assertEqual(len(set(progress)), 6)
+        names.extend("TestEcProgressReads." + case for case in progress)
         RUNNER.exact_names(names, RUNNER.TARGET_META_CASES)
         self.assertIn('#include "EcTargetRetirementNativeTests.inc"',
                       (source / "tests/meta/TestEcV2NativeLifecycle.cc").read_text(encoding="utf-8"))

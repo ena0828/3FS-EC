@@ -218,6 +218,12 @@ TARGET_META_CASES = (
     "TestEcFileTree.RealFdbClosingReadRejectsMixedControlKeysAndRecovers",
     "TestEcFileTree.RealFdbClosingReadRevalidatesRetirementBeforeAppending",
     "TestEcV2DrainPersistence.RealFdbReadDrainKeepsOneControlKeyAcrossRetries",
+    "TestEcProgressReads.MissingAndEmptyKeepTheOriginalReadConflicts",
+    "TestEcProgressReads.InnerReadFailureBlocksHitsAndCommit",
+    "TestEcProgressReads.RealFdbPreservesExactConflictOnAbsentAndPresentKeys",
+    "TestEcProgressReads.RowAndByteLimitsFallBackToOrdinaryReads",
+    "TestEcProgressReads.HitsStillExhaustTheOperationAndValueBudgets",
+    "TestEcProgressReads.DropsRetainedValuesWhenTheViewOrAttemptEnds",
 )
 EXTERNAL_HOST_FENCE_CASES = (
     "TestEcHostFenceNative.ProofIdentityReplayAndRestartRemainImmutable",
@@ -289,7 +295,7 @@ def parser():
                         help=f"core: {len(META_CASES)} Meta + {len(FUSE_CASES)} FUSE; "
                              "repair: file and flat repair, Direct delivery and recovery fixtures; "
                              f"recovery: {len(RECOVERY_CASES)} activation, publication and recovery cases; "
-                             f"target-meta: {len(TARGET_META_CASES)} retirement catalogue, RPC and evidence cases; "
+                             f"target-meta: {len(TARGET_META_CASES)} retirement, RPC, evidence and query budget cases; "
                              "external-host-fence: 2 independent-proof and mixed terminal evidence cases; "
                              "auth-user: default and explicit primary GID with MemKV and FDB; "
                              "service-contracts: auth-user plus all Meta dispatch IDs")
