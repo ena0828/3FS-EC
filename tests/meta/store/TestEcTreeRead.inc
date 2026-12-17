@@ -1013,7 +1013,20 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
     RecordProperty(prefix + "mutation_bytes", std::to_string(f.lastUsage.mutationBytes));
     std::array<Uuid, 8> revocations{};
     for (size_t n = 0; n < shape.stripes; ++n) revocations[n] = Uuid::random();
-    ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
+    ASSERT_ERROR(ec_tree_detail::closingIdentity(*acquired, 0), StatusCode::kTokenStale);
+    auto closing =
+        runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); });
+    ASSERT_OK(closing);
+    ASSERT_ERROR(ec_tree_detail::closingIdentity(*closing, shape.stripes), StatusCode::kInvalidArg);
+    {
+      auto changed = *closing;
+      auto &pin = changed.stripes[last].snapshot;
+      ASSERT_TRUE(pin);
+      pin->endpoints[0].endpoint = pin->endpoints[1].endpoint;
+      ASSERT_ERROR(ec_tree_detail::closingIdentity(changed, last), StatusCode::kDataCorruption);
+      pin.reset();
+      ASSERT_ERROR(ec_tree_detail::closingIdentity(changed, last), StatusCode::kDataCorruption);
+    }
     remember();
     ASSERT_NO_FATAL_FAILURE(checkConcurrentRangeReceipts(f, target, intent, revocations, last));
     remember();
@@ -1022,6 +1035,9 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
     for (size_t n = 0; n < shape.stripes; ++n) {
       auto drain = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, n); });
       ASSERT_OK(drain);
+      auto bound = ec_tree_detail::closingIdentity(*closing, n);
+      ASSERT_OK(bound);
+      ASSERT_TRUE(same(*bound, drain->identity));
       remember();
       for (size_t endpoint = 0; endpoint < 12; ++endpoint) {
         if (n + 1 == shape.stripes && endpoint == 11)

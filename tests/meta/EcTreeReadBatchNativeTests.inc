@@ -1,3 +1,112 @@
+// Keep every non-target operation on the real engine. Count transactions
+// reading this pin after committed T0, even if the caller never commits them.
+class TreeReadStartEngine final : public kv::IKVEngine {
+ public:
+  enum class Cut { DiscardFence, LoseFenceReply, LoseScanReply, Replay };
+  TreeReadStartEngine(kv::IKVEngine &db, const EcTreeReadIntent &intent, Cut cut)
+      : db_(db),
+        pin_(ec_tree_detail::idKey(kv::KeyPrefix::EcTreeSourcePin, intent.selection.object,
+                                    intent.selection.pins[0].pin)),
+        range_(ec_tree_detail::idKey(kv::KeyPrefix::EcFileTreeReadRange, intent.selection.object, intent.range)),
+        cut_(cut) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw || !armed) return raw;
+    return std::make_unique<Observer>(*this, std::move(raw));
+  }
+  std::atomic_bool armed{false};
+  std::atomic<size_t> fences{0}, committed{0}, pinTransactions{0}, scans{0};
+  // Only the explicit Replay mode uses these cuts. Count every transaction
+  // touching the range, including any extra read that omits commit().
+  std::atomic<size_t> rangeTransactions{0}, receipts{0}, discarded{0};
+  std::atomic_bool discardRelease{false}, loseScan{false}, pauseAfterFence{false};
+  PublicationReadGate paused;
+
+ private:
+  class Observer final : public RangeCountingTransaction {
+   public:
+    Observer(TreeReadStartEngine &engine, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : RangeCountingTransaction(*raw), engine_(engine), raw_(std::move(raw)) {}
+    CoTryTask<std::optional<String>> get(std::string_view key) override {
+      if (!readRange_ && key == engine_.range_ && engine_.cut_ == Cut::Replay) {
+        readRange_ = true;
+        ++engine_.rangeTransactions;
+      }
+      if (!observed_ && key == engine_.pin_ && (engine_.cut_ == Cut::Replay || engine_.committed.load())) {
+        observed_ = true;
+        ++engine_.pinTransactions;
+      }
+      co_return co_await RangeCountingTransaction::get(key);
+    }
+    CoTryTask<void> set(std::string_view key, std::string_view value) override {
+      pin_ |= key == engine_.pin_;
+      range_ |= key == engine_.range_;
+      co_return co_await RangeCountingTransaction::set(key, value);
+    }
+    CoTryTask<void> commit() override {
+      if (engine_.cut_ == Cut::Replay && (readRange_ || observed_ || pin_ || range_)) {
+        if (!readRange_ || clears || (sets && !pin_)) co_return makeError(StatusCode::kDataCorruption);
+        if (range_) {
+          // T1 must already be durable. Drop the entire T2 transaction.
+          if (!observed_ || !pin_ || sets <= 2 || !engine_.discardRelease.exchange(false))
+            co_return makeError(StatusCode::kDataCorruption);
+          ++engine_.discarded;
+          co_return makeError(TransactionCode::kMaybeCommitted);
+        }
+        if (pin_ && (!observed_ || sets != 1)) co_return makeError(StatusCode::kDataCorruption);
+        auto result = co_await RangeCountingTransaction::commit();
+        CO_RETURN_ON_ERROR(result);
+        if (pin_) {
+          ++engine_.receipts;
+        } else if (observed_) {
+          ++engine_.scans;
+          if (engine_.loseScan.exchange(false)) co_return makeError(TransactionCode::kMaybeCommitted);
+        } else {
+          ++engine_.fences;
+          if (engine_.pauseAfterFence.exchange(false)) {
+            auto &gate = engine_.paused;
+            {
+              std::lock_guard lock(gate.mutex);
+              gate.entered = true;
+            }
+            gate.changed.notify_one();
+            co_await gate.release;
+          }
+        }
+        co_return result;
+      }
+      if (pin_ || range_) {
+        if (!pin_ || !range_ || sets != 2 || clears || ++engine_.fences != 1)
+          co_return makeError(StatusCode::kDataCorruption);
+        if (engine_.cut_ == Cut::DiscardFence) co_return makeError(TransactionCode::kMaybeCommitted);
+        auto result = co_await RangeCountingTransaction::commit();
+        CO_RETURN_ON_ERROR(result);
+        ++engine_.committed;
+        if (engine_.cut_ == Cut::LoseFenceReply) co_return makeError(TransactionCode::kMaybeCommitted);
+        co_return result;
+      }
+      if (observed_) {
+        if (sets || clears || engine_.cut_ != Cut::LoseScanReply || ++engine_.scans != 1)
+          co_return makeError(StatusCode::kDataCorruption);
+        CO_RETURN_ON_ERROR(co_await RangeCountingTransaction::commit());
+        co_return makeError(TransactionCode::kMaybeCommitted);
+      }
+      co_return co_await RangeCountingTransaction::commit();
+    }
+
+   private:
+    TreeReadStartEngine &engine_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+    bool pin_ = false, range_ = false, observed_ = false, readRange_ = false;
+  };
+  kv::IKVEngine &db_;
+  const std::string pin_, range_;
+  const Cut cut_;
+};
+
 // Use the native release service with no MetaClient retries at the two
 // ambiguous commits. Storage, including repeated Revoke, still runs over TCP.
 class TestEcTreeReadBatch : public TestEcFileNativeWrite {
@@ -75,12 +184,51 @@ void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointF
   release.revocations[0] = Uuid::random();
   auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
   ASSERT_OK(key);
+  if (!endpointFault || endpointFault == StorageClientCode::kResourceBusy) {
+    using Cut = TreeReadStartEngine::Cut;
+    auto revokes = [&] {
+      std::lock_guard lock(controlFault_.mutex);
+      return controlFault_.actualRevokes;
+    };
+    const auto prior = revokes();
+    for (auto cut : {Cut::DiscardFence, endpointFault ? Cut::LoseScanReply : Cut::LoseFenceReply}) {
+      SCOPED_TRACE(static_cast<int>(cut));
+      auto engine = std::make_shared<TreeReadStartEngine>(*kv_, intent, cut);
+      auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, engine, mgmtd_, storageClient_, nullptr);
+      ASSERT_OK(blockingWait(peer->init(std::nullopt)));
+      auto stop = folly::makeGuard([&] {
+        engine->armed = false;
+        peer->beforeStop();
+        peer->afterStop();
+      });
+      engine->armed = true;
+      ASSERT_ERROR(blockingWait(peer->releaseEcTreeRead(release)), TransactionCode::kMaybeCommitted);
+      engine->armed = false;
+      ASSERT_EQ(engine->fences.load(), 1u);
+      ASSERT_EQ(engine->committed.load(), cut == Cut::DiscardFence ? 0u : 1u);
+      ASSERT_EQ(engine->pinTransactions.load(), cut == Cut::LoseScanReply ? 1u : 0u);
+      ASSERT_EQ(engine->scans.load(), cut == Cut::LoseScanReply ? 1u : 0u);
+      ASSERT_EQ(revokes(), prior);
+      auto raw = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(raw);
+      Catalog::Tx tx(*raw, Catalog::transactionProfile());
+      auto observed = blockingWait(Catalog::observe(tx, intent, key->get()));
+      ASSERT_OK(observed);
+      ASSERT_EQ(observed->state, cut == Cut::DiscardFence ? EcTreeReadState::Active : EcTreeReadState::Closing);
+      auto held = blockingWait(EcFileSessionCatalog::get(tx, close.object, open.session, intent.owner));
+      ASSERT_OK(held);
+      ASSERT_EQ(held->state, EcFileSessionState::Closing);
+      ASSERT_EQ(held->activeReadRanges, 1u);
+      if (cut == Cut::LoseScanReply)
+        RecordProperty("first_scan_pin_transactions", std::to_string(engine->pinTransactions.load()));
+    }
+  }
   auto probe = std::make_shared<ControlFailure::SourceBatchProbe>();
   probe->db = kv_;
   probe->profile = Catalog::transactionProfile();
   {
-    // Commit the real T0 before the fault engine sees any writes. Only
-    // receipt commits for this exact source may reach that engine.
+    // Commit or replay T0 before arming the receipt-only fault engine.
+    // Only receipts for this exact source may reach that engine.
     auto raw = kv_->createReadWriteTransaction();
     ASSERT_TRUE(raw);
     Catalog::Tx tx(*raw, Catalog::transactionProfile());
@@ -103,8 +251,9 @@ void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointF
   };
   std::array<std::string, 12> saved;
   std::optional<EcV2DrainObservation> lostAtTen;
-  auto check = [&](size_t count) {
-    const bool done = count == 12;
+  auto check = [&](size_t count, bool awaitingRelease = false) {
+    ASSERT_TRUE(!awaitingRelease || count == 12);
+    const bool done = count == 12 && !awaitingRelease;
     auto raw = kv_->createReadWriteTransaction();
     ASSERT_TRUE(raw);
     Catalog::Tx tx(*raw, Catalog::transactionProfile());
@@ -148,8 +297,18 @@ void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointF
     auto manifest = blockingWait(EcCatalog::getManifest(tx, close.object, 0, pin->intent.slot.revision));
     ASSERT_OK(manifest);
     EXPECT_EQ(manifest->pins, done ? 0u : 1u);
-    if (!done) {
+    if (count < 12) {
       ASSERT_ERROR(blockingWait(Catalog::finishRelease(tx, intent, **key)), StatusCode::kTokenStale);
+    } else if (endpointFault == StatusCode::kDataCorruption) {
+      for (const auto &allocation : pin->allocations) {
+        auto id = ec_tree_detail::allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, allocation.fragment.identity);
+        ASSERT_OK(id);
+        auto hold = blockingWait(ec_tree_detail::require<EcTreeSourceAllocationRecord>(tx, *id));
+        ASSERT_OK(hold);
+        EXPECT_GT(hold->registered, 0u);
+        EXPECT_EQ(hold->active, done ? 0u : 1u);
+        EXPECT_EQ(hold->released + hold->active, hold->registered);
+      }
     }
   };
 
@@ -174,9 +333,11 @@ void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointF
 
   // Stall one releaser after the first real reply of its second batch.
   // Its peer commits 4..7 and then flushes 8..9 on a lost reply at 10.
-  auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, kv_, mgmtd_, storageClient_, nullptr);
+  auto replayDb = std::make_shared<TreeReadStartEngine>(*kv_, intent, TreeReadStartEngine::Cut::Replay);
+  auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, replayDb, mgmtd_, storageClient_, nullptr);
   ASSERT_OK(blockingWait(peer->init(std::nullopt)));
   auto stop = folly::makeGuard([&] {
+    replayDb->armed = false;
     peer->beforeStop();
     peer->afterStop();
   });
@@ -206,7 +367,60 @@ void TestEcTreeReadBatch::releaseWithPeer(std::optional<status_code_t> endpointF
     ASSERT_ERROR(result, StatusCode::kDataCorruption);
     ASSERT_EQ(takeEvents(), (Events{{5, 10}}));
     ASSERT_NO_FATAL_FAILURE(check(10));
+    // Count (range transactions, pin transactions, range-only commits,
+    // read-only commits with a pin, receipt commits, discarded releases).
+    using Counts = std::array<size_t, 6>;
+    auto trace = [&](const char *name) {
+      Counts values{replayDb->rangeTransactions.exchange(0), replayDb->pinTransactions.exchange(0),
+                    replayDb->fences.exchange(0), replayDb->scans.exchange(0),
+                    replayDb->receipts.exchange(0), replayDb->discarded.exchange(0)};
+      std::string observed;
+      for (auto n : values) {
+        if (!observed.empty()) observed += ',';
+        observed += std::to_string(n);
+      }
+      RecordProperty(name, observed);
+      return values;
+    };
+    replayDb->armed = true;
+    replayDb->discardRelease = true;
+    ASSERT_ERROR(blockingWait(peer->releaseEcTreeRead(release)), TransactionCode::kMaybeCommitted);
+    ASSERT_EQ(trace("closing_partial_trace"), (Counts{4, 3, 1, 1, 1, 1}));
+    ASSERT_NO_FATAL_FAILURE(check(12, true));
+    {
+      std::lock_guard lock(controlFault_.mutex);
+      ASSERT_EQ(probe->beforeReply, (Events{{10, 10}, {11, 10}}));
+    }
+
+    // All twelve replies are durable but no hold has been released. Even
+    // a read-only retirement scan must commit before acting on its result.
+    replayDb->loseScan = true;
+    ASSERT_ERROR(blockingWait(peer->releaseEcTreeRead(release)), TransactionCode::kMaybeCommitted);
+    ASSERT_EQ(trace("closing_terminal_trace"), (Counts{2, 1, 1, 1, 0, 0}));
+    ASSERT_NO_FATAL_FAILURE(check(12, true));
+
+    // The paused caller observed Closing. Let the other operator complete
+    // T2 before that caller starts its scan. It must re-read the Released
+    // source and confirm its evidence, never release a second time.
+    replayDb->pauseAfterFence = true;
+    auto stale = std::async(std::launch::async, [&] { return blockingWait(peer->releaseEcTreeRead(release)); });
+    auto resume = folly::makeGuard([&] { replayDb->paused.release.post(); });
+    ASSERT_TRUE(replayDb->paused.waitForRead());
     result = blockingWait(meta_->releaseEcTreeRead(release));
+    ASSERT_OK(result);
+    ASSERT_NO_FATAL_FAILURE(check(12));
+    replayDb->paused.release.post();
+    resume.dismiss();
+    auto completed = stale.get();
+    ASSERT_OK(completed);
+    ASSERT_TRUE(ec_tree_detail::same(completed->record, result->record));
+    ASSERT_EQ(trace("closing_peer_trace"), (Counts{3, 2, 1, 2, 0, 0}));
+
+    auto historical = blockingWait(peer->releaseEcTreeRead(release));
+    ASSERT_OK(historical);
+    ASSERT_TRUE(ec_tree_detail::same(historical->record, result->record));
+    ASSERT_EQ(trace("released_history_trace"), (Counts{1, 1, 0, 1, 0, 0}));
+    replayDb->armed = false;
   }
   ASSERT_OK(result);
   ASSERT_EQ(result->record.state, EcTreeReadState::Released);
