@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 
 #include "common/kv/ITransaction.h"
 
@@ -86,6 +87,12 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   int64_t getCommittedVersion() override;
 
  private:
+  // Only the three read-only file progress handlers opt in, before their
+  // first operation. Every lookup still pays the full logical budget.
+  friend class MetaOperator;
+  friend class TestEcProgressReads;
+  struct ProgressReads;
+  void reuseProgressReads();
   void observe(ObservationPoint point) noexcept;
   static Limits profileLimits(Profile profile) noexcept;
   bool validLimits() const noexcept;
@@ -101,5 +108,6 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   uint64_t attempt_ = 1;
   CommitOutcome commitOutcome_ = CommitOutcome::NotCalled;
   uint32_t commitError_ = StatusCode::kOK;
+  std::unique_ptr<ProgressReads> progressReads_;
 };
 }  // namespace hf3fs::meta::server

@@ -231,6 +231,7 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::queryEcFileTruncate(QueryEcFileTrunca
   req.intent.owner = ownerOf(req);
   CO_RETURN_ON_ERROR(req.valid());
   co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    tx.reuseProgressReads();
     return observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }

@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -64,6 +65,24 @@ auto budgetError(const EcFileTreeTxnBudget &budget,
                   error.message()));
 }
 }  // namespace
+// Repeated catalog checks within one serial, read-only query see the same
+// committed version. Keep the first ordinary (conflicting) read, including
+// absence. Neither a different transaction nor a retry can reuse the value.
+struct EcFileTreeTxnBudget::ProgressReads {
+  std::map<String, std::optional<String>, std::less<>> rows;
+  size_t bytesLeft = 128u << 10;
+  void remember(std::string_view key, const std::optional<String> &value) {
+    const auto bytes = value ? value->size() : 0;
+    if (rows.size() >= 24 || key.size() > bytesLeft || bytes > bytesLeft - key.size()) return;
+    if (rows.emplace(key, value).second) bytesLeft -= key.size() + bytes;
+  }
+};
+void EcFileTreeTxnBudget::reuseProgressReads() {
+  if (!poisoned_ && !usage_.keyOperations && attempt_ == 1 && commitOutcome_ == CommitOutcome::NotCalled &&
+      (profile_ == Profile::Rmw || profile_ == Profile::Repair))
+    progressReads_ = std::make_unique<ProgressReads>();
+}
+
 EcFileTreeTxnBudget::EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner)
     : EcFileTreeTxnBudget(inner, Limits{}) {}
 EcFileTreeTxnBudget::EcFileTreeTxnBudget(kv::IReadWriteTransaction &inner, Limits limits)
@@ -124,6 +143,7 @@ Result<Void> EcFileTreeTxnBudget::charge(size_t operations, size_t read, size_t 
   return Void{};
 }
 void EcFileTreeTxnBudget::setReadVersion(int64_t version) {
+  progressReads_.reset();
   if (!poisoned_) inner_.setReadVersion(version);
 }
 CoTryTask<std::optional<String>> EcFileTreeTxnBudget::snapshotGet(std::string_view) {
@@ -132,6 +152,17 @@ CoTryTask<std::optional<String>> EcFileTreeTxnBudget::snapshotGet(std::string_vi
 CoTryTask<std::optional<String>> EcFileTreeTxnBudget::get(std::string_view key) {
   auto keyCharge = charge(1, key.size(), 0, key.size());
   if (!keyCharge) co_return budgetError(*this, keyCharge.error(), "get", "key", key, std::nullopt);
+  if (progressReads_) {
+    auto hit = progressReads_->rows.find(key);
+    if (hit != progressReads_->rows.end()) {
+      const auto &value = hit->second;
+      if (value) {
+        auto charged = charge(0, value->size(), 0, 0);
+        if (!charged) co_return budgetError(*this, charged.error(), "get", "value", key, value->size());
+      }
+      co_return value;
+    }
+  }
   auto result = co_await inner_.get(key);
   if (!result) {
     poisoned_ = true;
@@ -141,6 +172,7 @@ CoTryTask<std::optional<String>> EcFileTreeTxnBudget::get(std::string_view key) 
     auto valueCharge = charge(0, (**result).size(), 0, 0);
     if (!valueCharge) co_return budgetError(*this, valueCharge.error(), "get", "value", key, (**result).size());
   }
+  if (progressReads_) progressReads_->remember(key, *result);
   co_return std::move(*result);
 }
 CoTryTask<kv::IReadOnlyTransaction::GetRangeResult> EcFileTreeTxnBudget::snapshotGetRange(const KeySelector &,
@@ -189,10 +221,12 @@ CoTryTask<kv::IReadOnlyTransaction::GetRangeResult> EcFileTreeTxnBudget::getRang
   co_return std::move(*result);
 }
 CoTryTask<void> EcFileTreeTxnBudget::cancel() {
+  progressReads_.reset();
   poisoned_ = true;
   co_return co_await inner_.cancel();
 }
 void EcFileTreeTxnBudget::reset() {
+  progressReads_.reset();
   observe(ObservationPoint::BeforeReset);
   inner_.reset();
   usage_ = {};
@@ -216,6 +250,7 @@ CoTryTask<void> EcFileTreeTxnBudget::addReadConflictRange(std::string_view begin
   co_return result;
 }
 CoTryTask<void> EcFileTreeTxnBudget::set(std::string_view key, std::string_view value) {
+  progressReads_.reset();
   auto keyCharge = charge(1, 0, key.size(), key.size());
   if (!keyCharge) co_return budgetError(*this, keyCharge.error(), "set", "key", key, value.size());
   auto valueCharge = charge(0, 0, value.size(), 0);
@@ -225,6 +260,7 @@ CoTryTask<void> EcFileTreeTxnBudget::set(std::string_view key, std::string_view 
   co_return result;
 }
 CoTryTask<void> EcFileTreeTxnBudget::clear(std::string_view key) {
+  progressReads_.reset();
   CO_RETURN_ON_ERROR(charge(1, 0, key.size(), key.size()));
   auto result = co_await inner_.clear(key);
   if (!result) poisoned_ = true;
@@ -237,6 +273,7 @@ CoTryTask<void> EcFileTreeTxnBudget::setVersionstampedValue(std::string_view, st
   co_return makeError(unavailable());
 }
 CoTryTask<void> EcFileTreeTxnBudget::commit() {
+  progressReads_.reset();
   auto admitted = charge(0, 0, 0, 0);
   if (!admitted) {
     commitOutcome_ = CommitOutcome::Rejected;

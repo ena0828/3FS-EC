@@ -271,6 +271,7 @@ CoTryTask<EcFileRepairRsp> MetaOperator::queryEcFileRepair(QueryEcFileRepairReq 
   req.intent.owner = ownerOf(req);
   CO_RETURN_ON_ERROR(req.valid());
   co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+    tx.reuseProgressReads();
     return observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }

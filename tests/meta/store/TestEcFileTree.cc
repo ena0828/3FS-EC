@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/kv/mem/MemKVEngine.h"
+#include "common/kv/mem/MemTransaction.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/meta/EcV2Grants.h"
 #include "fdb/FDBKVEngine.h"
@@ -153,6 +154,24 @@ struct EcFileTreeTestAccess {
   }
 };
 }  // namespace detail
+
+class TestEcProgressReads : public hf3fs::testing::SetupFDB {
+ protected:
+  using Budget = EcFileTreeTxnBudget;
+  static void enable(Budget &tx) { tx.reuseProgressReads(); }
+  static bool retaining(const Budget &tx) { return tx.progressReads_ != nullptr; }
+  struct Points final : kv::MemTransaction {
+    using kv::MemTransaction::MemTransaction;
+    size_t gets = 0;
+    size_t failAt = 0;
+    CoTryTask<std::optional<String>> get(std::string_view key) override {
+      if (++gets == failAt) co_return makeError(TransactionCode::kTooOld);
+      co_return co_await kv::MemTransaction::get(key);
+    }
+  };
+  kv::mem::MemKV db;
+};
+
 namespace {
 using namespace ec_tree_detail;
 using folly::coro::blockingWait;
@@ -646,6 +665,200 @@ TEST_F(TestEcFileTree, RealFdbSparseRootAndLostCommitReplayKeepAllFixedIds) {
   auto after = f.root();
   ASSERT_OK(after);
   EXPECT_EQ(after->root, edit.nodeIds[15]);
+}
+
+TEST_F(TestEcProgressReads, MissingAndEmptyKeepTheOriginalReadConflicts) {
+  const String empty("k\0a", 3), missing("k\0b", 3);
+  kv::MemTransaction seed(db);
+  ASSERT_OK(blockingWait(seed.set(empty, "")));
+  ASSERT_OK(blockingWait(seed.commit()));
+  Points raw(db);
+  Tx tx(raw, Tx::Profile::Repair);
+  enable(tx);
+  for (size_t pass = 0; pass < 2; ++pass) {
+    ASSERT_RESULT_EQ(std::optional<String>(""), blockingWait(tx.get(empty)));
+    ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(tx.get(missing)));
+  }
+  EXPECT_EQ(raw.gets, 2u);
+  EXPECT_TRUE(raw.checkConflictSet({empty, missing}, {}, true));
+  EXPECT_EQ(tx.usage().keyOperations, 4u);
+  EXPECT_EQ(tx.usage().readBytes, 12u);
+  EXPECT_EQ(tx.usage().conflictBytes, 12u);
+
+  kv::MemTransaction writer(db);
+  ASSERT_OK(blockingWait(writer.set(missing, "now present")));
+  ASSERT_OK(blockingWait(writer.commit()));
+  ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(tx.get(missing)));
+  EXPECT_EQ(raw.gets, 2u);
+  // A real mutation forces the memory engine to validate the original read set.
+  ASSERT_OK(blockingWait(tx.set("marker", "observed")));
+  ASSERT_ERROR(blockingWait(tx.commit()), TransactionCode::kConflict);
+}
+
+TEST_F(TestEcProgressReads, InnerReadFailureBlocksHitsAndCommit) {
+  Points raw(db);
+  raw.failAt = 2;
+  Tx tx(raw, Tx::Profile::Repair);
+  enable(tx);
+  ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(tx.get("a")));
+  ASSERT_ERROR(blockingWait(tx.get("b")), TransactionCode::kTooOld);
+  ASSERT_TRUE(tx.poisoned());
+  ASSERT_ERROR(blockingWait(tx.get("a")), StatusCode::kInvalidArg);
+  ASSERT_ERROR(blockingWait(tx.commit()), StatusCode::kInvalidArg);
+  EXPECT_EQ(raw.gets, 2u);
+  EXPECT_FALSE(tx.exceededBudget());
+}
+
+TEST_F(TestEcProgressReads, RealFdbPreservesExactConflictOnAbsentAndPresentKeys) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  ASSERT_OK(f.initialize(true));
+  for (bool present : {false, true}) {
+    for (bool sameKey : {false, true}) {
+      SCOPED_TRACE(fmt::format("present={} sameKey={}", present, sameKey));
+      const String prefix = "progress/" + Uuid::random().toHexString() + "/";
+      const String key = prefix + "k", neighbor = key + '\0', marker = prefix + "marker";
+      const std::optional<String> before = present ? std::optional<String>("old") : std::nullopt;
+      if (before) {
+        auto seed = f.engine->createReadWriteTransaction();
+        ASSERT_OK(blockingWait(seed->set(key, *before)));
+        ASSERT_OK(blockingWait(seed->commit()));
+      }
+      auto inner = f.engine->createReadWriteTransaction();
+      Tx query(*inner, Tx::Profile::Rmw);
+      enable(query);
+      ASSERT_RESULT_EQ(before, blockingWait(query.get(key)));
+      auto writer = f.engine->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(writer->set(sameKey ? key : neighbor, "new")));
+      ASSERT_OK(blockingWait(writer->commit()));
+      ASSERT_RESULT_EQ(before, blockingWait(query.get(key)));
+
+      // A read-only commit need not check conflicts. Writing an unrelated
+      // marker makes the conflict range of the first read observable.
+      ASSERT_OK(blockingWait(query.set(marker, "seen")));
+      auto committed = blockingWait(query.commit());
+      if (sameKey) {
+        ASSERT_ERROR(committed, TransactionCode::kConflict);
+      } else {
+        ASSERT_OK(committed);
+      }
+      auto next = f.engine->createReadWriteTransaction();
+      Tx fresh(*next, Tx::Profile::Rmw);
+      enable(fresh);
+      const auto expected = sameKey ? std::optional<String>("new") : before;
+      const auto written = sameKey ? std::nullopt : std::optional<String>("seen");
+      ASSERT_RESULT_EQ(expected, blockingWait(fresh.get(key)));
+      ASSERT_RESULT_EQ(written, blockingWait(fresh.get(marker)));
+      ASSERT_OK(blockingWait(fresh.commit()));
+    }
+  }
+}
+
+TEST_F(TestEcProgressReads, RowAndByteLimitsFallBackToOrdinaryReads) {
+  Points rows(db);
+  Tx limited(rows, Tx::Profile::Rmw);
+  enable(limited);
+  for (size_t pass = 0; pass < 2; ++pass) {
+    for (int i = 0; i < 25; ++i) {
+      const auto key = std::to_string(i);
+      ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(limited.get(key)));
+    }
+    EXPECT_EQ(rows.gets, 25u + pass);
+  }
+  // Including the one-byte keys, a and c fit exactly. b is one byte too large
+  // for the remaining space, and even the missing d no longer fits after c.
+  const String half((64u << 10) - 1, 'v'), over(half.size() + 1, 'w');
+  kv::MemTransaction seed(db);
+  ASSERT_OK(blockingWait(seed.set("a", half)));
+  ASSERT_OK(blockingWait(seed.set("b", over)));
+  ASSERT_OK(blockingWait(seed.set("c", half)));
+  ASSERT_OK(blockingWait(seed.commit()));
+  Points bytes(db);
+  Tx bounded(bytes, Tx::Profile::Repair);
+  enable(bounded);
+  for (size_t pass = 0; pass < 2; ++pass) {
+    ASSERT_RESULT_EQ(half, blockingWait(bounded.get("a")));
+    ASSERT_RESULT_EQ(over, blockingWait(bounded.get("b")));
+    EXPECT_EQ(bytes.gets, 2u + 3u * pass);
+    ASSERT_RESULT_EQ(half, blockingWait(bounded.get("c")));
+    ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(bounded.get("d")));
+    EXPECT_EQ(bytes.gets, 4u + 2u * pass);
+  }
+}
+
+TEST_F(TestEcProgressReads, HitsStillExhaustTheOperationAndValueBudgets) {
+  const String value((64u << 10) - 1, 'v');
+  kv::MemTransaction seed(db);
+  ASSERT_OK(blockingWait(seed.set("v", value)));
+  ASSERT_OK(blockingWait(seed.commit()));
+  for (bool present : {false, true}) {
+    Points raw(db);
+    Tx tx(raw, Tx::Profile::Rmw);
+    enable(tx);
+    const auto key = present ? "v" : "m";
+    const size_t count = present ? tx.limits().bytes / (value.size() + 2) : tx.limits().keyOperations;
+    for (size_t i = 0; i < count; ++i) ASSERT_OK(blockingWait(tx.get(key)));
+    ASSERT_ERROR(blockingWait(tx.get(key)), StatusCode::kInvalidArg);
+    EXPECT_EQ(raw.gets, 1u);
+    // Only a value rejection has already paid for the final key and conflict.
+    const size_t charged = count + (present ? 1u : 0u);
+    EXPECT_EQ(tx.usage().keyOperations, charged);
+    EXPECT_EQ(tx.usage().conflictBytes, charged);
+    EXPECT_EQ(tx.usage().readBytes, charged + (present ? count * value.size() : 0));
+    EXPECT_TRUE(tx.poisoned());
+    EXPECT_TRUE(tx.exceededBudget());
+    ASSERT_ERROR(blockingWait(tx.commit()), StatusCode::kInvalidArg);
+  }
+}
+
+TEST_F(TestEcProgressReads, DropsRetainedValuesWhenTheViewOrAttemptEnds) {
+  const auto before = db.version();
+  kv::MemTransaction seed(db);
+  ASSERT_OK(blockingWait(seed.set("k", "initial")));
+  ASSERT_OK(blockingWait(seed.commit()));
+  Points gc(db);
+  Tx unrelated(gc, Tx::Profile::Gc);
+  enable(unrelated);
+  EXPECT_FALSE(retaining(unrelated));
+  Points late(db);
+  Tx started(late, Tx::Profile::Rmw);
+  ASSERT_OK(blockingWait(started.get("k")));
+  enable(started);
+  EXPECT_FALSE(retaining(started));
+
+  auto check = [&](auto transition) {
+    Points raw(db);
+    Tx tx(raw, Tx::Profile::Repair);
+    enable(tx);
+    ASSERT_TRUE(retaining(tx));
+    ASSERT_RESULT_EQ(std::optional<String>("initial"), blockingWait(tx.get("k")));
+    transition(tx);
+    EXPECT_FALSE(retaining(tx));
+  };
+  check([&](Tx &tx) {
+    // The memory backend permits switching to an earlier version here.
+    tx.setReadVersion(before);
+    ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(tx.get("k")));
+  });
+  check([](Tx &tx) {
+    ASSERT_OK(blockingWait(tx.set("k", "changed")));
+    ASSERT_RESULT_EQ(std::optional<String>("changed"), blockingWait(tx.get("k")));
+  });
+  check([](Tx &tx) {
+    ASSERT_OK(blockingWait(tx.clear("k")));
+    ASSERT_RESULT_EQ(std::optional<String>{}, blockingWait(tx.get("k")));
+  });
+  check([](Tx &tx) {
+    ASSERT_OK(blockingWait(tx.cancel()));
+    ASSERT_ERROR(blockingWait(tx.get("k")), StatusCode::kInvalidArg);
+  });
+  check([](Tx &tx) {
+    tx.reset();
+    EXPECT_EQ(tx.attempt(), 2u);
+    EXPECT_EQ(tx.usage().totalBytes(), 0u);
+    enable(tx);
+  });
+  check([](Tx &tx) { ASSERT_OK(blockingWait(tx.commit())); });
 }
 
 TEST_F(TestEcFileTree, RealFdbAllocationPrefetchConflictsOnlyOnSelectedKeys) {

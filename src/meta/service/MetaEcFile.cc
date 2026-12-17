@@ -314,6 +314,7 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::queryEcFilePwrite(QueryEcFilePwriteReq 
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   CO_RETURN_ON_ERROR(req.valid());
   co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
+    txn.reuseProgressReads();
     return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
   });
 }
