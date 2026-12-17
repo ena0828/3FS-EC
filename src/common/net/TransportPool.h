@@ -1,5 +1,6 @@
 #pragma once
 
+#include <folly/Function.h>
 #include <folly/Likely.h>
 #include <folly/ThreadLocal.h>
 
@@ -8,8 +9,6 @@
 #include "common/utils/Shards.h"
 
 namespace hf3fs::net {
-
-class IOWorker;
 
 // A set of transports to same address for load balance.
 class TransportSet {
@@ -80,9 +79,9 @@ class TransportPool {
   // remove a transport from pool. [thread-safe]
   void remove(TransportPtr tr);
 
-  // get the transport corresponding to the specified address. [thread-safe]
-  // the bool value in pair indicates whether connecting is required.
-  std::pair<TransportPtr, bool> get(Address addr, IOWorker &io_worker);
+  // Invoke create once on a miss, under the address lock. A null result
+  // leaves the connection slot empty. The callback must not reenter the pool.
+  TransportPtr get(Address addr, folly::FunctionRef<TransportPtr(Address)> create);
 
   // drop all connections.
   void dropConnections(bool dropAll = true, bool dropIncome = false);

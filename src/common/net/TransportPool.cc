@@ -116,14 +116,14 @@ void TransportPool::remove(TransportPtr tr) {
       addr);
 }
 
-std::pair<TransportPtr, bool> TransportPool::get(Address addr, IOWorker &io_worker) {
+TransportPtr TransportPool::get(Address addr, folly::FunctionRef<TransportPtr(Address)> create) {
   uint32_t idx = folly::Random::rand32() % config_.max_connections();
 
   // 1. try to find transport in thread local cache.
   auto &cached = (*tlsCache_)[TransportCacheKey{addr, idx}];
   auto transport = cached.lock();
   if (LIKELY(transport != nullptr && !transport->invalidated())) {
-    return std::make_pair(std::move(transport), false);
+    return transport;
   } else {
     transport = nullptr;
   }
@@ -135,11 +135,12 @@ std::pair<TransportPtr, bool> TransportPool::get(Address addr, IOWorker &io_work
         transport = set.acquire(idx);
         if (LIKELY(transport != nullptr)) {
           cached = transport;
-          return std::make_pair(std::move(transport), false);
+          return std::move(transport);
         }
 
-        // 3. create a new transport. still protected by mutex.
-        transport = Transport::create(addr, io_worker);
+        // Only a miss can reserve a connection. A stop may deny it.
+        transport = create(addr);
+        if (!transport) return TransportPtr{};
         set.add(transport, idx);
         if (addr.ip == 0) {
           acceptedCountRecorder.set(++acceptedCount);
@@ -147,7 +148,7 @@ std::pair<TransportPtr, bool> TransportPool::get(Address addr, IOWorker &io_work
           connectedCountRecorder.set(++connectedCount);
         }
         cached = transport;
-        return std::make_pair(std::move(transport), true);
+        return std::move(transport);
       },
       addr);
 }

@@ -59,6 +59,7 @@ Result<TransportPtr> IOWorker::addIBSocket(std::unique_ptr<IBSocket> sock) {
 
 void IOWorker::sendAsync(Address addr, WriteList list) {
   auto transport = getTransport(addr);
+  if (UNLIKELY(!transport)) return;  // The unsent list still owns its UUIDs.
   auto failList = transport->send(std::move(list));
   if (failList.has_value()) {
     remove(transport);
@@ -85,22 +86,33 @@ void IOWorker::retryAsync(Address addr, WriteList list) {
 }
 
 TransportPtr IOWorker::getTransport(Address addr) {
-  auto [transport, doConnect] = pool_.get(addr, *this);
-  if (doConnect) {
-    // connect asynchronous.
-    auto flags = flags_ += kCountInc;
-    if (flags & kStopFlag) {
-      flags_ -= kCountInc;
-    } else {
-      try {
-        startConnect(transport, addr).scheduleOn(&connExecutor_).start();
-      } catch (...) {
-        // The pool already published this transport. Retire it, including
-        // frames queued by other callers, before releasing our activity.
-        auto rollback = folly::makeGuard([this] { flags_ -= kCountInc; });
-        transport->invalidate(false);
-        throw;
-      }
+  if (UNLIKELY(flags_.load(std::memory_order_acquire) & kStopFlag)) return {};
+
+  bool reserved = false;
+  auto rollback = folly::makeGuard([&] {
+    if (reserved) flags_ -= kCountInc;
+  });
+  auto transport = pool_.get(addr, [this, &reserved](Address server) -> TransportPtr {
+    // Reserve before publication, while the address shard is locked. A
+    // cached hit needs no activity count or connection executor.
+    reserved = true;
+    if ((flags_ += kCountInc) & kStopFlag) return {};
+    return Transport::create(server, *this);
+  });
+  if (UNLIKELY(!transport)) return {};
+  if (UNLIKELY(flags_.load(std::memory_order_acquire) & kStopFlag)) {
+    // Another sender may already hold this newly published connection.
+    // Retire it while stopAndJoin still waits for our reservation.
+    if (reserved) transport->invalidate(false);
+    return {};
+  }
+  if (reserved) {
+    try {
+      startConnect(transport, addr).scheduleOn(&connExecutor_).start();
+      rollback.dismiss();  // startConnect now owns this reservation.
+    } catch (...) {
+      transport->invalidate(false);
+      throw;
     }
   }
   return transport;
