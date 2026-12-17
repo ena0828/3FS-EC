@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "meta/store/EcTargetRetirementCatalog.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
@@ -19,16 +21,20 @@ inline bool ecAllTerminal(const EcV2DrainRecord &r) {
 // Historical integrity only: the immutable completion was authenticated before
 // T1 and its complete digest is pinned. This is not a fresh/offline MAC check.
 CoTryTask<Void> verifyEcStoredRetirementReferences(kv::IReadWriteTransaction &, const EcV2DrainRecord &);
-CoTryTask<Void> verifyEcRetirementReferences(kv::IReadWriteTransaction &,
-                                            const EcV2DrainRecord &,
-                                            const storage::EcScopeControlKey &);
+// An incomplete record can grow only under a key that verifies its entire
+// durable prefix. This check alone never establishes completion.
+CoTryTask<Void> verifyEcPresentEvidence(kv::IReadWriteTransaction &,
+                                       const EcV2DrainRecord &,
+                                       const storage::EcScopeControlKey &);
 CoTryTask<Void> verifyEcTerminalEvidence(kv::IReadWriteTransaction &,
                                        const EcV2DrainRecord &,
                                        const storage::EcScopeControlKey &,
                                        EcTerminalPurpose);
-CoTryTask<bool> attachEcCompletedRetirement(kv::IReadWriteTransaction &,
-                                          EcV2DrainRecord &,
-                                          size_t index,
-                                          EcV2DrainUse,
-                                          const storage::EcScopeControlKey &);
+// With no index, scan every open endpoint of this read pin. True means the
+// caller has new evidence to persist. An error discards the whole attempt.
+CoTryTask<bool> attachEcCompletedRetirements(kv::IReadWriteTransaction &,
+                                            EcV2DrainRecord &,
+                                            std::optional<size_t> index,
+                                            EcV2DrainUse,
+                                            const storage::EcScopeControlKey &);
 }  // namespace hf3fs::meta::server

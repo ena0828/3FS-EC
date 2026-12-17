@@ -33,11 +33,16 @@ struct EcIndexedDrainAck {
   EcV2DrainObservation observation;
 };
 
-// Verify the complete input against a single loaded record before installing
-// any observations. The caller owns state checks, persistence and commit.
-Result<bool> mergeEcDrainAcks(EcV2DrainRecord &,
-                              const storage::EcScopeControlKey &,
-                              std::span<const EcIndexedDrainAck>);
+// Check the record shape and every ACK that is present. Missing endpoints
+// and retirement references still require separate treatment.
+Result<Void> verifyEcDrainObservations(const EcV2DrainRecord &, const storage::EcScopeControlKey &);
+
+// Check existing evidence and the entire batch under one key before changing
+// any slot. The caller owns state checks, persistence and commit.
+CoTryTask<bool> mergeEcDrainAcks(kv::IReadWriteTransaction &,
+                                 EcV2DrainRecord &,
+                                 const storage::EcScopeControlKey &,
+                                 std::span<const EcIndexedDrainAck>);
 
 class EcVerifiedDrainAck {
  public:
@@ -101,7 +106,9 @@ class EcV2DrainCatalog {
                                                  const EcOwner &,
                                                  const Uuid &authority,
                                                  const Uuid &revocation);
-  static CoTryTask<EcV2DrainRecord> recordAck(Transaction &, const EcVerifiedDrainAck &);
+  static CoTryTask<EcV2DrainRecord> recordAck(Transaction &,
+                                             const EcVerifiedDrainAck &,
+                                             const storage::EcScopeControlKey &);
   static CoTryTask<EcV2DrainRecord> recordRetirement(Transaction &,
                                                     const EcObjectRef &,
                                                     storage::EcGrantScope,

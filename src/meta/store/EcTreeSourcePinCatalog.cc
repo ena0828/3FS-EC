@@ -453,7 +453,7 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAcks(EcFileTreeTxnBudget 
       co_return makeError(StatusCode::kTokenMismatch, "verified ACK belongs to a different tree read scope");
   }
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source T0 is not durable");
-  auto changed = mergeEcDrainAcks(*r->drain, key, replies);
+  auto changed = co_await mergeEcDrainAcks(txn, *r->drain, key, replies);
   CO_RETURN_ON_ERROR(changed);
   if (!*changed) co_return *r->drain;
   if (r->state != State::Closing) co_return makeError(StatusCode::kDataCorruption);
@@ -469,7 +469,7 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::recordRetirement(Tx &txn,
   CO_RETURN_ON_ERROR(r);
   if (!r->drain || r->state == State::Active)
     co_return makeError(StatusCode::kTokenStale, "source requires committed T0 before retirement evidence");
-  auto attached = co_await attachEcCompletedRetirement(txn, *r->drain, index, EcV2DrainUse::ReadRelease, key);
+  auto attached = co_await attachEcCompletedRetirements(txn, *r->drain, index, EcV2DrainUse::ReadRelease, key);
   CO_RETURN_ON_ERROR(attached);
   if (*attached) CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
   co_return *r->drain;
@@ -485,15 +485,10 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceRetirements(EcFileTreeTxn
     co_return makeError(StatusCode::kTokenStale, "source requires committed T0 before retirement evidence");
   auto &drain = *source->drain;
   if (!same(drain.identity, expected)) co_return makeError(StatusCode::kTokenMismatch);
-  bool changed = false;
-  for (size_t n = 0; n < drain.identity.endpoints.count; ++n) {
-    if (ecTerminalAt(drain, n)) continue;
-    auto attached = co_await attachEcCompletedRetirement(txn, drain, n, EcV2DrainUse::ReadRelease, key);
-    CO_RETURN_ON_ERROR(attached);
-    changed |= *attached;
-  }
+  auto changed = co_await attachEcCompletedRetirements(txn, drain, std::nullopt, EcV2DrainUse::ReadRelease, key);
+  CO_RETURN_ON_ERROR(changed);
   // Do not write a partial set if verification of a later target fails.
-  if (changed) CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *source));
+  if (*changed) CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *source));
   co_return std::move(drain);
 }
 

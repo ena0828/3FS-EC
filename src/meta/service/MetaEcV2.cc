@@ -1,5 +1,4 @@
 #include "meta/store/EcTerminalEvidence.h"
-#include <algorithm>
 #include <folly/experimental/coro/Sleep.h>
 
 #include "meta/components/EcDrainExchange.h"
@@ -155,11 +154,9 @@ CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &
   auto action = storage::EcScopeControlAction::Revoke;
   auto req = request;
   while (true) {
-    bool complete = true;
     EcDrainRound round;
     for (size_t i = 0; i != record.identity.endpoints.count; ++i) {
       if (ecTerminalAt(record, i)) continue;
-      complete = false;
       if (SteadyClock::now() >= deadline)
         co_return makeError(MetaCode::kOperationTimeout, "V2 drain remains Closing; no pin was released");
       CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
@@ -180,10 +177,7 @@ CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &
       if (!saved->drain) co_return makeError(StatusCode::kDataCorruption);
       record = std::move(*saved->drain);
     }
-    if (complete || std::all_of(record.observations.begin(),
-                                record.observations.begin() + record.identity.endpoints.count,
-                                [](const auto &ack) { return ack.has_value(); }))
-      co_return record;
+    if (ecAllTerminal(record)) co_return record;
     // Local timeout bounds further admission. An already dispatched TCP request
     // retains its finite Waiter until completion; timeout is never remote drain.
     if (SteadyClock::now() >= deadline)

@@ -502,7 +502,7 @@ class TestEcV2DrainPersistence : public hf3fs::testing::SetupFDB {
                                  storage::EcScopeControlAction action) {
     CHECK_RESULT(observation, observe(snapshot, index, action));
     CHECK_RESULT(verified, EcVerifiedDrainAck::verify(*key, snapshot, index, observation.first, observation.second));
-    return f.run([&](auto &txn) { return Drain::recordAck(txn, verified); });
+    return f.run([&](auto &txn) { return Drain::recordAck(txn, verified, *key); });
   }
   folly::test::TemporaryDirectory directory, keys;
   CPUExecutorGroup cpu{1, "EcMetaDrainTest"};
@@ -547,8 +547,8 @@ TEST_F(TestEcV2DrainPersistence, RealPendingThenAllAckReleaseSurvivesCommitRetry
     ASSERT_FALSE(EcVerifiedDrainAck::verify(*key, *closing, 11, observed->first, forged));
     auto verified = EcVerifiedDrainAck::verify(*key, *closing, 11, observed->first, observed->second);
     ASSERT_OK(verified);
-    ASSERT_OK(f.run([&](auto &txn) { return Drain::recordAck(txn, *verified); }));
-    ASSERT_OK(f.run([&](auto &txn) { return Drain::recordAck(txn, *verified); }));
+    ASSERT_OK(f.run([&](auto &txn) { return Drain::recordAck(txn, *verified, *key); }));
+    ASSERT_OK(f.run([&](auto &txn) { return Drain::recordAck(txn, *verified, *key); }));
     // An advanced inode epoch stops new publication but is not permission to
     // leak the historical read reference of its authenticated owner forever.
     ASSERT_OK(f.run([&](auto &txn) -> CoTryTask<Void> {

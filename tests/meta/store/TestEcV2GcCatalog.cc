@@ -403,7 +403,7 @@ class TestEcGcDrainPersistence : public hf3fs::testing::SetupFDB {
                                  storage::EcScopeControlAction action) {
     CHECK_RESULT(observation, observe(snapshot, index, action));
     CHECK_RESULT(verified, EcVerifiedDrainAck::verify(*key, snapshot, index, observation.first, observation.second));
-    return f.run([&](auto &txn) { return Drain::recordAck(txn, verified); });
+    return f.run([&](auto &txn) { return Drain::recordAck(txn, verified, *key); });
   }
   folly::test::TemporaryDirectory directory, keys;
   CPUExecutorGroup cpu{1, "EcMetaDrainTest"};

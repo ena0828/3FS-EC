@@ -109,7 +109,7 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     auto evidence = EcVerifiedDrainAck::verify(key, *started, 0, prior->request, prior->ack);
     ASSERT_OK(evidence);
     tx = kv_->createReadWriteTransaction();
-    ASSERT_OK(blockingWait(EcV2DrainCatalog::recordAck(*tx, *evidence)));
+    ASSERT_OK(blockingWait(EcV2DrainCatalog::recordAck(*tx, *evidence, key)));
     ASSERT_OK(blockingWait(tx->commit()));
     tx.reset();
     ASSERT_NO_FATAL_FAILURE(checkPin(object, acquire.pin, false));

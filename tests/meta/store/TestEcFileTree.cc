@@ -1710,7 +1710,9 @@ void checkDrainAckBatches(Fixture &f,
     ASSERT_OK(unrelated);
     invalid = replies;
     invalid[last].observation = *unrelated;
-    ASSERT_ERROR(mergeEcDrainAcks(copy, **key, invalid), StatusCode::kTokenMismatch);
+    auto check = f.engine->createReadWriteTransaction();
+    ASSERT_TRUE(check);
+    ASSERT_ERROR(blockingWait(mergeEcDrainAcks(*check, copy, **key, invalid)), StatusCode::kTokenMismatch);
     ASSERT_TRUE(same(copy, *closing));
     ASSERT_ERROR(persist(invalid), StatusCode::kTokenMismatch);
     ASSERT_EQ(f.lastUsage.mutationBytes, 0);
@@ -1756,7 +1758,9 @@ void checkDrainAckBatches(Fixture &f,
   replies[7].index = count;
   ASSERT_ERROR(persist(first), StatusCode::kInvalidArg);
   replies[7].index = 8;
-  ASSERT_ERROR(mergeEcDrainAcks(copy, **key, first), StatusCode::kTokenMismatch);
+  auto check = f.engine->createReadWriteTransaction();
+  ASSERT_TRUE(check);
+  ASSERT_ERROR(blockingWait(mergeEcDrainAcks(*check, copy, **key, first)), StatusCode::kTokenMismatch);
   ASSERT_TRUE(same(copy, *closing));
   ASSERT_ERROR(persist(first), StatusCode::kTokenMismatch);
   ASSERT_EQ(f.lastUsage.mutationBytes, 0);

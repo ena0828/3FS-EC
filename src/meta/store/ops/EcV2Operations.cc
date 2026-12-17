@@ -153,7 +153,7 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
       auto old = co_await EcV2DrainCatalog::get(txn, req_.object, req_.scopeKind, req_.operation, owner);
       CO_RETURN_ON_ERROR(old);
       if (!*old) co_return makeError(StatusCode::kTokenStale);
-      auto record = co_await EcV2DrainCatalog::recordAck(txn, *req_.observation);
+      auto record = co_await EcV2DrainCatalog::recordAck(txn, *req_.observation, req_.coordinator->controlKey());
       CO_RETURN_ON_ERROR(record);
       if (record->identity.object != req_.object || record->identity.kind != req_.scopeKind ||
           record->identity.scopeId != req_.operation)
@@ -368,7 +368,7 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
     CO_RETURN_ON_ERROR(drain);
     rsp.drain = std::move(*drain);
     if (rsp.drain) {
-      CO_RETURN_ON_ERROR(co_await verifyEcRetirementReferences(txn, *rsp.drain, req_.coordinator->controlKey()));
+      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *rsp.drain, req_.coordinator->controlKey()));
       rsp.mutation.drain = progress(*rsp.drain);
     }
     co_return rsp;
@@ -405,6 +405,7 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
                                                           req_.coordinator->authority(),
                                                           req_.revocation);
       CO_RETURN_ON_ERROR(started);
+      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *started, req_.coordinator->controlKey()));
       rsp.drain = std::move(*started);
     } else if (req_.phase == EcV2Phase::FinishRelease) {
       auto released = co_await EcV2DrainCatalog::finishRead(txn,

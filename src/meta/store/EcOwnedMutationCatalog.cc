@@ -101,17 +101,11 @@ CoTryTask<EcOwnedMutationRsp> EcOwnedMutationCatalog::query(kv::IReadWriteTransa
     progress.state = record.state;
     progress.revocation = id.revocationId;
     progress.expectedEndpoints = id.endpoints.count;
-    for (size_t i = 0; i != id.endpoints.count; ++i) {
-      if (!record.observations[i]) continue;
-      const auto &observation = *record.observations[i];
-      // Uses the recorded request and ACK, including historical instance and
-      // authority. It does not contact a target or refresh a capability.
-      CO_RETURN_ON_ERROR(EcVerifiedDrainAck::verify(key, record, i, observation.request, observation.ack));
-      ++progress.acknowledgedEndpoints;
-    }
-    CO_RETURN_ON_ERROR(co_await verifyEcRetirementReferences(txn, record, key));
-    for (size_t i = 0; i < id.endpoints.count; ++i)
+    CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, record, key));
+    for (size_t i = 0; i < id.endpoints.count; ++i) {
+      progress.acknowledgedEndpoints += record.observations[i].has_value();
       progress.retiredEndpoints += record.retirements[i].has_value();
+    }
     if (op->state != EcOperationState::Preparing && progress.terminalEndpoints() != progress.expectedEndpoints)
       co_return makeError(StatusCode::kDataCorruption, "terminal mutation has incomplete durable drain evidence");
     rsp.drain = progress;

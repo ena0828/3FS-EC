@@ -10,9 +10,12 @@ namespace hf3fs::meta::server {
 namespace {
 using namespace ec_v2_lifecycle;
 using Kind = storage::EcGrantScope;
-Result<Void> issuedMatches(const EcV2DrainRecord &record, size_t index, const storage::EcScopeControlRequest &issued) {
-  RETURN_ON_ERROR(drainValid(record));
-  const auto &id = record.identity;
+// The callers validate the record once before walking its fixed endpoints.
+Result<Void> checkObservation(const EcV2DrainIdentity &id,
+                              const storage::EcScopeControlKey &key,
+                              size_t index,
+                              const storage::EcScopeControlRequest &issued,
+                              const storage::EcScopeControlAck &observed) {
   if (index >= id.endpoints.count) return makeError(StatusCode::kInvalidArg, "invalid drain endpoint index");
   const auto &endpoint = id.endpoints.endpoints[index];
   const auto &claims = issued.claims;
@@ -23,6 +26,13 @@ Result<Void> issuedMatches(const EcV2DrainRecord &record, size_t index, const st
       claims.targetIncarnation != endpoint.targetIncarnation || claims.chainId != endpoint.placement.chain ||
       claims.targetId != endpoint.placement.target || claims.nodeId != endpoint.placement.node) {
     return makeError(StatusCode::kTokenMismatch, "control request differs from fixed drain scope or endpoint");
+  }
+  // Durable deny evidence has no TTL. Both MACs, the canonical request
+  // binding and the original observation time still have to match.
+  RETURN_ON_ERROR(storage::verifyEcScopeControlAck(key, observed, issued));
+  if (observed.claims.state != storage::EcScopeControlState::Drained || !observed.claims.durable ||
+      observed.claims.inflight != 0) {
+    return makeError(StatusCode::kTokenStale, "scope is durably denied but admitted jobs have not drained");
   }
   return Void{};
 }
@@ -98,27 +108,32 @@ Result<EcVerifiedDrainAck> EcVerifiedDrainAck::verify(const storage::EcScopeCont
                                                       size_t index,
                                                       const storage::EcScopeControlRequest &issued,
                                                       const storage::EcScopeControlAck &observed) {
-  RETURN_ON_ERROR(issuedMatches(record, index, issued));
-  // This verifies both the original request MAC and the ACK MAC, their exact
-  // canonical binding and observation time. Durable deny evidence has no TTL.
-  RETURN_ON_ERROR(storage::verifyEcScopeControlAck(key, observed, issued));
-  if (observed.claims.state != storage::EcScopeControlState::Drained || !observed.claims.durable ||
-      observed.claims.inflight != 0) {
-    return makeError(StatusCode::kTokenStale, "scope is durably denied but admitted jobs have not drained");
-  }
+  RETURN_ON_ERROR(ec_v2_lifecycle::drainValid(record));
+  RETURN_ON_ERROR(checkObservation(record.identity, key, index, issued, observed));
   return EcVerifiedDrainAck(record.identity, index, EcV2DrainObservation{issued, observed});
 }
 
-Result<bool> mergeEcDrainAcks(EcV2DrainRecord &record,
-                              const storage::EcScopeControlKey &key,
-                              std::span<const EcIndexedDrainAck> replies) {
+Result<Void> verifyEcDrainObservations(const EcV2DrainRecord &record, const storage::EcScopeControlKey &key) {
+  RETURN_ON_ERROR(ec_v2_lifecycle::drainValid(record));
+  for (size_t i = 0; i < record.identity.endpoints.count; ++i) {
+    const auto &stored = record.observations[i];
+    if (stored) RETURN_ON_ERROR(checkObservation(record.identity, key, i, stored->request, stored->ack));
+  }
+  return Void{};
+}
+
+CoTryTask<bool> mergeEcDrainAcks(kv::IReadWriteTransaction &txn,
+                                 EcV2DrainRecord &record,
+                                 const storage::EcScopeControlKey &key,
+                                 std::span<const EcIndexedDrainAck> replies) {
   std::array<bool, std::tuple_size_v<decltype(record.observations)>> seen{};
-  if (replies.empty() || replies.size() > EcIndexedDrainAck::kMaxBatch) return makeError(StatusCode::kInvalidArg);
+  if (replies.empty() || replies.size() > EcIndexedDrainAck::kMaxBatch) co_return makeError(StatusCode::kInvalidArg);
+  CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, record, key));
   for (const auto &[index, observation] : replies) {
-    if (index >= seen.size() || seen[index]) return makeError(StatusCode::kInvalidArg);
+    if (index >= seen.size() || seen[index]) co_return makeError(StatusCode::kInvalidArg);
     seen[index] = true;
     // Even a replay must match the endpoint, revocation and exact request.
-    RETURN_ON_ERROR(EcVerifiedDrainAck::verify(key, record, index, observation.request, observation.ack));
+    CO_RETURN_ON_ERROR(checkObservation(record.identity, key, index, observation.request, observation.ack));
   }
   bool changed = false;
   for (const auto &[index, observation] : replies) {
@@ -126,7 +141,7 @@ Result<bool> mergeEcDrainAcks(EcV2DrainRecord &record,
     record.observations[index] = observation;
     changed = true;
   }
-  return changed;
+  co_return changed;
 }
 
 Result<storage::EcScopeControlRequest> EcV2DrainCatalog::makeRequest(const EcV2DrainRecord &record,
@@ -287,17 +302,21 @@ CoTryTask<EcV2DrainRecord> EcV2DrainCatalog::startPublish(Transaction &txn,
   co_return record;
 }
 
-CoTryTask<EcV2DrainRecord> EcV2DrainCatalog::recordAck(Transaction &txn, const EcVerifiedDrainAck &evidence) {
+CoTryTask<EcV2DrainRecord> EcV2DrainCatalog::recordAck(Transaction &txn,
+                                                      const EcVerifiedDrainAck &evidence,
+                                                      const storage::EcScopeControlKey &key) {
   using namespace ec_v2_lifecycle;
   const auto &id = evidence.identity_;
   auto record = co_await required(txn, id.object, id.kind, id.scopeId, id.owner);
   CO_RETURN_ON_ERROR(record);
   if (!same(record->identity, id) || evidence.index_ >= id.endpoints.count)
     co_return makeError(StatusCode::kTokenMismatch, "drain scope changed before storing observation");
-  if (ecTerminalAt(*record, evidence.index_)) co_return record;
+  const EcIndexedDrainAck one{evidence.index_, evidence.observation_};
+  auto changed = co_await mergeEcDrainAcks(txn, *record, key, std::span(&one, 1));
+  CO_RETURN_ON_ERROR(changed);
+  if (!*changed) co_return record;
   if (record->state != EcV2DrainState::Closing)
     co_return makeError(StatusCode::kDataCorruption, "terminal drain is missing an ACK");
-  record->observations[evidence.index_] = evidence.observation_;
   CO_RETURN_ON_ERROR(co_await save(txn, drainKey(id.object, id.kind, id.scopeId), *record));
   co_return record;
 }
@@ -320,7 +339,7 @@ CoTryTask<EcV2DrainRecord> EcV2DrainCatalog::recordRetirement(Transaction &txn,
     if (op->state == EcOperationState::Published || record->state == EcV2DrainState::Published)
       co_return makeError(StatusCode::kTokenStale, "published output cannot use retirement evidence");
   }
-  auto attached = co_await attachEcCompletedRetirement(txn, *record, index,
+  auto attached = co_await attachEcCompletedRetirements(txn, *record, index,
       kind == Kind::ReadPin ? EcV2DrainUse::ReadRelease : EcV2DrainUse::AbortOnly, key);
   CO_RETURN_ON_ERROR(attached);
   if (*attached) CO_RETURN_ON_ERROR(co_await save(txn, drainKey(object, kind, scope), *record));

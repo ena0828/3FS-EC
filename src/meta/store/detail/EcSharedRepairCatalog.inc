@@ -333,7 +333,7 @@ CoTryTask<EcV2DrainRecord> EcSharedRepairCatalog::recordAcks(
   auto o = co_await get(t, owner, object, child);
   CO_RETURN_ON_ERROR(o);
   if (!o->drain) co_return makeError(StatusCode::kTokenStale);
-  auto changed = mergeEcDrainAcks(*o->drain, control, replies);
+  auto changed = co_await mergeEcDrainAcks(t, *o->drain, control, replies);
   CO_RETURN_ON_ERROR(changed);
   if (!*changed) co_return *o->drain;
   if (o->state != SharedState::Closing) co_return makeError(StatusCode::kTokenStale);
@@ -347,9 +347,9 @@ CoTryTask<EcV2DrainRecord> EcSharedRepairCatalog::recordRetirement(
   CO_RETURN_ON_ERROR(o);
   if (!o->drain || o->repair.state != EcFileRepairState::Aborted || o->repair.child.state != EcFileChildState::Fenced ||
       index >= o->endpoints.count) co_return makeError(StatusCode::kTokenStale);
-  if (ecTerminalAt(*o->drain, index)) co_return *o->drain;
-  if (o->state != SharedState::Closing) co_return makeError(StatusCode::kTokenStale);
-  auto attached = co_await attachEcCompletedRetirement(t, *o->drain, index, EcV2DrainUse::AbortOnly, control);
+  if (o->state != SharedState::Closing && !ecTerminalAt(*o->drain, index))
+    co_return makeError(StatusCode::kTokenStale);
+  auto attached = co_await attachEcCompletedRetirements(t, *o->drain, index, EcV2DrainUse::AbortOnly, control);
   CO_RETURN_ON_ERROR(attached);
   if (*attached) CO_RETURN_ON_ERROR(co_await save(t, *o));
   co_return *o->drain;

@@ -703,7 +703,7 @@ CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordAcks(
   auto o = co_await getWithAllocationReads(txn, owner, object, child, mode == AckReads::BoundedSpan);
   CO_RETURN_ON_ERROR(o);
   if (!o->record.drain) co_return makeError(StatusCode::kTokenStale);
-  auto changed = mergeEcDrainAcks(*o->record.drain, control, replies);
+  auto changed = co_await mergeEcDrainAcks(txn, *o->record.drain, control, replies);
   CO_RETURN_ON_ERROR(changed);
   if (!*changed) co_return *o->record.drain;
   if (o->record.state != State::Closing) co_return makeError(StatusCode::kDataCorruption);
@@ -725,7 +725,7 @@ CoTryTask<EcV2DrainRecord> EcFileExecutionCatalog::recordRetirement(Tx &txn,
   CO_RETURN_ON_ERROR(typed);
   if (typed->state != EcFileChildState::Fenced)
     co_return makeError(StatusCode::kTokenStale, "retirement requires the actual typed child fence");
-  auto attached = co_await attachEcCompletedRetirement(txn, *o->record.drain, index, EcV2DrainUse::AbortOnly, control);
+  auto attached = co_await attachEcCompletedRetirements(txn, *o->record.drain, index, EcV2DrainUse::AbortOnly, control);
   CO_RETURN_ON_ERROR(attached);
   if (*attached) CO_RETURN_ON_ERROR(co_await store(txn, key(object, child), o->record));
   co_return *o->record.drain;

@@ -187,7 +187,7 @@ struct EcGcClaimFixture {
       auto verified = EcVerifiedDrainAck::verify(*key, *closing, i, *request, *ack);
       ASSERT_OK(verified);
       txn = engine.createReadWriteTransaction();
-      ASSERT_OK(blockingWait(Drain::recordAck(*txn, *verified)));
+      ASSERT_OK(blockingWait(Drain::recordAck(*txn, *verified, *key)));
       ASSERT_OK(blockingWait(txn->commit()));
     }
     // Even a complete set of observations cannot release a scope without T2.
