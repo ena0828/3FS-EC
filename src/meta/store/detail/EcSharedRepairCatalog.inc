@@ -98,7 +98,8 @@ Result<Void> validSharedState(const EcSharedRepairObservation &o, bool installin
   if (!o.drain) return Void{};
   const auto &d = *o.drain;
   RETURN_ON_ERROR(ec_v2_lifecycle::drainValid(d));
-  if (!same(d.identity, sharedDrain(o, d.identity.revocationId).identity) ||
+  if (!ecFileOutputFenceValid(d, o.repair.child.state) ||
+      !same(d.identity, sharedDrain(o, d.identity.revocationId).identity) ||
       (!d.verifiedManifest && o.repair.state != EcFileRepairState::Aborted) ||
       (d.verifiedManifest && (!same(*d.verifiedManifest, o.manifest) || d.verifiedContentSha256 != o.repair.child.source.contentSha256)) ||
       ((state == SharedState::Published || state == SharedState::Drained) &&

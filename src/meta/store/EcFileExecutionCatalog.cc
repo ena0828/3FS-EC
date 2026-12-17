@@ -457,7 +457,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
       CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *r->drain, projection->control));
     else
       CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
-    if (r->drain->version == kEcV2RetirementDrainVersion && current->state != EcFileChildState::Fenced)
+    if (!ecFileOutputFenceValid(*r->drain, current->state))
       co_return makeError(StatusCode::kDataCorruption, "retirement lost the typed child fence");
     if (!same(drainFor(*r, r->drain->identity.clusterAuthority, r->drain->identity.revocationId).identity,
               r->drain->identity) ||

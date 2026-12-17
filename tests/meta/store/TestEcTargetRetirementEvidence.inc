@@ -314,6 +314,27 @@ TEST_F(TestEcFileTree, DrainEvidenceVersionsPreserveV1BytesAndRejectPublication)
   EcV2DrainRecord roundtrip;
   ASSERT_OK(serde::deserialize(roundtrip, bytes));
   EXPECT_EQ(serde::serialize(roundtrip), bytes);
+  // Publication and abort share an output record. A notice of target
+  // retirement is usable only after the original typed child is fenced.
+  auto output = decoded;
+  output.identity.kind = storage::EcGrantScope::WriteOperation;
+  output.terminalUse = EcV2DrainUse::AbortOnly;
+  ASSERT_OK(ec_v2_lifecycle::drainValid(output));
+  auto ordinary = output;
+  ordinary.version = kEcV2LifecycleVersion;
+  ordinary.terminalUse = EcV2DrainUse::AckOnly;
+  ordinary.retirements = {};
+  ASSERT_OK(ec_v2_lifecycle::drainValid(ordinary));
+  auto verified = output;
+  verified.verifiedManifest.emplace();
+  verified.verifiedContentSha256.fill(1);
+  ASSERT_OK(ec_v2_lifecycle::drainValid(verified));
+  for (auto state : {EcFileChildState::Planned, EcFileChildState::Published, EcFileChildState::Fenced}) {
+    EXPECT_FALSE(ecFileOutputFenceValid(decoded, state));
+    EXPECT_TRUE(ecFileOutputFenceValid(ordinary, state));
+    EXPECT_EQ(ecFileOutputFenceValid(output, state), state == EcFileChildState::Fenced);
+    EXPECT_EQ(ecFileOutputFenceValid(verified, state), state == EcFileChildState::Fenced);
+  }
   auto invalid = decoded;
   invalid.observations[0].emplace();
   ASSERT_ERROR(ec_v2_lifecycle::drainValid(invalid), StatusCode::kDataCorruption);

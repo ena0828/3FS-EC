@@ -19,6 +19,14 @@ enum class EcFileExecutionState : uint8_t {
   Published = 5,
   Aborted = 6
 };
+// Both file output formats validate the drain before checking the typed child.
+// A verified manifest can survive a later abort. It does not replace the fence.
+inline bool ecFileOutputFenceValid(const EcV2DrainRecord &drain, EcFileChildState state) {
+  return drain.identity.kind == storage::EcGrantScope::WriteOperation &&
+         (drain.terminalUse == EcV2DrainUse::AckOnly ||
+          (drain.terminalUse == EcV2DrainUse::AbortOnly && state == EcFileChildState::Fenced));
+}
+
 // Meta-internal only: WRITE-only clients never receive sources or read grants.
 struct EcFileExecutionRecord {
   SERDE_STRUCT_FIELD(version, kEcFileMutationVersion);
