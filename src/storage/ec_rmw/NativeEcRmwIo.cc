@@ -87,15 +87,21 @@ Result<Void> NativeEcRmwIo::check() const {
   RETURN_ON_ERROR(localFence_());
   if (!target_->usesEcStagingEngine()) return makeError(StorageCode::kTargetStateInvalid);
   RETURN_ON_ERROR(target_->checkEcScopeTarget(ticket_->binding().target));
-  return ticket_->checkExecution();
+  RETURN_ON_ERROR(ticket_->checkExecution());
+  // The local route and ticket checks can block. The authenticated grant is
+  // immutable, but the worker may have crossed either lifetime boundary.
+  return checkExecutionAt(clock_());
 }
-Result<Void> NativeEcRmwIo::checkInstallAt(uint64_t now) const {
-  // The route and ticket check can block. Recheck the cancellation and
-  // deadline here, and use the installer's final sample for every grant.
+Result<Void> NativeEcRmwIo::checkExecutionAt(uint64_t now) const {
   if (control_.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
   if (std::chrono::steady_clock::now() >= control_.deadline) return makeError(StorageClientCode::kTimeout);
   if (now < grant_.claims.issuedAtSeconds || now >= grant_.claims.expiresAtSeconds)
     return makeError(StatusCode::kAuthenticationFail);
+  return Void{};
+}
+Result<Void> NativeEcRmwIo::checkInstallAt(uint64_t now) const {
+  // Use the installer's final sample for every grant.
+  RETURN_ON_ERROR(checkExecutionAt(now));
   if (plan_->input().sourceKind == EcRmwSourceKind::Data) {
     // create() has already authenticated each immutable source binding. Only
     // time can change while waiting for the runtime's replacement lock.
@@ -151,13 +157,13 @@ CoTryTask<std::string> NativeEcRmwIo::readSource(uint8_t index) {
   std::string output;
   output.reserve(p.shardBytes);
   for (uint32_t block = 0; block < source.integrity.blockCount; ++block) {
-    CO_RETURN_ON_ERROR(check());
     auto route = route_(source.endpoint);
     CO_RETURN_ON_ERROR(route);
     EcReadBlockV2Req request;
     request.request = access(source, *route);
     request.blockIndex = block;
     request.grant = reads_[index];
+    CO_RETURN_ON_ERROR(check());
     auto result = co_await client_->readEcBlockV2Controlled(request, control_);
     if (!result) co_return makeError(std::move(result.error()));
     CO_RETURN_ON_ERROR(validateEcReadBlockV2(*result, request));
@@ -180,6 +186,7 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
   }
   auto authenticated = EcRmwComputationAuthorization::sign(*key_, *plan_, commitment);
   if (!authenticated) co_return makeError(std::move(authenticated.error()));
+  CO_RETURN_ON_ERROR(check());
   auto grants = co_await binder_->bind(*plan_, *authenticated, control_);
   if (!grants) co_return makeError(std::move(grants.error()));
   CO_RETURN_ON_ERROR(check());
@@ -240,6 +247,9 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     EcBeginStageV2Req begin;
     begin.request = access(f, *route);
     begin.grant = writes_[index];
+    // Meta issues target grants later than the execution grant. After
+    // hashing and routing, the target could still accept an expired job.
+    if (auto valid = check(); !valid) co_return fail(std::move(valid.error()));
     entered = true;
     auto state = co_await client_->beginEcStageV2Controlled(begin, control_);
     EcStageProgress progress;
@@ -297,12 +307,12 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     if (state->state == 3) co_return makeError(StatusCode::kTokenStale, "fixed RMW target was aborted");
     if (state->state == 1) {
       for (uint32_t block = progress.nextBlock(); block < descriptor.blockCount; ++block) {
-        if (auto active = check(); !active) co_return fail(std::move(active.error()));
         EcAppendStageV2Req append;
         append.request = begin.request;
         append.grant = begin.grant;
         append.blockIndex = block;
         append.payload.data = data.substr(size_t(block) * kEcIntegrityBlockBytes, descriptor.blocks[block].validLength);
+        if (auto active = check(); !active) co_return fail(std::move(active.error()));
         auto appended = co_await client_->appendEcStageV2Controlled(std::move(append), control_);
         if (!appended) co_return fail(std::move(appended.error()));
         auto checked = validateEcStageStateV2(*appended, begin.request, begin.grant.claims);

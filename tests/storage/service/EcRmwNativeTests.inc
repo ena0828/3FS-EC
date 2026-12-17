@@ -71,7 +71,9 @@ class TestEcRmwNative : public TestEcNativeRepairService {
                                                     client::EcRequestControl::TransportPolicy::TcpOnly,
                                                 std::shared_ptr<EcRmwJobLease> lease = {},
                                                 folly::CancellationToken cancellation = {},
-                                                std::function<uint64_t()> clock = [] { return uint64_t{1000}; }) {
+                                                std::function<uint64_t()> clock = [] { return uint64_t{1000}; },
+                                                std::function<void()> onRoute = {},
+                                                std::function<void()> onFence = {}) {
     CHECK_RESULT(loaded, components_->targetMap.getByTargetId(plan->worker().targetId));
     auto target = loaded->storageTarget;
     CHECK_RESULT(state, target->ecScopeState());
@@ -108,13 +110,15 @@ class TestEcRmwNative : public TestEcNativeRepairService {
         client_,
         std::move(reads),
         std::move(binder),
-        [](const EcScopeEndpoint &e) -> Result<VersionedChainId> {
+        [onRoute = std::move(onRoute)](const EcScopeEndpoint &e) -> Result<VersionedChainId> {
+          if (onRoute) onRoute();
           return VersionedChainId{e.chainId, ChainVer(1)};
         },
         std::move(clock),
-        [this, target, targetId, actual]() -> Result<Void> {
+        [this, target, targetId, actual, onFence = std::move(onFence)]() -> Result<Void> {
           CHECK_RESULT(current, components_->targetMap.getByTargetId(targetId));
           if (current->storageTarget != target) return makeError(StorageCode::kTargetStateInvalid);
+          if (onFence) onFence();
           return target->checkEcScopeTarget(actual);
         },
         requestControl);
@@ -634,6 +638,105 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
 }
 
 
+TEST_F(TestEcRmwNative, WorkerLifetimeCrossedInTargetRouteDoesNotBegin) {
+  using namespace ec_rmw_detail;
+  const std::string patch = "worker-lifetime";
+  auto input = zeroPlan(patch, 31);
+  for (size_t i = 0; i < 12; ++i) input.targets[i].endpoint = endpoints_[i];
+  auto plan = EcRmwPlan::create(input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  // The worker is valid in [901, 1001). The target clock stays at 1000
+  // and the fixture binder issues independent data grants for [1000, 1100).
+  auto grant = AuthorizationTestAccess::grant(*key, **plan, kEcRmwAllRights, 901);
+  ASSERT_OK(grant);
+  auto authority = EcRmwAuthorization::verify(*key, *grant, *plan, (*plan)->worker(),
+                                              Uuid::from(91, 92), EcRmwRight::Execute, 1000);
+  ASSERT_OK(authority);
+  auto data = std::make_shared<EcCapabilityKey>(std::span<const uint8_t, 32>(keyBytes_));
+  auto binder = std::make_shared<RmwFixtureBinder>(data, key);
+  auto resources = EcRmwResources::create();
+  std::atomic<uint64_t> now{1000};
+  uint64_t afterRoute = 1000;
+  std::optional<uint64_t> inFence;
+  std::optional<size_t> firstQueries;
+  size_t routes = 0;
+  auto onRoute = [&] {
+    ++routes;
+    now.store(afterRoute);
+  };
+  auto onFence = [&] {
+    if (inFence) now.store(*inFence);
+  };
+  auto io = makeIo(*plan, *grant, key, data, binder, resources, {}, EcRmwRuntime::TransportPolicy::TcpOnly,
+                   {}, {}, [&] { return now.load(); }, onRoute, onFence);
+  auto cleanup = folly::makeGuard([&] {
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = {};
+    }
+    if (io) io->reset();
+    resources->closeAndWait();
+  });
+  ASSERT_OK(io);
+  for (const auto boundary : {1001u, 900u}) {
+    SCOPED_TRACE(boundary);
+    // The initial Execute check succeeds, then a local identity lookup
+    // crosses the lifetime before the scope ticket check returns.
+    now.store(1000);
+    inFence = boundary;
+    auto checked = (*io)->check();
+    EXPECT_FALSE(checked);
+    if (!checked) EXPECT_EQ(checked.error().code(), StatusCode::kAuthenticationFail);
+    inFence.reset();
+
+    now.store(1000);
+    afterRoute = boundary;
+    routes = 0;
+    ASSERT_ERROR(blockingWait(EcRmwExecution::run(*authority, patch, *io)), StatusCode::kAuthenticationFail);
+    ASSERT_EQ(routes, 1u);
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 0u);
+    EXPECT_EQ(replyDrop_.queryCalls, 0u);
+    EXPECT_EQ(replyDrop_.reconcileCalls, 0u);
+    EXPECT_EQ(replyDrop_.state.appendCalls, 0u);
+    EXPECT_EQ(replyDrop_.state.sealCalls, 0u);
+  }
+  // Now cross expiry only after the first real reservation. Its reply
+  // cannot be discarded as a clean refusal. Reopen with the same writer.
+  now.store(1000);
+  afterRoute = 1000;
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+      if (!reply.result) return;
+      if (replyDrop_.beginCalls == 1) now.store(1001);
+      if (replyDrop_.beginCalls == 3) firstQueries = replyDrop_.queryCalls;
+    };
+  }
+  ASSERT_ERROR(blockingWait(EcRmwExecution::run(*authority, patch, *io)), StorageCode::kEcSealOutcomeUnknown);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 1u);
+    EXPECT_EQ(replyDrop_.queryCalls, 0u);
+    EXPECT_EQ(replyDrop_.reconcileCalls, 0u);
+    EXPECT_EQ(replyDrop_.state.appendCalls, 0u);
+    EXPECT_EQ(replyDrop_.state.sealCalls, 0u);
+  }
+  now.store(1000);
+  routes = 0;
+  auto result = blockingWait(EcRmwExecution::run(*authority, patch, *io));
+  ASSERT_OK(result);
+  EXPECT_EQ(routes, 12u);
+  std::lock_guard lock(replyDrop_.mutex);
+  // Target 0 was empty but unconfirmed. Query it before reaching target 1.
+  ASSERT_TRUE(firstQueries);
+  EXPECT_EQ(*firstQueries, 1u);
+  EXPECT_EQ(replyDrop_.beginCalls, 13u);
+  EXPECT_EQ(replyDrop_.reconcileCalls, 12u);
+  EXPECT_EQ(replyDrop_.state.appendCalls, 12u);
+  EXPECT_EQ(replyDrop_.state.sealCalls, 12u);
+}
 TEST_F(TestEcRmwNative, ExplicitRdmaNativeIoRejectsTcpOnlyTargetsBeforeBegin) {
   using namespace ec_rmw_detail;
   using Policy = client::EcRequestControl::TransportPolicy;
