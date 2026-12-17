@@ -164,7 +164,8 @@ class SystemEntrypoints(unittest.TestCase):
                          "service/EcHelperDirectOperator.cc"):
                 implementation = source / "src/storage" / path
                 self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
-            for path in ("detail/EcStripeClientCore.h", "EcStripeClientCore.cc", "EcStripeClientRead.cc"):
+            for path in ("detail/EcStripeClientCore.h", "detail/EcPinnedReadRange.h", "EcStripeClientCore.cc",
+                         "EcStripeClientRead.cc", "EcFileClientTreeRead.cc"):
                 implementation = source / "src/client/ec" / path
                 self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
 
@@ -219,11 +220,11 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 53, (
+            "client": (regression.CLIENT_MANDATORY, 58, (
                 "TestEcBlockRead.ConcurrentClose",
                 "TestEcRepairPipeline.WriteFirst",
                 "TestEcRepairPipeline.VerifiedPrefix", "TestEcTreeReadClient.ReadAndReleasePersist",
-                "TestEcTreeReadClient.UnchangedPhase",
+                "TestEcTreeReadClient.UnchangedPhase", "TestEcTreeReadClient.PrivateDelivery",
                 "TestEcNativeTransportPolicy.PendingIntentResumes", "TestEcNativeTransportPolicy.ClientResumeUses",
                 "TestEcRepairPipeline.ClientSuffix", "TestEcRepairPipeline.BlockFirstAdmissionIsRelative",
                 "TestEcFlatReadClient.",

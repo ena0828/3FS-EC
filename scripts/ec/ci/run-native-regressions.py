@@ -332,6 +332,11 @@ CLIENT_MANDATORY |= {
     "TestEcTreeReadClient." + name for name in (
         "ReadAndReleasePersistSixBoundariesAndRetireEveryPrefix",
         "UnchangedPhaseStillChecksIdentityAndFailedTerminalSaveRequiresReopen",
+        "PrivateDeliveryClipsEofAndKeepsIndependentChargesAfterRelease",
+        "PrivateDeliveryFailsLastLogicalDigestWithoutReturningEarlierBytes",
+        "PrivateDeliveryJoinsCancellationBeforeRetryOnSameRange",
+        "PrivateDeliveryRejectsLateStaleAndBothThrowingBlockExits",
+        "PrivateDeliveryRecoversOneColumnOrVerifiesWholeAfterSparsePrefix",
         "HelperRotationBalancesEverySourcePositionForEachRepairMask",
         "HelperGroupingMinimizesCrossingsWithFixedEnds",
         "HelperOrderUsesOnlyMatchingActiveReadAndCurrentRoutes",
@@ -725,7 +730,7 @@ def main():
         source / "tests/storage/EcRmwTestAccess.h",
         source / "tests/client/TestEcTransportPolicy.cc",
         source / "tests/client/TestEcNativeTransportPolicy.cc",
-        source / "src/client/ec/detail/EcStripeClientCore.h",
+        source / "src/client/ec/detail/EcStripeClientCore.h", source / "src/client/ec/detail/EcPinnedReadRange.h",
         source / "src/client/ec/EcStripeClientCore.cc", source / "src/client/ec/EcStripeClientRead.cc",
         source / "src/client/ec/EcFileClientTreeRead.cc", source / "src/client/ec/EcTreeReadJournal.cc",
         source / "tests/client/TestEcTreeReadClient.cc")}
