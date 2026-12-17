@@ -215,6 +215,9 @@ TARGET_META_CASES = (
     "TestEcFileTree.RetirementSweepKeepsMissingTargetsLiveAndRejectsPartialResults",
     "TestEcFileTree.RealFdbEightDataRetirementRangeRevalidatesAndFitsSingleBudget",
     "TestEcFileTree.RealFdbRepairTwentyTwoRetirementsFencePublicationAndRevalidateGc",
+    "TestEcFileTree.RealFdbClosingReadRejectsMixedControlKeysAndRecovers",
+    "TestEcFileTree.RealFdbClosingReadRevalidatesRetirementBeforeAppending",
+    "TestEcV2DrainPersistence.RealFdbReadDrainKeepsOneControlKeyAcrossRetries",
 )
 EXTERNAL_HOST_FENCE_CASES = (
     "TestEcHostFenceNative.ProofIdentityReplayAndRestartRemainImmutable",
