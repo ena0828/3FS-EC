@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "client/ec/EcFilePayload.h"
 #include "fbs/meta/EcFileRange.h"
 
 namespace hf3fs::client::ec::detail {
@@ -14,6 +15,11 @@ struct EcPinnedReadRange {
   std::atomic<uint32_t> storageCalls{}, verifiedPayloadBytes{};
   bool fellBack = false;
   uint16_t rangeQuorumColumns = 0;
+  // A tree session holds the private file allocation and its budget together.
+  // Only the file reader can reclaim it, after local cleanup has completed.
+  EcFilePayload staging;
+  size_t stagingOffset = 0;
+  uint32_t stagedBytes = 0;
   // Only a flat range needs to match a later Meta35 result against Meta43/44.
   std::unique_ptr<const meta::EcRangeStripe> flat;
   uint32_t flatShardBytes = 0;

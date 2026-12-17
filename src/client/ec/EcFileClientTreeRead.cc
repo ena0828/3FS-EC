@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cstring>
 #include <folly/CancellationToken.h>
 
 #include "detail/EcFileClientCore.h"
@@ -150,7 +149,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     }
     const auto &slice = clipped->slices[i];
     const auto &entry = fixed->stripes[i];
-    if (slice.length > output.data.size() - copied) {
+    if (copied > output.data.size() || slice.length > output.data.size() - copied) {
       error.emplace(StatusCode::kDataCorruption);
       break;
     }
@@ -186,6 +185,9 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     const auto logicalLength = entry.slot.logicalLength;
     range->length = slice.offsetInStripe >= logicalLength
                         ? 0 : std::min<uint64_t>(slice.length, logicalLength - slice.offsetInStripe);
+    // A dropped waiter must not release bytes still held by the stripe.
+    range->stagingOffset = copied;
+    range->staging = std::move(output.data);
     auto session = stripe->startPinnedRead(
         {j->record().session.object, pin.stripe, pin.pin, j->record().refreshRequests[i], j->record().releaseRequest},
         std::move(*refresh->read),
@@ -200,15 +202,13 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
         error = std::move(part.error());
       else if ((control.verifyWholeStripe && !part->verifiedWholeStripe) ||
                !same(part->pinned.snapshot, *entry.snapshot) ||
-               part->logicalData.size() != (part->verifiedWholeStripe ? logicalLength : range->length) ||
+               !part->logicalData.empty() || range->stagedBytes != range->length ||
+               range->stagingOffset != copied || range->staging.size() != fixed->readableLength ||
                part->contentSha256 != entry.slot.contentSha256)
         error.emplace(StatusCode::kDataCorruption, "decoded stripe differs from fixed tree slot");
       else {
         output.wholeStripesVerified += part->verifiedWholeStripe;
         if (range->length) {
-          // Empty intervals can start in a hole beyond the stored data.
-          const auto begin = part->verifiedWholeStripe ? range->offset : 0u;
-          std::memcpy(output.data.bytes().data() + copied, part->logicalData.data() + begin, range->length);
           if (output.contiguousDataBytes == copied)
             *output.contiguousDataBytes += range->length;
           else
@@ -224,6 +224,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     }
     if (error) session->cancel();
     co_await folly::coro::co_withCancellation(CancellationToken{}, session->waitLocalCleanup());
+    output.data = std::move(range->staging);
     output.storageBlockCalls += range->storageCalls.load(std::memory_order_relaxed);
     output.verifiedPayloadBytes += range->verifiedPayloadBytes.load(std::memory_order_relaxed);
     output.fallbackStripes += range->fellBack;

@@ -2,6 +2,7 @@
 #include <bitset>
 #include <folly/CancellationToken.h>
 #include <optional>
+#include <span>
 
 #include "NativeEcBlockTransport.h"
 #include "detail/EcStripeClientCore.h"
@@ -146,7 +147,7 @@ struct BlockWork {
   EcBlockRead &reader;
   const EcBlockReadInput initial;
   EcStripeReadOptions options;
-  std::string &logical;
+  std::span<char> logical;
   std::mutex mutex;
   std::optional<Status> error;
   BlockWork(std::shared_ptr<EcStripeClientCore> manager,
@@ -154,7 +155,7 @@ struct BlockWork {
             EcBlockRead &blocks,
             EcBlockReadInput &&fixed,
             EcStripeReadOptions readOptions,
-            std::string &output)
+            std::span<char> output)
       : core(std::move(manager)),
         session(std::move(state)),
         reader(blocks),
@@ -265,11 +266,11 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
                                            RoutedReadTransport &transport,
                                            const EcStripeClientReadState &state,
                                            const EcStripeClientCore &core,
-                                           std::string &output) {
+                                           std::span<char> output) {
   const auto &range = *state.range;
   const auto &manifest = initial.pinned.manifest;
   const uint32_t width = manifest.fragments[0].integrity.wholeLength;
-  output.resize(range.length);
+  if (output.size() != range.length) co_return makeError(StatusCode::kDataCorruption);
   // A stalled systematic target must leave time for the existing degraded
   // reader. All windows share this deadline, including jobs still queued.
   const auto now = std::chrono::steady_clock::now();
@@ -303,7 +304,7 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
       columns[tasks.size()] = block;
       const uint32_t logicalBytes = std::min<uint64_t>(bytes, manifest.logicalLength - (cursor - skip));
       tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, logicalBytes, skip,
-                                     std::span<char>(output).subspan(copied, length),
+                                     output.subspan(copied, length),
                                      {directDeadline, state.stop.getToken()}));
     }
     copied += length;
@@ -333,7 +334,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   Result<meta::AcquireEcReadV2Rsp> acquired = makeError(StatusCode::kInvalidArg);
   if (state->externalRange) {
-    if (!state->suppliedRead) co_return makeError(StatusCode::kDataCorruption, "tree pin lost its supplied read");
+    if (!state->suppliedRead || !state->range)
+      co_return makeError(StatusCode::kDataCorruption, "tree pin lost its supplied read or range");
     acquired = std::move(*state->suppliedRead);
     state->suppliedRead.reset();
   } else {
@@ -407,13 +409,37 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       (state->range->offset >= pinned.manifest.logicalLength ||
        state->range->length > pinned.manifest.logicalLength - state->range->offset))
     co_return makeError(StatusCode::kDataCorruption, "range exceeds pinned logical length");
+  // Each tree session owns the complete file allocation but may write only
+  // this slice. Empty intervals can start beyond the logical end of a stripe.
+  auto *tree = state->externalRange ? state->range.get() : nullptr;
+  std::span<char> slice;
+  if (tree) {
+    auto bytes = tree->staging.bytes();
+    if (tree->flat || tree->stagedBytes || tree->stagingOffset > bytes.size() ||
+        tree->length > bytes.size() - tree->stagingOffset)
+      co_return makeError(StatusCode::kDataCorruption, "invalid private tree read slice");
+    if (tree->length)
+      slice = {reinterpret_cast<char *>(bytes.data() + tree->stagingOffset), tree->length};
+  }
+  // A clipped whole-stripe verification still needs all bytes for its SHA.
+  auto buffer = [&](size_t size) -> std::span<char> {
+    if (tree && size == slice.size()) return slice;
+    output.logicalData.resize(size);
+    return std::span<char>(output.logicalData);
+  };
+  std::span<char> logical;
+  auto markReady = [&] {
+    if (tree) tree->stagedBytes = logical.size();
+    output.readyElapsed = std::chrono::steady_clock::now() - started;
+  };
   ReadColumns required;
   required.set();
   if (state->range && !state->control.verifyWholeStripe && state->range->length < pinned.manifest.logicalLength) {
-    auto direct = co_await readSystematicRange(*initial, *transport, *state, *core, output.logicalData);
+    logical = buffer(state->range->length);
+    auto direct = co_await readSystematicRange(*initial, *transport, *state, *core, logical);
     CO_RETURN_ON_ERROR(direct);
     if (direct->none()) {
-      output.readyElapsed = std::chrono::steady_clock::now() - started;
+      markReady();
       co_return output;
     }
     state->range->fellBack = true;
@@ -424,12 +450,13 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       // The direct reads have joined. A full decode replaces every byte, so
       // release the partial allocation first. Growing a 9 MiB range to a
       // 10 MiB stripe in place can otherwise retain an 18 MiB capacity.
+      logical = {};
       std::string{}.swap(output.logicalData);
     }
   }
   reader = std::make_unique<EcBlockRead>(transport, core->executor, bounds, std::move(counters));
-  if (required.all()) output.logicalData.resize(pinned.manifest.logicalLength);
-  auto work = std::make_shared<BlockWork>(core, state, *reader, std::move(*initial), options, output.logicalData);
+  if (required.all()) logical = buffer(pinned.manifest.logicalLength);
+  auto work = std::make_shared<BlockWork>(core, state, *reader, std::move(*initial), options, logical);
   std::vector<CoTask<void>> tasks;
   tasks.reserve(blocks);
   for (uint32_t block = 0; block != blocks; ++block) {
@@ -443,21 +470,25 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (!required.all()) {
-    output.readyElapsed = std::chrono::steady_clock::now() - started;
+    markReady();
     co_return output;
   }
   std::array<std::string_view, 10> data{};
-  data[0] = output.logicalData;
-  auto actual = meta::computeEcLogicalSha256(data, output.logicalData.size());
+  data[0] = std::string_view(logical.data(), logical.size());
+  auto actual = meta::computeEcLogicalSha256(data, logical.size());
   CO_RETURN_ON_ERROR(actual);
   if (*actual != acquired->contentSha256)
     co_return makeError(StatusCode::kDataCorruption, "logical content SHA mismatch");
-  // Keep the whole verified buffer in its original coordinates. Private
-  // range readers copy the requested slice directly into the file payload.
   output.verifiedWholeStripe = true;
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-  output.readyElapsed = std::chrono::steady_clock::now() - started;
+  if (tree && logical.size() != slice.size()) {
+    // Discard all earlier direct bytes, even when only one column failed.
+    if (!slice.empty()) std::copy_n(logical.data() + tree->offset, slice.size(), slice.data());
+    logical = slice;
+    std::string{}.swap(output.logicalData);
+  }
+  markReady();
   co_return output;
 }
 }  // namespace

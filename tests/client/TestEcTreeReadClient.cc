@@ -5,8 +5,10 @@
 #include <fstream>
 #include <future>
 #include <map>
+#include <new>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
@@ -295,6 +297,7 @@ struct FlatRange {
 struct TreeCalls {
   meta::EcTreeReadRecord record;
   std::optional<meta::AcquireEcReadV2Rsp> data;
+  std::optional<meta::AcquireEcReadV2Rsp> firstData;
   std::atomic<size_t> acquire{0}, refresh{0}, query{0}, release{0}, oldAcquire{0}, oldRelease{0};
   bool unknownFirst = false, missingQuery = false, attachUnexpectedRead = false;
   std::vector<meta::AcquireEcTreeReadReq> acquisitions;
@@ -320,10 +323,11 @@ class TreeService final : public meta::MockMetaService {
     rsp.record = calls_->record;
     if (req.stripeIndex) {
       ++calls_->refresh;
-      if (*req.stripeIndex >= calls_->record.stripeCount || !calls_->data ||
-          calls_->data->manifest.stripe != calls_->record.stripes[*req.stripeIndex].slot.stripe)
+      const auto &read = *req.stripeIndex == 0 && calls_->firstData ? calls_->firstData : calls_->data;
+      if (*req.stripeIndex >= calls_->record.stripeCount || !read ||
+          read->manifest.stripe != calls_->record.stripes[*req.stripeIndex].slot.stripe)
         co_return makeError(StatusCode::kInvalidArg);
-      rsp.read = calls_->data;
+      rsp.read = read;
     } else {
       ++calls_->acquire;
       if (calls_->unknownFirst && calls_->acquire == 1) co_return makeError(TransactionCode::kMaybeCommitted);
@@ -419,6 +423,10 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   std::map<uint64_t, storage::EcCodec::Shards> flatShards;
   std::shared_ptr<folly::coro::Baton> hold;
   std::promise<void> entered;
+  unsigned holdAt = 1;
+  enum class LastFault { None, Allocation, Unexpected };
+  LastFault lastFault = LastFault::None;
+  std::atomic<unsigned> throws{0};
   std::atomic<unsigned> active{0}, calls{0}, mask{0};
   std::atomic<unsigned> transportMask{0}, payloadBytes{0}, columns{0};
   std::mutex tagMutex;
@@ -434,11 +442,16 @@ class TreeStorage final : public storage::client::StorageClientInMem {
                            control.transport == EcStorageTransportPolicy::RdmaOnly ? 2u : 4u);
     ++active;
     SCOPE_EXIT { --active; };
-    if (++calls == 1 && hold) {
+    if (++calls == holdAt && hold) {
       entered.set_value();
       co_await *hold;
     }
     const auto &req = wire.request;
+    if (req.identity.stripe == 2 && lastFault != LastFault::None) {
+      ++throws;
+      if (lastFault == LastFault::Allocation) throw std::bad_alloc{};
+      throw std::runtime_error("controlled final Data block failure");
+    }
     if (provisionalTags) {
       std::lock_guard lock(tagMutex);
       provisionalTags->insert(req.tag.clientId.uuid);
@@ -548,6 +561,31 @@ class TestEcTreeReadClient : public ::testing::Test {
     slot.contentSha256 = read.contentSha256;
     r.stripes[index].snapshot = read.snapshot;
     ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), r));
+  }
+  // Prefix in Data, a seven-byte logical hole, one sparse stripe and a
+  // second Data leaf. A nonzero lastBytes stops within that leaf.
+  void privateDelivery(std::string &expected, uint32_t lastBytes = 0, uint32_t width = 8192) {
+    const uint32_t stripe = 10 * width, offset = stripe - 113;
+    std::string first(stripe - 7, 'A'), last(width + 19, 'B');
+    for (size_t i = 0; i < first.size(); ++i) first[i] = char((13 * i + 7) % 251);
+    for (size_t i = 0; i < last.size(); ++i) last[i] = char((31 * i + 23) % 251);
+    expected = first.substr(offset);
+    expected.resize(113 + stripe, '\0');
+    expected += last;
+    expected.append(23, '\0');
+    const auto eof = offset + expected.size();
+    if (lastBytes) {
+      ASSERT_LT(lastBytes, last.size());
+      expected.resize(113 + stripe + lastBytes);
+    }
+    ASSERT_NO_FATAL_FAILURE(create(offset, expected.size() + (lastBytes ? 0 : 41), eof, width));
+    ASSERT_NO_FATAL_FAILURE(installData(first, 0));
+    calls_->firstData = std::move(calls_->data);
+    storage_->flatShards.emplace(0, std::move(storage_->shards));
+    ASSERT_NO_FATAL_FAILURE(installData(last, 2));
+    storage_->flatShards.emplace(2, std::move(storage_->shards));
+    storage_->missingMask = 0;
+    ASSERT_EQ(calls_->record.readableLength, expected.size());
   }
   void makeRead(meta::AcquireEcReadV2Rsp &read, uint64_t stripe, Uuid pin, std::string_view logical, uint32_t width) {
     auto encoded = storage::EcCodec::encode(logical, width);
@@ -1361,6 +1399,127 @@ TEST_F(TestEcTreeReadClient, DataUsesNativeQuorumParityAndZeroFillsLogicalTail) 
   EXPECT_EQ(calls_->oldRelease, 0);
 }
 
+TEST_F(TestEcTreeReadClient, PrivateDeliveryClipsEofAndKeepsIndependentChargesAfterRelease) {
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(privateDelivery(expected));
+  auto direct = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(direct);
+  EXPECT_FALSE(direct->contiguousDataBytes.has_value());
+  EXPECT_EQ(direct->wholeStripesVerified, 1u);
+  EXPECT_EQ(direct->fallbackStripes, 0u);
+  EXPECT_EQ(client_->payloadBytes(), expected.size());
+  auto forced = control();
+  forced.verifyWholeStripe = true;
+  auto full = blockingWait(client_->readTree(journal_, forced));
+  ASSERT_OK(full);
+  EXPECT_EQ(full->wholeStripesVerified, 2u);
+  EXPECT_FALSE(full->contiguousDataBytes.has_value());
+  EXPECT_NE(direct->data.bytes().data(), full->data.bytes().data());
+  EXPECT_EQ(client_->payloadBytes(), 2 * expected.size());
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->refresh, 4u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(calls_->release, 1u);
+  for (auto *part : {&direct->data, &full->data}) {
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(part->bytes().data()), part->size()), expected);
+  }
+  direct->data = std::move(full->data);
+  EXPECT_EQ(client_->payloadBytes(), expected.size());
+  EXPECT_EQ(full->data.size(), 0u);
+  direct->data = EcFilePayload{};
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+}
+
+TEST_F(TestEcTreeReadClient, PrivateDeliveryFailsLastLogicalDigestWithoutReturningEarlierBytes) {
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(privateDelivery(expected));
+  auto &digest = calls_->record.stripes[2].slot.contentSha256;
+  digest[0] ^= 1;
+  calls_->data->contentSha256 = digest;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kDataCorruption);
+  EXPECT_EQ(calls_->refresh, 2u);
+  EXPECT_GT(storage_->calls.load(), 1u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(calls_->release, 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, PrivateDeliveryJoinsCancellationBeforeRetryOnSameRange) {
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(privateDelivery(expected, 8192 - 17));
+  storage_->holdAt = 2;
+  storage_->hold = std::make_shared<folly::coro::Baton>();
+  auto entered = storage_->entered.get_future();
+  CancellationSource stop;
+  auto options = control();
+  options.cancellation = stop.getToken();
+  auto read = client_->readTree(journal_, options);
+  EXPECT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_EQ(calls_->refresh, 2u);
+  EXPECT_EQ(client_->payloadBytes(), expected.size());
+  {
+    // The suspended read must keep its whole charge, including the hole.
+    auto extra = client_->allocatePayload(EcFilePayloadBudget::limitBytes() - expected.size() + 1);
+    EXPECT_FALSE(extra);
+    if (!extra) EXPECT_EQ(extra.error().code(), StorageClientCode::kResourceBusy);
+  }
+  auto early = client_->releaseTree(journal_, control());
+  stop.requestCancellation();
+  storage_->hold->post();
+  ASSERT_ERROR(blockingWait(std::move(early)), StorageClientCode::kResourceBusy);
+  ASSERT_ERROR(blockingWait(std::move(read)), StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_FALSE(client_->localJoinUnconfirmed());
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(calls_->release, 0u);
+  auto retry = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(retry);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(retry->data.bytes().data()), retry->data.size()), expected);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(retry->storageBlockCalls, 2u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
+TEST_F(TestEcTreeReadClient, PrivateDeliveryRejectsLateStaleAndBothThrowingBlockExits) {
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(privateDelivery(expected, 8192 - 17));
+  // Only the last Data leaf uses shard zero. Its predecessor reads shard nine.
+  storage_->staleMask = 1;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StatusCode::kTokenStale);
+  EXPECT_EQ(storage_->calls.load(), 2u);
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  storage_->staleMask = 0;
+  for (auto fault : {TreeStorage::LastFault::Allocation, TreeStorage::LastFault::Unexpected}) {
+    storage_->lastFault = fault;
+    auto result = blockingWait(client_->readTree(journal_, control()));
+    const auto code = fault == TreeStorage::LastFault::Allocation ? StatusCode::kNotEnoughMemory : StatusCode::kIOError;
+    ASSERT_ERROR(result, code);
+    EXPECT_EQ(client_->payloadBytes(), 0u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+    EXPECT_FALSE(client_->localJoinUnconfirmed());
+    EXPECT_TRUE(journal_->latest()->localComplete);
+    EXPECT_FALSE(journal_->latest()->dataReady);
+  }
+  EXPECT_EQ(storage_->throws.load(), 2u);
+  EXPECT_EQ(calls_->release, 0u);
+  storage_->lastFault = TreeStorage::LastFault::None;
+  auto retry = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(retry);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(retry->data.bytes().data()), retry->data.size()), expected);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->refresh, 8u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+}
+
 TEST_F(TestEcTreeReadClient, SmallUnalignedRangeReadsOnlyTwoIntersectingAuthenticatedBlocks) {
   constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
   constexpr uint32_t width = block + 13;
@@ -1398,6 +1557,38 @@ TEST_F(TestEcTreeReadClient, SmallUnalignedRangeReadsOnlyTwoIntersectingAuthenti
   EXPECT_EQ(storage_->payloadBytes.load(), 13 + block + full->verifiedPayloadBytes);
   EXPECT_EQ(calls_->acquire, 1u);
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, selected)));
+}
+
+TEST_F(TestEcTreeReadClient, PrivateDeliveryRecoversOneColumnOrVerifiesWholeAfterSparsePrefix) {
+  constexpr uint32_t width = 2 * storage::kEcIntegrityBlockBytes + 23;
+  std::string expected;
+  // The final interval includes all of shard 0 and 13 of the 19 data bytes
+  // in shard 1. Its file offset includes two different kinds of holes.
+  ASSERT_NO_FATAL_FAILURE(privateDelivery(expected, width + 13, width));
+  auto options = control();
+  options.recoverReadBlocks = true;
+  for (const bool corrupt : {false, true}) {
+    SCOPED_TRACE(corrupt);
+    // An unavailable second shard needs only column 0. A bad block must
+    // instead force a full decode and logical SHA before clipping the data.
+    storage_->missingMask = corrupt ? 0 : 2;
+    storage_->corruptMask = corrupt ? 2 : 0;
+    auto read = blockingWait(client_->readTree(journal_, options));
+    ASSERT_OK(read);
+    ASSERT_EQ(read->data.size(), expected.size());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()), expected);
+    EXPECT_FALSE(read->contiguousDataBytes.has_value());
+    EXPECT_EQ(read->fallbackStripes, 1u);
+    EXPECT_EQ(read->rangeQuorumColumns, corrupt ? 0u : 1u);
+    EXPECT_EQ(read->wholeStripesVerified, corrupt ? 1u : 0u);
+    EXPECT_EQ(client_->payloadBytes(), expected.size());
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  EXPECT_EQ(calls_->acquire, 1u);
+  EXPECT_EQ(calls_->refresh, 4u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(calls_->release, 1u);
 }
 
 TEST_F(TestEcTreeReadClient, ReadCrossesIntegrityBoundaryAndZeroFillsPastLogicalTail) {
