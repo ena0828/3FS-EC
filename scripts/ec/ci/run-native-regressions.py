@@ -189,6 +189,7 @@ CLIENT_MANDATORY |= {
     "TestEcBlockRead.ReplacingOwnedBlocksDiscardsOriginalStorage",
     "TestEcBlockRead.ReplacingInternalSelectionDiscardsOriginalStorage",
     "TestEcBlockRead.QuorumFirstHedgesTwoStalledSourcesAndJoinsThem",
+    "TestEcBlockRead.ConcurrentCloseRetainsThreeOperationsThroughReentrantCancellation",
     "TestEcStripeClient.ForegroundReadPreservesPinnedIndicesAndPrioritizesRoutableData",
     "TestEcStripeClient.ReadBlockAssemblyMatchesOriginalForEverySurvivorSetAndPartialTail",
     "TestEcStripeClient.DirectBlockRejectsNonzeroPaddingAndMalformedQuorums",

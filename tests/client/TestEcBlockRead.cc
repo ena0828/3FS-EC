@@ -593,6 +593,83 @@ TEST(TestEcBlockRead, RejectsChangedScopeInstanceDescriptorAndRangeBeforeDispatc
   EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 0);
 }
 
+class PendingCloseReads final : public EcBlockReadTransport {
+ public:
+  EcBlockRead *owner = nullptr;
+  std::atomic<unsigned> entered{0}, cancelled{0}, charged{0};
+  folly::coro::Baton release;
+
+  CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req, EcReadControl control) override {
+    folly::CancellationCallback stopped(control.cancellation, [this] {
+      // Synchronous re-entry must not acquire a lock held by the closer.
+      auto snap = owner->snapshot();
+      if (snap.activeOperations == 3 && snap.activeRequests == 33 && snap.reservedPayloadBytes == 3 * 12 * 128)
+        ++charged;
+      ++cancelled;
+    });
+    ++entered;
+    // A dispatched request can still own buffers after cancellation.
+    co_await release;
+    co_return makeError(StorageClientCode::kRequestCanceled);
+  }
+};
+
+TEST(TestEcBlockRead, ConcurrentCloseRetainsThreeOperationsThroughReentrantCancellation) {
+  folly::CPUThreadPoolExecutor pool(1);
+  auto transport = std::make_shared<PendingCloseReads>();
+  EcBlockRead reader(transport, pool, {});
+  transport->owner = &reader;
+  std::atomic<unsigned> started{0}, returned{0};
+  auto close = [&]() -> CoTask<void> {
+    ++started;
+    co_await reader.close();
+    ++returned;
+  };
+  folly::coro::AsyncScope waiting;
+  bool joined = false;
+  SCOPE_EXIT {
+    transport->release.post();
+    if (!joined) blockingWait(waiting.joinAsync());
+    blockingWait(reader.close());
+  };
+  auto opt = options(30s);
+  opt.hedgeAfter = 20s;
+  auto a = reader.start(input(), opt);
+  auto b = reader.start(input(), opt);
+  auto c = reader.start(input(), opt);
+  ASSERT_TRUE(a && b && c);
+  const auto until = [](auto predicate) {
+    const auto expiry = Clock::now() + 5s;
+    while (!predicate() && Clock::now() < expiry) std::this_thread::sleep_for(1ms);
+    return predicate();
+  };
+  ASSERT_TRUE(until([&] { return transport->entered == 33; }));
+  waiting.add(close().scheduleOn(&pool));
+  waiting.add(close().scheduleOn(&pool));
+  ASSERT_TRUE(until([&] {
+    return started == 2 && transport->cancelled == 33 && a->ready() && b->ready() && c->ready();
+  }));
+  EXPECT_EQ(transport->charged.load(), 33);
+  EXPECT_EQ(returned.load(), 0);
+  EXPECT_FALSE(reader.start(input(), options()));
+  for (auto *handle : {&*a, &*b, &*c}) {
+    auto value = blockingWait(handle->takeReady());
+    ASSERT_FALSE(value);
+    EXPECT_EQ(value.error().code(), StorageClientCode::kRequestCanceled);
+    EXPECT_FALSE(handle->localCleanupComplete());
+  }
+  EXPECT_EQ(reader.snapshot().reservedPayloadBytes, 3 * 12 * 128);
+  transport->release.post();
+  blockingWait(waiting.joinAsync());
+  joined = true;
+  EXPECT_EQ(returned.load(), 2);
+  EXPECT_TRUE(a->localCleanupComplete() && b->localCleanupComplete() && c->localCleanupComplete());
+  const auto final = reader.snapshot();
+  EXPECT_EQ(final.activeOperations, 0);
+  EXPECT_EQ(final.activeRequests, 0);
+  EXPECT_EQ(final.reservedPayloadBytes, 0);
+}
+
 TEST(TestEcBlockRead, CancelAndAbandonedOutputKeepRequestsUntilLocalJoin) {
   folly::CPUThreadPoolExecutor executor(2);
   auto transport = std::make_shared<BlockTransport>();

@@ -16,7 +16,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <vector>
 
 #include "common/utils/BoundedQueue.h"
 #include "common/utils/Coroutine.h"
@@ -129,6 +128,9 @@ class EcQuorumRead {
     std::array<std::optional<Result<Response>>, 12> responses;
     std::optional<Result<Selection>> result;
     bool resultTaken = false;
+    // Used exclusively by the elected closer. Retain a stable snapshot
+    // without allocating or calling cancellation callbacks under mutex_.
+    std::shared_ptr<State> nextToCancel;
     folly::coro::Baton ready, cleaned;
     std::shared_ptr<EcReadReservation> reservation;
     size_t shardBytes = 0;
@@ -244,22 +246,28 @@ class EcQuorumRead {
     }
   }
   CoTask<void> close() {
-    std::vector<std::shared_ptr<State>> states;
+    std::shared_ptr<State> pending;
     bool first = false;
     {
       std::lock_guard lock(mutex_);
       first = !closing_;
       if (first) {
-        states.reserve(active_.size());
-        for (const auto &entry : active_) states.push_back(entry.second);
         closing_ = true;
+        for (const auto &entry : active_) {
+          entry.second->nextToCancel = std::move(pending);
+          pending = entry.second;
+        }
       }
     }
     if (!first) {
       co_await closed_;
       co_return;
     }
-    for (const auto &state : states) state->stop.requestCancellation();
+    while (pending) {
+      auto state = std::move(pending);
+      pending = std::move(state->nextToCancel);
+      state->stop.requestCancellation();
+    }
     co_await operations_.joinAsync();
     closed_.post();
   }

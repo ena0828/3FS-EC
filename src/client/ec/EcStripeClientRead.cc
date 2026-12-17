@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <bitset>
 #include <folly/CancellationToken.h>
+#include <optional>
 
 #include "NativeEcBlockTransport.h"
 #include "detail/EcStripeClientCore.h"
@@ -325,7 +326,8 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
 
 CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core,
                                         std::shared_ptr<EcStripeClientReadState> state,
-                                        std::unique_ptr<EcBlockRead> &reader) {
+                                        std::unique_ptr<EcBlockRead> &reader,
+                                        std::optional<CoTask<void>> &closeReader) {
   const auto started = std::chrono::steady_clock::now();
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
@@ -433,6 +435,9 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   for (uint32_t block = 0; block != blocks; ++block) {
     if (required.test(block)) tasks.push_back(blockOwned(work, block));
   }
+  // The block tasks are lazy. If allocating the close coroutine fails now,
+  // none of them has entered start(), so no AsyncScope needs a join.
+  closeReader.emplace(reader->close());
   co_await folly::coro::collectAllWindowed(std::move(tasks), core->limits.readBlocks);
   if (work->error) co_return makeError(*work->error);
   CO_RETURN_ON_ERROR(core->active(state->control));
@@ -495,11 +500,13 @@ Result<EcStripeReadSession> EcStripeClientCore::startRead(EcStripePinIds pin,
 CoTask<void> EcStripeClientCore::readOwned(std::shared_ptr<EcStripeClientCore> core,
                                            std::shared_ptr<EcStripeClientReadState> state) {
   std::unique_ptr<EcBlockRead> reader;
+  std::optional<CoTask<void>> closeReader;
   folly::CancellationCallback managerStop(core->stop.getToken(), [state] { state->stop.requestCancellation(); });
   folly::CancellationCallback callerStop(state->control.cancellation, [state] { state->stop.requestCancellation(); });
   std::optional<Result<EcStripeReadOutput>> ready;
   try {
-    ready.emplace(co_await folly::coro::co_withCancellation(CancellationToken{}, readReady(core, state, reader)));
+    ready.emplace(
+        co_await folly::coro::co_withCancellation(CancellationToken{}, readReady(core, state, reader, closeReader)));
     if (*ready) {
       const auto capacity = (*ready)->logicalData.capacity();
       if (capacity > state->reservation->bytes)
@@ -517,7 +524,7 @@ CoTask<void> EcStripeClientCore::readOwned(std::shared_ptr<EcStripeClientCore> c
     state->result.emplace(std::move(*ready));
   }
   state->ready.post();
-  if (reader) co_await folly::coro::co_withCancellation(CancellationToken{}, reader->close());
+  if (closeReader) co_await folly::coro::co_withCancellation(CancellationToken{}, std::move(*closeReader));
   reader.reset();
   // Decoders are joined and every late request has released its payload before
   // the remaining reservation is released. Ready output retains its own lease.
