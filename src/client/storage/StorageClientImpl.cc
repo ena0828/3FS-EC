@@ -1074,6 +1074,9 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
     if (requestCtx.requestTimeout <= Duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     options.timeout = requestCtx.requestTimeout;
     options.firstWrite = std::make_shared<EcQueuedSend>(*control, requestCtx.legacyEcDeadline);
+    // A matching activation refusal cleared the previous dispatch. Refuse
+    // locally before marking a second attempt as potentially durable.
+    if (control->workerWindow && !control->workerWindow->active()) co_return makeError(StatusCode::kAuthenticationFail);
   }
   // Once invoked, a communication failure cannot prove that the server did
   // not commit. Return this attempt directly; do not try another address.

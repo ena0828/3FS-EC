@@ -17,7 +17,8 @@ class EcQueuedSend final : public net::FirstWriteBudget {
   explicit EcQueuedSend(const EcRequestControl &control, const EcHelperDeadline *legacy = nullptr)
       : deadline_(control.deadline),
         cancellation_(control.cancellation),
-        boot_(control.helperBootDeadlineMicros) {
+        boot_(control.helperBootDeadlineMicros),
+        worker_(control.workerWindow) {
     if (legacy) legacy_ = *legacy;
   }
   explicit EcQueuedSend(const EcHelperDeadline &budget)
@@ -42,6 +43,7 @@ class EcQueuedSend final : public net::FirstWriteBudget {
       left = std::min(left, Duration(milliseconds(legacy_->localWallDeadline - wall)));
     }
     if (cancellation_.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    if (worker_ && !worker_->active()) return makeError(StatusCode::kAuthenticationFail);
     return left;
   }
 
@@ -50,6 +52,7 @@ class EcQueuedSend final : public net::FirstWriteBudget {
   CancellationToken cancellation_;
   std::optional<uint64_t> boot_;
   std::optional<EcHelperDeadline> legacy_;
+  std::optional<EcWorkerWindow> worker_;
 };
 
 }  // namespace hf3fs::storage::client
