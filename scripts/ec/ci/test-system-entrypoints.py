@@ -154,7 +154,12 @@ class SystemEntrypoints(unittest.TestCase):
                          "client/TestEcTreeReadClient.cc"):
                 fixture = source / "tests" / path
                 self.assertEqual(report["inputs_sha256"][str(fixture)], regression.digest(fixture))
+            for path in ("common/net/IOWorker.cc", "common/net/TransportPool.cc", "common/net/TransportPool.h",
+                         "client/ec/detail/EcQuorumRead.h"):
+                implementation = source / "src" / path
+                self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
             for path in ("ec_stage/EcStagingEngine.cc", "ec_codec/EcContribution.h", "ec_repair/EcRepairPlan.cc",
+                         "ec_rmw/NativeEcRmwIo.h", "ec_rmw/NativeEcRmwIo.cc",
                          "ec_helper/EcHelperProofActivation.h", "service/EcHelperOperator.cc",
                          "service/EcHelperDirectOperator.cc"):
                 implementation = source / "src/storage" / path
