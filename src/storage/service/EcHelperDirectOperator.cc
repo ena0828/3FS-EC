@@ -149,11 +149,13 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(activation);
     // Recheck every grant and predecessor lifetime after waits without
     // rehashing the authenticated packet or descriptor.
-    const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
-      RETURN_ON_ERROR(checkTarget());
-      const auto now = sampled ? *sampled : ecAuthorizationNow_();
+    const auto checkAt = [&](uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now));
       return frame.current(now);
+    };
+    const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      RETURN_ON_ERROR(checkTarget());
+      return checkAt(sampled ? *sampled : ecAuthorizationNow_());
     };
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
@@ -366,7 +368,12 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     };
     CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
         ecAuthorizationNow_, finalProof, check));
-    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(result.finalStamp, ecAuthorizationNow_(), check));
+    const auto finalFences = [&]() -> Result<Void> {
+      RETURN_ON_ERROR(checkTarget());
+      return ticket->checkExecution();
+    };
+    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
+        result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
     co_return result;
   };
   try {

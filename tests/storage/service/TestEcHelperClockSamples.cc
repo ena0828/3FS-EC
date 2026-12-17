@@ -545,6 +545,46 @@ TEST(TestEcHelperClockSamples, ActivationWaitHasABoundAndReturnsItsSlotOnCancell
   ++held;
 }
 
+TEST(TestEcHelperClockSamples, FinalHandoffSamplesAfterLocalFencesAndPreservesTheDeadline) {
+  const auto boot = ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  auto budget = EcHelperDeadline::fromBootDeadline(*boot + 10'000'000);
+  ASSERT_TRUE(budget);
+  EcHelperDirectStamp stamp;
+  stamp.issuedAtSeconds = 1002;
+  stamp.expiresAtSeconds = 1003;
+  for (uint64_t after : {1001u, 1002u, 1003u}) {
+    SCOPED_TRACE(after);
+    uint64_t current = 1002;
+    size_t samples = 0, checked = 0;
+    const auto clock = [&] { ++samples; return current; };
+    const auto fences = [&]() -> Result<Void> {
+      // Advance to expiry or step back while waiting for the local locks.
+      EXPECT_EQ(samples, 0u);
+      current = after;
+      return Void{};
+    };
+    const auto live = [&](uint64_t now) -> Result<Void> {
+      EXPECT_EQ(now, after);
+      ++checked;
+      return Void{};
+    };
+    const auto result = ec_helper_detail::recheckFinalHandoff(stamp, *budget, clock, fences, live);
+    EXPECT_EQ(samples, 1u);
+    EXPECT_EQ(checked, 1u);
+    EXPECT_EQ(bool(result), after == 1002);
+    if (!result) EXPECT_EQ(result.error().code(), StatusCode::kAuthenticationFail);
+  }
+  const auto clock = [] { return uint64_t{1002}; };
+  const auto active = [](uint64_t) -> Result<Void> { return Void{}; };
+  const auto expired = [&]() -> Result<Void> {
+    budget->localDeadline = EcHelperDeadline::Clock::now();
+    return Void{};
+  };
+  ASSERT_ERROR(ec_helper_detail::recheckFinalHandoff(stamp, *budget, clock, expired, active),
+               StorageClientCode::kTimeout);
+}
+
 TEST(TestEcHelperClockSamples, FrozenProofClockStopsAtTheObservationHorizon) {
   const auto boot = ecHelperBootMicros();
   ASSERT_TRUE(boot);

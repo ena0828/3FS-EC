@@ -30,12 +30,17 @@ struct EcHelperProofActivation {
 };
 
 namespace ec_helper_detail {
-// The caller still owns the immutable result it signed or verified. Only
-// recheck its lifetime, using the same authorization sample as the source,
-// predecessor and ticket checks. This cannot authenticate a new result.
-template <class Stamp, class CheckLive>
-Result<Void> recheckFinalHandoff(const Stamp &stamp, uint64_t now, const CheckLive &checkLive) {
-  RETURN_ON_ERROR(checkLive(now));
+// The caller owns the authenticated, immutable result. Route and ticket
+// checks may wait on locks. Take one authorization sample after both, then
+// check the source, predecessor and final stamp at that same instant.
+template <class Stamp, class CheckFences, class CheckAt>
+Result<Void> recheckFinalHandoff(const Stamp &stamp, const EcHelperDeadline &budget,
+                                 const std::function<uint64_t()> &clock, const CheckFences &checkFences,
+                                 const CheckAt &checkAt) {
+  RETURN_ON_ERROR(checkFences());
+  const auto now = clock();
+  if (budget.expired()) return makeError(StorageClientCode::kTimeout);
+  RETURN_ON_ERROR(checkAt(now));
   if (now < stamp.issuedAtSeconds || now >= stamp.expiresAtSeconds)
     return makeError(StatusCode::kAuthenticationFail, "helper final proof is outside its lifetime");
   return Void{};

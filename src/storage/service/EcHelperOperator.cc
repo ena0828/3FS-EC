@@ -143,11 +143,13 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       }
     };
     std::optional<Lifetime> incomingWindow;
-    const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
-      RETURN_ON_ERROR(checkTarget());
-      const auto now = sampled ? *sampled : ecAuthorizationNow_();
+    const auto checkAt = [&](uint64_t now) -> Result<Void> {
       if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(now));
       return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
+    };
+    const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
+      RETURN_ON_ERROR(checkTarget());
+      return checkAt(sampled ? *sampled : ecAuthorizationNow_());
     };
     CO_RETURN_ON_ERROR(validate());
     const auto predecessor = [&](uint64_t now, uint64_t) {
@@ -251,7 +253,12 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
                                                                 ecAuthorizationNow_, finalProof, check));
     }
-    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(result.finalStamp, ecAuthorizationNow_(), check));
+    const auto finalFences = [&]() -> Result<Void> {
+      RETURN_ON_ERROR(checkTarget());
+      return ticket->checkExecution();
+    };
+    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
+        result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
     // Owned response construction and the last route/expiry checks happen
     // before ticket destruction. No response is a drain or publication proof.
     co_return result;
