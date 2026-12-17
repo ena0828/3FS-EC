@@ -765,6 +765,73 @@ TEST_F(TestEcFileTree, RealFdbTreeReadFreshAcquireKeepsLastFragmentConflict) {
   EXPECT_EQ(closed->state, EcFileSessionState::Closed);
 }
 
+void checkConcurrentRangeReceipts(Fixture &f,
+                                  SourcePinTargetFixture &target,
+                                  const EcTreeReadIntent &intent,
+                                  const std::array<Uuid, 8> &revocations,
+                                  size_t last) {
+  using Action = storage::EcScopeControlAction;
+  using Key = storage::EcScopeControlKey;
+  ASSERT_GT(last, 0u);
+  auto load = [&](size_t n) { return runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, n); }); };
+  auto firstPin = load(0);
+  auto lastPin = load(last);
+  ASSERT_OK(firstPin);
+  ASSERT_OK(lastPin);
+  const auto path = target.keys.path() / "other.key";
+  std::ofstream(path.string(), std::ios::binary) << std::string(32, 'L');
+  ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+  auto loaded = Key::loadFile(path.string());
+  ASSERT_OK(loaded);
+  const std::shared_ptr<const Key> other(std::move(*loaded));
+  auto second = storage::EcScopeControlExecutor::create(other, target.authority,
+      lastPin->identity.endpoints.endpoints[0].placement.node, [] { return uint64_t{1700000001}; });
+  ASSERT_OK(second);
+  auto request = EcV2DrainCatalog::makeRequest(*lastPin, 0, Action::Revoke, *other, 1700000000);
+  ASSERT_OK(request);
+  auto reply = blockingWait((*second)->execute(Action::Revoke, *request, target.physical[0]));
+  ASSERT_OK(reply);
+  auto ack = EcVerifiedDrainAck::verify(*other, *lastPin, 0, *request, *reply);
+  ASSERT_OK(ack);
+  ASSERT_ERROR(EcVerifiedDrainAck::verify(*target.key, *lastPin, 0, *request, *reply),
+               StatusCode::kAuthenticationFail);
+  auto append = [&](Tx &t) { return TreeReads::recordVerifiedAck(t, intent, last, *other, *ack); };
+  auto restart = [&](const Key &key) {
+    return runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations, &key); });
+  };
+
+  // Each transaction sees an empty range. They write different pin keys.
+  auto raw = f.engine->createReadWriteTransaction();
+  ASSERT_TRUE(raw);
+  Tx pending(*raw, TreeReads::transactionProfile(), Tx::SourceAccountReads::BoundedSpan);
+  ASSERT_OK(blockingWait(append(pending)));
+  ASSERT_GT(pending.usage().mutationBytes, 0u);
+  ASSERT_NO_FATAL_FAILURE(recordTreeAck(f, target, intent, *firstPin, 0, 0));
+  auto commit = blockingWait(pending.commit());
+  if (commit) {
+    auto left = load(0);
+    auto right = load(last);
+    ASSERT_OK(left);
+    ASSERT_OK(right);
+    ASSERT_TRUE(left->observations[0]);
+    ASSERT_TRUE(right->observations[0]);
+    ASSERT_TRUE(same(right->observations[0]->ack, *reply));
+    FAIL() << "two independent first receipts committed incompatible range evidence";
+  }
+  ASSERT_ERROR(commit, TransactionCode::kConflict);
+  ASSERT_ERROR(runTreeRead(f, append), StatusCode::kAuthenticationFail);
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_ERROR(restart(*other), StatusCode::kAuthenticationFail);
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto untouched = load(last);
+  ASSERT_OK(untouched);
+  ASSERT_TRUE(same(*untouched, *lastPin));
+  ASSERT_OK(restart(*target.key));
+  ASSERT_EQ(f.lastUsage.mutationBytes, 0u);
+  // The caller now completes every pin, including the real target already
+  // closed for the losing transaction, and checks each allocation count.
+}
+
 TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudget) {
   struct Shape {
     uint32_t shardBytes;
@@ -948,6 +1015,10 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
     for (size_t n = 0; n < shape.stripes; ++n) revocations[n] = Uuid::random();
     ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::startClosing(t, intent, target.authority, revocations); }));
     remember();
+    ASSERT_NO_FATAL_FAILURE(checkConcurrentRangeReceipts(f, target, intent, revocations, last));
+    remember();
+    RecordProperty(prefix + "restart_read_bytes", std::to_string(f.lastUsage.readBytes));
+    RecordProperty(prefix + "restart_keys", std::to_string(f.lastUsage.keyOperations));
     for (size_t n = 0; n < shape.stripes; ++n) {
       auto drain = runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, n); });
       ASSERT_OK(drain);
@@ -958,6 +1029,11 @@ TEST_F(TestEcFileTree, RealFdbEightDataRangeFitsExplicitMeasuredTransactionBudge
                        StatusCode::kTokenStale);
         ASSERT_NO_FATAL_FAILURE(recordTreeAck(f, target, intent, *drain, n, endpoint));
         remember();
+        if (n == last && endpoint < 2) {
+          const auto metric = prefix + (endpoint == 0 ? "first_receipt_" : "next_receipt_");
+          RecordProperty(metric + "read_bytes", std::to_string(f.lastUsage.readBytes));
+          RecordProperty(metric + "keys", std::to_string(f.lastUsage.keyOperations));
+        }
       }
     }
     auto released = runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, *target.key); });
