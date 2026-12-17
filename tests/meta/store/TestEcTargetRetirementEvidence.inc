@@ -48,6 +48,218 @@ Result<EcTargetRetirementRecord> retireTestTarget(Fixture &f,
   return record;
 }
 
+// Use a different executor on the same target instances. The authority,
+// endpoint set, revision and revocation remain fixed across the key change.
+enum class ReadKeyChange { Sequential, Concurrent, Retirement };
+
+void checkClosingReadKeyChange(ReadKeyChange mode) {
+  SCOPED_TRACE(static_cast<int>(mode));
+  using Key = storage::EcScopeControlKey;
+  using Executor = storage::EcScopeControlExecutor;
+  using Action = storage::EcScopeControlAction;
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  SourcePinTargetFixture target;
+  ASSERT_NO_FATAL_FAILURE(target.initialize(*metadata));
+  auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
+  ASSERT_OK(slot);
+  auto root = f.root();
+  ASSERT_OK(root);
+  auto edit = f.edit(*root);
+  edit.replacement = *slot;
+  edit.visibleLength = slot->logicalLength;
+  ASSERT_OK(f.apply(edit, true));
+  auto opening = openTreeRead(f);
+  ASSERT_OK(opening);
+  auto intent = treeReadIntent(f, *opening, 0, 1);
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::acquire(t, intent); }));
+  ASSERT_OK(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }));
+  auto close = runTreeRead(f, [&](Tx &t) {
+    return EcFileSessionCatalog::close(t, f.birth.object, opening->session, opening->owner);
+  });
+  ASSERT_OK(close);
+  ASSERT_EQ(close->state, EcFileSessionState::Closing);
+  ASSERT_EQ(close->activeReadRanges, 1u);
+  std::array<Uuid, 8> revocations{};
+  revocations[0] = Uuid::random();
+  auto begin = [&](const Key &key) {
+    return runTreeRead(f, [&](Tx &t) {
+      return TreeReads::startClosing(t, intent, target.authority, revocations, &key);
+    });
+  };
+  ASSERT_OK(begin(*target.key));
+  auto reload = [&] { return runTreeRead(f, [&](Tx &t) { return TreeReads::closingSource(t, intent, 0); }); };
+  auto source = reload();
+  ASSERT_OK(source);
+  ASSERT_EQ(source->identity.endpoints.count, 12u);
+  auto scan = [&](const Key &key) {
+    return runTreeRead(f, [&](Tx &t) {
+      return ec_tree_detail::recordRangeRetirements(t, intent, 0, source->identity, key);
+    });
+  };
+  auto finish = [&](const Key &key) {
+    return runTreeRead(f, [&](Tx &t) { return TreeReads::finishRelease(t, intent, key); });
+  };
+  auto controls = [&](const Key &key, Executor &executor, size_t first, size_t end,
+                      std::vector<EcVerifiedDrainAck> &result) {
+    for (size_t n = first; n < end; ++n) {
+      auto request = EcV2DrainCatalog::makeRequest(*source, n, Action::Revoke, key, 1700000000);
+      ASSERT_OK(request);
+      auto ack = blockingWait(executor.execute(Action::Revoke, *request, target.physical[n]));
+      ASSERT_OK(ack);
+      auto verified = EcVerifiedDrainAck::verify(key, *source, n, *request, *ack);
+      ASSERT_OK(verified);
+      if (&key != target.key.get())
+        ASSERT_ERROR(EcVerifiedDrainAck::verify(*target.key, *source, n, *request, *ack),
+                     StatusCode::kAuthenticationFail);
+      result.push_back(*verified);
+    }
+  };
+  const auto path = target.keys.path() / "rotated.key";
+  {
+    std::ofstream out(path.string(), std::ios::binary);
+    out << std::string(32, 'r');
+    out.close();
+    ASSERT_TRUE(out.good());
+  }
+  ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+  auto loaded = Key::loadFile(std::filesystem::path(path.string()));
+  ASSERT_OK(loaded);
+  const auto rotated = std::shared_ptr<const Key>(std::move(*loaded));
+  const auto node = source->identity.endpoints.endpoints[0].placement.node;
+  const auto clock = [] { return uint64_t{1700000001}; };
+  const bool retirement = mode == ReadKeyChange::Retirement;
+  std::vector<EcVerifiedDrainAck> prefix, tail;
+  if (retirement) {
+    for (size_t i = 0; i < 4; ++i)
+      ASSERT_OK(retireTestTarget(f, target, metadata->allocations[i].endpoint()));
+  } else {
+    ASSERT_NO_FATAL_FAILURE(controls(*target.key, *target.control, 0, 4, prefix));
+    ASSERT_EQ(prefix.size(), 4u);
+  }
+  auto savePrefix = [&] {
+    if (retirement) return scan(*target.key);
+    return runTreeRead(f, [&](Tx &t) { return TreeReads::recordVerifiedAcks(t, intent, 0, *target.key, prefix); });
+  };
+  if (mode != ReadKeyChange::Concurrent) ASSERT_OK(savePrefix());
+  target.control.reset();
+  auto next = Executor::create(rotated, target.authority, node, clock);
+  ASSERT_OK(next);
+  ASSERT_NO_FATAL_FAILURE(controls(*rotated, **next, 4, 12, tail));
+  ASSERT_EQ(tail.size(), 8u);
+  auto append = [&](Tx &t) { return TreeReads::recordVerifiedAcks(t, intent, 0, *rotated, tail); };
+  if (mode == ReadKeyChange::Concurrent) {
+    // This releaser saw neither a MAC nor a retirement signed by K1. Its
+    // tentative K2 suffix can be valid until another transaction stores K1.
+    ASSERT_OK(scan(*rotated));
+    auto raw = f.engine->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx pending(*raw, TreeReads::transactionProfile(), Tx::SourceAccountReads::BoundedSpan);
+    ASSERT_OK(blockingWait(append(pending)));
+    ASSERT_GT(pending.usage().mutationBytes, 0u);
+    ASSERT_OK(savePrefix());
+    ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+  }
+  auto saved = reload();
+  ASSERT_OK(saved);
+  for (size_t i = 0; i < 12; ++i) {
+    ASSERT_EQ(bool(saved->observations[i]), !retirement && i < 4);
+    ASSERT_EQ(bool(saved->retirements[i]), retirement && i < 4);
+  }
+  // Probe both gates separately. A caller may already hold legitimate K2
+  // replies when a peer completes a K1 batch after its first retirement scan.
+  auto wrongScan = scan(*rotated);
+  EXPECT_TRUE(wrongScan.hasError());
+  if (!wrongScan) EXPECT_EQ(wrongScan.error().code(), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto rejected = runTreeRead(f, append);
+  if (rejected) {
+    // A regression would leave a complete-looking pin that neither key
+    // can release. Prove both failures against the committed FDB row.
+    auto mixed = reload();
+    ASSERT_OK(mixed);
+    ASSERT_TRUE(ecAllTerminal(*mixed));
+    ASSERT_ERROR(finish(*rotated), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR(finish(*target.key), StatusCode::kAuthenticationFail);
+    FAIL() << "accepted a mixed control-key read drain";
+  }
+  ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  auto retained = reload();
+  ASSERT_OK(retained);
+  EXPECT_EQ(serde::serialize(*saved), serde::serialize(*retained));
+  auto checkHolds = [&](bool released) {
+    auto raw = f.engine->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Tx txn(*raw, TreeReads::transactionProfile());
+    auto session = blockingWait(EcFileSessionCatalog::get(txn, f.birth.object, opening->session, opening->owner));
+    ASSERT_OK(session);
+    EXPECT_EQ(session->activeReadRanges, released ? 0u : 1u);
+    EXPECT_EQ(session->state, released ? EcFileSessionState::Closed : EcFileSessionState::Closing);
+    auto manifest = blockingWait(EcCatalog::getManifest(txn, f.birth.object, 0, slot->revision));
+    ASSERT_OK(manifest);
+    EXPECT_EQ(manifest->pins, released ? 0u : 1u);
+    for (const auto &allocation : metadata->allocations) {
+      auto id = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, allocation.fragment.identity);
+      ASSERT_OK(id);
+      auto account = blockingWait(require<EcTreeSourceAllocationRecord>(txn, *id));
+      ASSERT_OK(account);
+      ASSERT_EQ(account->registered, 1u);
+      ASSERT_EQ(account->active, released ? 0u : 1u);
+      ASSERT_EQ(account->released, released ? 1u : 0u);
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(checkHolds(false));
+  ASSERT_ERROR(finish(*target.key), StatusCode::kTokenStale);
+  ASSERT_ERROR(runTreeRead(f, [&](Tx &t) { return TreeReads::reserveRangeRead(t, intent, 0); }),
+               StatusCode::kTokenStale);
+  // Restore K1. The same authorities and target instances must be enough
+  // to re-observe the durable denies for 4..11, without clearing any prefix.
+  next->reset();
+  auto restored = Executor::create(target.key, target.authority, node, clock);
+  ASSERT_OK(restored);
+  ASSERT_OK(begin(*target.key));
+  ASSERT_OK(scan(*target.key));
+  std::vector<EcVerifiedDrainAck> recovered;
+  ASSERT_NO_FATAL_FAILURE(controls(*target.key, **restored, 4, 12, recovered));
+  ASSERT_EQ(recovered.size(), 8u);
+  auto completed = runTreeRead(f, [&](Tx &t) {
+    return TreeReads::recordVerifiedAcks(t, intent, 0, *target.key, recovered);
+  });
+  ASSERT_OK(completed);
+  ASSERT_TRUE(ecAllTerminal(*completed));
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(serde::serialize(saved->observations[i]), serde::serialize(completed->observations[i]));
+    EXPECT_EQ(serde::serialize(saved->retirements[i]), serde::serialize(completed->retirements[i]));
+  }
+  ASSERT_ERROR(scan(*rotated), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_ERROR(finish(*rotated), StatusCode::kAuthenticationFail);
+  ASSERT_NO_FATAL_FAILURE(checkHolds(false));
+  auto released = finish(*target.key);
+  ASSERT_OK(released);
+  ASSERT_EQ(released->state, EcTreeReadState::Released);
+  ASSERT_ERROR(begin(*rotated), StatusCode::kAuthenticationFail);
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_OK(begin(*target.key));
+  EXPECT_EQ(f.lastUsage.mutationBytes, 0u);
+  ASSERT_NO_FATAL_FAILURE(checkHolds(true));
+}
+
+TEST_F(TestEcFileTree, RealFdbClosingReadRejectsMixedControlKeysAndRecovers) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  EXPECT_NO_FATAL_FAILURE(checkClosingReadKeyChange(ReadKeyChange::Sequential));
+  EXPECT_NO_FATAL_FAILURE(checkClosingReadKeyChange(ReadKeyChange::Concurrent));
+}
+
+TEST_F(TestEcFileTree, RealFdbClosingReadRevalidatesRetirementBeforeAppending) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  ASSERT_NO_FATAL_FAILURE(checkClosingReadKeyChange(ReadKeyChange::Retirement));
+}
+
 TEST_F(TestEcFileTree, DrainEvidenceVersionsPreserveV1BytesAndRejectPublication) {
   EcV2DrainProgressV1 oldProgress;
   oldProgress.state = EcV2DrainState::ReadReleased;

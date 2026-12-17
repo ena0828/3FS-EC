@@ -1690,6 +1690,55 @@ void checkDrainAckBatches(Fixture &f,
                         Tx::Profile::Repair);
   };
 
+  // Keep the same fenced child and revocation. Each synthetic receipt is
+  // valid for its own key, including one for a previously untouched slot.
+  const auto checkKeyChange = [&](const EcV2DrainRecord &before) {
+    const auto otherPath = keys.path() / "rotated.key";
+    const std::string otherBytes(32, 'K');
+    std::ofstream(otherPath.string(), std::ios::binary) << otherBytes;
+    ASSERT_EQ(::chmod(otherPath.c_str(), 0600), 0);
+    auto other = storage::EcScopeControlKey::loadFile(otherPath.string());
+    ASSERT_OK(other);
+    ASSERT_TRUE(before.observations[0]);
+    if (count > 1) ASSERT_FALSE(before.observations[count - 1]);
+    for (const size_t n : {count - 1, size_t{0}}) {
+      SCOPED_TRACE(n);
+      auto ack = gcBudgetObservation(*closing, n, **other, otherBytes);
+      ASSERT_OK(ack);
+      ASSERT_OK(EcVerifiedDrainAck::verify(**other, *closing, n, ack->request, ack->ack));
+      ASSERT_ERROR(EcVerifiedDrainAck::verify(**key, *closing, n, ack->request, ack->ack),
+                   StatusCode::kAuthenticationFail);
+      const EcIndexedDrainAck one{n, *ack};
+      auto rejected = f.runProfile([&](Tx &t) {
+        if constexpr (std::is_same_v<Catalog, EcFileExecutionCatalog>) {
+          return Catalog::recordAcks(t, i.owner, i.object, i.child, **other, Batch(&one, 1), Reads::BoundedSpan);
+        } else {
+          return Catalog::recordAcks(t, i.owner, i.object, i.child, **other, Batch(&one, 1));
+        }
+      }, Tx::Profile::Repair);
+      if (rejected) {
+        ASSERT_EQ(f.lastUsage.mutationBytes != 0, n != 0);
+        FAIL() << "accepted a new control key after the first durable receipt";
+      }
+      ASSERT_ERROR(rejected, StatusCode::kAuthenticationFail);
+      ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+      if (n == 0) break;
+    }
+    // Replaying terminal evidence via the retirement path must not bypass
+    // validation. With the original key this is a no-op, even without lookup.
+    auto retire = [&](const storage::EcScopeControlKey &current) {
+      return f.runProfile([&](Tx &t) {
+        return Catalog::recordRetirement(t, i.owner, i.object, i.child, 0, current);
+      }, Tx::Profile::Repair);
+    };
+    ASSERT_ERROR(retire(**other), StatusCode::kAuthenticationFail);
+    ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+    auto replay = retire(**key);
+    ASSERT_OK(replay);
+    ASSERT_EQ(f.lastUsage.mutationBytes, 0);
+    EXPECT_TRUE(same(*replay, before));
+  };
+
   auto copy = *closing;
   ASSERT_ERROR(persist({}), StatusCode::kInvalidArg);
   ASSERT_ERROR(finish(), StatusCode::kTokenStale);
@@ -1725,6 +1774,7 @@ void checkDrainAckBatches(Fixture &f,
     ASSERT_GT(f.lastUsage.mutationBytes, 0);
     ASSERT_TRUE(first->observations[0]);
     ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+    ASSERT_NO_FATAL_FAILURE(checkKeyChange(*first));
     if (count == 2) {
       ASSERT_FALSE(first->observations[1]);
       ASSERT_ERROR(finish(), StatusCode::kTokenStale);
@@ -1776,6 +1826,7 @@ void checkDrainAckBatches(Fixture &f,
   ASSERT_OK(accepted);
   ASSERT_GT(f.lastUsage.mutationBytes, 0);
   ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+  ASSERT_NO_FATAL_FAILURE(checkKeyChange(*accepted));
   // Drop the commit result from the writer's perspective. Even a new valid
   // observation with a different boot nonce cannot replace a terminal ACK.
   auto renewed = gcBudgetObservation(*closing, 7, **key, raw);

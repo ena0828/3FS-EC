@@ -515,6 +515,111 @@ class TestEcV2DrainPersistence : public hf3fs::testing::SetupFDB {
   std::unique_ptr<storage::EcScopeControlExecutor> control;
 };
 
+TEST_F(TestEcV2DrainPersistence, RealFdbReadDrainKeepsOneControlKeyAcrossRetries) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "EC_CATALOG_TEST_CLUSTER not set";
+  using Action = storage::EcScopeControlAction;
+  using Key = storage::EcScopeControlKey;
+  CatalogFixture f;
+  ASSERT_NO_FATAL_FAILURE(initialize(f, true));
+  auto published = f.publishedFixture();
+  ASSERT_OK(published);
+  const auto pin = Uuid::random();
+  ASSERT_OK(f.run([&](auto &txn) { return EcV2BindingCatalog::acquireRead(txn, f.object, 0, pin, f.owner); }));
+  const auto revoke = Uuid::random();
+  auto closing = f.run([&](auto &txn) { return Drain::startRead(txn, f.object, pin, f.owner, f.authority, revoke); });
+  ASSERT_OK(closing);
+  ASSERT_EQ(closing->identity.endpoints.count, 12u);
+  auto reload = [&] {
+    return f.run([&](auto &txn) { return Drain::get(txn, f.object, Kind::ReadPin, pin, f.owner); });
+  };
+  auto finish = [&](const Key &current) {
+    return f.run([&](auto &txn) { return Drain::finishRead(txn, f.object, pin, f.owner, current); });
+  };
+  auto checkPin = [&](bool released) {
+    auto held = f.run([&](auto &txn) { return EcCatalog::getPin(txn, f.object, pin); });
+    ASSERT_OK(held);
+    ASSERT_EQ(held->released, released);
+    auto manifest = f.run([&](auto &txn) {
+      return EcCatalog::getManifest(txn, f.object, 0, published->candidate.revision);
+    });
+    ASSERT_OK(manifest);
+    ASSERT_EQ(manifest->pins, released ? 0u : 1u);
+  };
+
+  const auto original = key;
+  const auto path = keys.path() / "rotated.key";
+  std::ofstream out(path.string(), std::ios::binary | std::ios::trunc);
+  out << std::string(32, 'R');
+  out.close();
+  ASSERT_TRUE(out.good());
+  ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+  auto loaded = Key::loadFile(std::filesystem::path(path.string()));
+  ASSERT_OK(loaded);
+  const std::shared_ptr<const Key> rotated(std::move(*loaded));
+  auto install = [&](std::shared_ptr<const Key> selected) {
+    auto opened =
+        storage::EcScopeControlExecutor::create(selected, f.authority, flat::NodeId(300), [] { return kNow + 1; });
+    ASSERT_OK(opened);
+    key = std::move(selected);
+    control = std::move(*opened);
+  };
+
+  // Even an empty prefix must not accept a delayed proof checked with
+  // another key. The same proof succeeds with its original key.
+  auto earliest = observe(*closing, 0, Action::Revoke);
+  ASSERT_OK(earliest);
+  auto delayed = EcVerifiedDrainAck::verify(*original, *closing, 0, earliest->first, earliest->second);
+  ASSERT_OK(delayed);
+  auto storeFirst = [&](const Key &current) {
+    return f.run([&](auto &txn) { return Drain::recordAck(txn, *delayed, current); });
+  };
+  ASSERT_ERROR(storeFirst(*rotated), StatusCode::kAuthenticationFail);
+  auto unchanged = reload();
+  ASSERT_OK(unchanged);
+  ASSERT_TRUE(*unchanged);
+  ASSERT_EQ(serde::serialize(**unchanged), serde::serialize(*closing));
+  ASSERT_OK(storeFirst(*original));
+  for (size_t i = 1; i < 11; ++i) ASSERT_OK(record(f, *closing, i, Action::Revoke));
+  auto before = reload();
+  ASSERT_OK(before);
+  ASSERT_TRUE(*before);
+  ASSERT_FALSE((**before).observations[11]);
+  for (size_t i = 0; i < 11; ++i) ASSERT_TRUE((**before).observations[i]);
+
+  // Keep the same authority and physical targets. Only the control key changes.
+  ASSERT_NO_FATAL_FAILURE(install(rotated));
+  auto denied = observe(*closing, 11, Action::Revoke);
+  ASSERT_OK(denied);
+  ASSERT_OK(EcVerifiedDrainAck::verify(*rotated, *closing, 11, denied->first, denied->second));
+  ASSERT_ERROR(EcVerifiedDrainAck::verify(*original, *closing, 11, denied->first, denied->second),
+               StatusCode::kAuthenticationFail);
+  auto last = record(f, *closing, 11, Action::Query);
+  auto after = reload();
+  ASSERT_OK(after);
+  ASSERT_TRUE(*after);
+  ASSERT_NO_FATAL_FAILURE(checkPin(false));
+  if (last) {
+    // A mixed set looks complete but neither key can release the pin.
+    for (size_t i = 0; i < 12; ++i) ASSERT_TRUE((**after).observations[i]);
+    ASSERT_ERROR(finish(*original), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR(finish(*rotated), StatusCode::kAuthenticationFail);
+    FAIL() << "persisted a mixed-key drain and stranded the historical pin";
+  }
+  ASSERT_ERROR(last, StatusCode::kAuthenticationFail);
+  ASSERT_EQ(serde::serialize(**after), serde::serialize(**before));
+  ASSERT_ERROR(record(f, *closing, 0, Action::Query), StatusCode::kAuthenticationFail);
+  ASSERT_ERROR(finish(*original), StatusCode::kTokenStale);
+
+  // Recover the durable denial by query alone, with no second revocation.
+  ASSERT_NO_FATAL_FAILURE(install(original));
+  ASSERT_OK(record(f, *closing, 11, Action::Query));
+  ASSERT_ERROR(finish(*rotated), StatusCode::kAuthenticationFail);
+  ASSERT_NO_FATAL_FAILURE(checkPin(false));
+  ASSERT_OK(finish(*original));
+  ASSERT_OK(finish(*original));
+  ASSERT_NO_FATAL_FAILURE(checkPin(true));
+}
+
 TEST_F(TestEcV2DrainPersistence, RealPendingThenAllAckReleaseSurvivesCommitRetryAndEpochAdvance) {
   for (bool fdb : {false, true}) {
     if (fdb && !std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "EC_CATALOG_TEST_CLUSTER not set";
