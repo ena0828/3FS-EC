@@ -4,6 +4,7 @@
 #include <folly/small_vector.h>
 #include <set>
 
+#include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
 #include "meta/store/detail/EcTreeSourceAck.h"
 
@@ -202,6 +203,34 @@ CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent
 }
 }  // namespace
 
+CoTryTask<Void> ec_tree_detail::verifyRangePeers(EcFileTreeTxnBudget &txn,
+                                                const EcTreeReadRecord &range,
+                                                std::optional<size_t> current,
+                                                const storage::EcScopeControlKey &key) {
+  // Empty peers must also participate in the conflict set: two concurrent
+  // first receipts on different pins cannot both commit from an empty range.
+  // This check never releases a pin. T2 still checks all allocation accounts.
+  if (range.stripeCount > range.stripes.size() || (current && *current >= range.stripeCount))
+    co_return makeError(StatusCode::kDataCorruption, "invalid closing range size or source index");
+  for (size_t n = 0; n < range.stripeCount; ++n) {
+    if (current == n || range.stripes[n].slot.kind == EcTreeSlotKind::Zero) continue;
+    const auto intent = sourceIntent(range, n);
+    auto peer = co_await require<EcTreeSourcePinRecord>(
+        txn, idKey(KeyPrefix::EcTreeSourcePin, intent.object, intent.pin));
+    CO_RETURN_ON_ERROR(peer);
+    if (!range.stripes[n].snapshot || !same(peer->intent, intent) || !peer->drain ||
+        (peer->state != EcTreeSourcePinState::Closing && peer->state != EcTreeSourcePinState::Released) ||
+        peer->drain->state != (peer->state == EcTreeSourcePinState::Closing ? EcV2DrainState::Closing
+                                                                           : EcV2DrainState::ReadReleased) ||
+        !same(snapshot(*peer), *range.stripes[n].snapshot) ||
+        !same(peer->drain->identity,
+              sourceDrainIdentity(intent, peer->endpoints, range.closeAuthority, range.revocations[n])))
+      co_return makeError(StatusCode::kDataCorruption, "closing range lost a fixed peer source");
+    CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *peer->drain, key));
+  }
+  co_return Void{};
+}
+
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::query(Tx &txn, const EcTreeReadIntent &intent) {
   return checkedRange(txn, intent, nullptr);
 }
@@ -285,6 +314,8 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::startClosing(Tx &txn,
     if (r->state == State::Released) {
       ObservationKey observationKey = key;
       CO_RETURN_ON_ERROR(co_await checkSources(txn, *r, nullptr, &observationKey));
+    } else if (key) {
+      CO_RETURN_ON_ERROR(co_await ec_tree_detail::verifyRangePeers(txn, *r, std::nullopt, *key));
     }
     co_return r;
   }
@@ -338,7 +369,7 @@ CoTryTask<EcV2DrainRecord> recordRangeAcks(Tx &txn,
   CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
   if (r->state == State::Active) co_return makeError(StatusCode::kInvalidArg, "tree range has not entered Closing");
   const auto source = sourceIntent(*r, stripeIndex);
-  const ec_tree_detail::ReadRangeAckBinding binding{r->closeAuthority, r->revocations[stripeIndex], verifiedIdentity};
+  const ec_tree_detail::ReadRangeBinding binding{*r, stripeIndex, verifiedIdentity};
   co_return co_await ec_tree_detail::recordSourceAcks(txn, source, key, replies, &binding);
 }
 }  // namespace
@@ -363,6 +394,7 @@ CoTryTask<EcV2DrainRecord> EcFileTreeReadCatalog::recordRetirement(Tx &txn,
   CO_RETURN_ON_ERROR(r);
   CO_RETURN_ON_ERROR(dataIndex(*r, stripeIndex));
   if (r->state == State::Active) co_return makeError(StatusCode::kTokenStale, "range T0 has not committed");
+  CO_RETURN_ON_ERROR(co_await ec_tree_detail::verifyRangePeers(txn, *r, stripeIndex, key));
   co_return co_await EcTreeSourcePinCatalog::recordRetirement(txn, sourceIntent(*r, stripeIndex), endpointIndex, key);
 }
 
@@ -377,7 +409,8 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordRangeRetirements(EcFileTreeTxnB
   if (range->state == State::Active) co_return makeError(StatusCode::kTokenStale, "range T0 has not committed");
   if (range->closeAuthority != expected.clusterAuthority || range->revocations[stripe] != expected.revocationId)
     co_return makeError(StatusCode::kTokenMismatch);
-  co_return co_await recordSourceRetirements(txn, sourceIntent(*range, stripe), expected, key);
+  const ReadRangeBinding binding{*range, stripe, &expected};
+  co_return co_await recordSourceRetirements(txn, sourceIntent(*range, stripe), expected, key, &binding);
 }
 
 CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::finishRelease(Tx &txn,

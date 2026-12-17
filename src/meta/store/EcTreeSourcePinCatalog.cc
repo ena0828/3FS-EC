@@ -1,5 +1,6 @@
 #include "EcTreeSourcePinCatalog.h"
 
+#include <algorithm>
 #include <limits>
 #include <set>
 #include <vector>
@@ -65,20 +66,11 @@ Result<EcV2OperationEndpoints> endpoints(const EcV2AllocationBindings &allocatio
   result.digest = digest;
   return result;
 }
-EcV2DrainRecord drainFor(const EcTreeSourcePinRecord &r, const Uuid &authority, const Uuid &revocation) {
-  EcV2DrainRecord drain;
-  auto &id = drain.identity;
-  id.object = r.intent.object;
-  id.kind = storage::EcGrantScope::ReadPin;
-  id.scopeId = r.intent.pin;
-  id.owner = r.intent.owner;
-  id.objectEpoch = r.intent.epoch;
-  id.generation = r.intent.slot.generation;
-  id.revision = r.intent.slot.revision;
-  id.clusterAuthority = authority;
-  id.revocationId = revocation;
-  id.endpoints = r.endpoints;
-  return drain;
+bool needsPeerCheck(const ReadRangeBinding *range, const EcV2DrainRecord &drain) {
+  // ACKs are append-only and each further update rechecks all local ACKs.
+  // A retirement alone may instead be certified by an independent host fence.
+  return range && range->record.stripeCount > 1 &&
+         std::none_of(drain.observations.begin(), drain.observations.end(), [](const auto &a) { return a.has_value(); });
 }
 Result<Void> validRecord(const EcTreeSourcePinRecord &r, const EcTreeBirth &b) {
   RETURN_ON_ERROR(validIntent(r.intent));
@@ -109,8 +101,8 @@ Result<Void> validRecord(const EcTreeSourcePinRecord &r, const EcTreeBirth &b) {
   } else if (r.state == State::Closing || r.state == State::Released) {
     if (!r.drain) return makeError(StatusCode::kDataCorruption, "source drain missing");
     RETURN_ON_ERROR(life::drainValid(*r.drain));
-    const auto d = drainFor(r, r.drain->identity.clusterAuthority, r.drain->identity.revocationId);
-    if (!same(d.identity, r.drain->identity) ||
+    const auto &id = r.drain->identity;
+    if (!same(sourceDrainIdentity(r.intent, r.endpoints, id.clusterAuthority, id.revocationId), id) ||
         r.drain->state != (r.state == State::Closing ? EcV2DrainState::Closing : EcV2DrainState::ReadReleased))
       return makeError(StatusCode::kDataCorruption, "source/drain state differs");
     if (r.state == State::Released)
@@ -223,6 +215,24 @@ CoTryTask<Void> requireHelperChildClosure(Tx &txn, const EcTreeSourcePinRecord &
   co_return Void{};
 }
 }  // namespace
+
+EcV2DrainIdentity ec_tree_detail::sourceDrainIdentity(const EcTreeSourcePinIntent &intent,
+                                                     const EcV2OperationEndpoints &endpoints,
+                                                     const Uuid &authority,
+                                                     const Uuid &revocation) {
+  EcV2DrainIdentity id;
+  id.object = intent.object;
+  id.kind = storage::EcGrantScope::ReadPin;
+  id.scopeId = intent.pin;
+  id.owner = intent.owner;
+  id.objectEpoch = intent.epoch;
+  id.generation = intent.slot.generation;
+  id.revision = intent.slot.revision;
+  id.clusterAuthority = authority;
+  id.revocationId = revocation;
+  id.endpoints = endpoints;
+  return id;
+}
 
 EcTreeSourcePinIntent EcTreeSourcePinCatalog::forChild(const EcFileChildRecord &c) {
   EcTreeSourcePinIntent p;
@@ -421,7 +431,7 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::startClosing(Tx &txn,
       co_return makeError(StatusCode::kTokenMismatch, "source revocation identity cannot change");
     co_return *r->drain;
   }
-  r->drain = drainFor(*r, authority, revocation);
+  r->drain.emplace().identity = sourceDrainIdentity(r->intent, r->endpoints, authority, revocation);
   r->state = State::Closing;
   CO_RETURN_ON_ERROR(life::drainValid(*r->drain));
   CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
@@ -442,21 +452,23 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceAcks(EcFileTreeTxnBudget 
                                                            const EcTreeSourcePinIntent &intent,
                                                            const storage::EcScopeControlKey &key,
                                                            std::span<const EcIndexedDrainAck> replies,
-                                                           const ReadRangeAckBinding *range) {
+                                                           const ReadRangeBinding *range) {
   auto r = co_await EcTreeSourcePinCatalog::query(txn, intent);
   CO_RETURN_ON_ERROR(r);
   if (range) {
-    if (!r->drain || r->drain->identity.clusterAuthority != range->authority ||
-        r->drain->identity.revocationId != range->revocation)
+    if (!r->drain || r->drain->identity.clusterAuthority != range->record.closeAuthority ||
+        r->drain->identity.revocationId != range->record.revocations[range->stripe])
       co_return makeError(StatusCode::kDataCorruption, "tree source lost its exact drain record");
     if (range->verifiedIdentity && !same(r->drain->identity, *range->verifiedIdentity))
       co_return makeError(StatusCode::kTokenMismatch, "verified ACK belongs to a different tree read scope");
   }
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source T0 is not durable");
+  const bool checkPeers = needsPeerCheck(range, *r->drain);
   auto changed = co_await mergeEcDrainAcks(txn, *r->drain, key, replies);
   CO_RETURN_ON_ERROR(changed);
   if (!*changed) co_return *r->drain;
   if (r->state != State::Closing) co_return makeError(StatusCode::kDataCorruption);
+  if (checkPeers) CO_RETURN_ON_ERROR(co_await verifyRangePeers(txn, range->record, range->stripe, key));
   CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
   co_return *r->drain;
 }
@@ -478,7 +490,8 @@ CoTryTask<EcV2DrainRecord> EcTreeSourcePinCatalog::recordRetirement(Tx &txn,
 CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceRetirements(EcFileTreeTxnBudget &txn,
                                                                    const EcTreeSourcePinIntent &intent,
                                                                    const EcV2DrainIdentity &expected,
-                                                                   const storage::EcScopeControlKey &key) {
+                                                                   const storage::EcScopeControlKey &key,
+                                                                   const ReadRangeBinding *range) {
   auto source = co_await EcTreeSourcePinCatalog::query(txn, intent);
   CO_RETURN_ON_ERROR(source);
   if (!source->drain || source->state == State::Active)
@@ -488,7 +501,11 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceRetirements(EcFileTreeTxn
   auto changed = co_await attachEcCompletedRetirements(txn, drain, std::nullopt, EcV2DrainUse::ReadRelease, key);
   CO_RETURN_ON_ERROR(changed);
   // Do not write a partial set if verification of a later target fails.
-  if (*changed) CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *source));
+  if (*changed) {
+    if (needsPeerCheck(range, drain))
+      CO_RETURN_ON_ERROR(co_await verifyRangePeers(txn, range->record, range->stripe, key));
+    CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *source));
+  }
   co_return std::move(drain);
 }
 
