@@ -3,6 +3,23 @@
 class TestEcFileNativeRepair : public TestEcFileNativeWrite {
  protected:
   bool enableHelperIssuance() const override { return true; }
+  void checkRepairReceipt(const EcFileRepairIntent &i, const EcV2DrainRecord &drain) {
+    auto owner = request<QueryEcFileRepairReq>();
+    owner.intent = i;
+    auto admin = fileOutputRequest({i.object, i.owner, i.operation, i.child, EcFileOutputOwner::Repair});
+    ASSERT_OK(admin);
+    auto shared = request<QueryEcSharedRepairOutputsReq>();
+    shared.user = admin->user;
+    shared.identity = admin->identity;
+    checkProgressReceipt(drain, [&](status_code_t expected) {
+      EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcFileRepair(owner))), expected);
+      if (isEcSharedRepairVersion(i.version)) {
+        EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcSharedRepairOutputs(shared))), expected);
+      } else {
+        EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcFileOutput(*admin))), expected);
+      }
+    });
+  }
   using LocalFault = ReplacementReadbackTrace::Fault;
   struct ReadbackFault {
     uint32_t blocks;
@@ -179,6 +196,7 @@ TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSou
     ASSERT_OK(EcVerifiedDrainAck::verify(**scopeKey, *afterLoss->drain, 10, proof.request, proof.ack));
     probe->withhold = 12;
   }
+  ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(run->intent, *afterLoss->drain));
   auto unchanged = (*client)->query(**journal, ctl());
   ASSERT_FALSE(unchanged.failure);
   ASSERT_TRUE(unchanged.progress.record);
@@ -353,6 +371,9 @@ void TestEcFileNativeRepair::publishWithPeerReceipt(PeerRepair layout, PeerFault
     ASSERT_OK(EcVerifiedDrainAck::verify(**key, d, n, ack.request, ack.ack));
   }
   EXPECT_EQ(serde::serialize(*d.observations[peerIndex]), serde::serialize(*peer));
+  if (fault == PeerFault::NextBatch) {
+    ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(i, d));
+  }
   auto closed = (*client)->closeDebt(**journal, ctl());
   ASSERT_FALSE(closed.failure);
   ASSERT_TRUE(closed.progress.sourceReleased);

@@ -412,6 +412,7 @@ struct EcFileRepairCatalog::SharedExecution {
   bool &sourceReleased;
   uint64_t sequence;
   EcSharedRepairCatalog::Issuance *issue;
+  const storage::EcScopeControlKey *control = nullptr;
 };
 
 CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
@@ -426,7 +427,8 @@ CoTryTask<EcFileRepairLayout> EcFileRepairCatalog::composeSharedLayout(
   const auto &object = repair.intent.object;
   const auto &owner = repair.intent.owner;
   const auto &id = repair.intent.child;
-  auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(t, sourceIntent(repair), &birth);
+  auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(
+      t, sourceIntent(repair), &birth, execution ? execution->control : nullptr);
   CO_RETURN_ON_ERROR(source);
   // A preview, a first reservation and a planning-only selection must all
   // have an unissued source. A retained execution supplies its own count.

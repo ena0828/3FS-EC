@@ -59,7 +59,7 @@ CoTryTask<std::optional<EcFileRepairRecord>> retained(Tx &tx, const EcFileRepair
   if (*r && !same((**r).intent, req.intent)) co_return makeError(StatusCode::kTokenMismatch);
   co_return r;
 }
-CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
+CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req, const storage::EcScopeControlKey &control) {
   auto r = co_await retained(tx, req);
   CO_RETURN_ON_ERROR(r);
   EcFileRepairRsp out;
@@ -71,10 +71,15 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   CO_RETURN_ON_ERROR(raw);
   const bool sharedExecution = *raw && EcSharedRepairCatalog::hasTag(**raw);
   if (sharedExecution) {
-    auto shared = co_await EcSharedRepairCatalog::get(tx, ownerOf(req), i.object, i.child);
+    EcFileOutputIdentity id;
+    id.object = i.object;
+    id.owner = ownerOf(req);
+    id.parent = i.operation;
+    id.child = i.child;
+    id.ownerKind = EcFileOutputOwner::Repair;
+    auto shared = co_await EcSharedRepairCatalog::observe(tx, id, control);
     CO_RETURN_ON_ERROR(shared);
-    // get() already checked this exact source, manifest and all active
-    // allocation accounts in this attempt, with no intervening mutation.
+    // The public projection verifies both scopes in this transaction.
     if (!same(shared->repair, **r) ||
         (((**r).state == EcFileRepairState::Published) != (shared->state == EcSharedRepairState::Published)))
       co_return makeError(StatusCode::kDataCorruption);
@@ -82,27 +87,21 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
     out.progress.outputClosing = shared->state == EcSharedRepairState::Closing || shared->state == EcSharedRepairState::Drained;
     out.progress.outputDrained = shared->state == EcSharedRepairState::Drained ||
                                  shared->state == EcSharedRepairState::Published || shared->state == EcSharedRepairState::Aborted;
-  } else if (*raw && EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
-    auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, ownerOf(req), i.object, i.child);
-    CO_RETURN_ON_ERROR(chosen);
-    out.progress.outputDrained = (**r).state == EcFileRepairState::Aborted && !chosen->activeNewAllocations;
-  } else if (*raw) {
-    auto e = co_await EcFileExecutionCatalog::get(tx, ownerOf(req), i.object, i.child);
+  } else if (*raw && !EcFileRepairCatalog::hasSharedLayoutTag(**raw)) {
+    auto e = co_await EcFileExecutionCatalog::observe(tx, (**r).child, EcFileExecutionOwner::Repair, control);
     CO_RETURN_ON_ERROR(e);
-    if (e->record.ownerKind != EcFileExecutionOwner::Repair) co_return makeError(StatusCode::kDataCorruption);
-    out.progress.outputClosing =
-        e->record.state == EcFileExecutionState::Closing || e->record.state == EcFileExecutionState::Drained;
-    out.progress.outputDrained = e->record.state == EcFileExecutionState::Drained ||
-                                 e->record.state == EcFileExecutionState::Published ||
-                                 e->record.state == EcFileExecutionState::Aborted;
-    if (((**r).state == EcFileRepairState::Published) != (e->record.state == EcFileExecutionState::Published))
-      co_return makeError(StatusCode::kDataCorruption);
+    out.progress.outputClosing = e->state == EcFileExecutionState::Closing || e->state == EcFileExecutionState::Drained;
+    out.progress.outputDrained = e->drained();
+    out.progress.sourceReleased = e->sourceReleased;
   } else {
     if ((**r).state == EcFileRepairState::Published) co_return makeError(StatusCode::kDataCorruption);
     out.progress.outputDrained = (**r).state == EcFileRepairState::Aborted;
-  }
-  if (!sharedExecution) {
-    auto source = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(**r));
+    if (*raw) {
+      auto chosen = co_await EcFileRepairCatalog::getSharedLayout(tx, ownerOf(req), i.object, i.child);
+      CO_RETURN_ON_ERROR(chosen);
+      out.progress.outputDrained &= !chosen->activeNewAllocations;
+    }
+    auto source = co_await EcTreeSourcePinCatalog::observe(tx, EcFileRepairCatalog::sourceIntent(**r), control);
     CO_RETURN_ON_ERROR(source);
     if (!*raw && source->issuanceSequence)
       co_return makeError(StatusCode::kDataCorruption, "issued repair lost its execution");
@@ -111,8 +110,9 @@ CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req) {
   if (!out.progress.validPhase()) co_return makeError(StatusCode::kDataCorruption);
   co_return out;
 }
-CoTryTask<EcFileRepairDirectRsp> observeDirect(Tx &tx, const EcFileRepairReq &req) {
-  auto observed = co_await observe(tx, req);
+CoTryTask<EcFileRepairDirectRsp> observeDirect(Tx &tx, const EcFileRepairReq &req,
+                                              const storage::EcScopeControlKey &control) {
+  auto observed = co_await observe(tx, req, control);
   CO_RETURN_ON_ERROR(observed);
   EcFileRepairDirectRsp out;
   out.requestId = observed->requestId;
@@ -263,14 +263,16 @@ CoTryTask<EcFileRepairRsp> MetaOperator::beginEcFileRepair(BeginEcFileRepairReq 
   co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileRepairRsp> {
     auto r = co_await EcFileRepairCatalog::begin(tx, req.intent);
     CO_RETURN_ON_ERROR(r);
-    co_return co_await observe(tx, req);
+    co_return co_await observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }
 CoTryTask<EcFileRepairRsp> MetaOperator::queryEcFileRepair(QueryEcFileRepairReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   req.intent.owner = ownerOf(req);
   CO_RETURN_ON_ERROR(req.valid());
-  co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+  co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  });
 }
 CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepairReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
@@ -297,11 +299,15 @@ CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepair
   CO_RETURN_ON_ERROR(before);
   if (before->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
   if (before->state == EcFileRepairState::Published)
-    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+      return observe(tx, req, ecV2Coordinator_->controlKey());
+    });
   if (req.action == EcFileRepairAdvance::Publish) {
     if (isEcSharedRepairVersion(i.version)) {
       CO_RETURN_ON_ERROR(co_await ecRmwVerifier_->publishSharedRepair(i.object, owner, i.child, controlFor(config_)));
-      co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+      co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+        return observe(tx, req, ecV2Coordinator_->controlKey());
+      });
     }
     auto proof = co_await ecRmwVerifier_->verify(i.object, owner, i.child, controlFor(config_));
     CO_RETURN_ON_ERROR(proof);
@@ -310,7 +316,9 @@ CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepair
       CO_RETURN_ON_ERROR(done);
       co_return Void{};
     }));
-    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+      return observe(tx, req, ecV2Coordinator_->controlKey());
+    });
   }
   co_return makeError(StatusCode::kInvalidArg);
 }
@@ -335,7 +343,9 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
   CO_RETURN_ON_ERROR(before);
   if (before->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
   if (before->state == EcFileRepairState::Published)
-    co_return co_await transaction<EcFileRepairDirectRsp>(*kvEngine_, [&](Tx &tx) { return observeDirect(tx, req); });
+    co_return co_await transaction<EcFileRepairDirectRsp>(*kvEngine_, [&](Tx &tx) {
+      return observeDirect(tx, req, ecV2Coordinator_->controlKey());
+    });
   CO_RETURN_ON_ERROR(co_await transaction<Void>(*kvEngine_, [&](Tx &tx) -> CoTryTask<Void> {
     auto r = co_await retained(tx, req);
     CO_RETURN_ON_ERROR(r);
@@ -366,7 +376,7 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
       !issued->writes || !issued->observed.record.allocations)
     co_return makeError(StatusCode::kDataCorruption);
   auto output = co_await transaction<EcFileRepairDirectRsp>(*kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileRepairDirectRsp> {
-    auto out = co_await observeDirect(tx, req);
+    auto out = co_await observeDirect(tx, req, ecV2Coordinator_->controlKey());
     CO_RETURN_ON_ERROR(out);
     if (!out->progress.record || out->progress.record->state != EcFileRepairState::Planned)
       co_return makeError(StatusCode::kTokenStale);
@@ -418,7 +428,9 @@ CoTryTask<EcFileRepairRsp> MetaOperator::closeEcFileRepairDebt(CloseEcFileRepair
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await closeDebt(
       *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_), config_.ec_mutation_source_ack_batch()));
-  co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+  co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  });
 }
 template <class Rsp>
 CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
@@ -426,7 +438,7 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
   if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
   const auto &i = req.intent;
   auto inspect = [&](Tx &tx) -> CoTryTask<Rsp> {
-    auto state = co_await observe(tx, req);
+    auto state = co_await observe(tx, req, ecV2Coordinator_->controlKey());
     CO_RETURN_ON_ERROR(state);
     if (!state->progress.record) co_return makeError(MetaCode::kNotFound);
     if (state->progress.record->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);

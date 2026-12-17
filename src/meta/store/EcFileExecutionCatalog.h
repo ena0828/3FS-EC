@@ -60,9 +60,21 @@ class EcFileExecutionCatalog {
                                                                 uint8_t workerIndex,
                                                                 EcFileExecutionOwner = EcFileExecutionOwner::Pwrite);
   static CoTryTask<EcFileExecutionObservation> get(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child);
+  // Only the keyed projection may report output/source progress to a client.
+  struct Progress {
+    EcFileExecutionState state;
+    bool sourceReleased;
+    bool drained() const {
+      return state == EcFileExecutionState::Drained || state == EcFileExecutionState::Published ||
+             state == EcFileExecutionState::Aborted;
+    }
+  };
+  static CoTryTask<Progress> observe(Tx &, const EcFileChildRecord &, EcFileExecutionOwner,
+                                     const storage::EcScopeControlKey &);
   // Read-only, exact-identity projection. Absence is NotFound, never an empty
   // successful observation or proof that a Storage stage did not materialize.
-  static CoTryTask<EcFileOutputObservation> observeOutput(Tx &, const EcFileOutputIdentity &);
+  static CoTryTask<EcFileOutputObservation> observeOutput(Tx &, const EcFileOutputIdentity &,
+                                                         const storage::EcScopeControlKey &);
   // Real ECFE increment conflicts with Closing; source ECSP issuance is also
   // incremented in this transaction. Commit MUST succeed before any signing.
   // Repair binds the exact captured immutable descriptors; no caller or worker
@@ -122,12 +134,16 @@ class EcFileExecutionCatalog {
   static CoTryTask<EcFileExecutionObservation> getWithAllocationReads(
       Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, Issuance *issue = nullptr);
   friend class EcGcExecutionReader;
+  struct Projection {
+    const storage::EcScopeControlKey &control;
+    bool sourceReleased = false;
+  };
   static CoTryTask<EcFileExecutionObservation> decodeStoredExecution(
       Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child, bool prefetch, std::string_view bytes,
-      Issuance *issue = nullptr);
+      Issuance *issue = nullptr, Projection *projection = nullptr);
   static CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> makePlan(
       Tx &, const EcFileExecutionRecord &, const std::array<uint8_t, 10> &helpers, EcV2OperationEndpoints &,
-      Issuance *issue = nullptr);
+      Issuance *issue = nullptr, Projection *projection = nullptr);
   friend class EcFileDataInstaller;
   friend class EcFileTruncateCatalog;
   friend class EcFileRepairCatalog;

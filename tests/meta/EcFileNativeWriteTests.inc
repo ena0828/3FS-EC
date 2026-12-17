@@ -30,6 +30,58 @@ class TestEcFileNativeWrite : public TestEcV2NativeLifecycle {
     return blockingWait(metaClient_->queryEcFileOutput(*req));
   }
 
+  // Change one byte of the last retained ACK in the test's private FDB.
+  // Keep every identity, slot and terminal bit intact. Use the same RPCs
+  // before damage, during damage and after restoring the exact original row.
+  void checkProgressReceipt(const EcV2DrainRecord &drain, const std::function<void(status_code_t)> &check) {
+    const auto &id = drain.identity;
+    const bool source = id.kind == storage::EcGrantScope::ReadPin;
+    SCOPED_TRACE(source ? "source" : "execution");
+    const auto row = ec_tree_detail::idKey(
+        source ? kv::KeyPrefix::EcTreeSourcePin : kv::KeyPrefix::EcFileExecution, id.object, id.scopeId);
+    auto last = std::find_if(drain.observations.rbegin(), drain.observations.rend(),
+                             [](const auto &entry) { return entry.has_value(); });
+    ASSERT_NE(last, drain.observations.rend());
+    const auto bytes = serde::serialize((*last)->ack);
+    auto ack = (*last)->ack;
+    ack.claims.bootNonce.data[0] ^= 1;
+    ASSERT_FALSE(ack.claims.bootNonce.is_nil());
+    const auto damaged = serde::serialize(ack);
+    ASSERT_EQ(bytes.size(), damaged.size());
+    auto control = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+    ASSERT_OK(control);
+    ASSERT_OK(storage::verifyEcScopeControlAck(**control, (*last)->ack, (*last)->request));
+    ASSERT_ERROR(storage::verifyEcScopeControlAck(**control, ack, (*last)->request), StatusCode::kAuthenticationFail);
+    check(StatusCode::kOK);
+    {
+      auto tx = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(tx);
+      auto saved = blockingWait(tx->get(row));
+      ASSERT_OK(saved);
+      ASSERT_TRUE(*saved);
+      auto changed = **saved;
+      const auto offset = changed.find(bytes);
+      ASSERT_NE(offset, std::string::npos);
+      ASSERT_EQ(changed.find(bytes, offset + 1), std::string::npos);
+      changed.replace(offset, bytes.size(), damaged);
+      ASSERT_OK(blockingWait(tx->set(row, changed)));
+      SCOPE_EXIT {
+        auto restore = kv_->createReadWriteTransaction();
+        ASSERT_TRUE(restore);
+        auto retained = blockingWait(restore->get(row));
+        ASSERT_TRUE(retained && *retained && **retained == changed);
+        ASSERT_OK(blockingWait(restore->set(row, **saved)));
+        ASSERT_OK(blockingWait(restore->commit()));
+      };
+      ASSERT_OK(blockingWait(tx->commit()));
+      check(StatusCode::kAuthenticationFail);
+    }
+    check(StatusCode::kOK);
+  }
+  static status_code_t replyCode(const auto &result) {
+    return result ? StatusCode::kOK : result.error().code();
+  }
+
   bool enableMetaGcAdmin() const override { return true; }
   bool enableExactGc() const override { return true; }
   uint32_t ecAdmissionLimit() const override { return 4; }
@@ -319,6 +371,14 @@ TEST_F(TestEcFileNativeWrite, CommittedSourceChildWithoutExecutionCanBeFencedAnd
     ASSERT_TRUE(source->drain);
     ASSERT_EQ(source->drain->identity.endpoints.count, 12);
     EXPECT_EQ(source->drain->identity.revocationId, cleanup.sourceRevocation);
+    auto history = request<QueryEcFilePwriteReq>();
+    history.object = accepted.object;
+    history.session = accepted.session;
+    history.operation = accepted.operation;
+    history.child = accepted.child;
+    ASSERT_NO_FATAL_FAILURE(checkProgressReceipt(*source->drain, [&](status_code_t expected) {
+      EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcFilePwrite(history))), expected);
+    }));
     auto controlKey = storage::EcScopeControlKey::loadFile(std::filesystem::path(controlKeyPath_.string()));
     ASSERT_OK(controlKey);
     for (size_t n = 0; n < 12; ++n) {
@@ -748,6 +808,21 @@ TEST_F(TestEcFileNativeWrite, WriteOnlyZeroThenDataPatchPublishesAndReadsThrough
       original = execution->record;
     }
     ASSERT_TRUE(original.allocations);
+    if (child.child == second.child) {
+      auto txn = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget t(*txn);
+      auto source = blockingWait(EcTreeSourcePinCatalog::query(t, sourceIntentFor(original.child)));
+      ASSERT_OK(source);
+      ASSERT_TRUE(original.drain && source->drain);
+      for (const auto *drain : {&*original.drain, &*source->drain}) {
+        ASSERT_NO_FATAL_FAILURE(checkProgressReceipt(*drain, [&](status_code_t expectedCode) {
+          EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcFilePwrite(afterClose))), expectedCode);
+          EXPECT_EQ(replyCode(observeFileOutput(
+                        second.object, second.operation, second.child, EcFileOutputOwner::Pwrite)),
+                    expectedCode);
+        }));
+      }
+    }
     const auto revision = original.child.targetRevision;
     auto retire = request<RetireEcRevisionV2Req>();
     retire.user = admin;

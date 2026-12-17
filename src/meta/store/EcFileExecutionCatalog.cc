@@ -124,7 +124,7 @@ struct EcFileExecutionCatalog::Issuance {
 
 CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> EcFileExecutionCatalog::makePlan(
     Tx &txn, const EcFileExecutionRecord &r, const std::array<uint8_t, 10> &helpers, EcV2OperationEndpoints &endpoints,
-    Issuance *issue) {
+    Issuance *issue, Projection *projection) {
   if (issue && (&issue->txn != &txn || issue->attempt != txn.attempt() || issue->source || issue->consumed))
     co_return makeError(StatusCode::kDataCorruption, "stale execution issuance context");
   const auto &c = r.child;
@@ -150,8 +150,10 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> EcFileExecutionCatalog::mak
   p.stripe = c.stripe;
   p.shardBytes = birth->shardBytes;
   if (c.source.kind == EcTreeSlotKind::Data) {
-    auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(txn, EcTreeSourcePinCatalog::forChild(c), &*birth);
+    auto source = co_await EcTreeSourcePinCatalog::queryWithBirth(
+        txn, EcTreeSourcePinCatalog::forChild(c), &*birth, projection ? &projection->control : nullptr);
     CO_RETURN_ON_ERROR(source);
+    if (projection) projection->sourceReleased = source->state == EcTreeSourcePinState::Released;
     // Issuance::save advances both records in one transaction, including
     // renewals and output binding. A fresh reservation starts at zero and
     // must not replace an execution that already issued access to this pin.
@@ -179,8 +181,11 @@ CoTryTask<std::shared_ptr<const storage::EcRmwPlan>> EcFileExecutionCatalog::mak
       s.integrity = a.fragment.integrity;
     }
     if (issue) issue->source.emplace(std::move(*source));
-  } else if (c.source.kind != EcTreeSlotKind::Zero)
+  } else if (c.source.kind != EcTreeSlotKind::Zero) {
     co_return makeError(StatusCode::kDataCorruption);
+  } else if (projection) {
+    projection->sourceReleased = true;
+  }
   // Zero plans deliberately contain no pin, old binding, or read credential.
   p.targetGeneration = c.targetGeneration;
   p.targetRevision = c.targetRevision;
@@ -260,14 +265,32 @@ CoTryTask<Void> admissible(Tx &txn, const EcFileExecutionObservation &o) {
 }
 }  // namespace
 
-CoTryTask<EcFileOutputObservation> EcFileExecutionCatalog::observeOutput(Tx &txn,
-                                                                        const EcFileOutputIdentity &identity) {
+CoTryTask<EcFileExecutionCatalog::Progress> EcFileExecutionCatalog::observe(
+    Tx &txn, const EcFileChildRecord &child, EcFileExecutionOwner kind, const storage::EcScopeControlKey &control) {
+  const auto &id = child.intent;
+  auto raw = co_await txn.get(key(id.object, id.child));
+  CO_RETURN_ON_ERROR(raw);
+  if (!*raw) co_return makeError(StatusCode::kDataCorruption, "missing execution record");
+  Projection projection{control};
+  auto observed = co_await decodeStoredExecution(
+      txn, child.owner, id.object, id.child, false, **raw, nullptr, &projection);
+  CO_RETURN_ON_ERROR(observed);
+  const auto &r = observed->record;
+  if (r.ownerKind != kind || r.child.intent.parent != id.parent)
+    co_return makeError(StatusCode::kDataCorruption, "execution belongs to a different child");
+  co_return Progress{r.state, projection.sourceReleased};
+}
+
+CoTryTask<EcFileOutputObservation> EcFileExecutionCatalog::observeOutput(
+    Tx &txn, const EcFileOutputIdentity &identity, const storage::EcScopeControlKey &control) {
   CO_RETURN_ON_ERROR(identity.valid());
   // Digest the very bytes that pass the full execution and binding checks.
   auto raw = co_await txn.get(key(identity.object, identity.child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound, "file output execution has not been observed");
-  auto observed = co_await decodeStoredExecution(txn, identity.owner, identity.object, identity.child, false, **raw);
+  Projection projection{control};
+  auto observed = co_await decodeStoredExecution(
+      txn, identity.owner, identity.object, identity.child, false, **raw, nullptr, &projection);
   CO_RETURN_ON_ERROR(observed);
   const auto &r = observed->record;
   if (r.child.intent.parent != identity.parent ||
@@ -336,7 +359,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::getWithAllocationR
 
 CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecution(
     Tx &txn, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, bool prefetch, std::string_view bytes,
-    Issuance *issue) {
+    Issuance *issue, Projection *projection) {
   if (EcFileRepairCatalog::hasSharedLayoutTag(bytes) || EcSharedRepairCatalog::hasTag(bytes)) {
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
@@ -411,7 +434,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
       if (!same(*bound, binding)) co_return makeError(StatusCode::kDataCorruption, "execution lost permanent binding");
     }
   }
-  auto plan = co_await makePlan(txn, *r, helpers, actual, issue);
+  auto plan = co_await makePlan(txn, *r, helpers, actual, issue, projection);
   CO_RETURN_ON_ERROR(plan);
   auto digest = life::setDigest(actual);
   CO_RETURN_ON_ERROR(digest);
@@ -424,9 +447,16 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
     co_return makeError(StatusCode::kDataCorruption, "invalid execution binding or endpoint set");
   if ((r->state == State::Reserved || r->state == State::Bound) != !r->drain)
     co_return makeError(StatusCode::kDataCorruption, "execution drain state mismatch");
+  // During compound publication the typed child may already be installed
+  // while the execution still says Drained. A public snapshot cannot be split.
+  if (projection && (((current->state == EcFileChildState::Published) != (r->state == State::Published)) ||
+                     (r->state == State::Aborted && current->state != EcFileChildState::Fenced)))
+    co_return makeError(StatusCode::kDataCorruption, "child and execution outcome differ");
   if (r->drain) {
-    CO_RETURN_ON_ERROR(life::drainValid(*r->drain));
-    CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
+    if (projection)
+      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *r->drain, projection->control));
+    else
+      CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
     if (r->drain->version == kEcV2RetirementDrainVersion && current->state != EcFileChildState::Fenced)
       co_return makeError(StatusCode::kDataCorruption, "retirement lost the typed child fence");
     if (!same(drainFor(*r, r->drain->identity.clusterAuthority, r->drain->identity.revocationId).identity,

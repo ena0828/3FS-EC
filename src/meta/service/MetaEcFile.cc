@@ -68,7 +68,8 @@ EcFileChildProgress publicChild(const EcFileChildRecord &c) {
   out.targetLogicalLength = c.targetLogicalLength;
   return out;
 }
-CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uuid &child) {
+CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uuid &child,
+                                  const storage::EcScopeControlKey &control) {
   const auto owner = ownerOf(req);
   auto session = co_await EcFileSessionCatalog::get(txn, req.object, req.session, owner);
   CO_RETURN_ON_ERROR(session);
@@ -87,12 +88,12 @@ CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uu
       rsp.progress.child = publicChild(c);
       auto raw = co_await txn.get(idKey(kv::KeyPrefix::EcFileExecution, req.object, child));
       CO_RETURN_ON_ERROR(raw);
+      rsp.progress.sourceReleased = c.source.kind == EcTreeSlotKind::Zero;
       if (*raw) {
-        auto execution = co_await EcFileExecutionCatalog::get(txn, owner, req.object, child);
+        auto execution = co_await EcFileExecutionCatalog::observe(txn, c, EcFileExecutionOwner::Pwrite, control);
         CO_RETURN_ON_ERROR(execution);
-        rsp.progress.outputDrained = execution->record.state == EcFileExecutionState::Published ||
-                                     execution->record.state == EcFileExecutionState::Drained ||
-                                     execution->record.state == EcFileExecutionState::Aborted;
+        rsp.progress.outputDrained = execution->drained();
+        rsp.progress.sourceReleased = execution->sourceReleased;
       } else if (c.state == EcFileChildState::Published) {
         co_return makeError(StatusCode::kDataCorruption, "published child has no permanent execution");
       } else if (c.state == EcFileChildState::Fenced &&
@@ -103,16 +104,15 @@ CoTryTask<EcFilePwriteRsp> observe(Tx &txn, const EcFilePwriteReq &req, const Uu
         // Source completion below still requires its actual persisted T2.
         rsp.progress.outputDrained = true;
       }
-      rsp.progress.sourceReleased = c.source.kind == EcTreeSlotKind::Zero;
-      if (c.source.kind == EcTreeSlotKind::Data) {
-        auto pin = co_await EcTreeSourcePinCatalog::query(txn, EcTreeSourcePinCatalog::forChild(c));
+      if (!*raw && c.source.kind == EcTreeSlotKind::Data) {
+        auto pin = co_await EcTreeSourcePinCatalog::observe(txn, EcTreeSourcePinCatalog::forChild(c), control);
         CO_RETURN_ON_ERROR(pin);
-        if (!*raw && pin->issuanceSequence)
+        if (pin->issuanceSequence)
           co_return makeError(StatusCode::kDataCorruption, "issued write lost its execution");
         rsp.progress.sourceReleased = pin->state == EcTreeSourcePinState::Released;
-        if (rsp.progress.sourceReleased && !rsp.progress.outputDrained)
-          co_return makeError(StatusCode::kDataCorruption, "write released its source before output closure");
       }
+      if (c.source.kind == EcTreeSlotKind::Data && rsp.progress.sourceReleased && !rsp.progress.outputDrained)
+        co_return makeError(StatusCode::kDataCorruption, "write released its source before output closure");
     }
   }
   co_return rsp;
@@ -127,7 +127,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
                         uint32_t sourceBatch) {
   const auto owner = ownerOf(req);
   auto c = co_await transaction<EcFileChildRecord>(db, [&](Tx &txn) -> CoTryTask<EcFileChildRecord> {
-    auto progress = co_await observe(txn, req, req.child);
+    auto progress = co_await observe(txn, req, req.child, coordinator.controlKey());
     CO_RETURN_ON_ERROR(progress);
     if (!progress->progress.child) co_return makeError(MetaCode::kNotFound);
     auto value = co_await EcFileMutationCatalog::queryChild(txn, req.object, req.child, owner);
@@ -161,9 +161,18 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
         }
         auto execution = co_await EcFileExecutionCatalog::get(txn, owner, req.object, req.child);
         CO_RETURN_ON_ERROR(execution);
+        if (execution->record.ownerKind != EcFileExecutionOwner::Pwrite ||
+            execution->record.child.intent.parent != req.operation)
+          co_return makeError(StatusCode::kDataCorruption, "cannot close another operation's execution");
         if (execution->record.state == EcFileExecutionState::Published ||
-            execution->record.state == EcFileExecutionState::Aborted)
+            execution->record.state == EcFileExecutionState::Aborted) {
+          const auto purpose = execution->record.state == EcFileExecutionState::Published
+                                   ? EcTerminalPurpose::Publication
+                                   : EcTerminalPurpose::FencedAbort;
+          CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(
+              txn, *execution->record.drain, coordinator.controlKey(), purpose));
           co_return execution->record.drain;
+        }
         // A prior Publish may already have committed T0 with its own fixed
         // revocation. Continue that exact denial; the caller cannot replace it.
         const auto revocation =
@@ -298,13 +307,15 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::beginEcFilePwrite(BeginEcFilePwriteReq 
     intent.inputSha256 = req.inputSha256;
     auto accepted = co_await EcFileMutationCatalog::begin(txn, intent);
     CO_RETURN_ON_ERROR(accepted);
-    co_return co_await observe(txn, req, accepted->activeChild);
+    co_return co_await observe(txn, req, accepted->activeChild, ecV2Coordinator_->controlKey());
   });
 }
 CoTryTask<EcFilePwriteRsp> MetaOperator::queryEcFilePwrite(QueryEcFilePwriteReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   CO_RETURN_ON_ERROR(req.valid());
-  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
+  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
+    return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
+  });
 }
 CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwriteReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
@@ -316,7 +327,9 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
   // Validate authenticated owner/session/parent even for a trusted verifier
   // dispatch; the verifier then independently rechecks the accepted child.
   auto before =
-      co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
+      co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
+        return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
+      });
   CO_RETURN_ON_ERROR(before);
   if (!before->progress.parent) co_return makeError(MetaCode::kNotFound);
   if (req.action == EcFileAdvanceAction::Plan) {
@@ -358,7 +371,9 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
         !storage::client::validEcRmwProgress(*installed, issued->observed.plan->patchBlocks(), 1))
       co_return makeError(StorageCode::kEcSealOutcomeUnknown, "inconsistent RMW install response");
     auto result =
-        co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
+        co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
+          return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
+        });
     CO_RETURN_ON_ERROR(result);
     EcFileWorkerAccess access;
     access.worker = worker;
@@ -386,7 +401,9 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     CO_RETURN_ON_ERROR(co_await cleanup(
         *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, control, config_.ec_mutation_source_ack_batch()));
   }
-  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) { return observe(txn, req, req.child); });
+  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
+    return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
+  });
 }
 CoTryTask<CloseEcFileSessionRsp> MetaOperator::closeEcFileSession(CloseEcFileSessionReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));

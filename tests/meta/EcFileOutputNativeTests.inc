@@ -61,7 +61,10 @@ TEST_F(TestEcFileNativeWrite, OutputObservationAuthenticatesExactOwnerAndRetains
       auto recordBefore = blockingWait(tx.get(idKey(kv::KeyPrefix::EcFileExecution, accepted.object, accepted.child)));
       ASSERT_OK(recordBefore);
       ASSERT_TRUE(*recordBefore);
-      auto projected = blockingWait(EcFileExecutionCatalog::observeOutput(tx, before.identity));
+      EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+      auto key = coordinator.controlKeyForObservation();
+      ASSERT_OK(key);
+      auto projected = blockingWait(EcFileExecutionCatalog::observeOutput(tx, before.identity, **key));
       ASSERT_OK(projected);
       auto recordAfter = blockingWait(tx.get(idKey(kv::KeyPrefix::EcFileExecution, accepted.object, accepted.child)));
       ASSERT_OK(recordAfter);

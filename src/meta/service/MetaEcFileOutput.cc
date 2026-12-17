@@ -1,5 +1,6 @@
 #include <new>
 
+#include "meta/components/EcV2Coordinator.h"
 #include "meta/service/MetaOperator.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/EcSharedRepairCatalog.h"
@@ -13,11 +14,13 @@ CoTryTask<QueryEcFileOutputRsp> MetaOperator::queryEcFileOutput(QueryEcFileOutpu
   CO_RETURN_ON_ERROR(co_await authenticate(req.user));
   if (!req.user.isRoot()) co_return makeError(MetaCode::kNoPermission, "file output observation requires root");
   if (stop_) co_return makeError(StorageClientCode::kRequestCanceled);
+  auto control = ecV2Coordinator_->controlKeyForObservation();
+  CO_RETURN_ON_ERROR(control);
   try {
     auto raw = kvEngine_->createReadWriteTransaction();
     if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
     EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Repair);
-    auto observation = co_await EcFileExecutionCatalog::observeOutput(txn, req.identity);
+    auto observation = co_await EcFileExecutionCatalog::observeOutput(txn, req.identity, **control);
     CO_RETURN_ON_ERROR(observation);
     QueryEcFileOutputRsp out;
     out.requestId = req.uuid;
@@ -40,12 +43,14 @@ CoTryTask<QueryEcSharedRepairOutputsRsp> MetaOperator::queryEcSharedRepairOutput
   CO_RETURN_ON_ERROR(co_await authenticate(req.user));
   if (!req.user.isRoot()) co_return makeError(MetaCode::kNoPermission, "shared output observation requires root");
   if (stop_) co_return makeError(StorageClientCode::kRequestCanceled);
+  auto control = ecV2Coordinator_->controlKeyForObservation();
+  CO_RETURN_ON_ERROR(control);
   try {
     auto raw = kvEngine_->createReadWriteTransaction();
     if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
     EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Repair);
     const auto &id = req.identity;
-    auto shared = co_await EcSharedRepairCatalog::observe(tx, id);
+    auto shared = co_await EcSharedRepairCatalog::observe(tx, id, **control);
     CO_RETURN_ON_ERROR(shared);
     QueryEcSharedRepairOutputsRsp out;
     out.requestId = req.uuid;

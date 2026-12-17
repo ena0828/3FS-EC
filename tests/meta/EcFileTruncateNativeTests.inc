@@ -112,8 +112,8 @@ TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectByt
   ASSERT_OK(debt);
   ASSERT_TRUE(debt->observed->outputDrained);
   ASSERT_TRUE(debt->observed->sourceReleased);
-  // White-box checks only observe actual service-created durable records;
-  // no scope state or ACK is manufactured by this fixture.
+  // Check both genuine scopes before injecting a single damaged receipt
+  // into each. The restored file must survive extension and readback.
   {
     auto raw = kv_->createReadWriteTransaction();
     EcFileTreeTxnBudget tx(*raw);
@@ -152,6 +152,13 @@ TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectByt
         const auto &ack = *drain->observations[n];
         ASSERT_OK(EcVerifiedDrainAck::verify(**key, *drain, n, ack.request, ack.ack));
       }
+      auto history = request<QueryEcFileTruncateReq>();
+      history.intent = run->intent;
+      ASSERT_NO_FATAL_FAILURE(checkProgressReceipt(*drain, [&](status_code_t expected) {
+        EXPECT_EQ(replyCode(blockingWait(metaClient_->queryEcFileTruncate(history))), expected);
+        EXPECT_EQ(replyCode(observeFileOutput(run->intent.object, run->intent.operation, run->intent.child,
+                                              EcFileOutputOwner::TruncateTail)), expected);
+      }));
     }
   }
   auto extension = prepareEcFileTruncate(current->session, published, "native-truncate", original.size());

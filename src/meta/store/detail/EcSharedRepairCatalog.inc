@@ -140,7 +140,9 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::get(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child) {
   co_return co_await read(t, owner, object, child, false);
 }
-CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::observe(Tx &t, const EcFileOutputIdentity &id) {
+CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::observe(
+    Tx &t, const EcFileOutputIdentity &id, const storage::EcScopeControlKey &control) {
+  if (id.ownerKind != EcFileOutputOwner::Repair) co_return makeError(StatusCode::kTokenMismatch);
   auto index = co_await load<EcFileRepairChildIndex>(t, idKey(KeyPrefix::EcFileRepairChild, id.object, id.child));
   CO_RETURN_ON_ERROR(index);
   if (*index) {
@@ -148,7 +150,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::observe(Tx &t, const
     auto repair = co_await indexedRepair(t, id.owner, id.object, id.child, **index, StatusCode::kDataCorruption);
     CO_RETURN_ON_ERROR(repair);
     if (repair->intent.operation != id.parent) co_return makeError(StatusCode::kTokenMismatch);
-    co_return co_await readIssuance(t, std::move(*repair), false);
+    co_return co_await readIssuance(t, std::move(*repair), false, &control);
   }
 
   auto parent = co_await EcFileRepairCatalog::query(t, id.owner, id.object, id.parent);
@@ -175,14 +177,15 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::read(
   co_return co_await readIssuance(t, std::move(*repair), installing);
 }
 CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::readIssuance(
-    Tx &t, EcFileRepairRecord repair, bool installing) {
+    Tx &t, EcFileRepairRecord repair, bool installing, const storage::EcScopeControlKey *control) {
   auto raw = co_await t.get(idKey(KeyPrefix::EcFileExecution, repair.intent.object, repair.intent.child));
   CO_RETURN_ON_ERROR(raw);
   if (!*raw) co_return makeError(MetaCode::kNotFound);
-  co_return co_await decodeIssuance(t, std::move(repair), **raw, installing);
+  co_return co_await decodeIssuance(t, std::move(repair), **raw, installing, nullptr, control);
 }
 CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
-    Tx &t, EcFileRepairRecord repair, std::string_view raw, bool installing, Issuance *issue) {
+    Tx &t, EcFileRepairRecord repair, std::string_view raw, bool installing, Issuance *issue,
+    const storage::EcScopeControlKey *control) {
   if (!hasTag(raw)) co_return makeError(StatusCode::kTokenMismatch, "execution uses a different repair protocol");
   if (!issuedSharedVersion(repair.intent.version)) co_return makeError(StatusCode::kTokenMismatch);
   const auto tag = repair.intent.version == kEcSharedHelperRepairVersion ? kIssuedHelperLayoutTag : kIssuedLayoutTag;
@@ -196,7 +199,7 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
   EcSharedRepairObservation o;
   o.repair = std::move(repair);
   o.selection_ = std::move(r.selection);
-  EcFileRepairCatalog::SharedExecution execution{o.sources, o.sourceReleased, r.issuance, issue};
+  EcFileRepairCatalog::SharedExecution execution{o.sources, o.sourceReleased, r.issuance, issue, control};
   auto layout = co_await EcFileRepairCatalog::recoverSharedLayout(t, o.repair, o.selection_, &execution);
   CO_RETURN_ON_ERROR(layout);
   o.layout = std::move(*layout);
@@ -206,7 +209,12 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
   o.drain = std::move(r.drain);
   CO_RETURN_ON_ERROR(projectSharedPlan(o));
   CO_RETURN_ON_ERROR(validSharedState(o, installing));
-  if (o.drain) CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(t, *o.drain));
+  if (o.drain) {
+    if (control)
+      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(t, *o.drain, *control));
+    else
+      CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(t, *o.drain));
+  }
   for (const auto shard : o.plan->targets()) {
     const auto &a = o.layout.allocations[shard];
     auto key = allocationKey(KeyPrefix::EcV2Allocation, a.fragment.identity);

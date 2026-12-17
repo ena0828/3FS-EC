@@ -254,15 +254,20 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::query(Tx &txn, const Ec
   return queryWithBirth(txn, intent, nullptr);
 }
 
+CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::observe(
+    Tx &txn, const EcTreeSourcePinIntent &intent, const storage::EcScopeControlKey &control) {
+  return queryWithBirth(txn, intent, nullptr, &control);
+}
+
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::observeRelease(
     Tx &txn, const EcTreeSourcePinIntent &intent, const storage::EcScopeControlKey &key,
     const Uuid &authority, const Uuid &revocation) {
-  return queryWithBirth(txn, intent, nullptr, ReleaseObservation{key, authority, revocation});
+  return queryWithBirth(txn, intent, nullptr, &key, ReleaseObservation{authority, revocation});
 }
 
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(
     Tx &txn, const EcTreeSourcePinIntent &intent, const EcTreeBirth *checkedBirth,
-    std::optional<ReleaseObservation> release) {
+    const storage::EcScopeControlKey *control, std::optional<ReleaseObservation> release) {
   CO_RETURN_ON_ERROR(validIntent(intent));
   EcTreeBirth localBirth;
   if (!checkedBirth) {
@@ -277,15 +282,19 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(
   if (!same(r->intent.owner, intent.owner)) co_return makeError(MetaCode::kNoPermission);
   if (!same(r->intent, intent)) co_return makeError(StatusCode::kTokenMismatch, "exact source intent changed");
   CO_RETURN_ON_ERROR(validRecord(*r, *checkedBirth));
-  if (release) {
-    if (r->state != State::Released || !r->drain || r->drain->identity.clusterAuthority != release->authority ||
-        r->drain->identity.revocationId != release->revocation)
-      co_return makeError(StatusCode::kDataCorruption, "read release differs from the retained source");
-    // This includes checking each referenced retirement against its permanent
-    // record. Repeating the structural pass would load all those keys twice.
-    CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *r->drain, release->key, EcTerminalPurpose::ReadRelease));
-  } else if (r->drain) {
-    CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
+  if (release && (!control || r->state != State::Released || !r->drain ||
+                  r->drain->identity.clusterAuthority != release->authority ||
+                  r->drain->identity.revocationId != release->revocation))
+    co_return makeError(StatusCode::kDataCorruption, "read release differs from the retained source");
+  // MAC verification covers the immutable retirement references as well. Never
+  // fetch those rows twice, nor require live source holds from a released pin.
+  if (r->drain) {
+    if (!control)
+      CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
+    else if (r->state == State::Released)
+      CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *r->drain, *control, EcTerminalPurpose::ReadRelease));
+    else
+      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *r->drain, *control));
   }
   auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);
   CO_RETURN_ON_ERROR(m);

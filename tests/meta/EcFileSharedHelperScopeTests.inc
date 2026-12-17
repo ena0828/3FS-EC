@@ -170,6 +170,8 @@ class TestEcSharedHelperScope : public TestEcFileNativeRepair {
     ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(read, control())), StatusCode::kTokenStale);
     ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(stage, control())), StatusCode::kTokenStale);
     ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
+    ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(intent, *terminal->drain));
+    ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(intent, *released->drain));
     RecordProperty("child_durable_acks", terminal->drain->identity.endpoints.count);
     RecordProperty("source_durable_acks", released->drain->identity.endpoints.count);
   }

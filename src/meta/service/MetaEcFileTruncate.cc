@@ -61,7 +61,8 @@ CoTryTask<std::optional<EcFileTruncateRecord>> retained(Tx &tx, const EcFileTrun
     co_return makeError(StatusCode::kTokenMismatch, "truncate replay changed permanent intent/session");
   co_return r;
 }
-CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req) {
+CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req,
+                                    const storage::EcScopeControlKey &control) {
   auto r = co_await retained(tx, req);
   CO_RETURN_ON_ERROR(r);
   EcFileTruncateRsp out;
@@ -81,25 +82,21 @@ CoTryTask<EcFileTruncateRsp> observe(Tx &tx, const EcFileTruncateReq &req) {
     auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, req.intent.object, req.intent.child));
     CO_RETURN_ON_ERROR(raw);
     if (*raw) {
-      auto e = co_await EcFileExecutionCatalog::get(tx, ownerOf(req), req.intent.object, req.intent.child);
+      auto e = co_await EcFileExecutionCatalog::observe(tx, *record.tail, EcFileExecutionOwner::TruncateTail, control);
       CO_RETURN_ON_ERROR(e);
-      if (e->record.ownerKind != EcFileExecutionOwner::TruncateTail) co_return makeError(StatusCode::kDataCorruption);
-      o.outputDrained = e->record.state == EcFileExecutionState::Drained ||
-                        e->record.state == EcFileExecutionState::Published ||
-                        e->record.state == EcFileExecutionState::Aborted;
-      if ((record.state == EcFileTruncateState::Published) != (e->record.state == EcFileExecutionState::Published))
-        co_return makeError(StatusCode::kDataCorruption, "truncate publication/execution differs");
+      o.outputDrained = e->drained();
+      o.sourceReleased = e->sourceReleased;
     } else {
       if (record.state == EcFileTruncateState::Published) co_return makeError(StatusCode::kDataCorruption);
       // Aborted child plus this normal missing-ECFE conflict read excludes any
       // issuer. It is not a fabricated remote ACK for an existing execution.
       o.outputDrained = record.state == EcFileTruncateState::Aborted;
+      auto pin = co_await EcTreeSourcePinCatalog::observe(tx, EcTreeSourcePinCatalog::forChild(*record.tail), control);
+      CO_RETURN_ON_ERROR(pin);
+      if (pin->issuanceSequence)
+        co_return makeError(StatusCode::kDataCorruption, "issued truncate lost its execution");
+      o.sourceReleased = pin->state == EcTreeSourcePinState::Released;
     }
-    auto pin = co_await EcTreeSourcePinCatalog::query(tx, EcTreeSourcePinCatalog::forChild(*record.tail));
-    CO_RETURN_ON_ERROR(pin);
-    if (!*raw && pin->issuanceSequence)
-      co_return makeError(StatusCode::kDataCorruption, "issued truncate lost its execution");
-    o.sourceReleased = pin->state == EcTreeSourcePinState::Released;
     if (o.sourceReleased && !o.outputDrained) co_return makeError(StatusCode::kDataCorruption);
   }
   out.progress.observed = std::move(o);
@@ -226,14 +223,16 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::beginEcFileTruncate(BeginEcFileTrunca
   co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileTruncateRsp> {
     auto accepted = co_await EcFileTruncateCatalog::begin(tx, req.intent);
     CO_RETURN_ON_ERROR(accepted);
-    co_return co_await observe(tx, req);
+    co_return co_await observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }
 CoTryTask<EcFileTruncateRsp> MetaOperator::queryEcFileTruncate(QueryEcFileTruncateReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
   req.intent.owner = ownerOf(req);
   CO_RETURN_ON_ERROR(req.valid());
-  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  });
 }
 CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTruncateReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
@@ -348,7 +347,9 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
       }));
     }
   }
-  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  });
 }
 CoTryTask<EcFileTruncateRsp> MetaOperator::closeEcFileTruncateDebt(CloseEcFileTruncateDebtReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));
@@ -356,6 +357,8 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::closeEcFileTruncateDebt(CloseEcFileTr
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await closeDebt(
       *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_), config_.ec_mutation_source_ack_batch()));
-  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) { return observe(tx, req); });
+  co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  });
 }
 }  // namespace hf3fs::meta::server
