@@ -114,13 +114,18 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
   const auto deadline = SteadyClock::now() + config_.ec_v2_drain_timeout();
   for (size_t stripe = 0; stripe < started->stripeCount; ++stripe) {
     if (started->stripes[stripe].slot.kind == EcTreeSlotKind::Zero) continue;
-    auto current = co_await treeReadTransaction<EcV2DrainRecord>(
-        kvEngine_,
-        [intent = req.intent, stripe](Catalog::Tx &txn) { return Catalog::closingSource(txn, intent, stripe); },
-        false);
-    CO_RETURN_ON_ERROR(current);
+    // Only use T0 to bind the identity. The retirement scan reloads the
+    // pin and all durable progress, including a peer's intervening release.
+    auto expected = ec_tree_detail::closingIdentity(*started, stripe);
+    CO_RETURN_ON_ERROR(expected);
     auto action = storage::EcScopeControlAction::Revoke;
     ec_tree_detail::SourceEvidenceTransaction receipts(*kvEngine_, Catalog::transactionProfile());
+    const auto scan = [intent = req.intent, stripe, id = std::move(*expected),
+                       key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) {
+      return ec_tree_detail::recordRangeRetirements(txn, intent, stripe, id, *key);
+    };
+    auto current = co_await receipts.record(scan);
+    CO_RETURN_ON_ERROR(current);
     // Keep a single pin and round per batch. The caller owns pending until
     // the commit (including a possible point-read fallback) has returned.
     auto flush = [&]() -> CoTryTask<Void> {
@@ -139,13 +144,6 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
       co_return Void{};
     };
     while (!ecAllTerminal(*current)) {
-      auto retired = co_await receipts.record(
-          [intent = req.intent, stripe, expected = current->identity, key = ecV2Coordinator_->sharedControlKey()](
-              Catalog::Tx &txn) {
-            return ec_tree_detail::recordRangeRetirements(txn, intent, stripe, expected, *key);
-          });
-      CO_RETURN_ON_ERROR(retired);
-      current = std::move(retired);
       EcDrainRound round;
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
         if (ecTerminalAt(*current, endpoint)) continue;
@@ -189,6 +187,8 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
       // above returns to the caller, whose next invocation starts at Revoke.
       action = storage::EcScopeControlAction::Query;
       co_await folly::coro::sleep(config_.ec_v2_drain_poll_interval());
+      current = co_await receipts.record(scan);
+      CO_RETURN_ON_ERROR(current);
     }
   }
   CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));

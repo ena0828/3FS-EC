@@ -18,6 +18,10 @@ EcV2DrainIdentity sourceDrainIdentity(const EcTreeSourcePinIntent &,
                                       const Uuid &authority,
                                       const Uuid &revocation);
 
+// Only a comparison value. It neither proves that T0 committed nor supplies
+// any endpoint progress. Reload the pin before issuing a storage request.
+Result<EcV2DrainIdentity> closingIdentity(const EcTreeReadRecord &, size_t stripe);
+
 // All Data pins in a range must be releasable together. Read their evidence
 // with conflict tracking before a first receipt can bind a new source.
 CoTryTask<Void> verifyRangePeers(EcFileTreeTxnBudget &,

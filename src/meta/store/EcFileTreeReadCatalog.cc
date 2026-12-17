@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <folly/small_vector.h>
 #include <set>
+#include <tuple>
 
 #include "meta/store/EcTerminalEvidence.h"
+#include "meta/store/EcV2LifecycleUtils.h"
 #include "meta/store/detail/EcFileMutationKeys.h"
 #include "meta/store/detail/EcTreeSourceAck.h"
 
@@ -203,6 +205,23 @@ CoTryTask<EcTreeReadRecord> checkedRange(Tx &txn, const EcTreeReadIntent &intent
 }
 }  // namespace
 
+Result<EcV2DrainIdentity> ec_tree_detail::closingIdentity(const EcTreeReadRecord &range, size_t stripe) {
+  if (range.state != State::Closing || range.stripeCount > range.stripes.size())
+    return makeError(StatusCode::kTokenStale, "expected a closing read range");
+  RETURN_ON_ERROR(dataIndex(range, stripe));
+  const auto &pin = range.stripes[stripe].snapshot;
+  if (!pin || pin->version != kEcBindingCatalogVersion || range.closeAuthority.is_nil() ||
+      range.revocations[stripe].is_nil())
+    return makeError(StatusCode::kDataCorruption, "closing range lost its read snapshot");
+  EcV2OperationEndpoints endpoints;
+  static_assert(std::tuple_size_v<decltype(EcV2PinSnapshot::endpoints)> <=
+                std::tuple_size_v<decltype(EcV2OperationEndpoints::endpoints)>);
+  for (const auto &entry : pin->endpoints) endpoints.endpoints[endpoints.count++] = entry.endpoint;
+  endpoints.digest = pin->endpointSetDigest;
+  RETURN_ON_ERROR(ec_v2_lifecycle::setValid(endpoints));
+  return sourceDrainIdentity(sourceIntent(range, stripe), endpoints, range.closeAuthority, range.revocations[stripe]);
+}
+
 CoTryTask<Void> ec_tree_detail::verifyRangePeers(EcFileTreeTxnBudget &txn,
                                                 const EcTreeReadRecord &range,
                                                 std::optional<size_t> current,
@@ -314,7 +333,9 @@ CoTryTask<EcTreeReadRecord> EcFileTreeReadCatalog::startClosing(Tx &txn,
     if (r->state == State::Released) {
       ObservationKey observationKey = key;
       CO_RETURN_ON_ERROR(co_await checkSources(txn, *r, nullptr, &observationKey));
-    } else if (key) {
+    } else if (key && r->stripeCount > 1) {
+      // A single source always goes through its own authenticated scan.
+      // Check cross-pin progress before resuming a multi-stripe range.
       CO_RETURN_ON_ERROR(co_await ec_tree_detail::verifyRangePeers(txn, *r, std::nullopt, *key));
     }
     co_return r;
