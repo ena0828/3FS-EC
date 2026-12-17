@@ -271,18 +271,21 @@ CoTryTask<EcFragmentReceiptV2> NativeEcRmwIo::writeTarget(uint8_t index,
     }
     // Always perform an explicit barrier, including after process restart when
     // the in-memory unknown bit was lost. Query alone can never confirm WAL.
+    const bool initial = !unknown_[index] && state && EcStageProgress::confirmedEmpty(*state);
     unknown_[index] = true;
-    if (auto valid = check(); !valid) co_return fail(std::move(valid.error()));
-    auto query = co_await client_->queryEcStageV2Controlled({begin.request, begin.grant}, control_);
-    if (query) {
-      auto valid = validateEcStageStateV2(*query, begin.request, begin.grant.claims);
-      if (!valid) co_return fail(std::move(valid.error()));
-      if (!progress.observe(*query)) co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
-    } else {
-      const auto code = query.error().code();
-      if (code != StorageCode::kEcSealOutcomeUnknown && code != StorageCode::kChunkMetadataNotFound &&
-          code != StorageCode::kChecksumMismatch)
-        co_return fail(std::move(query.error()));
+    if (!initial) {
+      if (auto valid = check(); !valid) co_return fail(std::move(valid.error()));
+      auto query = co_await client_->queryEcStageV2Controlled({begin.request, begin.grant}, control_);
+      if (query) {
+        auto valid = validateEcStageStateV2(*query, begin.request, begin.grant.claims);
+        if (!valid) co_return fail(std::move(valid.error()));
+        if (!progress.observe(*query)) co_return fail(Status(StorageCode::kEcSealOutcomeUnknown));
+      } else {
+        const auto code = query.error().code();
+        if (code != StorageCode::kEcSealOutcomeUnknown && code != StorageCode::kChunkMetadataNotFound &&
+            code != StorageCode::kChecksumMismatch)
+          co_return fail(std::move(query.error()));
+      }
     }
     if (auto valid = check(); !valid) co_return fail(std::move(valid.error()));
     state = co_await client_->reconcileEcStageV2Controlled({begin.request, begin.grant}, control_);

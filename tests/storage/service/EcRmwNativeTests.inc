@@ -324,6 +324,12 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error().code(), StorageCode::kEcSealOutcomeUnknown);
   ASSERT_TRUE(replyDrop_.snapshot().droppedReceipt);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 1u);
+    EXPECT_EQ(replyDrop_.queryCalls, 0u);
+    EXPECT_EQ(replyDrop_.reconcileCalls, 1u);
+  }
   // Drop the actual ticket/target references only AFTER the owned execution
   // has completed, then reopen the same physical root/target incarnations.
   io->reset();
@@ -335,6 +341,14 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
   ASSERT_OK(io);
   auto result = blockingWait(EcRmwExecution::run(*authority, patch, *io));
   ASSERT_OK(result);
+  {
+    // Reopen queries the sealed target whose reply was lost. The eleven
+    // empty reservations each keep their barrier without an extra Query.
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 13u);
+    EXPECT_EQ(replyDrop_.queryCalls, 1u);
+    EXPECT_EQ(replyDrop_.reconcileCalls, 13u);
+  }
   io->reset();
   resources->closeAndWait();
   resources.reset();
@@ -537,6 +551,10 @@ TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOu
     std::lock_guard lock(replyDrop_.mutex);
     replyDrop_.observeBegin = {};
     ASSERT_EQ(confirmations, 2u);
+    // The growing revision, uncertain Begin and sealed replay each need
+    // their own Query. The rejected revision must not reach Reconcile.
+    EXPECT_EQ(replyDrop_.queryCalls, 3u);
+    EXPECT_EQ(replyDrop_.reconcileCalls, 26u);
   }
   ASSERT_EQ(replyDrop_.snapshot().appendCalls, 24u);
   ASSERT_EQ(replyDrop_.snapshot().sealCalls, 12u);
