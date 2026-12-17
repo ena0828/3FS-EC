@@ -24,6 +24,7 @@ class RmwFixtureBinder final : public EcRmwOutputBinder {
       if (!token) co_return makeError(std::move(token.error()));
       grants[i] = std::move(*token);
     }
+    if (alterLastAfterSigning) grants.back().claims.rights = kEcGrantAllRightsV2;
     co_return grants;
   }
   Result<EcCapabilityV2> credential(const EcRmwPlan &plan, size_t i, const EcIntegrityDescriptor &d) const {
@@ -46,12 +47,15 @@ class RmwFixtureBinder final : public EcRmwOutputBinder {
     c.scopeObject = p.object;
     c.scopeKind = EcGrantScope::WriteOperation;
     c.scopeId = p.operationId;
-    c.rights = kEcGrantAllRightsV2;
+    c.rights = i + 1 == p.targets.size() ? lastRights : kEcGrantAllRightsV2;
     c.grantId = Uuid::random();
     c.issuedAtSeconds = 1000;
     c.expiresAtSeconds = 1100;
     return signEcGrantV2(*key_, c, 1000);
   }
+
+  uint16_t lastRights = kEcGrantAllRightsV2;
+  bool alterLastAfterSigning = false;
 
  private:
   std::shared_ptr<const EcCapabilityKey> key_;
@@ -279,6 +283,49 @@ TEST_F(TestEcRmwNative, ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit) {
   ASSERT_OK(replay);
   EXPECT_FALSE(replay->needed);
   ASSERT_OK(resources->acquire());
+}
+TEST_F(TestEcRmwNative, ChecksEveryRequiredRightOfLastTargetBeforeFirstBegin) {
+  using namespace ec_rmw_detail;
+  const std::string patch = "target-preflight";
+  auto input = zeroPlan(patch, 31);
+  for (size_t i = 0; i < 12; ++i) input.targets[i].endpoint = endpoints_[i];
+  auto plan = EcRmwPlan::create(input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto grant = AuthorizationTestAccess::grant(*key, **plan);
+  ASSERT_OK(grant);
+  auto authority = EcRmwAuthorization::verify(*key, *grant, *plan, (*plan)->worker(),
+                                              Uuid::from(91, 92), EcRmwRight::Execute, 1000);
+  ASSERT_OK(authority);
+  auto data = std::make_shared<EcCapabilityKey>(std::span<const uint8_t, 32>(keyBytes_));
+  auto binder = std::make_shared<RmwFixtureBinder>(data, key);
+  auto resources = EcRmwResources::create();
+  auto io = makeIo(*plan, *grant, key, data, binder, resources);
+  auto cleanup = folly::makeGuard([&] {
+    if (io) io->reset();
+    resources->closeAndWait();
+  });
+  ASSERT_OK(io);
+  for (auto right : {EcGrantRightV2::Begin, EcGrantRightV2::Append, EcGrantRightV2::Query,
+                     EcGrantRightV2::Reconcile, EcGrantRightV2::Seal}) {
+    SCOPED_TRACE(uint16_t(right));
+    binder->lastRights = kEcGrantAllRightsV2 ^ uint16_t(right);
+    for (bool tamper : {false, true}) {
+      SCOPED_TRACE(tamper);
+      binder->alterLastAfterSigning = tamper;
+      ASSERT_ERROR(blockingWait(EcRmwExecution::run(*authority, patch, *io)), StatusCode::kAuthenticationFail);
+      std::lock_guard lock(replyDrop_.mutex);
+      EXPECT_EQ(replyDrop_.beginCalls, 0u);
+    }
+  }
+  // No target ReadBlock permission is required by this write path.
+  binder->lastRights = kEcGrantAllRightsV2 ^ uint16_t(EcGrantRightV2::ReadBlock);
+  binder->alterLastAfterSigning = false;
+  auto result = blockingWait(EcRmwExecution::run(*authority, patch, *io));
+  ASSERT_OK(result);
+  std::lock_guard lock(replyDrop_.mutex);
+  EXPECT_EQ(replyDrop_.beginCalls, 12u);
+  EXPECT_EQ(replyDrop_.state.sealCalls, 12u);
 }
 TEST_F(TestEcRmwNative, LostSealReplyReopensSamePlanAndVerifiesAllTwelveActualOutputs) {
   using namespace ec_rmw_detail;

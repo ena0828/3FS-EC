@@ -199,9 +199,15 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
       f.operationId = p.operationId;
       f.integrity = commitment.descriptors[i];
       const auto b = expected(p, f, EcGrantScope::WriteOperation, p.operationId);
-      for (auto right : {EcGrantRightV2::Begin, EcGrantRightV2::Append, EcGrantRightV2::Query,
-                         EcGrantRightV2::Reconcile, EcGrantRightV2::Seal})
-        RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_, (*grants)[i], b, right, clock()));
+      // This preflight checks one immutable, fully signed rights mask per
+      // fragment. Each storage operation still verifies its own grant.
+      auto verified = verifyEcGrantV2(*dataKey_, (*grants)[i], b, EcGrantRightV2::Begin, clock());
+      RETURN_ON_ERROR(verified);
+      for (auto right : {EcGrantRightV2::Append, EcGrantRightV2::Query, EcGrantRightV2::Reconcile,
+                         EcGrantRightV2::Seal}) {
+        if (!(verified->claims().rights & uint16_t(right))) return makeError(StatusCode::kAuthenticationFail);
+        RETURN_ON_ERROR(verified->checkLifetime(clock()));
+      }
     }
     return Void{};
   };
