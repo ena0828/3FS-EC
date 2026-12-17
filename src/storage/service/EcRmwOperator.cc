@@ -260,6 +260,9 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
   auto ticket = admission.takeTicket();
   CO_RETURN_ON_ERROR(ticket);
   CO_RETURN_ON_ERROR(validate());
+  // Keep the signed worker interval across target activation waits, limiter
+  // queues and output binding. The target independently checks its own grant.
+  control.workerWindow = client::EcWorkerWindow{req.grant.claims.issuedAtSeconds, req.grant.claims.expiresAtSeconds};
   auto mgmtd = ecRmwMgmtd_;
   auto binder = std::make_shared<NativeEcRmwOutputBinder>(
       ecRmwTransport_,

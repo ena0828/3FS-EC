@@ -171,6 +171,71 @@ TEST_F(TestEcStageService, ShortGrantDelayRechecksTheReceiverClockOnTheSecondBeg
     RecordProperty(advance ? "advancing_gap_us" : "frozen_gap_us",
                    static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(seen[1] - seen[0]).count()));
   }
+
+  // A target can become ready during the wait while the original worker
+  // loses permission to retry. Keep the steady call deadline live on both
+  // sides of the boundary. Only the worker window changes between runs.
+  using Wall = std::chrono::system_clock;
+  for (bool crosses : {false, true}) {
+    SCOPED_TRACE(crosses);
+    std::string bytes;
+    const auto request = access(4097, crosses ? 351 : 350, bytes);
+    const auto token = grant(request);
+    activation.store(Clock::time_point::max().time_since_epoch().count());
+    std::vector<status_code_t> replies;
+    Wall::time_point first{};
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+        replies.push_back(reply.result ? StatusCode::kOK : reply.result.error().code());
+        if (replies.size() == 1 && replies.front() == StorageCode::kEcGrantAwaitingActivation) {
+          first = Wall::now();
+          activation.store(0);
+        }
+      };
+    }
+    auto clearHook = folly::makeGuard([&] {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.observeBegin = {};
+    });
+    // Use a real adjacent-second refusal. The receiver's synthetic 999
+    // cannot supply a subsecond phase, so this is a full one-second wait.
+    const auto ready = std::chrono::floor<std::chrono::seconds>(Wall::now()) + 1s;
+    std::this_thread::sleep_for(ready - Wall::now() + 25ms);
+    const auto tick = static_cast<uint64_t>(ready.time_since_epoch().count());
+    client::EcRpcObservation observation;
+    client::EcRequestControl control{Clock::now() + 5s, {}, client::EcRequestControl::TransportPolicy::TcpOnly,
+                                     &observation};
+    control.workerWindow = client::EcWorkerWindow{tick - 60, tick + (crosses ? 1 : 30)};
+    auto result = blockingWait(client_->beginEcStageV2Controlled({request, token}, control));
+    const auto finished = Wall::now();
+    EXPECT_LT(Clock::now(), control.deadline);
+    EXPECT_GE(finished, ready + 1s);
+    const auto attempts = observation.snapshot().at(client::EcRpcMethod::Begin).messengerInvocations;
+    RecordProperty(crosses ? "expired_worker_calls" : "active_worker_calls", static_cast<int>(attempts));
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      ASSERT_FALSE(replies.empty());
+      ASSERT_EQ(replies[0], StorageCode::kEcGrantAwaitingActivation);
+      ASSERT_GE(first, ready);
+      ASSERT_LT(first, ready + 1s);
+      EXPECT_EQ(replies.size(), crosses ? 1u : 2u);
+      EXPECT_EQ(attempts, replies.size());
+    }
+    auto observed = blockingWait(client_->queryEcStageV2({request, token}));
+    RecordProperty(crosses ? "expired_worker_stage" : "active_worker_stage", observed ? 1 : 0);
+    if (crosses) {
+      EXPECT_FALSE(result);
+      if (!result) EXPECT_EQ(result.error().code(), StatusCode::kAuthenticationFail);
+      EXPECT_FALSE(observed);
+      if (!observed) EXPECT_EQ(observed.error().code(), StorageCode::kChunkMetadataNotFound);
+    } else {
+      ASSERT_OK(result);
+      ASSERT_OK(observed);
+      EXPECT_EQ(result->prefixBytes, 0u);
+      EXPECT_EQ(observed->prefixBytes, 0u);
+    }
+  }
 }
 
 TEST_F(TestEcStageService, FutureGrantDeadlineFrozenClockAndInvalidBindingsLeaveNoStage) {

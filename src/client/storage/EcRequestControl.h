@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 
 #include "common/utils/Coroutine.h"
@@ -8,6 +9,20 @@
 namespace hf3fs::storage::client {
 
 class EcRpcObservation;
+
+// A worker's authorization can end before the target's data grant. Carry
+// only its immutable local time bounds, never a callback into a retired job.
+struct EcWorkerWindow {
+  uint64_t issuedAtSeconds;
+  uint64_t expiresAtSeconds;
+
+  bool contains(uint64_t now) const noexcept { return issuedAtSeconds <= now && now < expiresAtSeconds; }
+  bool active() const noexcept {
+    using namespace std::chrono;
+    const auto now = floor<seconds>(system_clock::now().time_since_epoch()).count();
+    return now >= 0 && contains(static_cast<uint64_t>(now));
+  }
+};
 
 // Local controls only; no changes to EC RPC wire or bearer authorization.
 // TCP remains the default. RDMA-only calls retain the native joined timeout
@@ -21,6 +36,7 @@ struct EcRequestControl {
   EcRpcObservation *observation = nullptr;
   // The native pipeline supplies its fixed origin across every helper block.
   std::optional<uint64_t> helperBootDeadlineMicros{};
+  std::optional<EcWorkerWindow> workerWindow{};
 };
 
 // Automatic is a legacy routing policy, never an implicit controlled-EC fallback.

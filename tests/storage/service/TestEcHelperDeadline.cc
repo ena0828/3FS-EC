@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <thread>
 #include <vector>
 
 #include "client/storage/EcQueuedSend.h"
@@ -284,6 +285,58 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
     EXPECT_EQ(entry->item.status.code(), RPCCode::kTimeout);
     EXPECT_TRUE(entry->item.rejectedBeforeSend);
     EXPECT_FALSE(entry->pending());
+  }
+
+  // A successful preview does not grant a queued frame permission to
+  // start after expiry. A frame with positive progress must still finish.
+  const auto start = std::chrono::system_clock::now();
+  const auto end = std::chrono::floor<std::chrono::seconds>(start) + 2s;
+  const auto expires = static_cast<uint64_t>(end.time_since_epoch().count());
+  const client::EcWorkerWindow worker{expires - 60, expires};
+  EXPECT_FALSE(worker.contains(worker.issuedAtSeconds - 1));
+  EXPECT_TRUE(worker.contains(worker.issuedAtSeconds));
+  EXPECT_TRUE(worker.contains(expires - 1));
+  EXPECT_FALSE(worker.contains(expires));
+  control.helperBootDeadlineMicros.reset();
+  control.workerWindow = worker;
+  auto budget = std::make_shared<client::EcQueuedSend>(control);
+  QueueFrame partial(budget), waiting(budget), plain;
+  control.workerWindow = client::EcWorkerWindow{expires + 30, expires + 60};
+  QueueFrame early(std::make_shared<client::EcQueuedSend>(control));
+  control.workerWindow.reset();
+  queue.concat(partial.encode());
+  {
+    QueueBatch batch(queue);
+    ASSERT_EQ(batch.count, 1u);
+    ASSERT_GT(batch.bytes, 1u);
+    queue.advance(1);
+  }
+  queue.concat(waiting.encode());
+  queue.concat(early.encode());
+  queue.concat(plain.encode());
+  auto &waiter = net::Waiter::instance();
+  ASSERT_EQ(waiter.firstWriteStatus(waiting.uuid, net::Waiter::FirstWriteCheck::Preview), StatusCode::kOK);
+  ASSERT_FALSE(waiting.item.admittedToSocket);
+  std::this_thread::sleep_for(end - std::chrono::system_clock::now() + 5ms);
+  ASSERT_FALSE(worker.active());
+  {
+    QueueBatch batch(queue);
+    RecordProperty("worker_after_expiry_frames", static_cast<int>(batch.count));
+    EXPECT_EQ(batch.count, 2u);
+    if (batch.count == 2) {
+      EXPECT_EQ(batch.at(0), std::string_view(partial.bytes).substr(1));
+      EXPECT_EQ(batch.at(1), plain.bytes);
+    }
+    EXPECT_EQ(batch.bytes, partial.bytes.size() - 1 + plain.bytes.size());
+    queue.advance(batch.bytes);
+  }
+  EXPECT_TRUE(queue.empty());
+  EXPECT_TRUE(partial.pending() && plain.pending());
+  for (auto *entry : {&waiting, &early}) {
+    EXPECT_FALSE(entry->pending());
+    EXPECT_FALSE(entry->item.admittedToSocket);
+    EXPECT_TRUE(entry->item.rejectedBeforeSend);
+    EXPECT_EQ(entry->item.status.code(), StatusCode::kAuthenticationFail);
   }
 
   // A scheduled expiration must not round down into a still-live tick.
