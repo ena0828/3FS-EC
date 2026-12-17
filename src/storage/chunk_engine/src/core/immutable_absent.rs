@@ -121,6 +121,27 @@ impl ImmutableStagingEngine {
         Ok(slot)
     }
 
+    fn sync_absence_wal(&self) -> Result<()> {
+        // Target only the receipt barrier, never the earlier closure checks.
+        #[cfg(test)]
+        let fault = self
+            .0
+            .fault
+            .lock()
+            .expect("test stage fault lock")
+            .take_if(|f| f.point == StageWritePoint::AbsentWal);
+        #[cfg(test)]
+        if fault.is_some_and(|f| !f.after_commit) {
+            return Err(Error::RocksDBError("test rejected absence WAL sync".into()));
+        }
+        self.0.engine.meta_store.sync_wal()?;
+        #[cfg(test)]
+        if fault.is_some() {
+            return Err(Error::RocksDBError("test lost absence WAL confirmation".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn confirm_absent_after_close(
         &self,
         key: &[u8],
@@ -222,7 +243,7 @@ impl ImmutableStagingEngine {
         }
         // Query never inserts a record. A matching committed receipt is
         // acknowledged only after fresh closure, presence and WAL checks.
-        engine.meta_store.sync_wal()?;
+        self.sync_absence_wal()?;
         slot.unknown = false;
         slot.pending_absence = None;
         if poisoned {

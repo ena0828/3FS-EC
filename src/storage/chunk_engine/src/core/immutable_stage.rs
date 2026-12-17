@@ -199,6 +199,8 @@ enum StageWritePoint {
     Absent,
     #[cfg(test)]
     PanicAtAbsence,
+    #[cfg(test)]
+    AbsentWal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

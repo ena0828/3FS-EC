@@ -1113,6 +1113,78 @@ fn committed_absence_poison_requires_exact_claim_and_both_reverse_indexes() {
 }
 
 #[test]
+fn poisoned_absence_wal_failure_preserves_exact_receipt_until_retry_or_reopen() {
+    let _serial = ENGINE_TEST.lock().unwrap();
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for (after_commit, reopen_first) in cases {
+        let (_dir, mut config) = root(true);
+        let engine = open(&config);
+        let key = b"ec-absent-wal";
+        let mut c = absent_claim(&engine, 24);
+        let slot = interrupt_absence_write(&engine, key, &c, true);
+        let expected = EcStageAbsentRecord::new(key, &c.gc, c.closure_digest).unwrap();
+        let digest: [u8; 32] = Sha256::digest(expected.encode()).into();
+
+        for query in [true, false] {
+            *engine.0.fault.lock().unwrap() = Some(StageFault {
+                point: StageWritePoint::AbsentWal,
+                after_commit,
+            });
+            assert!(matches!(
+                engine.confirm_absent_after_close(key, &c, query),
+                Err(ImmutableStageError::OutcomeUnknown(_))
+            ));
+            assert!(engine.0.fault.lock().unwrap().is_none());
+            let guard = match slot.lock() {
+                Err(error) => error.into_inner(),
+                Ok(_) => panic!("receipt slot cleared before WAL confirmation"),
+            };
+            assert!(guard.unknown);
+            assert_eq!(guard.pending_absence, Some(digest));
+            drop(guard);
+            assert_eq!(
+                engine.0.engine.meta_store.stage_absent_record(key).unwrap().as_ref(),
+                Some(&expected)
+            );
+        }
+
+        c.closure_digest[0] ^= 1;
+        assert!(matches!(
+            engine.confirm_absent_after_close(key, &c, true),
+            Err(ImmutableStageError::OutcomeUnknown(_))
+        ));
+        assert!(slot.is_poisoned());
+        c.closure_digest[0] ^= 1;
+        let verify = |e: &ImmutableStagingEngine| {
+            // Query must recover the existing receipt without rewriting it.
+            *e.0.fault.lock().unwrap() = Some(StageFault {
+                point: StageWritePoint::Absent,
+                after_commit: false,
+            });
+            let r = e.confirm_absent_after_close(key, &c, true).unwrap();
+            assert!(e.0.fault.lock().unwrap().take().is_some());
+            assert_eq!(r.claim_id, c.gc.claim_id);
+            assert_eq!(r.ledger_sha256, digest);
+            assert_eq!(r.record_revision, 1);
+            assert_eq!(
+                e.0.engine.meta_store.stage_absent_record(key).unwrap().as_ref(),
+                Some(&expected)
+            );
+            assert_eq!(e.begin(key, &c.gc.spec), Err(ImmutableStageError::Conflict));
+            assert_missing_stage(e, key, &c.gc.spec);
+        };
+        if !reopen_first {
+            verify(&engine);
+            assert!(slot.lock().unwrap().is_idle_placeholder());
+        }
+        drop(slot);
+        drop(engine);
+        config.create = false;
+        verify(&open(&config));
+    }
+}
+
+#[test]
 fn uncommitted_absence_poison_never_creates_a_receipt_before_reopen() {
     let _serial = ENGINE_TEST.lock().unwrap();
     let (_root, config) = root(true);
