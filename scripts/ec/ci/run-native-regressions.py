@@ -388,6 +388,8 @@ SERVICE_MANDATORY |= {
     "TestEcSendQueue.CleanupBufferedFlushFailureRetiresAcceptedFrames",
     "TestEcSendQueue.CleanupDrainsEveryShardAndPreservesOtherTransports",
     "TestEcSendQueue.CleanupAndTimerHaveOneWinner",
+    "TestEcSendQueue.StopRejectsUnsubmittedBatchAndRetry",
+    "TestEcSendQueue.ConnectionFactoryRunsOnlyOnMissAndCanDecline",
     "TestEcHelperDeadline.QueuedMixedBatchDefersCancellationAndKeepsOrder",
     "TestEcHelperDeadline.QueuedZeroProgressRechecksAndHonorsTheWinningTimeout",
     "TestEcHelperDeadline.QueuedWritesCheckBootLegacyAndNativeCutoffs",

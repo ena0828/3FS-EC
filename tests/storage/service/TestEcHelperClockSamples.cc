@@ -1,3 +1,4 @@
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <new>
 #include <sys/socket.h>
 #include <thread>
 
@@ -895,6 +897,54 @@ struct BoundCleanupWaiter {
   }
   ~BoundCleanupWaiter() { net::Waiter::instance().sendFail(uuid); }
 };
+
+TEST_F(TestEcSendQueue, StopRejectsUnsubmittedBatchAndRetry) {
+  const net::Address addr{htonl(INADDR_LOOPBACK), 0, net::Address::TCP};
+  auto frame = [](size_t uuid) {
+    const std::string payload(37, 'x');
+    serde::MessagePacket packet(payload);
+    packet.uuid = uuid;
+    packet.flags = serde::EssentialFlags::IsReq;
+    auto item = net::WriteItem::createMessage(packet, {});
+    item->uuid = uuid;
+    return net::WriteList(std::move(item));
+  };
+  BoundCleanupWaiter first(nullptr), second(nullptr), retry(nullptr);
+  auto batch = frame(first.uuid);
+  batch.concat(frame(second.uuid));
+  worker_.stopAndJoin();
+  worker_.sendAsync(addr, std::move(batch));
+  worker_.retryAsync(addr, frame(retry.uuid));
+  for (const auto *row : {&first, &second, &retry}) {
+    EXPECT_FALSE(net::Waiter::instance().contains(row->uuid));
+    ASSERT_TRUE(row->item.baton.ready());
+    EXPECT_EQ(row->item.status.code(), RPCCode::kSendFailed);
+    EXPECT_FALSE(row->item.transport);
+    EXPECT_FALSE(row->item.admittedToSocket);
+  }
+}
+
+TEST_F(TestEcSendQueue, ConnectionFactoryRunsOnlyOnMissAndCanDecline) {
+  const net::Address addr{htonl(INADDR_LOOPBACK), 0, net::Address::TCP};
+  net::TransportPool pool(workerConfig_.transport_pool());
+  unsigned calls = 0;
+  auto create = [&](net::Address server) -> net::TransportPtr {
+    EXPECT_EQ(server, addr);
+    ++calls;
+    if (calls == 1) return {};
+    if (calls == 2) throw std::bad_alloc();
+    return net::Transport::create(server, worker_);
+  };
+  EXPECT_FALSE(pool.get(addr, create));
+  EXPECT_THROW(pool.get(addr, create), std::bad_alloc);
+  auto current = pool.get(addr, create);
+  ASSERT_TRUE(current);
+  EXPECT_EQ(pool.get(addr, create), current);
+  // A different sender must find the pool entry without a thread-local hit.
+  auto other = std::async(std::launch::async, [&] { return pool.get(addr, create); });
+  EXPECT_EQ(other.get(), current);
+  EXPECT_EQ(calls, 3u);
+}
 
 // Model the buffered socket contract only. No device, queue pair or verbs
 // operation is created, and the transport's actual event/cleanup path runs.
