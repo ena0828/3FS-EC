@@ -803,7 +803,10 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   measured();
   // Source T0/T2 is separate. Only the two unselected source targets still need
   // their own completed observation; the ten prior completions are immutable.
-  for (size_t n = 0; n < 2; ++n) ASSERT_OK(retireTestTarget(f, targets, metadata->allocations[n].endpoint()));
+  const auto sourceOnly = metadata->allocations[0].endpoint();
+  auto sourceProof = retireTestTarget(f, targets, sourceOnly);
+  ASSERT_OK(sourceProof);
+  ASSERT_OK(retireTestTarget(f, targets, metadata->allocations[1].endpoint()));
   const auto sourceRevoke = Uuid::random();
   ASSERT_OK(f.runProfile([&](Tx &t) {
     return SourcePins::startClosing(t, source, targets.authority, sourceRevoke);
@@ -821,6 +824,19 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   EXPECT_EQ(afterRelease->state, EcFileExecutionState::Aborted);
   EXPECT_TRUE(afterRelease->drained());
   EXPECT_TRUE(afterRelease->sourceReleased);
+  // This endpoint is outside the 22 output drain entries. Rechecking only
+  // the output would miss a broken historical source release.
+  const auto sourceKey = retirementRecordKey(sourceOnly);
+  ASSERT_OK(f.run([&](Tx &t) { return t.clear(sourceKey); }));
+  ASSERT_ERROR(progress(), StatusCode::kDataCorruption);
+  ASSERT_ERROR(f.runProfile([&](Tx &t) { return EcExactGcCatalog::getClaim(t, intent.object, identity); }),
+               StatusCode::kDataCorruption);
+  ASSERT_OK(f.run([&](Tx &t) { return store(t, sourceKey, *sourceProof); }));
+  auto restored = progress();
+  ASSERT_OK(restored);
+  EXPECT_EQ(restored->state, EcFileExecutionState::Aborted);
+  EXPECT_TRUE(restored->drained());
+  EXPECT_TRUE(restored->sourceReleased);
   // Releasing a source later must not change the fixed output origin claim.
   auto afterSource = f.runProfile([&](Tx &t) { return EcExactGcCatalog::getClaim(t, intent.object, identity); });
   ASSERT_OK(afterSource);
