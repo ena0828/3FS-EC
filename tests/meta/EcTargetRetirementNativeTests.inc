@@ -278,6 +278,78 @@ TEST_F(TestEcTargetRetirementNative, AcceptedButUnsentIntentQueryCannotPrepareAn
   ASSERT_ERROR(scope->first->tryAdmit(binding), StatusCode::kTokenStale);
 }
 
+TEST_F(TestEcTargetRetirementNative, FlatRetirementAfterAllAcksConflictsWithFirstPublishOnly) {
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "retirement-after-drain");
+  create.shardBytes = kShardBytes;
+  auto created = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(created);
+  const auto object = created->object.object;
+  Mutation original;
+  ASSERT_NO_FATAL_FAILURE(prepare(original, object, 0, 611));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(original));
+  auto published = blockingWait(metaClient_->publishEcMutationV2(original.publish));
+  ASSERT_OK(published);
+  ASSERT_EQ(published->record.state, EcOperationState::Published);
+
+  Mutation next;
+  ASSERT_NO_FATAL_FAILURE(prepare(next, object, published->record.candidate.revision, 613));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(next));
+  const auto &op = next.begin.operation;
+  const EcOwner owner{user_.uid, metaClientId_.uuid};
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  ASSERT_OK(coordinator.checkEnabled());
+  // Stop just before the final transaction. Obtain the same publication
+  // evidence and real endpoint replies used by the public operation.
+  auto issuing = kv_->createReadWriteTransaction();
+  ASSERT_OK(blockingWait(EcV2ReservationCatalog::checkIssuanceOpen(
+      *issuing, object, storage::EcGrantScope::WriteOperation, op, owner)));
+  ASSERT_OK(blockingWait(issuing->commit()));
+  auto evidence = blockingWait(coordinator.verifyForPublish(next.reservation));
+  ASSERT_OK(evidence);
+  auto closing = kv_->createReadWriteTransaction();
+  auto drain = blockingWait(EcV2DrainCatalog::startPublish(*closing, **evidence, owner, authority_, Uuid::random()));
+  ASSERT_OK(drain);
+  ASSERT_OK(blockingWait(closing->commit()));
+  ASSERT_EQ(drain->identity.endpoints.count, 12u);
+  const auto until = SteadyClock::now() + 30_s;
+  for (size_t i = 0; i < drain->identity.endpoints.count; ++i) {
+    auto ack = blockingWait(coordinator.observeDrain(*drain, i, storage::EcScopeControlAction::Revoke, until));
+    ASSERT_OK(ack);
+    ASSERT_TRUE(*ack);
+    auto recording = kv_->createReadWriteTransaction();
+    drain = blockingWait(EcV2DrainCatalog::recordAck(*recording, **ack, coordinator.controlKey()));
+    ASSERT_OK(drain);
+    ASSERT_TRUE(drain->observations[i]);
+    ASSERT_OK(blockingWait(recording->commit()));
+  }
+
+  auto retiring = retirement(11);
+  ASSERT_OK(retiring);
+  ASSERT_EQ(retiring->endpoint, next.reservation.allocations->back().endpoint());
+  auto pending = kv_->createReadWriteTransaction();
+  auto ready = blockingWait(EcV2DrainCatalog::finishPublish(*pending, object, op, owner, coordinator.controlKey()));
+  ASSERT_OK(ready);
+  ASSERT_EQ(ready->state, EcOperationState::Published);
+  auto other = kv_->createReadWriteTransaction();
+  ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*other, intent(*retiring))));
+  ASSERT_OK(blockingWait(other->commit()));
+  ASSERT_ERROR(blockingWait(pending->commit()), TransactionCode::kConflict);
+  ASSERT_ERROR(blockingWait(metaClient_->publishEcMutationV2(next.publish)), StatusCode::kTokenStale);
+  auto cancel = request<CancelEcMutationV2Req>();
+  cancel.object = object;
+  cancel.operation = op;
+  auto aborted = blockingWait(metaClient_->cancelEcMutationV2(cancel));
+  ASSERT_OK(aborted);
+  ASSERT_EQ(aborted->record.state, EcOperationState::Aborted);
+  ASSERT_TRUE(aborted->drain);
+  EXPECT_EQ(aborted->drain->acknowledgedEndpoints, 12);
+  EXPECT_EQ(aborted->drain->retiredEndpoints, 0);
+  auto replay = blockingWait(metaClient_->publishEcMutationV2(original.publish));
+  ASSERT_OK(replay);
+  EXPECT_TRUE(serde::equals(replay->record, published->record));
+}
+
 TEST_F(TestEcTargetRetirementNative, FlatReadAndFencedAbortUseOneRetirementButNeverPublish) {
   auto create = request<CreateEcFileV2Req>();
   create.path = PathAt(parent_, "retirement-terminal-union");

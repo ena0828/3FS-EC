@@ -59,7 +59,13 @@ class EcNativeTxnObservation {
       return;
     }
     events_[i] = event;
+    mutationBytes_.fetch_add(event.budget.usage.mutationBytes, std::memory_order_relaxed);
     completed_.fetch_add(1, std::memory_order_release);
+  }
+  // Sample around a synchronous RPC on an otherwise idle fixture. Include
+  // abandoned transactions, whose tentative writes never reach FDB commit.
+  auto budgetTotals() const noexcept {
+    return std::pair{completed_.load(std::memory_order_acquire), mutationBytes_.load(std::memory_order_relaxed)};
   }
   void report(bool expectWork, Work work = Work::Rmw) const {
     const auto count = reserved_.load(std::memory_order_acquire);
@@ -167,6 +173,7 @@ class EcNativeTxnObservation {
  private:
   std::array<Event, kCapacity> events_{};
   std::atomic<uint64_t> created_{0};
+  std::atomic<size_t> mutationBytes_{0};
   std::atomic<size_t> active_{0}, reserved_{0}, completed_{0}, dropped_{0};
 };
 
