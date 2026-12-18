@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #include "EcCatalog.h"
+#include "EcTargetRetirementCatalog.h"
 #include "Inode.h"
 #include "detail/EcFileMutationKeys.h"
 #include "detail/EcManifestReferences.h"
@@ -36,6 +37,7 @@ CoTryTask<EcTreeSlot> EcFileDataInstaller::installManifest(Tx &txn,
   if (m.object != object || m.stripe != c.stripe || m.generation != c.targetGeneration ||
       m.revision != c.targetRevision || m.logicalLength != c.targetLogicalLength)
     co_return makeError(StatusCode::kTokenMismatch);
+  CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requirePublishable(txn, allocations));
   const auto mk = manifestKey(KeyPrefix::EcManifest, object, m.stripe, m.revision);
   const auto ck = manifestKey(KeyPrefix::EcTreeManifest, object, m.stripe, m.revision);
   // A fresh installation cannot reuse a permanent edit. Otherwise replace()

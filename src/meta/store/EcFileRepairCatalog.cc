@@ -372,8 +372,6 @@ CoTryTask<EcFileRepairRecord> EcFileRepairCatalog::publishShared(
   if (r.state != EcFileRepairState::Planned || drain->state != EcV2DrainState::Closing)
     co_return makeError(StatusCode::kTokenStale);
   CO_RETURN_ON_ERROR(co_await requireCurrentSource(t, r));
-  for (const auto &allocation : layout.allocations)
-    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, allocation.endpoint()));
   const uint16_t inherited = uint16_t{0x0fff} ^ layout.replacementMask;
   auto slot = co_await EcFileDataInstaller::installManifest(
       t, r.child, manifest, layout.allocations, drain->verifiedContentSha256, inherited);

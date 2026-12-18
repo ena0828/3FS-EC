@@ -2,6 +2,7 @@
 
 #include <limits>
 
+#include "meta/store/EcTargetRetirementCatalog.h"
 #include "meta/store/EcV2GcCatalog.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2LifecycleUtils.h"
@@ -434,6 +435,9 @@ CoTryTask<EcOperationRecord> EcV2DrainCatalog::finishPublish(Transaction &txn,
   if (current->state !=
       (record->state == EcV2DrainState::Published ? EcOperationState::Published : EcOperationState::Preparing)) {
     co_return makeError(StatusCode::kDataCorruption, "operation terminated outside V2 drain");
+  }
+  if (current->state == EcOperationState::Preparing) {
+    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requirePublishable(txn, binding->allocations));
   }
   // Narrow friend access restores only a proof persisted by private coordinator
   // evidence at T0; all bindings and every stored signed ACK were revalidated.

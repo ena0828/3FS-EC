@@ -291,6 +291,14 @@ CoTryTask<Void> EcTargetRetirementCatalog::requireAssignable(Tx &txn, const EcV2
   if (*record) co_return makeError(StatusCode::kTokenStale, "target retirement permanently prohibits new assignment");
   co_return Void{};
 }
+CoTryTask<Void> EcTargetRetirementCatalog::requirePublishable(Tx &txn, const EcV2AllocationBindings &allocations) {
+  // A retirement can commit after the last drain ACK. Each ordinary read
+  // conflicts with a concurrent retirement, even when the key is absent.
+  // Historical sources dropped from the new manifest must not block repair.
+  for (const auto &allocation : allocations)
+    CO_RETURN_ON_ERROR(co_await requireAssignable(txn, allocation.endpoint()));
+  co_return Void{};
+}
 CoTryTask<std::optional<EcTargetRetirementRef>> EcTargetRetirementCatalog::findCompleted(
     Tx &txn,
     const EcV2PhysicalEndpoint &endpoint,
