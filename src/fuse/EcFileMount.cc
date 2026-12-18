@@ -792,7 +792,11 @@ Result<uint64_t> EcFileMount::truncateOwned(Session &s, flat::UserInfo u, uint64
         break;
       }
       const auto nextRetry = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
-      std::this_thread::sleep_until(std::min(nextRetry, deadline.deadline));
+      // Retain the same admission and journal through the pause. Authorize
+      // each retry under the shutdown lock, never while holding an RPC.
+      // Keep a definite conflict; a pending plan still needs retirement.
+      std::unique_lock lock(mutex_);
+      if (changed_.wait_until(lock, std::min(nextRetry, deadline.deadline), [this] { return closing_; })) break;
     } while (true);
     if (progress && progress->observed && progress->observed->state == meta::EcFileTruncateState::Published &&
         !client->localJoinUnconfirmed()) {
