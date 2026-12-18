@@ -2276,6 +2276,107 @@ TEST_F(TestEcFileTree, RealFdbSharedRepairRenewalChecksEveryInheritedTarget) {
   }
 }
 
+TEST_F(TestEcFileTree, RealFdbFullRepairRenewalChecksFinalTargets) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  using Execution = EcFileExecutionCatalog;
+  for (bool rebind : {false, true}) {
+    const std::string prefix = rebind ? "full_rebind_" : "full_issue_";
+    SCOPED_TRACE(prefix);
+    Fixture f;
+    EcFileRepairIntent i;
+    detail::EcTreeTestMetadata original;
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 3, i, original));
+    auto accepted = f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, i); }, Tx::Profile::Repair);
+    ASSERT_OK(accepted);
+    Execution::TrustedPool fresh;
+    for (size_t n = 0; n < fresh.size(); ++n)
+      fresh[n] = {{storage::ChainId(300 + n), storage::TargetId(400 + n), flat::NodeId(19)},
+                  Uuid::random(), Uuid::random()};
+    auto first = f.runProfile(
+        [&](Tx &t) -> CoTryTask<EcFileExecutionObservation> {
+          auto reserved = co_await Execution::reserveExecution(
+              t, i.owner, i.object, i.child, fresh, 0, EcFileExecutionOwner::Repair);
+          CO_RETURN_ON_ERROR(reserved);
+          co_return co_await Execution::bindRepairOutput(t, i.owner, i.object, i.child);
+        },
+        Tx::Profile::Repair);
+    ASSERT_OK(first);
+    ASSERT_EQ(first->record.issuanceSequence, 1u);
+    ASSERT_EQ(first->record.endpoints.count, 22u);
+    const auto sourceOnly = original.allocations[11].endpoint();
+    ASSERT_EQ(first->record.endpoints.endpoints[21], sourceOnly);
+    const auto profile = rebind ? Tx::Profile::Repair : Tx::Profile::Rmw;
+    auto renew = [&](Tx &t) {
+      return rebind ? Execution::bindRepairOutput(t, i.owner, i.object, i.child)
+                    : Execution::reserveIssuance(t, i.owner, i.object, i.child);
+    };
+    const auto authority = Uuid::random();
+    auto retire = [&](Tx &t, EcV2PhysicalEndpoint endpoint) -> CoTryTask<EcTargetRetirementRecord> {
+      EcTargetRetirementIntent intent;
+      intent.endpoint = endpoint;
+      intent.authority = authority;
+      intent.retirementId = Uuid::random();
+      intent.owner = {flat::Uid(0), Uuid::random()};
+      intent.requestId = Uuid::random();
+      co_return co_await EcTargetRetirementCatalog::prepare(t, intent);
+    };
+    // Check all but the last output in isolated, discarded transactions.
+    uint32_t refused = 0;
+    for (size_t n = 0; n + 1 < fresh.size(); ++n) {
+      auto inner = f.engine->createReadWriteTransaction();
+      Tx txn(*inner, profile);
+      ASSERT_OK(blockingWait(retire(txn, fresh[n])));
+      const auto before = txn.usage().mutationBytes;
+      auto result = blockingWait(renew(txn));
+      if (!result && result.error().code() == StatusCode::kTokenStale && txn.usage().mutationBytes == before)
+        refused |= 1u << n;
+    }
+    RecordProperty(prefix + "refused_mask", std::to_string(refused));
+    EXPECT_EQ(refused, 0x7ffu);
+
+    // An original helper participates in the drain, but is not a new output.
+    auto inner = f.engine->createReadWriteTransaction();
+    Tx txn(*inner, profile);
+    auto renewed = blockingWait(renew(txn));
+    ASSERT_OK(renewed);
+    ASSERT_EQ(renewed->record.issuanceSequence, 2u);
+    ASSERT_OK(f.run([&](Tx &t) { return retire(t, sourceOnly); }));
+    ASSERT_OK(blockingWait(txn.commit()));
+    txn.reset();
+    auto pending = blockingWait(renew(txn));
+    ASSERT_OK(pending);
+    ASSERT_EQ(pending->record.issuanceSequence, 3u);
+    ASSERT_TRUE(same(pending->record.candidates, first->record.candidates));
+    recordRepairBudget(prefix, txn.usage());
+
+    ASSERT_OK(f.run([&](Tx &t) { return retire(t, fresh.back()); }));
+    auto committed = blockingWait(txn.commit());
+    const auto commitCode = committed ? StatusCode::kOK : committed.error().code();
+    RecordProperty(prefix + "commit", std::to_string(commitCode));
+    EXPECT_EQ(commitCode, TransactionCode::kConflict);
+    txn.reset();
+    auto retry = blockingWait(renew(txn));
+    const auto retryCode = retry ? StatusCode::kOK : retry.error().code();
+    RecordProperty(prefix + "retry", std::to_string(retryCode));
+    RecordProperty(prefix + "retry_mutation_bytes", std::to_string(txn.usage().mutationBytes));
+    EXPECT_EQ(retryCode, StatusCode::kTokenStale);
+    EXPECT_EQ(txn.usage().mutationBytes, 0u);
+
+    auto saved = f.runProfile([&](Tx &t) { return Execution::get(t, i.owner, i.object, i.child); });
+    ASSERT_OK(saved);
+    const auto pin = EcFileRepairCatalog::sourceIntent(*accepted);
+    auto source = f.runProfile([&](Tx &t) { return EcTreeSourcePinCatalog::query(t, pin); });
+    ASSERT_OK(source);
+    RecordProperty(prefix + "output_sequence", std::to_string(saved->record.issuanceSequence));
+    RecordProperty(prefix + "source_sequence", std::to_string(source->issuanceSequence));
+    EXPECT_EQ(saved->record.issuanceSequence, 2u);
+    EXPECT_EQ(source->issuanceSequence, 2u);
+    EXPECT_EQ(saved->record.planDigest, first->record.planDigest);
+    EXPECT_EQ(saved->record.state, EcFileExecutionState::Bound);
+    EXPECT_EQ(source->state, EcTreeSourcePinState::Active);
+  }
+}
+
 TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoAckClaimAndCompletionUseOneMeasuredBudget) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
   Fixture f;

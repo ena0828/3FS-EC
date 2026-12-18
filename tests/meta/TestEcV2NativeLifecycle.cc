@@ -733,6 +733,8 @@ struct ControlFailure {
     std::vector<uint32_t> attempts;
   };
   std::optional<CopyReadError> copyReadError;
+  enum class CopyRefusal { None, Begin, Reconcile, Rebind, Append };
+  CopyRefusal refuseCopy = CopyRefusal::None;
   Uuid obscureCopyBegin = Uuid::zero();
   size_t confirmedCopyBegins = 0;
   size_t unknownCopyProbes = 0;
@@ -1006,7 +1008,23 @@ class ControlFailureStorageService : public storage::StorageService {
     }
     co_return response;
   }
+  // Return a matching application refusal before this request enters the
+  // engine. A successful prior Begin still uses the real storage path.
+  using CopyRefusal = ControlFailure::CopyRefusal;
+  std::optional<storage::EcStageV2Rsp> rejectCopy(const storage::EcFragmentAccessV2 &req, CopyRefusal point) {
+    std::lock_guard lock(fault_.mutex);
+    if (fault_.refuseCopy == CopyRefusal::None || req.identity.allocation != fault_.obscureCopyBegin)
+      return std::nullopt;
+    if (point == CopyRefusal::Begin && fault_.confirmedCopyBegins) point = CopyRefusal::Rebind;
+    if (point != fault_.refuseCopy) return std::nullopt;
+    fault_.refuseCopy = CopyRefusal::None;
+    storage::EcStageV2Rsp denied;
+    denied.tag = req.tag;
+    denied.result = makeError(StorageClientCode::kResourceBusy, "test copy admission refused");
+    return denied;
+  }
   CoTryTask<storage::EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const storage::EcAppendStageV2Req &req) {
+    if (auto denied = rejectCopy(req.request, CopyRefusal::Append)) co_return std::move(*denied);
     auto response = co_await storage::StorageService::appendEcStageV2(ctx, req);
     std::shared_ptr<FirstAppendGate> held;
     if (response && response->result && req.blockIndex == 0 && req.request.identity.shard < 12) {
@@ -1035,6 +1053,7 @@ class ControlFailureStorageService : public storage::StorageService {
       if (!fault_.rmwClock->firstBegin) fault_.rmwClock->firstBegin = std::chrono::steady_clock::now();
       ++fault_.rmwClock->begins;
     }
+    if (auto denied = rejectCopy(req.request, CopyRefusal::Begin)) co_return std::move(*denied);
     auto response = co_await storage::StorageService::beginEcStageV2(ctx, req);
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
@@ -1169,6 +1188,7 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcStageV2Rsp> reconcileEcStageV2(serde::CallContext &ctx,
                                                       const storage::EcReconcileStageV2Req &req) {
+    if (auto denied = rejectCopy(req.request, CopyRefusal::Reconcile)) co_return std::move(*denied);
     decltype(fault_.beforeReconcile) interleave;
     {
       std::lock_guard lock(fault_.mutex);
@@ -2970,6 +2990,92 @@ TEST_F(TestEcV2NativeLifecycle, PendingActualScopeCannotReleasePinAndBindingReta
   ASSERT_OK(done);
   EXPECT_EQ(done->drain.state, EcV2DrainState::ReadReleased);
   ASSERT_NO_FATAL_FAILURE(checkPin(object, pinReq.pin, true));
+}
+
+TEST_F(TestEcV2NativeHelperPlan, RetirementChecksEveryFinalAllocationOnPrepareAndRenewal) {
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "retire-flat-repair");
+  create.shardBytes = kShardBytes;
+  auto created = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(created);
+  const auto object = created->object.object;
+  Mutation original;
+  ASSERT_NO_FATAL_FAILURE(prepare(original, object, 0, 93));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(original));
+  ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(original.publish)));
+  auto base = blockingWait(metaClient_->acquireEcReadV2(readRequest(object)));
+  ASSERT_OK(base);
+  Mutation repair;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairMetadata(repair, *base, 1));
+  ASSERT_TRUE(repair.reservation.allocations);
+  const auto req = planRequest(repair);
+  const auto &owner = repair.reservation.record.owner;
+  const EcV2RepairSelection selection{req.planId, req.sourceOrder, req.maxBlocksInFlight};
+  ASSERT_EQ(selection.sourceOrder.front(), 1);
+  ASSERT_EQ(selection.sourceOrder.back(), 10);
+  auto retire = [&](size_t shard) {
+    EcTargetRetirementIntent intent;
+    intent.endpoint = (*repair.reservation.allocations)[shard].endpoint();
+    intent.authority = authority_;
+    intent.retirementId = Uuid::random();
+    intent.owner = {flat::Uid(0), Uuid::random()};
+    intent.requestId = Uuid::random();
+    return intent;
+  };
+  auto issue = [&](auto &txn, EcV2RepairDelivery delivery) {
+    return EcV2RepairPlanCatalog::prepare(txn, object, req.operation, owner, selection, delivery);
+  };
+  auto sequence = [&](auto &txn) {
+    return ec_v2_lifecycle::readIssuanceSequence(txn, object, storage::EcGrantScope::WriteOperation, req.operation);
+  };
+  // Shard 0 is a replacement. Shard 11 is inherited without participating
+  // in the reconstruction. Each trial discards its transaction in full.
+  for (auto delivery : {EcV2RepairDelivery::ClientAppend, EcV2RepairDelivery::HelperDirect}) {
+    for (bool renew : {false, true}) {
+      uint16_t rejected = 0;
+      for (size_t n = 0; n < 12; ++n) {
+        SCOPED_TRACE(n);
+        auto txn = kv_->createReadWriteTransaction();
+        if (renew) ASSERT_OK(blockingWait(issue(*txn, delivery)));
+        ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*txn, retire(n))));
+        auto before = blockingWait(sequence(*txn));
+        ASSERT_OK(before);
+        auto result = blockingWait(issue(*txn, delivery));
+        auto after = blockingWait(sequence(*txn));
+        ASSERT_OK(after);
+        if (!result && result.error().code() == StatusCode::kTokenStale && *before == *after)
+          rejected |= 1u << n;
+      }
+      const std::string path = delivery == EcV2RepairDelivery::ClientAppend ? "append" : "direct";
+      RecordProperty(path + (renew ? "_renew" : "_first"), std::to_string(rejected));
+      EXPECT_EQ(rejected, kEcAllShards);
+    }
+  }
+  // A competing retirement must conflict with the transaction that
+  // increments issuance. An identical retry must not advance the sequence.
+  auto first = kv_->createReadWriteTransaction();
+  auto plan = blockingWait(issue(*first, EcV2RepairDelivery::ClientAppend));
+  ASSERT_OK(plan);
+  ASSERT_OK(blockingWait(first->commit()));
+  auto pending = kv_->createReadWriteTransaction();
+  auto before = blockingWait(sequence(*pending));
+  ASSERT_OK(before);
+  ASSERT_OK(blockingWait(issue(*pending, EcV2RepairDelivery::ClientAppend)));
+  auto other = kv_->createReadWriteTransaction();
+  ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*other, retire(11))));
+  ASSERT_OK(blockingWait(other->commit()));
+  auto commit = blockingWait(pending->commit());
+  const auto code = commit ? StatusCode::kOK : commit.error().code();
+  RecordProperty("renew_commit", std::to_string(code));
+  EXPECT_EQ(code, TransactionCode::kConflict);
+  auto reader = kv_->createReadWriteTransaction();
+  auto retry = blockingWait(issue(*reader, EcV2RepairDelivery::ClientAppend));
+  const auto retryCode = retry ? StatusCode::kOK : retry.error().code();
+  RecordProperty("renew_retry", std::to_string(retryCode));
+  EXPECT_EQ(retryCode, StatusCode::kTokenStale);
+  auto after = blockingWait(sequence(*reader));
+  ASSERT_OK(after);
+  EXPECT_EQ(*after, *before);
 }
 
 TEST_F(TestEcV2NativeHelperPlan, CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant) {

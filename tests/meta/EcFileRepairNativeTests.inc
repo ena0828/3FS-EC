@@ -34,7 +34,7 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
   enum class PeerRepair { Full, Shared, SharedDirect };
   enum class PeerFault { NextBatch, Timeout, Busy, Damaged, DifferentEndpoint };
   void publishWithPeerReceipt(PeerRepair layout, PeerFault fault = PeerFault::NextBatch);
-  enum class StopAfter { PendingWrite, WriteFirstPending, LastCopySeal, LastCopySealWithLegacyBegin };
+  enum class StopAfter { PendingWrite, WriteFirstPending, LostCopyBegin, LastCopySeal, LastCopySealWithLegacyBegin };
   void recoverInterruptedTransfer(EcFileRepairMode mode, uint16_t mask, size_t shard, bool reusePrefix = false,
                                   StopAfter stop = StopAfter::PendingWrite);
 };

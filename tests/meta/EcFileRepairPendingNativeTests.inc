@@ -6,6 +6,9 @@ TEST_F(TestEcFileNativeRepair, HealthyCopyPendingIntentResumesSameJournalAfterEn
 TEST_F(TestEcFileNativeRepair, ProbesPreservePartialWritesAndReconcileUncertainReservations) {
   recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 2, true);
 }
+TEST_F(TestEcFileNativeRepair, LostCopyBeginRemainsUnknownUntilTheWriterIsConfirmed) {
+  recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 2, true, StopAfter::LostCopyBegin);
+}
 TEST_F(TestEcFileNativeRepair, RecoverLostHealthySealWithoutRereadingFailedSource) {
   recoverInterruptedTransfer(EcFileRepairMode::ClientPipeline, 3, 11, true, StopAfter::LastCopySeal);
 }
@@ -296,6 +299,63 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   connected = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
   ASSERT_OK(connected);
   client = std::move(*connected);
+  auto checkPending = [&] {
+    if (stop == StopAfter::LostCopyBegin) {
+      // The four additional repair attempts need not fit one access grant.
+      ASSERT_NO_FATAL_FAILURE(prepare(renewed));
+      ASSERT_EQ(serde::serialize(renewed.targets), targetsBytes);
+    }
+    auto unchanged = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
+    ASSERT_OK(unchanged);
+    ASSERT_OK(storage::validateEcStageStateV2(*unchanged, target, recoveredWrite.claims));
+    EXPECT_EQ(unchanged->revision, reopened->revision);
+    EXPECT_EQ(unchanged->prefixBytes, blockBytes);
+    EXPECT_TRUE(unchanged->pendingBlock);
+  };
+  if (stop == StopAfter::LostCopyBegin) {
+    // All four calls address the same interrupted allocation. Only an
+    // accepted Begin has its reply withheld. A refusal after a confirmed
+    // writer must no longer be classified as an unknown reservation.
+    ASSERT_TRUE(copy && reusePrefix && shard == 2);
+    using Refusal = ControlFailure::CopyRefusal;
+    for (auto point : {Refusal::Begin, Refusal::Reconcile, Refusal::Rebind, Refusal::Append}) {
+      SCOPED_TRACE(static_cast<int>(point));
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        controlFault_.obscureCopyBegin = target.identity.allocation;
+        controlFault_.confirmedCopyBegins = 0;
+        controlFault_.refuseCopy = point;
+      }
+      auto stopped = attempt(true);
+      const bool unknown = point == Refusal::Reconcile || point == Refusal::Rebind;
+      const bool reconciled = point == Refusal::Rebind || point == Refusal::Append;
+      ASSERT_TRUE(stopped.failure);
+      EXPECT_EQ(stopped.failure->code(), unknown ? StorageCode::kEcSealOutcomeUnknown : StorageClientCode::kResourceBusy);
+      EXPECT_EQ(stopped.failure->message(), unknown ? "test withheld durable Begin result" : "test copy admission refused");
+      ASSERT_TRUE(stopped.progress.record);
+      EXPECT_EQ(stopped.progress.record->state, EcFileRepairState::Planned);
+      EXPECT_FALSE(stopped.progress.outputDrained);
+      EXPECT_FALSE(stopped.progress.sourceReleased);
+      ASSERT_TRUE(journal->latest());
+      EXPECT_FALSE(journal->latest()->dataComplete);
+      const auto &metrics = stopped.metrics;
+      ASSERT_TRUE(metrics.available);
+      EXPECT_FALSE(metrics.overflow);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopyBegin).apiInvocations, reconciled ? 2u : 1u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopyReconcile).apiInvocations, point == Refusal::Begin ? 0u : 1u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopyReconcile).succeeded, reconciled ? 1u : 0u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopyAppend).apiInvocations, point == Refusal::Append ? 1u : 0u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopyAppend).succeeded, 0u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::CopySeal).entered, 0u);
+      EXPECT_EQ(metrics.at(EcRepairPoint::Publish).entered, 0u);
+      ASSERT_NO_FATAL_FAILURE(checkPending());
+      std::lock_guard lock(controlFault_.mutex);
+      ASSERT_EQ(controlFault_.refuseCopy, Refusal::None);
+      EXPECT_EQ(controlFault_.confirmedCopyBegins, point == Refusal::Begin ? 0u : point == Refusal::Append ? 2u : 1u);
+      controlFault_.obscureCopyBegin = Uuid::zero();
+      controlFault_.confirmedCopyBegins = 0;
+    }
+  }
   if (copy && reusePrefix && !loseSeal) {
     // The same target still holds one completed block and an intent for block 1.
     // When reuse is disabled even block 0 must be read. With it enabled a
@@ -327,12 +387,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
       EXPECT_EQ(attempt.at(EcRepairPoint::CopyAppend).entered, 0u);
       EXPECT_EQ(attempt.at(EcRepairPoint::CopySeal).entered, 0u);
       EXPECT_EQ(attempt.at(EcRepairPoint::Publish).entered, 0u);
-      auto unchanged = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
-      ASSERT_OK(unchanged);
-      ASSERT_OK(storage::validateEcStageStateV2(*unchanged, target, recoveredWrite.claims));
-      EXPECT_EQ(unchanged->revision, reopened->revision);
-      EXPECT_EQ(unchanged->prefixBytes, blockBytes);
-      EXPECT_TRUE(unchanged->pendingBlock);
+      ASSERT_NO_FATAL_FAILURE(checkPending());
       std::lock_guard lock(controlFault_.mutex);
       ASSERT_TRUE(controlFault_.copyReadError);
       EXPECT_EQ(controlFault_.copyReadError->attempts, std::vector<uint32_t>{block});
