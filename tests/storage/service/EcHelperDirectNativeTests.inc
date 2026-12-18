@@ -355,61 +355,88 @@ TEST_F(TestEcNativeRepairService, HelperDirectW1W2W4WriteOriginalTargetsWithSmal
                               "each handler small response; original target Seal/readback; not full-wire accounting");
 }
 
+// Retain the original regression identifier. Adjacent subscriptions and
+// sufficient time on both clocks still cannot prove an unchanged prefix.
+// DirectRetriesProbeTheLaggingTargetAndRecheckBothBeforeAppend covers the
+// required probes. Here we check which timers a notice can actually wake.
 TEST_F(TestEcNativeRepairService, PrefixProbeDeferralRequiresAdjacentLiveSubscriptionsAndBothBudgets) {
   using namespace std::chrono_literals;
+  // Bound the real timer at its longest slot, including either clock just below it.
+  EXPECT_EQ(ecHelperPrefixDelay(9, 50ms, 50000), 50ms);
+  EXPECT_EQ(ecHelperPrefixDelay(9, 49999us, UINT64_MAX), 49999us);
+  EXPECT_EQ(ecHelperPrefixDelay(9, 1s, 49999), 49999us);
   auto made = EcHelperRuntime::create(config_.forward_client(), std::move(helperKey_));
   ASSERT_OK(made);
   auto &runtime = **made;
   const std::string key(33, 'a'), other(33, 'b');
-  EcHelperPrefixWait inactive;
-  EXPECT_FALSE(inactive.canDeferProbe(1, 1s, 1000000));
+  size_t combinations = 0;
   for (uint32_t block = 2; block != kEcIntegrityMaxBlocks; ++block) {
     const auto high = uint16_t(1u << block);
     const auto low = uint16_t(high >> 1);
+    const auto first = uint16_t(low >> 1);
     for (uint8_t lower : {1, 2, 3}) {
       for (uint8_t upper : {1, 2, 3}) {
         SCOPED_TRACE(fmt::format("block={} lower={} upper={}", block, lower, upper));
         ASSERT_OK(runtime.enterBlock(key, high, 4));
-        ASSERT_OK(runtime.enterBlock(other, low, 4));
+        ASSERT_OK(runtime.enterBlock(other, high, 4));
         EcHelperPrefixWait wait{runtime.watchPredecessor(key, block, upper)};
-        auto separate = runtime.watchPredecessor(other, block - 1, lower);
+        auto separate = runtime.watchPredecessor(other, block, upper);
+        ASSERT_TRUE(wait.wake && wait.wake->canBeCancelled());
         ASSERT_TRUE(separate && separate->canBeCancelled());
         ASSERT_OK(runtime.enterBlock(key, low, 4));
-        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
         auto prior = runtime.watchPredecessor(key, block - 1, lower);
         ASSERT_TRUE(prior && prior->canBeCancelled());
-        for (uint8_t mask : {0, 1, 2, 3, 4}) {
-          const bool common = (mask == 1 || mask == 2) && (mask & lower & upper);
-          EXPECT_EQ(runtime.adjacentPrefixWaiters(key, block, mask), common);
-          EXPECT_FALSE(runtime.adjacentPrefixWaiters(other, block, mask));
+
+        // Only the immediate successor should wake. Keep the upper token
+        // through a timer expiry and the next prefix query.
+        ASSERT_OK(runtime.enterBlock(key, first, 4));
+        runtime.notifySuccessor(key, block - 2, lower);
+        runtime.leaveBlock(key, first);
+        EXPECT_TRUE(prior->isCancellationRequested());
+        ASSERT_TRUE(wait.shouldSleep());
+        wait.finishRound();
+        ASSERT_FALSE(wait.needsWatch());
+        runtime.notifySuccessor(key, block - 1, lower);
+        runtime.leaveBlock(key, low);
+        const bool overlap = (lower & upper) != 0;
+        EXPECT_EQ(wait.shouldSleep(), !overlap);
+        wait.finishRound();
+        EXPECT_EQ(wait.needsWatch(), overlap);
+
+        // The previous admission may have completed only one target.
+        if (wait.needsWatch()) wait.wake = runtime.watchPredecessor(key, block, upper);
+        ASSERT_TRUE(wait.wake);
+        const bool remaining = (upper & ~lower) != 0;
+        EXPECT_EQ(wait.wake->canBeCancelled(), remaining);
+        if (remaining) {
+          ASSERT_OK(runtime.enterBlock(key, low, 4));
+          runtime.notifySuccessor(key, block - 1, upper);
+          runtime.leaveBlock(key, low);
+          EXPECT_FALSE(wait.shouldSleep());
         }
-        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, 0, 1));
-        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, 1, 1));
-        EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, kEcIntegrityMaxBlocks, 1));
-        std::chrono::microseconds sum{};
-        for (uint32_t i = 0; i != 64; ++i) {
-          EXPECT_EQ(wait.canDeferProbe(i, 50ms, std::nullopt), i > 0 && i < 4);
-          EXPECT_EQ(wait.canDeferProbe(i, 50ms, 50000), i > 0 && i < 4);
-          EXPECT_FALSE(wait.canDeferProbe(i, 49999us, UINT64_MAX));
-          EXPECT_FALSE(wait.canDeferProbe(i, 1s, 49999));
-          if (!i || wait.canDeferProbe(i, 1s, UINT64_MAX)) sum += ecHelperPrefixDelay(i, 1s, UINT64_MAX);
-        }
-        EXPECT_EQ(sum, 50ms);
-        runtime.notifySuccessor(key, block - 1, upper);
-        EXPECT_FALSE(wait.canDeferProbe(1, 1s, UINT64_MAX));
-        EXPECT_FALSE(wait.shouldSleep());
-        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
+        auto spent = runtime.watchPredecessor(key, block, upper);
+        ASSERT_TRUE(spent && !spent->canBeCancelled());
         runtime.leaveBlock(key, high);
+
+        // A stale notice from a departed predecessor cannot wake a new owner.
         ASSERT_OK(runtime.enterBlock(key, high, 4));
         EcHelperPrefixWait retry{runtime.watchPredecessor(key, block, upper)};
-        ASSERT_TRUE(retry.shouldSleep());
+        ASSERT_TRUE(retry.wake && retry.wake->canBeCancelled());
+        runtime.notifySuccessor(key, block - 1, upper);
+        EXPECT_TRUE(retry.shouldSleep());
+        ASSERT_OK(runtime.enterBlock(key, low, 4));
+        runtime.notifySuccessor(key, block - 1, upper);
+        EXPECT_FALSE(retry.shouldSleep());
+        EXPECT_FALSE(separate->isCancellationRequested());
         runtime.leaveBlock(key, low);
-        for (uint8_t mask : {1, 2}) EXPECT_FALSE(runtime.adjacentPrefixWaiters(key, block, mask));
         runtime.leaveBlock(key, high);
-        runtime.leaveBlock(other, low);
+        runtime.leaveBlock(other, high);
+        ++combinations;
       }
     }
   }
+  EXPECT_EQ(combinations, 9u * (kEcIntegrityMaxBlocks - 2));
+  RecordProperty("prefix_window_combinations", combinations);
 }
 
 TEST_F(TestEcNativeRepairService, PrefixHintsAreOneShotAndScopedToTheAdmittedSuccessor) {

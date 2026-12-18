@@ -37,9 +37,6 @@ class EcHelperRuntime {
   std::optional<folly::CancellationToken> watchPredecessor(const std::string &planAndHop,
                                                           uint32_t block,
                                                           uint8_t activeTargetMask);
-  // Both subscriptions must still cover this target in the same window.
-  // This is a scheduling hint only. No remote progress is cached here.
-  bool adjacentPrefixWaiters(const std::string &planAndHop, uint32_t block, uint8_t targetBit);
   void notifySuccessor(const std::string &planAndHop, uint32_t block, uint8_t completedTargetMask);
 
   const std::unique_ptr<const EcHelperKey> key;

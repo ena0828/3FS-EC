@@ -30,16 +30,6 @@ struct EcHelperPrefixWait {
   bool needsWatch() const { return subscribe; }
   bool shouldSleep() const { return wake && !wake->isCancellationRequested(); }
 
-  // Keep the original timer slots. The first four add up to one maximum
-  // backoff (5 + 10 + 15 + 20 ms). Always probe after that, on a notice,
-  // or when either deadline leaves less than a full backoff.
-  bool canDeferProbe(uint32_t nextRound,
-                     std::chrono::steady_clock::duration steadyLeft,
-                     std::optional<uint64_t> bootLeftMicros) const {
-    return nextRound > 0 && nextRound < 4 && shouldSleep() && wake->canBeCancelled() &&
-           steadyLeft >= std::chrono::milliseconds(50) && (!bootLeftMicros || *bootLeftMicros >= 50000);
-  }
-
   void finishRound() {
     // Re-arm only after spending a hint. If the other target completes
     // before the next watch, the runtime latches that hint for us.
