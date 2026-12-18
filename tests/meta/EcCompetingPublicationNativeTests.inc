@@ -499,7 +499,14 @@ void TestEcCompetingPublication::raceRetirement(Retirement path) {
   auto file = blockingWait(metaClient_->openEcFileSession(open));
   ASSERT_OK(file);
   AdvanceEcFilePwriteReq first;
-  ASSERT_NO_FATAL_FAILURE(writePatch(*file, 0, bytes(2 * kShardBytes + 7, 51), false, first));
+  const auto original = bytes(2 * kShardBytes + 7, 51);
+  ASSERT_NO_FATAL_FAILURE(writePatch(*file, 0, original, false, first));
+  first.action = EcFileAdvanceAction::Publish;
+  auto committed = blockingWait(metaClient_->advanceEcFilePwrite(first));
+  ASSERT_OK(committed);
+  ASSERT_TRUE(committed->progress.parent && committed->progress.child);
+  ASSERT_EQ(committed->progress.parent->confirmedPrefix, original.size());
+  ASSERT_EQ(committed->progress.child->state, EcFileChildState::Published);
   file = blockingWait(metaClient_->openEcFileSession(open));
   ASSERT_OK(file);
   const auto &object = first.object;
@@ -525,9 +532,9 @@ void TestEcCompetingPublication::raceRetirement(Retirement path) {
   };
   auto interleave = [&](const EcTreeRoot &root, const Uuid &child, const Uuid &nextRoot,
                         const std::function<status_code_t()> &publish,
-                        const std::function<status_code_t()> &retry) {
+                        const std::function<status_code_t()> &retry, const EcFileTruncateIntent *cut = nullptr) {
     auto &order = txnObservation_->rootOrder;
-    order.arm(root, {child, Uuid::zero()}, {nextRoot, Uuid::zero()});
+    order.arm(root, {child, Uuid::zero()}, {nextRoot, Uuid::zero()}, cut);
     auto pending = std::async(std::launch::async, publish);
     auto resume = folly::makeGuard([&] { order.stop(); });
     // Full repair also transfers and verifies the stripe before reaching
@@ -586,10 +593,8 @@ void TestEcCompetingPublication::raceRetirement(Retirement path) {
     const auto status = pending.get();
     const auto [count, results] = order.results();
     ASSERT_EQ(count, 1u);
-    // Truncate publishes a cut instead of an edit and also changes EOF.
-    if (path != Retirement::Tail) {
-      ASSERT_TRUE(results[0].matched);
-    }
+    ASSERT_TRUE(results[0].matched);
+    ASSERT_EQ(results[0].revision, drain.verifiedManifest->revision);
     ASSERT_EQ(results[0].families & 10u, 10u);  // EcManifest and EcTreeRoot
     ASSERT_TRUE(results[0].finished);
     RecordProperty("first_commit_status", std::to_string(results[0].status));
@@ -659,7 +664,8 @@ void TestEcCompetingPublication::raceRetirement(Retirement path) {
       return StorageClientCode::kTimeout;
     };
     ASSERT_NO_FATAL_FAILURE(interleave(begun->progress.observed->fencedRoot, req.intent.child,
-                                      req.intent.nodeIds.back(), publish, [&] { return replyCode(advance()); }));
+                                      req.intent.nodeIds.back(), publish, [&] { return replyCode(advance()); },
+                                      &req.intent));
     auto debt = request<CloseEcFileTruncateDebtReq>();
     debt.uuid = run->closeRequest;
     debt.intent = run->intent;
@@ -697,12 +703,53 @@ void TestEcCompetingPublication::raceRetirement(Retirement path) {
     ASSERT_TRUE(closed.progress.record);
     EXPECT_EQ(closed.progress.record->state, sourceOnly ? EcFileRepairState::Published : EcFileRepairState::Aborted);
     EXPECT_TRUE(closed.progress.outputDrained && closed.progress.sourceReleased);
+    if (sourceOnly) {
+      // Read through the new root after releasing the old source. All twelve
+      // pinned endpoints must be independent of the retired incarnation.
+      auto pin = request<AcquireEcTreeReadReq>();
+      pin.intent.session = open.session;
+      pin.intent.request = Uuid::random();
+      pin.intent.range = Uuid::random();
+      pin.intent.selection.object = object;
+      pin.intent.selection.length = original.size();
+      pin.intent.selection.pinCount = 1;
+      pin.intent.selection.pins[0].pin = Uuid::random();
+      auto acquired = blockingWait(metaClient_->acquireEcTreeRead(pin));
+      ASSERT_OK(acquired);
+      ASSERT_EQ(acquired->record.root.root, req.intent.nodeIds.back());
+      ASSERT_EQ(acquired->record.stripeCount, 1);
+      const auto &snapshot = acquired->record.stripes[0].snapshot;
+      ASSERT_TRUE(snapshot);
+      pin.stripeIndex = 0;
+      auto credentials = blockingWait(metaClient_->acquireEcTreeRead(pin));
+      ASSERT_OK(credentials);
+      ASSERT_TRUE(credentials->read);
+      auto expected = storage::EcCodec::encode(original, kShardBytes);
+      ASSERT_OK(expected);
+      for (size_t i = 0; i < snapshot->endpoints.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_NE(snapshot->endpoints[i].endpoint, last);
+        auto read = readOne(*credentials->read, i);
+        ASSERT_OK(read);
+        EXPECT_EQ(read->payload.data, (*expected)[i]);
+      }
+      auto release = request<ReleaseEcTreeReadReq>();
+      release.intent = pin.intent;
+      release.revocations[0] = Uuid::random();
+      auto released = blockingWait(metaClient_->releaseEcTreeRead(release));
+      ASSERT_OK(released);
+      ASSERT_EQ(released->record.state, EcTreeReadState::Released);
+      RecordProperty("verified_moved_fragments", snapshot->endpoints.size());
+    }
   }
   // The original write used the very instance now retired. Its already
   // committed result must remain replayable, even after a subsequent repair.
-  first.action = EcFileAdvanceAction::Publish;
-  ASSERT_NO_FATAL_FAILURE(readOnly([&] { return replyCode(blockingWait(metaClient_->advanceEcFilePwrite(first))); },
-                                   StatusCode::kOK));
+  auto replay = [&] {
+    auto result = blockingWait(metaClient_->advanceEcFilePwrite(first));
+    if (result) EXPECT_EQ(serde::serialize(result->progress), serde::serialize(committed->progress));
+    return replyCode(result);
+  };
+  ASSERT_NO_FATAL_FAILURE(readOnly(replay, StatusCode::kOK));
   auto close = request<CloseEcFileSessionReq>();
   close.object = object;
   close.session = open.session;

@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/kv/ITransaction.h"
+#include "fbs/meta/EcFileTruncate.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 
 namespace hf3fs::meta::server::detail {
@@ -33,13 +34,20 @@ class EcRootCommitOrder {
     status_code_t status = StorageClientCode::kNotInitialized;
   };
 
-  void arm(const EcTreeRoot &old, std::array<Uuid, 2> operations, std::array<Uuid, 2> roots) {
+  void arm(const EcTreeRoot &old,
+           std::array<Uuid, 2> operations,
+           std::array<Uuid, 2> roots,
+           const EcFileTruncateIntent *cut = nullptr) {
     old_ = old;
     operations_ = operations;
     for (size_t i = 0; i < 2; ++i) {
       next_[i] = old;
       next_[i].root = roots[i];
       ++next_[i].sequence;
+    }
+    if (cut) {
+      truncate_ = cut->operation;
+      next_[0].visibleLength = cut->length;
     }
     armed_.store(true);
   }
@@ -57,6 +65,23 @@ class EcRootCommitOrder {
       c.root = kNone;
       for (size_t i = 0; i < 2; ++i)
         if (std::string_view(serde::serialize(next_[i])) == value) c.root = i;
+    }
+    if (!truncate_.is_nil()) {
+      // A cut stores its publication in the truncate record, not an edit.
+      if (!key.starts_with(kv::toStr(kv::KeyPrefix::EcFileTruncate)) ||
+          key != ec_tree_detail::idKey(kv::KeyPrefix::EcFileTruncate, old_.object, truncate_))
+        return;
+      c.edit = kNone;
+      auto cut = ec_tree_detail::decodeTreeRecord<EcFileTruncateRecord>(value);
+      if (!cut || cut->state != EcFileTruncateState::Published || cut->intent.operation != truncate_ ||
+          cut->intent.child != operations_[0] || cut->intent.length != next_[0].visibleLength ||
+          !ec_tree_detail::same(cut->fencedRoot, old_) || !cut->publishedRoot ||
+          !ec_tree_detail::same(*cut->publishedRoot, next_[0]) || !cut->tail ||
+          cut->tail->state != EcFileChildState::Published)
+        return;
+      c.edit = 0;
+      c.revision = cut->tail->targetRevision;
+      return;
     }
     if (!key.starts_with(kv::toStr(kv::KeyPrefix::EcTreeEdit))) return;
     c.edit = kNone;
@@ -118,6 +143,7 @@ class EcRootCommitOrder {
   EcTreeRoot old_;
   std::array<Uuid, 2> operations_{};
   std::array<EcTreeRoot, 2> next_{};
+  Uuid truncate_ = Uuid::zero();
   std::mutex mutex_;
   std::condition_variable changed_;
   size_t entries_ = 0;
