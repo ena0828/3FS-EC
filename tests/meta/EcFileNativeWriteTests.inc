@@ -558,6 +558,34 @@ TEST_F(TestEcFileNativeWrite, FreshPublicationRejectsOrphanedPermanentEditBefore
       ASSERT_OK(blockingWait(replayTx.commit()));
     }
     {
+      // Recreate the last Closing snapshot before finishDrain, with all
+      // twelve authentic ACKs and the original child still Planned.
+      auto closing = execution->record;
+      ASSERT_TRUE(closing.drain && closing.drain->verifiedManifest);
+      closing.state = EcFileExecutionState::Closing;
+      auto faultRaw = kv_->createReadWriteTransaction();
+      ASSERT_TRUE(faultRaw);
+      EcFileTreeTxnBudget faultTx(*faultRaw, EcFileTreeTxnBudget::Profile::Rmw);
+      const auto key = idKey(kv::KeyPrefix::EcFileExecution, object, accepted.child);
+      auto observe = [&] {
+        return blockingWait(EcFileExecutionCatalog::observe(faultTx, child, EcFileExecutionOwner::Pwrite, **controlKey));
+      };
+      ASSERT_OK(blockingWait(store(faultTx, key, closing)));
+      auto intact = observe();
+      ASSERT_OK(intact);
+      EXPECT_EQ(intact->state, EcFileExecutionState::Closing);
+
+      // Losing both verification fields still leaves a well-formed drain.
+      // Reject it without releasing any candidate or changing the outcome.
+      closing.drain->verifiedManifest.reset();
+      closing.drain->verifiedContentSha256 = {};
+      ASSERT_OK(blockingWait(store(faultTx, key, closing)));
+      const auto staged = faultTx.usage().mutationBytes;
+      ASSERT_ERROR(observe(), StatusCode::kDataCorruption);
+      ASSERT_ERROR(finish(faultTx), StatusCode::kDataCorruption);
+      EXPECT_EQ(faultTx.usage().mutationBytes, staged);
+    }
+    {
       // Corrupt only the last ACK in this transaction's view. Discard it
       // without committing so the original candidate can still publish.
       auto damaged = execution->record;

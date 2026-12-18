@@ -459,6 +459,10 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::decodeStoredExecut
       CO_RETURN_ON_ERROR(co_await verifyEcStoredRetirementReferences(txn, *r->drain));
     if (!ecFileOutputFenceValid(*r->drain, current->state))
       co_return makeError(StatusCode::kDataCorruption, "retirement lost the typed child fence");
+    // Only cancellation may enter Closing without a verified manifest.
+    // A full set of ACKs cannot turn a damaged publication into an abort.
+    if (r->state == State::Closing && !r->drain->verifiedManifest && current->state != EcFileChildState::Fenced)
+      co_return makeError(StatusCode::kDataCorruption, "unverified closing execution lacks its child fence");
     if (!same(drainFor(*r, r->drain->identity.clusterAuthority, r->drain->identity.revocationId).identity,
               r->drain->identity) ||
         (r->drain->verifiedManifest &&
