@@ -91,12 +91,14 @@ REPAIR_CASES = (
     "TestEcFileTree.RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage",
     "TestEcFileTree.RealFdbSharedRepairRetainsSourceConflictsOnRenewal",
     "TestEcFileTree.RealFdbSharedRepairRenewalChecksEveryInheritedTarget",
+    "TestEcFileTree.RealFdbFullRepairRenewalChecksFinalTargets",
     "TestEcFileTree.RealFdbSourceReleaseReusesOnlyValidatedHolds",
     "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
     "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
     "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",
     "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
     "TestEcFileNativeRepair.ProbesPreservePartialWritesAndReconcileUncertainReservations",
+    "TestEcFileNativeRepair.LostCopyBeginRemainsUnknownUntilTheWriterIsConfirmed",
     "TestEcMutationSourceBatch.CommitsOnlyDrainedPrefixesAndReplaysTheSameSource",
     "TestEcFileNativeRepair.RecoverLostHealthySealWithoutRereadingFailedSource",
     "TestEcFileNativeRepair.RebindsTheWriterAfterALaggingUnconfirmedBegin",
@@ -120,6 +122,7 @@ REPAIR_CASES = (
     "TestEcV2RepairPlanCatalog.DirectDeliveryVersionsOnlyPermanentRecord",
     "TestEcV2NativeHelperPlan.StripeManagerRunsAllExplicitRepairStrategiesThroughMetaIssuedPlan",
     "TestEcV2NativeHelperPlan.CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant",
+    "TestEcV2NativeHelperPlan.RetirementChecksEveryFinalAllocationOnPrepareAndRenewal",
 )
 # Keep shared repair, publication and crash recovery runnable without a mount.
 # This profile has its own receipt and never substitutes for the core gate.

@@ -299,12 +299,14 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage",
             "TestEcFileTree.RealFdbSharedRepairRetainsSourceConflictsOnRenewal",
             "TestEcFileTree.RealFdbSharedRepairRenewalChecksEveryInheritedTarget",
+            "TestEcFileTree.RealFdbFullRepairRenewalChecksFinalTargets",
             "TestEcFileTree.RealFdbSourceReleaseReusesOnlyValidatedHolds",
             "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
             "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
             "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",
             "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
             "TestEcFileNativeRepair.ProbesPreservePartialWritesAndReconcileUncertainReservations",
+            "TestEcFileNativeRepair.LostCopyBeginRemainsUnknownUntilTheWriterIsConfirmed",
             "TestEcMutationSourceBatch.CommitsOnlyDrainedPrefixesAndReplaysTheSameSource",
             "TestEcFileNativeRepair.RecoverLostHealthySealWithoutRereadingFailedSource",
             "TestEcFileNativeRepair.RebindsTheWriterAfterALaggingUnconfirmedBegin",
@@ -328,6 +330,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2RepairPlanCatalog.DirectDeliveryVersionsOnlyPermanentRecord",
             "TestEcV2NativeHelperPlan.StripeManagerRunsAllExplicitRepairStrategiesThroughMetaIssuedPlan",
             "TestEcV2NativeHelperPlan.CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant",
+            "TestEcV2NativeHelperPlan.RetirementChecksEveryFinalAllocationOnPrepareAndRenewal",
         ))
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
