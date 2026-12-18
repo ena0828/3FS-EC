@@ -169,6 +169,13 @@ CoTryTask<Void> EcV2ReservationCatalog::checkIssuanceOpen(Transaction &txn,
     auto op = co_await EcCatalog::getOperation(txn, object, scope);
     CO_RETURN_ON_ERROR(op);
     if (op->state != EcOperationState::Preparing) co_return makeError(StatusCode::kTokenStale);
+    if (op->intent.kind == EcMutationKind::Repair) {
+      // Bind, helper issuance and pre-publication verification all depend
+      // on every final target, even an inherited shard outside the read set.
+      // The broader drain set may also contain a replaced, retired source.
+      for (const auto &candidate : loaded->candidates)
+        CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, candidate.endpoint));
+    }
   } else {
     auto loaded = co_await EcV2BindingCatalog::getPinSnapshot(txn, object, scope, owner);
     CO_RETURN_ON_ERROR(loaded);

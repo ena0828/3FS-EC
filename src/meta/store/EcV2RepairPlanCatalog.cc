@@ -1,9 +1,9 @@
 #include "meta/store/EcV2RepairPlanCatalog.h"
-#include "meta/store/EcTargetRetirementCatalog.h"
 
 #include <bit>
 
 #include "meta/store/EcV2LifecycleUtils.h"
+#include "meta/store/EcV2ReservationCatalog.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -223,16 +223,15 @@ CoTryTask<EcV2RepairPlanRecord> EcV2RepairPlanCatalog::prepare(
       co_return makeError(StatusCode::kTokenMismatch, "repair operation already has a different permanent plan");
     if (!same(**previous, *expected))
       co_return makeError(StatusCode::kDataCorruption, "persistent repair plan differs from durable provenance");
-  } else {
-    for (auto index : selection.sourceOrder)
-      CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, bases[index].endpoint()));
-    CO_RETURN_ON_ERROR(co_await save(txn, key, *expected));
   }
+  // Both first issue and renewal must pass the same destination checks
+  // as ordinary binding. Do not install a plan for a refused issuance.
   CO_RETURN_ON_ERROR(co_await EcV2ReservationCatalog::checkIssuanceOpen(txn,
                                                                         object,
                                                                         storage::EcGrantScope::WriteOperation,
                                                                         operation,
                                                                         owner));
+  if (!*previous) CO_RETURN_ON_ERROR(co_await save(txn, key, *expected));
   co_return expected;
 }
 CoTryTask<EcV2RepairPlanRecord> EcV2RepairPlanCatalog::observe(

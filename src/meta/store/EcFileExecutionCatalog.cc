@@ -263,6 +263,14 @@ CoTryTask<Void> admissible(Tx &txn, const EcFileExecutionObservation &o) {
                                                 o.record.ownerKind));
   co_return Void{};
 }
+// An execution can outlive a target. Conflict-read the final destinations
+// before advancing any issuance sequence. A retired source that is being
+// replaced is absent from the new manifest and must not block recovery.
+CoTryTask<Void> requireRepairTargets(Tx &txn, const EcFileExecutionRecord &record) {
+  for (const auto &candidate : record.candidates)
+    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, candidate.endpoint));
+  co_return Void{};
+}
 }  // namespace
 
 CoTryTask<EcFileExecutionCatalog::Progress> EcFileExecutionCatalog::observe(
@@ -554,6 +562,8 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::reserveIssuance(Tx
   auto o = co_await getWithAllocationReads(txn, owner, object, child, false, &issue);
   CO_RETURN_ON_ERROR(o);
   CO_RETURN_ON_ERROR(co_await admissible(txn, *o));
+  if (o->record.ownerKind == EcFileExecutionOwner::Repair)
+    CO_RETURN_ON_ERROR(co_await requireRepairTargets(txn, o->record));
   CO_RETURN_ON_ERROR(co_await issue.save(o->record));
   co_return o;
 }
@@ -617,6 +627,7 @@ CoTryTask<EcFileExecutionObservation> EcFileExecutionCatalog::bindRepairOutput(T
   CO_RETURN_ON_ERROR(co_await admissible(txn, *o));
   if (o->record.ownerKind != EcFileExecutionOwner::Repair || o->plan->input().action != storage::EcRmwAction::Repair)
     co_return makeError(StatusCode::kTokenMismatch);
+  CO_RETURN_ON_ERROR(co_await requireRepairTargets(txn, o->record));
   storage::EcRmwOutputCommitment output;
   output.planDigest = o->record.planDigest;
   output.logicalSha256 = o->plan->input().sourceLogicalSha256;
