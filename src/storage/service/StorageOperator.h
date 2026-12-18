@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <folly/concurrency/ConcurrentHashMap.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -295,6 +296,7 @@ class StorageOperator {
   CoTryTask<EcCreateRsp> createEcFragmentImpl(const EcCreateReq &req, EcValidation authorization);
   CoTryTask<EcReadRsp> readEcFragmentImpl(const EcReadReq &req, EcValidation authorization);
   CoTryTask<EcReconcileRsp> reconcileEcFragmentImpl(const EcReconcileReq &req, EcValidation authorization);
+  std::shared_ptr<const std::atomic<uint64_t>> ecHelperQueueClock_;
   std::function<uint64_t()> ecAuthorizationNow_ = [] {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());

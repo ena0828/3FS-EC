@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <memory>
 #include <optional>
 
 #include "client/storage/EcRequestControl.h"
@@ -21,9 +23,12 @@ class EcQueuedSend final : public net::FirstWriteBudget {
         worker_(control.workerWindow) {
     if (legacy) legacy_ = *legacy;
   }
-  explicit EcQueuedSend(const EcHelperDeadline &budget)
+  EcQueuedSend(const EcHelperDeadline &budget, EcWorkerWindow worker,
+               std::shared_ptr<const std::atomic<uint64_t>> clock = {})
       : deadline_(budget.localDeadline),
-        boot_(budget.bootDeadlineMicros) {
+        boot_(budget.bootDeadlineMicros),
+        worker_(worker),
+        clock_(std::move(clock)) {
     if (!boot_) legacy_ = budget;
   }
 
@@ -43,7 +48,8 @@ class EcQueuedSend final : public net::FirstWriteBudget {
       left = std::min(left, Duration(milliseconds(legacy_->localWallDeadline - wall)));
     }
     if (cancellation_.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
-    if (worker_ && !worker_->active()) return makeError(StatusCode::kAuthenticationFail);
+    if (worker_ && !(clock_ ? worker_->contains(clock_->load(std::memory_order_relaxed)) : worker_->active()))
+      return makeError(StatusCode::kAuthenticationFail);
     return left;
   }
 
@@ -53,6 +59,9 @@ class EcQueuedSend final : public net::FirstWriteBudget {
   std::optional<uint64_t> boot_;
   std::optional<EcHelperDeadline> legacy_;
   std::optional<EcWorkerWindow> worker_;
+  // Simulated clock domains publish a scalar. Never run their callbacks in
+  // the network worker. Production samples the local wall clock directly.
+  std::shared_ptr<const std::atomic<uint64_t>> clock_;
 };
 
 }  // namespace hf3fs::storage::client

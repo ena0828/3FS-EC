@@ -207,9 +207,12 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       CO_RETURN_ON_ERROR(address);
       request.packet = std::move(packet);
       request.predecessor = std::move(*stamp);
+      // The new stamp was issued inside both local grants and the incoming
+      // proof, and is capped by the earliest of their expirations.
+      const client::EcWorkerWindow window{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
       const auto options = [&]() -> Result<net::UserRequestOptions> {
         RETURN_ON_ERROR(check());
-        return ec_helper_detail::requestOptions(budget, transportType);
+        return ec_helper_detail::requestOptions(budget, transportType, window, ecHelperQueueClock_);
       };
       // The request and ticket stay owned until the selected transport
       // returns. A timeout is not a drain certificate.

@@ -127,6 +127,9 @@ TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreserve
     ASSERT_OK(serde::deserialize(decoded, wire));
     EXPECT_EQ(serde::serialize(decoded), wire);
     ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, decoded, 1001));
+    const auto window = ec_helper_direct_detail::inputWindow(**plan, decoded);
+    EXPECT_LE(window.issuedAtSeconds, 1001u);
+    EXPECT_GT(window.expiresAtSeconds, 1001u);
     if (missing.size() == 1) {
       EXPECT_EQ(serde::serialize(decoded.delegation.appendGrants[1]), serde::serialize(EcCapabilityV2{}));
       EXPECT_EQ(serde::serialize(decoded.delegation.queryGrants[1]), serde::serialize(EcCapabilityV2{}));
@@ -335,7 +338,10 @@ TEST(TestEcHelperDirectAuthorization, TemporalRecheckIncludesAllGrantsPredecesso
   auto last = lastHop(data, **key, *first);
   ASSERT_OK(last);
   for (const auto *wire : {&*first, &*last}) {
+    const auto window = ec_helper_direct_detail::inputWindow(**plan, *wire);
     for (uint64_t now : {999u, 1000u, 1001u, 1029u, 1030u}) {
+      EXPECT_EQ(window.issuedAtSeconds <= now && now < window.expiresAtSeconds,
+                bool(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *wire, now)));
       EXPECT_EQ(bool(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *wire, now)),
                 bool(verifyEcHelperDirectPredecessor(**key, **plan, *wire, now)));
     }
@@ -346,10 +352,12 @@ TEST(TestEcHelperDirectAuthorization, TemporalRecheckIncludesAllGrantsPredecesso
   const auto shorten = [&](auto &c) {
     const auto saved = c;
     c.expiresAtSeconds = 1006;
+    EXPECT_EQ(ec_helper_direct_detail::inputWindow(**plan, *last).expiresAtSeconds, 1006u);
     ASSERT_OK(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1005));
     EXPECT_FALSE(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1006));
     c = saved;
     c.issuedAtSeconds = 1006;
+    EXPECT_EQ(ec_helper_direct_detail::inputWindow(**plan, *last).issuedAtSeconds, 1006u);
     EXPECT_FALSE(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1005));
     ASSERT_OK(ec_helper_direct_detail::recheckDirectInputTimes(**plan, *last, 1006));
     c = saved;

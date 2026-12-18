@@ -163,9 +163,9 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(ecHelpers_->enterBlock(windowKey, bit, plan->input().maxBlocksInFlight));
     auto releaseWindow = folly::makeGuard([&] { ecHelpers_->leaveBlock(windowKey, bit); });
     const auto binding = helperBinding(*verified, identity);
-    auto expires = std::min(verified->expires(), request.delegation.directGrant.claims.expiresAtSeconds);
-    if (position) expires = std::min(expires, request.predecessor.expiresAtSeconds);
-    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), expires, ecAuthorizationNow_());
+    const auto window = ec_helper_direct_detail::inputWindow(*plan, request);
+    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), window.expiresAtSeconds,
+                                      ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());
@@ -180,7 +180,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     };
     const auto options = [&]() -> Result<net::UserRequestOptions> {
       RETURN_ON_ERROR(check());
-      return ec_helper_detail::requestOptions(budget, transportType);
+      return ec_helper_detail::requestOptions(budget, transportType, {window.issuedAtSeconds, window.expiresAtSeconds},
+                                              ecHelperQueueClock_);
     };
     auto local = co_await readEcHelperSource(*verified, target, budget, check);
     CO_RETURN_ON_ERROR(local);

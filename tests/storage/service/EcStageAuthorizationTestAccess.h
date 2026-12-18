@@ -5,7 +5,15 @@
 namespace hf3fs::storage {
 class StorageEcStageAuthorizationTestAccess {
  public:
-  static void clock(StorageOperator &op, std::function<uint64_t()> now) { op.ecAuthorizationNow_ = std::move(now); }
+  static void clock(StorageOperator &op, std::function<uint64_t()> now) {
+    auto tick = std::make_shared<std::atomic<uint64_t>>(0);
+    op.ecHelperQueueClock_ = tick;
+    op.ecAuthorizationNow_ = [tick, now = std::move(now)] {
+      const auto sample = now();
+      tick->store(sample, std::memory_order_relaxed);
+      return sample;
+    };
+  }
   static Semaphore &fragmentBudget(StorageOperator &op) { return op.ecFragmentSemaphore_; }
   static UpdateWorker &worker(StorageOperator &op) { return op.updateWorker_; }
   static bool onUpdateWorker(StorageOperator &op) { return op.updateWorker_.isCurrentWorkerThread(); }

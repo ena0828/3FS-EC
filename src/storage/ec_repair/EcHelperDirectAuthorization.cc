@@ -117,17 +117,25 @@ std::string canonical(const EcHelperDirectStamp &s, std::string_view domain) {
   integer(out, s.expiresAtSeconds, 8);
   return out;
 }
-uint64_t expires(const EcRepairPlan &plan, const EcHelperDirectHopReq &request) {
-  auto result = request.delegation.directGrant.claims.expiresAtSeconds;
+ec_helper_direct_detail::InputWindow grantWindow(const EcRepairPlan &plan, const EcHelperDirectHopReq &request) {
+  const auto &direct = request.delegation.directGrant.claims;
+  ec_helper_direct_detail::InputWindow result{direct.issuedAtSeconds, direct.expiresAtSeconds};
+  auto include = [&](const auto &grant) {
+    result.issuedAtSeconds = std::max(result.issuedAtSeconds, grant.claims.issuedAtSeconds);
+    result.expiresAtSeconds = std::min(result.expiresAtSeconds, grant.claims.expiresAtSeconds);
+  };
   for (size_t i = 0; i != 10; ++i) {
-    result = std::min(result, request.helpers[i].claims.expiresAtSeconds);
-    result = std::min(result, request.reads[i].claims.expiresAtSeconds);
+    include(request.helpers[i]);
+    include(request.reads[i]);
   }
   for (size_t i = 0; i != plan.input().targetCount; ++i) {
-    result = std::min(result, request.delegation.appendGrants[i].claims.expiresAtSeconds);
-    result = std::min(result, request.delegation.queryGrants[i].claims.expiresAtSeconds);
+    include(request.delegation.appendGrants[i]);
+    include(request.delegation.queryGrants[i]);
   }
   return result;
+}
+uint64_t expires(const EcRepairPlan &plan, const EcHelperDirectHopReq &request) {
+  return grantWindow(plan, request).expiresAtSeconds;
 }
 Result<Void> requestTimes(const EcRepairPlan &plan, const EcHelperDirectHopReq &request, uint64_t now) {
   // Runtime enforces the finer millisecond/steady deadline, including after
@@ -207,6 +215,15 @@ Result<Void> resultFields(const EcRepairPlan &plan,
 }  // namespace
 
 namespace ec_helper_direct_detail {
+InputWindow inputWindow(const EcRepairPlan &plan, const EcHelperDirectHopReq &request) {
+  auto result = grantWindow(plan, request);
+  if (request.packet.nextHelper) {
+    result.issuedAtSeconds = std::max(result.issuedAtSeconds, request.predecessor.issuedAtSeconds);
+    result.expiresAtSeconds = std::min(result.expiresAtSeconds, request.predecessor.expiresAtSeconds);
+  }
+  return result;
+}
+
 struct Access {
   static Result<EcSha256> mac(const EcHelperKey &key, std::string_view value) {
     return ec_authorization_detail::Access::authenticate(

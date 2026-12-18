@@ -840,7 +840,7 @@ TEST_F(TestEcSendQueue, ClockedAppendRetiresBeforeFirstByte) {
   ASSERT_TRUE(boot);
   const auto budget = EcHelperDeadline::fromBootDeadline(*boot + 100000);
   ASSERT_TRUE(budget);
-  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP);
+  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP, {0, UINT64_MAX});
   ASSERT_OK(opts);
   ASSERT_NO_FATAL_FAILURE(heldAppend(*opts));
   std::this_thread::sleep_until(budget->localDeadline);
@@ -852,7 +852,7 @@ TEST_F(TestEcSendQueue, ClockedAppendRetiresBeforeFirstByte) {
 TEST_F(TestEcSendQueue, LegacyRetiredUuidCannotStartEvenWithTimeLeft) {
   const auto budget = EcHelperDeadline::receive(EcHelperDeadline::wallMillis() + 30000, 0);
   ASSERT_TRUE(budget);
-  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP);
+  auto opts = ec_helper_detail::requestOptions(*budget, net::Address::TCP, {0, UINT64_MAX});
   ASSERT_OK(opts);
   opts->timeout = 25_ms;
   ASSERT_NO_FATAL_FAILURE(heldAppend(*opts));

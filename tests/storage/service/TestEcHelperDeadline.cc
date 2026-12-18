@@ -98,7 +98,8 @@ TEST(TestEcHelperDeadline, ForwardingCannotReturnLocalProcessingTimeToTheNextHop
   const auto after = ecHelperBootMicros();
   ASSERT_TRUE(after);
   EXPECT_LE(projected, *after + 5'000'000);
-  const auto steadyFirst = ec_helper_detail::requestOptions(*clocked, net::Address::TCP);
+  const client::EcWorkerWindow window{0, UINT64_MAX};
+  const auto steadyFirst = ec_helper_detail::requestOptions(*clocked, net::Address::TCP, window);
   ASSERT_TRUE(steadyFirst);
   ASSERT_TRUE(steadyFirst->timeout);
   EXPECT_LE(steadyFirst->timeout->asUs(), 5s);
@@ -106,17 +107,17 @@ TEST(TestEcHelperDeadline, ForwardingCannotReturnLocalProcessingTimeToTheNextHop
   EXPECT_FALSE(steadyFirst->requireRdma);
   clocked->localDeadline = Clock::now() + 40s;
   EXPECT_EQ(ec_helper_detail::forwardBootDeadline(*clocked), *clocked->bootDeadlineMicros);
-  const auto bootFirst = ec_helper_detail::requestOptions(*clocked, net::Address::RDMA);
+  const auto bootFirst = ec_helper_detail::requestOptions(*clocked, net::Address::RDMA, window);
   ASSERT_TRUE(bootFirst);
   ASSERT_TRUE(bootFirst->timeout);
   EXPECT_LE(bootFirst->timeout->asUs(), 20s);
   EXPECT_EQ(bootFirst->sendRetryTimes, 0u);
   EXPECT_TRUE(bootFirst->requireRdma);
   clocked->bootDeadlineMicros = *boot;
-  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP));
+  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP, window));
   clocked->bootDeadlineMicros = *boot + 20'000'000;
   clocked->localDeadline = Clock::now();
-  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP));
+  EXPECT_FALSE(ec_helper_detail::requestOptions(*clocked, net::Address::TCP, window));
   EXPECT_EQ(ec_helper_detail::forwardBootDeadline(*clocked), 0u);
 }
 
@@ -271,7 +272,7 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
   ASSERT_TRUE(legacy);
   ASSERT_FALSE(legacy->expired());
   ASSERT_FALSE(legacy->canForward());
-  QueueFrame rollback(std::make_shared<client::EcQueuedSend>(*legacy));
+  QueueFrame rollback(std::make_shared<client::EcQueuedSend>(*legacy, client::EcWorkerWindow{0, UINT64_MAX}));
   QueueFrame native(queueBudget());
   native.item.sendBy = Clock::now() - 1ms;
   net::WriteListWithProgress queue;
@@ -301,6 +302,13 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
   control.workerWindow = worker;
   auto budget = std::make_shared<client::EcQueuedSend>(control);
   QueueFrame partial(budget), waiting(budget), plain;
+  const auto origin = ecHelperBootMicros();
+  ASSERT_TRUE(origin);
+  const auto clocked = EcHelperDeadline::fromBootDeadline(*origin + 20'000'000);
+  ASSERT_TRUE(clocked);
+  const auto forwarded = ec_helper_detail::requestOptions(*clocked, net::Address::TCP, worker);
+  ASSERT_OK(forwarded);
+  QueueFrame helper(forwarded->firstWrite);
   control.workerWindow = client::EcWorkerWindow{expires + 30, expires + 60};
   QueueFrame early(std::make_shared<client::EcQueuedSend>(control));
   control.workerWindow.reset();
@@ -312,13 +320,16 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
     queue.advance(1);
   }
   queue.concat(waiting.encode());
+  queue.concat(helper.encode());
   queue.concat(early.encode());
   queue.concat(plain.encode());
   auto &waiter = net::Waiter::instance();
   ASSERT_EQ(waiter.firstWriteStatus(waiting.uuid, net::Waiter::FirstWriteCheck::Preview), StatusCode::kOK);
+  ASSERT_EQ(waiter.firstWriteStatus(helper.uuid, net::Waiter::FirstWriteCheck::Preview), StatusCode::kOK);
   ASSERT_FALSE(waiting.item.admittedToSocket);
   std::this_thread::sleep_for(end - std::chrono::system_clock::now() + 5ms);
   ASSERT_FALSE(worker.active());
+  ASSERT_FALSE(clocked->expired());
   {
     QueueBatch batch(queue);
     RecordProperty("worker_after_expiry_frames", static_cast<int>(batch.count));
@@ -332,11 +343,38 @@ TEST(TestEcHelperDeadline, QueuedWritesCheckBootLegacyAndNativeCutoffs) {
   }
   EXPECT_TRUE(queue.empty());
   EXPECT_TRUE(partial.pending() && plain.pending());
-  for (auto *entry : {&waiting, &early}) {
+  for (auto *entry : {&waiting, &early, &helper}) {
     EXPECT_FALSE(entry->pending());
     EXPECT_FALSE(entry->item.admittedToSocket);
     EXPECT_TRUE(entry->item.rejectedBeforeSend);
     EXPECT_EQ(entry->item.status.code(), StatusCode::kAuthenticationFail);
+  }
+
+  // The credential can leave either end of its interval while a forward
+  // waits for its first byte. The transport deadline is still far away.
+  const auto old = EcHelperDeadline::receive(EcHelperDeadline::wallMillis() + 30000, 0);
+  ASSERT_TRUE(old);
+  for (const auto *hop : {&*clocked, &*old}) {
+    for (const auto type : {net::Address::TCP, net::Address::RDMA}) {
+      auto tick = std::make_shared<std::atomic<uint64_t>>(1000);
+      auto opts = ec_helper_detail::requestOptions(*hop, type, {1000, 1002}, tick);
+      ASSERT_OK(opts);
+      ASSERT_TRUE(opts->firstWrite);
+      for (uint64_t rejected : {999u, 1002u}) {
+        tick->store(1001);
+        QueueFrame frame(opts->firstWrite);
+        queue.concat(frame.encode());
+        ASSERT_EQ(waiter.firstWriteStatus(frame.uuid, net::Waiter::FirstWriteCheck::Preview), StatusCode::kOK);
+        tick->store(rejected);
+        {
+          QueueBatch batch(queue);
+          EXPECT_EQ(batch.count, 0u);
+          EXPECT_TRUE(queue.empty());
+        }
+        EXPECT_TRUE(frame.item.rejectedBeforeSend);
+        EXPECT_EQ(frame.item.status.code(), StatusCode::kAuthenticationFail);
+      }
+    }
   }
 
   // A scheduled expiration must not round down into a still-live tick.
