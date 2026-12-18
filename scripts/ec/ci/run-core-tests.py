@@ -123,6 +123,8 @@ REPAIR_CASES = (
     "TestEcV2NativeHelperPlan.StripeManagerRunsAllExplicitRepairStrategiesThroughMetaIssuedPlan",
     "TestEcV2NativeHelperPlan.CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant",
     "TestEcV2NativeHelperPlan.RetirementChecksEveryFinalAllocationOnPrepareAndRenewal",
+    "TestEcV2DrainPersistence.RealFdbRepairReservationChecksFinalTargets",
+    "TestEcV2NativeHelperPlan.RefusedRepairBeginPreservesTheBaseAndReplaysTheReservation",
 )
 # Keep shared repair, publication and crash recovery runnable without a mount.
 # This profile has its own receipt and never substitutes for the core gate.

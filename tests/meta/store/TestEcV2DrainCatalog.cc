@@ -10,8 +10,11 @@
 #include "common/kv/mem/MemKVEngine.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fdb/FDBKVEngine.h"
+#include "meta/store/EcFileTreeTxnBudget.h"
+#include "meta/store/EcTargetRetirementCatalog.h"
 #include "meta/store/EcV2DrainCatalog.h"
 #include "meta/store/EcV2LifecycleUtils.h"
+#include "meta/store/detail/EcFileTreeKeys.h"
 #include "storage/ec_codec/EcCodec.h"
 #include "storage/ec_scope/EcScopeControlExecutor.h"
 #include "storage/store/StorageTargets.h"
@@ -734,6 +737,91 @@ TEST_F(TestEcV2DrainPersistence, RepairCancellationRequiresEveryOldAndNewInstanc
       EXPECT_EQ(reference->references, 0);
     }
     control.reset();
+  }
+}
+
+TEST_F(TestEcV2DrainPersistence, RealFdbRepairReservationChecksFinalTargets) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "EC_CATALOG_TEST_CLUSTER not set";
+  for (uint16_t mask : {1, 3}) {
+    SCOPED_TRACE(mask);
+    CatalogFixture f;
+    ASSERT_OK(f.initialize(true));
+    const auto original = f.pool;
+    auto published = f.publishedFixture();
+    ASSERT_OK(published);
+    // A replacement at the same logical address is a distinct instance.
+    for (size_t i = 0; i < 2; ++i)
+      if (mask & (1u << i)) f.pool[i].targetIncarnation = Uuid::random();
+    auto request = f.intent(published->candidate.revision, mask);
+    ASSERT_OK(request);
+    auto reserve = [&](kv::IReadWriteTransaction &txn) -> CoTryTask<EcV2Reservation> {
+      auto op = co_await EcCatalog::begin(txn, *request, f.owner);
+      CO_RETURN_ON_ERROR(op);
+      co_return co_await Reserve::reserve(txn, *op, f.owner, f.content, f.pool);
+    };
+    auto retire = [&](const EcV2PhysicalEndpoint &endpoint) {
+      EcTargetRetirementIntent intent;
+      intent.endpoint = endpoint;
+      intent.authority = f.authority;
+      intent.retirementId = Uuid::random();
+      intent.owner = {flat::Uid(0), Uuid::random()};
+      intent.requestId = Uuid::random();
+      return intent;
+    };
+    const std::string prefix = mask == 1 ? "single_" : "double_";
+    uint16_t rejected = 0;
+    for (size_t i = 0; i < f.pool.size(); ++i) {
+      SCOPED_TRACE(i);
+      auto txn = f.engine->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*txn, retire(f.pool[i]))));
+      auto result = blockingWait(reserve(*txn));
+      if (!result) {
+        ASSERT_EQ(result.error().code(), StatusCode::kTokenStale);
+        rejected |= 1u << i;
+      }
+      // Discard the entire transaction, including Begin's tentative pin.
+    }
+    RecordProperty(prefix + "refused", std::to_string(rejected));
+    EXPECT_EQ(rejected, kEcAllShards);
+    {
+      auto txn = f.engine->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*txn, retire(original[0]))));
+      auto result = blockingWait(reserve(*txn));
+      ASSERT_OK(result);
+      EXPECT_EQ(result->operationEndpoints.count, mask == 1 ? 13 : 14);
+      for (size_t i = 0; i < f.pool.size(); ++i) EXPECT_EQ(result->candidates[i].endpoint, f.pool[i]);
+    }
+
+    // Both the retained binding and its (initially absent) retirement key
+    // must participate in conflict detection. Rewrite identical bytes so the
+    // first race leaves the layout unchanged for the second one.
+    for (bool retiring : {false, true}) {
+      auto raw = f.engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget pending(*raw, EcFileTreeTxnBudget::Profile::Repair);
+      ASSERT_OK(blockingWait(reserve(pending)));
+      auto other = f.engine->createReadWriteTransaction();
+      if (retiring) {
+        const auto &usage = pending.usage();
+        RecordProperty(prefix + "keys", std::to_string(usage.keyOperations));
+        RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
+        RecordProperty(prefix + "mutation_bytes", std::to_string(usage.mutationBytes));
+        RecordProperty(prefix + "conflict_bytes", std::to_string(usage.conflictBytes));
+        ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*other, retire(f.pool.back()))));
+      } else {
+        auto key = ec_tree_detail::allocationKey(kv::KeyPrefix::EcV2Allocation,
+                                                 published->candidate.fragments.back().identity);
+        ASSERT_OK(key);
+        auto bytes = blockingWait(other->get(*key));
+        ASSERT_OK(bytes);
+        ASSERT_TRUE(*bytes);
+        ASSERT_OK(blockingWait(other->set(*key, **bytes)));
+      }
+      ASSERT_OK(blockingWait(other->commit()));
+      auto commit = blockingWait(pending.commit());
+      const auto code = commit ? StatusCode::kOK : commit.error().code();
+      RecordProperty(prefix + (retiring ? "retirement_commit" : "binding_commit"), std::to_string(code));
+      EXPECT_EQ(code, TransactionCode::kConflict);
+    }
   }
 }
 }  // namespace

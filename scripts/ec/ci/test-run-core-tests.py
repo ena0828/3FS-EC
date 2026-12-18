@@ -331,6 +331,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeHelperPlan.StripeManagerRunsAllExplicitRepairStrategiesThroughMetaIssuedPlan",
             "TestEcV2NativeHelperPlan.CommittedPlanRenewalRetainsSelectionAndClosingStopsEveryGrant",
             "TestEcV2NativeHelperPlan.RetirementChecksEveryFinalAllocationOnPrepareAndRenewal",
+            "TestEcV2DrainPersistence.RealFdbRepairReservationChecksFinalTargets",
+            "TestEcV2NativeHelperPlan.RefusedRepairBeginPreservesTheBaseAndReplaysTheReservation",
         ))
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())

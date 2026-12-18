@@ -5965,5 +5965,71 @@ TEST_F(TestEcV2NativeOwnedMutation, MissingBirthTamperedHistoricalProofAndWrongC
 #include "EcReadDispatcherNativeTests.inc"
 #include "EcRecoveryWriteNativeTests.inc"
 
+TEST_F(TestEcV2NativeHelperPlan, RefusedRepairBeginPreservesTheBaseAndReplaysTheReservation) {
+  auto create = request<CreateEcFileV2Req>();
+  create.path = PathAt(parent_, "retired-before-repair");
+  create.shardBytes = kShardBytes;
+  auto created = blockingWait(metaClient_->createEcFileV2(create));
+  ASSERT_OK(created);
+  const auto object = created->object.object;
+  Mutation original;
+  ASSERT_NO_FATAL_FAILURE(prepare(original, object, 0, 121));
+  ASSERT_NO_FATAL_FAILURE(writeFragments(original));
+  ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(original.publish)));
+  auto pin = readRequest(object);
+  auto base = blockingWait(metaClient_->acquireEcReadV2(pin));
+  ASSERT_OK(base);
+  Mutation repair;
+  ASSERT_NO_FATAL_FAILURE(prepareRepairMetadata(repair, *base, 1));
+  ASSERT_TRUE(repair.reservation.reservation);
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = pin.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+
+  // The eleventh retained shard is outside the ten reconstruction inputs.
+  EcTargetRetirementIntent intent;
+  intent.endpoint = repair.reservation.reservation->candidates[11].endpoint;
+  intent.authority = authority_;
+  intent.retirementId = Uuid::random();
+  intent.owner = {flat::Uid(0), Uuid::random()};
+  intent.requestId = Uuid::random();
+  auto before = kv_->createReadWriteTransaction();
+  auto file = blockingWait(EcCatalog::getObject(*before, object));
+  ASSERT_OK(file);
+  const auto revision = base->manifest.revision;
+  auto manifest = blockingWait(EcCatalog::getManifest(*before, object, 0, revision));
+  ASSERT_OK(manifest);
+  ASSERT_EQ(manifest->pins, 1u);
+  ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*before, intent)));
+  ASSERT_OK(blockingWait(before->commit()));
+
+  auto retry = repair.begin;
+  retry.uuid = Uuid::random();
+  auto replay = blockingWait(metaClient_->beginEcMutationV2(retry));
+  ASSERT_OK(replay);
+  ASSERT_TRUE(replay->reservation);
+  EXPECT_TRUE(ec_v2_lifecycle::same(*replay->reservation, *repair.reservation.reservation));
+  auto fresh = retry;
+  fresh.uuid = Uuid::random();
+  fresh.operation = Uuid::random();
+  auto result = blockingWait(metaClient_->beginEcMutationV2(fresh));
+  const auto code = result ? StatusCode::kOK : result.error().code();
+  RecordProperty("begin_code", std::to_string(code));
+  EXPECT_EQ(code, StatusCode::kTokenStale);
+
+  auto after = kv_->createReadWriteTransaction();
+  auto saved = blockingWait(EcCatalog::getObject(*after, object));
+  auto held = blockingWait(EcCatalog::getManifest(*after, object, 0, revision));
+  auto op = blockingWait(EcCatalog::getOperation(*after, object, fresh.operation));
+  ASSERT_OK(saved);
+  ASSERT_OK(held);
+  RecordProperty("pins", std::to_string(held->pins));
+  RecordProperty("next_revision", std::to_string(saved->nextRevision));
+  EXPECT_EQ(held->pins, manifest->pins);
+  EXPECT_EQ(saved->nextRevision, file->nextRevision);
+  ASSERT_ERROR(op, StatusCode::kKVStoreNotFound);
+}
+
 }  // namespace
 }  // namespace hf3fs::meta::server
