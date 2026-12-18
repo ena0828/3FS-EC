@@ -57,8 +57,9 @@ class EcTargetRetirementCatalog {
                                                             const storage::EcTargetRetirementObservation &,
                                                             const storage::EcScopeControlKey &);
   static CoTryTask<Void> requireAssignable(kv::IReadWriteTransaction &, const EcV2PhysicalEndpoint &);
-  // First publication only. Check the final manifest, including inherited
-  // fragments, in the transaction that makes it visible.
+  // Renewal may reject an obsolete layout early. First publication must
+  // recheck all final allocations in its own transaction. Skip this check
+  // when replaying a publication that has already committed.
   static CoTryTask<Void> requirePublishable(kv::IReadWriteTransaction &, const EcV2AllocationBindings &);
   static CoTryTask<std::optional<EcTargetRetirementRef>> findCompleted(kv::IReadWriteTransaction &,
                                                                     const EcV2PhysicalEndpoint &,

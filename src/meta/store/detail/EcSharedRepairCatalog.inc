@@ -245,10 +245,9 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     CO_RETURN_ON_ERROR(old);
     if (old->state != SharedState::Issued || old->authority != authority) co_return makeError(StatusCode::kTokenStale);
     out = std::move(*old);
-    for (const auto shard : out.plan->healthy())
-      CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, out.sources[shard].endpoint()));
-    for (const auto shard : out.plan->targets())
-      CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(t, out.layout.allocations[shard].endpoint()));
+    // A single replacement inherits eleven shards, including one outside
+    // the ten reconstruction sources. Renewal keeps the entire fixed layout.
+    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requirePublishable(t, out.layout.allocations));
   } else {
     EcFileRepairCatalog::SharedExecution execution{out.sources, out.sourceReleased, 0, &issue};
     auto layout = co_await EcFileRepairCatalog::composeSharedLayout(t, *repair, *birth, proposals, false, &execution);
