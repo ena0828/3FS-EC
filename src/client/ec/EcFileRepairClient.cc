@@ -3,6 +3,7 @@
 #include <array>
 #include <bit>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <optional>
 #include <set>
 
 #include "EcBlockRead.h"
@@ -246,6 +247,13 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       blocks[b] = std::move(value->payload);
     }
   }
+  // A failed barrier or writer recheck cannot settle an earlier lost Begin.
+  // Keep the original status (including its cause) until both checks succeed.
+  std::optional<Status> unresolved;
+  const auto failure = [&unresolved](Status error) {
+    if (unresolved) return makeError(std::move(*unresolved));
+    return makeError(std::move(error));
+  };
   bool invoked = false;
   try {
     CO_RETURN_ON_ERROR(active(c));
@@ -253,7 +261,6 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope beginMetric(observation, EcRepairPoint::CopyBegin);
     beginMetric.noteInvocation();
     auto state = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-    bool confirmWriter = !state;
     if (state) {
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
       if (!progress.observe(*state)) {
@@ -261,38 +268,41 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
           co_return makeError(StorageCode::kEcSealOutcomeUnknown);
         // Retain Query as the lower bound. A previous slot cannot establish
         // the writer at the higher revision, even if Reconcile succeeds.
-        confirmWriter = true;
+        unresolved.emplace(StorageCode::kEcSealOutcomeUnknown);
       }
       beginMetric.success();
-    } else if (state.error().code() != StorageCode::kEcSealOutcomeUnknown)
-      co_return makeError(std::move(state.error()));
+    } else {
+      if (state.error().code() != StorageCode::kEcSealOutcomeUnknown)
+        co_return makeError(std::move(state.error()));
+      unresolved.emplace(std::move(state.error()));
+    }
     beginMetric.finish();
     // Empty, confirmed reservations have no prefix to reuse. Append checks
     // the allocation under the slot lock and verifies any racing duplicate.
     // Reopened or uncertain reservations still require the original barrier.
     if (!state || !storage::EcStageProgress::confirmedEmpty(*state)) {
-      CO_RETURN_ON_ERROR(active(c));
+      if (auto ready = active(c); !ready) co_return failure(std::move(ready.error()));
       EcRepairObservation::Scope reconcileMetric(observation, EcRepairPoint::CopyReconcile);
       reconcileMetric.noteInvocation();
       state = co_await storage_->reconcileEcStageV2Controlled({begin.request, write}, options(c, observation));
-      if (!state) co_return makeError(std::move(state.error()));
-      CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
+      if (!state) co_return failure(std::move(state.error()));
+      auto valid = validateEcStageStateV2(*state, begin.request, write.claims);
+      if (!valid) co_return failure(std::move(valid.error()));
       if (state->needsReconcile || !progress.observe(*state))
-        co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        co_return failure(Status(StorageCode::kEcSealOutcomeUnknown));
       if (state->state == 3) co_return makeError(StatusCode::kTokenStale);
       reconcileMetric.success();
       reconcileMetric.finish();
-      if (confirmWriter) {
+      if (unresolved) {
         // Only Begin matches the full writer spec. A lost or lagging response
         // requires the same writer and revision before prefix reuse.
-        CO_RETURN_ON_ERROR(active(c));
+        if (auto ready = active(c); !ready) co_return failure(std::move(ready.error()));
         EcRepairObservation::Scope retry(observation, EcRepairPoint::CopyBegin);
         retry.noteInvocation();
         auto bound = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-        if (!bound) co_return makeError(std::move(bound.error()));
-        CO_RETURN_ON_ERROR(validateEcStageStateV2(*bound, begin.request, write.claims));
-        if (!progress.confirms(*bound))
-          co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        if (!bound || !validateEcStageStateV2(*bound, begin.request, write.claims) || !progress.confirms(*bound))
+          co_return makeError(std::move(*unresolved));
+        unresolved.reset();
         retry.success();
       }
     }
@@ -329,7 +339,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     sealMetric.success();
     co_return Void{};
   } catch (...) {
-    co_return makeError(invoked ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError);
+    co_return failure(Status(invoked ? StorageCode::kEcSealOutcomeUnknown : StatusCode::kIOError));
   }
 }
 CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
