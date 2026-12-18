@@ -41,7 +41,14 @@ CoTryTask<Void> copyHealthyShards(uint16_t replacementMask, uint32_t window, Cop
   if (window == 1) {
     for (size_t slot = 0; slot < shards; ++slot)
       if (!(replacementMask & (1u << slot))) {
-        CO_RETURN_ON_ERROR(co_await copy(slot));
+        try {
+          auto result = co_await copy(slot);
+          if (!result) co_return makeError(std::move(result.error()));
+        } catch (...) {
+          // As with concurrent copies, a transport may have written the
+          // fragment before raising. Reuse its allocation on retry.
+          co_return makeError(StorageCode::kEcSealOutcomeUnknown);
+        }
       }
     co_return Void{};
   }

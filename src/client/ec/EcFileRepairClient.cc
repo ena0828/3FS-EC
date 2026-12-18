@@ -275,7 +275,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
       EcRepairObservation::Scope reconcileMetric(observation, EcRepairPoint::CopyReconcile);
       reconcileMetric.noteInvocation();
       state = co_await storage_->reconcileEcStageV2Controlled({begin.request, write}, options(c, observation));
-      CO_RETURN_ON_ERROR(state);
+      if (!state) co_return makeError(std::move(state.error()));
       CO_RETURN_ON_ERROR(validateEcStageStateV2(*state, begin.request, write.claims));
       if (state->needsReconcile || !progress.observe(*state))
         co_return makeError(StorageCode::kEcSealOutcomeUnknown);
@@ -289,7 +289,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
         EcRepairObservation::Scope retry(observation, EcRepairPoint::CopyBegin);
         retry.noteInvocation();
         auto bound = co_await storage_->beginEcStageV2Controlled(begin, options(c, observation));
-        CO_RETURN_ON_ERROR(bound);
+        if (!bound) co_return makeError(std::move(bound.error()));
         CO_RETURN_ON_ERROR(validateEcStageStateV2(*bound, begin.request, write.claims));
         if (!progress.confirms(*bound))
           co_return makeError(StorageCode::kEcSealOutcomeUnknown);
@@ -312,7 +312,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
         EcRepairObservation::Scope appendMetric(observation, EcRepairPoint::CopyAppend);
         appendMetric.noteInvocation(q.payload.data.size());
         auto added = co_await storage_->appendEcStageV2Controlled(std::move(q), options(c, observation));
-        CO_RETURN_ON_ERROR(added);
+        if (!added) co_return makeError(std::move(added.error()));
         CO_RETURN_ON_ERROR(validateEcStageStateV2(*added, begin.request, write.claims));
         if (added->needsReconcile || added->pendingBlock || added->state != 1 || !progress.observe(*added) ||
             added->prefixBytes < (b * kEcIntegrityBlockBytes + descriptor.blocks[b].validLength))
@@ -323,7 +323,7 @@ CoTryTask<Void> EcFileRepairClient::copyOne(const meta::EcV2AllocationBinding &s
     EcRepairObservation::Scope sealMetric(observation, EcRepairPoint::CopySeal);
     sealMetric.noteInvocation();
     auto sealed = co_await storage_->sealEcStageV2Controlled({begin.request, write}, options(c, observation));
-    CO_RETURN_ON_ERROR(sealed);
+    if (!sealed) co_return makeError(std::move(sealed.error()));
     CO_RETURN_ON_ERROR(validateEcReceiptV2(*sealed, begin.request, write.claims));
     CO_RETURN_ON_ERROR(active(c));
     sealMetric.success();
@@ -375,7 +375,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
         r.intent.mode == meta::EcFileRepairMode::HelperChainDirect ? EcRepairDelivery::HelperDirect
                                                                 : EcRepairDelivery::ClientAppend,
         sourceOrder, appendPolicy);
-    CO_RETURN_ON_ERROR(done);
+    if (!done) co_return makeError(std::move(done.error()));
     selected.success();
   }
   // The selected erasures use the requested real strategy; surviving fragments
@@ -385,8 +385,9 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
   co_return co_await detail::copyHealthyShards(r.intent.replacementMask, healthyCopyWindow,
       [&](size_t n) -> CoTryTask<Void> {
         EcRepairObservation::Scope copied(observation, EcRepairPoint::HealthyCopy);
-        CO_RETURN_ON_ERROR(co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation,
-                                           probePrefix));
+        auto result = co_await copyOne(a.sources[n], a.targets[n], a.reads[n], a.writes[n], c, observation,
+                                       probePrefix);
+        if (!result) co_return makeError(std::move(result.error()));
         copied.success();
         co_return Void{};
       });
@@ -459,7 +460,7 @@ CoTryTask<EcRepairSealed> EcFileRepairClient::transferShared(meta::EcSharedFileR
                       ? EcRepairDelivery::HelperDirect : EcRepairDelivery::ClientAppend;
   auto sealed = co_await EcRepairPipeline::run(*plan, *transport, mode, {control.deadline, control.cancellation},
                                                executor_, observation, delivery, sourceOrder, appendPolicy);
-  CO_RETURN_ON_ERROR(sealed);
+  if (!sealed) co_return makeError(std::move(sealed.error()));
   selected.success();
   co_return std::move(*sealed);
 }

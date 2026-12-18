@@ -109,7 +109,9 @@ std::optional<Status> EcStripeClientCore::collectStageResults(EcStripeMutationOu
       out.stages[i] = std::move(*results[i]);
     } else if (!error || (error->code() != StorageCode::kEcSealOutcomeUnknown &&
                           results[i].error().code() == StorageCode::kEcSealOutcomeUnknown)) {
-      error = results[i].error();
+      // Copying the diagnostic may itself fail before a later unknown
+      // outcome can be selected. Joined results are consumed exactly once.
+      error = std::move(results[i].error());
     }
   }
   return error;
@@ -397,7 +399,7 @@ CoTask<EcStripeMutationOutcome> EcStripeClientCore::writeOwned(EcStripeWrite inp
       auto results = co_await folly::coro::collectAllWindowed(std::move(jobs), limits.writeFragments);
       out.dataPhaseElapsed = std::chrono::steady_clock::now() - dataStarted;
       auto error = collectStageResults(out, results);
-      if (error) co_return fail(*error);
+      if (error) co_return fail(std::move(*error));
     }
   }
   if (out.observation->record.state != meta::EcOperationState::Published) {
@@ -738,7 +740,7 @@ CoTask<EcStripeMutationOutcome> EcStripeClientCore::repairOwned(EcStripeRepair i
         if (repaired) selected.success();
         selected.finish();
         out.dataPhaseElapsed = std::chrono::steady_clock::now() - dataStarted;
-        if (!repaired) co_return fail(repaired.error());
+        if (!repaired) co_return fail(std::move(repaired.error()));
       }
     }
     if (out.observation->record.state != meta::EcOperationState::Published) {
