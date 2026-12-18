@@ -284,16 +284,18 @@ class EcQuorumRead {
         result = co_await policy_->read(*state->input, index, state->options.deadline, state->stop.getToken());
         if (result) {
           auto valid = policy_->validateResponse(*state->input, index, *result);
-          if (!valid) result = makeError(valid.error());
+          if (!valid) result = makeError(std::move(valid.error()));
         }
         if (Clock::now() >= state->options.deadline) result = makeError(StorageClientCode::kTimeout);
       }
     } catch (const OperationCancelled &) {
       result = makeError(StorageClientCode::kRequestCanceled);
-    } catch (const std::exception &error) {
-      result = makeError(StatusCode::kUnknown, error.what());
+    } catch (const std::bad_alloc &) {
+      result = makeError(StatusCode::kNotEnoughMemory);
     } catch (...) {
-      result = makeError(StatusCode::kUnknown, "EC read transport failed");
+      // The selector only counts rejected candidates. Do not allocate a
+      // diagnostic here: every attempt must return its ticket and notify it.
+      result = makeError(StatusCode::kUnknown);
     }
     {
       std::lock_guard lock(state->mutex);
@@ -396,15 +398,26 @@ class EcQuorumRead {
       output.reservation = state->reservation;  // Preserve legacy full-shard metric behavior.
     publish(state, std::move(output));
   }
+  // AsyncScope children must not throw while reporting a failure. Preserve
+  // the original diagnostic when possible, but always publish and join.
+  static Status selectionFailure(const char *message) noexcept {
+    try {
+      return Status(StatusCode::kUnknown, message);
+    } catch (...) {
+      return Status(StatusCode::kUnknown);
+    }
+  }
   CoTask<void> run(std::shared_ptr<State> state) {
     try {
       co_await select(state);
     } catch (const OperationCancelled &) {
       publish(state, makeError(StorageClientCode::kRequestCanceled));
+    } catch (const std::bad_alloc &) {
+      publish(state, makeError(StatusCode::kNotEnoughMemory));
     } catch (const std::exception &error) {
-      publish(state, makeError(StatusCode::kUnknown, error.what()));
+      publish(state, makeError(selectionFailure(error.what())));
     } catch (...) {
-      publish(state, makeError(StatusCode::kUnknown, "EC selection failed"));
+      publish(state, makeError(selectionFailure("EC selection failed")));
     }
     state->stop.requestCancellation();
     co_await state->attempts.joinAsync();
