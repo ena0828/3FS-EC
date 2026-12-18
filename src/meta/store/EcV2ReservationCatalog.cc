@@ -116,12 +116,20 @@ CoTryTask<EcV2Reservation> EcV2ReservationCatalog::reserve(Transaction &txn,
     CO_RETURN_ON_ERROR(base);
     if (!base->pins || base->referencesReleased)
       co_return makeError(StatusCode::kTokenStale, "repair base is not pinned");
-    for (const auto &fragment : base->manifest.fragments) {
+    for (size_t i = 0; i < base->manifest.fragments.size(); ++i) {
+      const auto &fragment = base->manifest.fragments[i];
       auto allocation = co_await EcV2BindingCatalog::getAllocationBinding(txn, fragment.identity);
       CO_RETURN_ON_ERROR(allocation);
       if (allocation->object != object || allocation->fragment != fragment)
         co_return makeError(StatusCode::kTokenMismatch);
       CO_RETURN_ON_ERROR(addEndpoint(next.operationEndpoints, allocation->endpoint()));
+      if (!(op->intent.replacementMask & (1u << i))) {
+        // This ordinary read already covers the retained binding. Require
+        // exact inheritance before reusing its endpoint and original writer.
+        if (op->candidate.fragments[i] != fragment) co_return makeError(StatusCode::kTokenMismatch);
+        next.candidates[i].endpoint = allocation->endpoint();
+        next.candidates[i].writer = allocation->writer;
+      }
     }
   }
   for (size_t i = 0; i != 12; ++i) {
@@ -134,14 +142,8 @@ CoTryTask<EcV2Reservation> EcV2ReservationCatalog::reserve(Transaction &txn,
       slot.writer = owner;
       if (slot.endpoint.placement != fragment.placement)
         co_return makeError(StatusCode::kTokenMismatch, "trusted pool differs from reserved placement");
-    } else {
-      auto old = co_await EcV2BindingCatalog::getAllocationBinding(txn, fragment.identity);
-      CO_RETURN_ON_ERROR(old);
-      if (old->object != object || old->fragment != fragment) co_return makeError(StatusCode::kTokenMismatch);
-      slot.endpoint = old->endpoint();
-      slot.writer = old->writer;
+      CO_RETURN_ON_ERROR(addEndpoint(next.operationEndpoints, slot.endpoint));
     }
-    CO_RETURN_ON_ERROR(addEndpoint(next.operationEndpoints, slot.endpoint));
   }
   auto digest = setDigest(next.operationEndpoints);
   CO_RETURN_ON_ERROR(digest);
