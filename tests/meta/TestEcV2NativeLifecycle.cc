@@ -76,8 +76,9 @@
 #include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2GcCatalog.h"
 #include "meta/store/EcV2LifecycleUtils.h"
-#include "meta/store/EcV2RepairPlanCatalog.h"
 #include "meta/store/EcV2PublishedCatalog.h"
+#include "meta/store/EcV2RepairPlanCatalog.h"
+#include "meta/store/EcV2ReservationCatalog.h"
 #include "meta/store/Inode.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
 #include "storage/ec_codec/EcCodec.h"
@@ -3030,26 +3031,51 @@ TEST_F(TestEcV2NativeHelperPlan, RetirementChecksEveryFinalAllocationOnPrepareAn
   };
   // Shard 0 is a replacement. Shard 11 is inherited without participating
   // in the reconstruction. Each trial discards its transaction in full.
-  for (auto delivery : {EcV2RepairDelivery::ClientAppend, EcV2RepairDelivery::HelperDirect}) {
-    for (bool renew : {false, true}) {
-      uint16_t rejected = 0;
-      for (size_t n = 0; n < 12; ++n) {
-        SCOPED_TRACE(n);
-        auto txn = kv_->createReadWriteTransaction();
-        if (renew) ASSERT_OK(blockingWait(issue(*txn, delivery)));
-        ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*txn, retire(n))));
-        auto before = blockingWait(sequence(*txn));
-        ASSERT_OK(before);
-        auto result = blockingWait(issue(*txn, delivery));
-        auto after = blockingWait(sequence(*txn));
-        ASSERT_OK(after);
-        if (!result && result.error().code() == StatusCode::kTokenStale && *before == *after)
-          rejected |= 1u << n;
+  auto checkRetirements = [&](const std::string &name, auto requestGrant,
+                              std::optional<EcV2RepairDelivery> delivery = {}, bool renew = false) {
+    SCOPED_TRACE(name);
+    uint16_t rejected = 0;
+    for (size_t n = 0; n < 12; ++n) {
+      SCOPED_TRACE(n);
+      auto txn = kv_->createReadWriteTransaction();
+      if (renew) ASSERT_OK(blockingWait(requestGrant(*txn)));
+      ASSERT_OK(blockingWait(EcTargetRetirementCatalog::prepare(*txn, retire(n))));
+      auto before = blockingWait(sequence(*txn));
+      ASSERT_OK(before);
+      auto result = blockingWait(requestGrant(*txn));
+      auto after = blockingWait(sequence(*txn));
+      ASSERT_OK(after);
+      if (result || result.error().code() != StatusCode::kTokenStale || *before != *after) continue;
+      // Inspect the failed transaction before discarding it. A refused first
+      // issue must leave no plan, and a renewal must preserve the old one.
+      if (delivery) {
+        auto saved = blockingWait(EcV2RepairPlanCatalog::observe(
+            *txn, object, req.operation, owner, selection, *delivery));
+        if (renew) {
+          ASSERT_OK(saved);
+        } else {
+          ASSERT_FALSE(saved);
+          ASSERT_EQ(saved.error().code(), StatusCode::kTokenStale);
+        }
       }
-      const std::string path = delivery == EcV2RepairDelivery::ClientAppend ? "append" : "direct";
-      RecordProperty(path + (renew ? "_renew" : "_first"), std::to_string(rejected));
-      EXPECT_EQ(rejected, kEcAllShards);
+      rejected |= 1u << n;
     }
+    RecordProperty(name, std::to_string(rejected));
+    EXPECT_EQ(rejected, kEcAllShards);
+  };
+  // Bind and pre-publication verification can issue without a helper plan.
+  ASSERT_NO_FATAL_FAILURE(checkRetirements("bind_refused", [&](auto &txn) {
+    return EcV2ReservationCatalog::bind(txn, object, req.operation, owner, repair.bind.descriptors);
+  }));
+  ASSERT_NO_FATAL_FAILURE(checkRetirements("verification_refused", [&](auto &txn) {
+    return EcV2ReservationCatalog::checkIssuanceOpen(
+        txn, object, storage::EcGrantScope::WriteOperation, req.operation, owner);
+  }));
+  for (auto delivery : {EcV2RepairDelivery::ClientAppend, EcV2RepairDelivery::HelperDirect}) {
+    const std::string path = delivery == EcV2RepairDelivery::ClientAppend ? "append" : "direct";
+    auto requestPlan = [&](auto &txn) { return issue(txn, delivery); };
+    ASSERT_NO_FATAL_FAILURE(checkRetirements(path + "_first", requestPlan, delivery));
+    ASSERT_NO_FATAL_FAILURE(checkRetirements(path + "_renew", requestPlan, delivery, true));
   }
   // A competing retirement must conflict with the transaction that
   // increments issuance. An identical retry must not advance the sequence.
