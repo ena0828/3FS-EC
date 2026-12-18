@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "meta/store/EcFileTreeCatalog.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
@@ -111,9 +113,15 @@ class EcTreeSourcePinCatalog {
     Uuid authority;
     Uuid revocation;
   };
+  // Only finishRelease consumes these rows, before any intervening mutation.
+  struct ReleaseHolds {
+    EcManifestRecord manifest;
+    std::array<EcTreeSourceAllocationRecord, 12> accounts;
+  };
   static CoTryTask<EcTreeSourcePinRecord> queryWithBirth(Tx &, const EcTreeSourcePinIntent &, const EcTreeBirth *,
                                                         const storage::EcScopeControlKey *control = nullptr,
-                                                        std::optional<ReleaseObservation> = {});
+                                                        std::optional<ReleaseObservation> = {},
+                                                        ReleaseHolds *holds = nullptr);
   static CoTryTask<EcTreeSourcePinEvidence> pinSource(Tx &, const EcTreeSourcePinIntent &);
   // For a fresh range, derive the slot inside this attempt. Zero needs no pin.
   static CoTryTask<std::optional<EcTreeSourcePinEvidence>> pinReadSlot(EcTreeContext &, uint64_t stripe,

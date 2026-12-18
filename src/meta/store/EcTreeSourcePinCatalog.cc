@@ -121,10 +121,9 @@ Result<Void> validAllocation(const EcTreeSourceAllocationRecord &r,
     return makeError(StatusCode::kDataCorruption, "invalid source protection accounting");
   return Void{};
 }
-CoTryTask<Void> adjust(Tx &txn,
-                       const EcObjectRef &object,
-                       const storage::EcFragmentIdentity &identity,
-                       bool increment) {
+CoTryTask<Void> registerAllocation(Tx &txn,
+                                  const EcObjectRef &object,
+                                  const storage::EcFragmentIdentity &identity) {
   auto key = allocationKey(KeyPrefix::EcTreeSourceAllocation, identity);
   CO_RETURN_ON_ERROR(key);
   auto loaded = co_await load<EcTreeSourceAllocationRecord>(txn, *key);
@@ -136,29 +135,25 @@ CoTryTask<Void> adjust(Tx &txn,
     r = **loaded;
     CO_RETURN_ON_ERROR(validAllocation(r, object, identity));
   }
-  if (increment) {
-    auto claimKey = allocationKey(KeyPrefix::EcGcClaim, identity);
-    CO_RETURN_ON_ERROR(claimKey);
-    auto claim = co_await txn.get(*claimKey);
-    CO_RETURN_ON_ERROR(claim);
-    if (*claim) co_return makeError(StatusCode::kTokenStale, "claimed allocation cannot gain source protection");
-    auto oldKey = allocationKey(KeyPrefix::EcGcAllocation, identity);
-    CO_RETURN_ON_ERROR(oldKey);
-    auto old = co_await load<EcGcAllocationRecord>(txn, *oldKey);
-    CO_RETURN_ON_ERROR(old);
-    if (*old && ((**old).object != object || !same((**old).allocation.identity, identity) || !(**old).claimId.is_nil()))
-      co_return makeError(StatusCode::kDataCorruption, "GC allocation conflicts with source protection");
-    if (r.registered == std::numeric_limits<uint64_t>::max()) co_return makeError(StatusCode::kDataCorruption);
-    ++r.registered;
-    ++r.active;
-  } else {
-    if (!*loaded || !r.active) co_return makeError(StatusCode::kDataCorruption, "source protection underflow");
-    ++r.released;
-    --r.active;
-  }
+  auto claimKey = allocationKey(KeyPrefix::EcGcClaim, identity);
+  CO_RETURN_ON_ERROR(claimKey);
+  auto claim = co_await txn.get(*claimKey);
+  CO_RETURN_ON_ERROR(claim);
+  if (*claim) co_return makeError(StatusCode::kTokenStale, "claimed allocation cannot gain source protection");
+  auto oldKey = allocationKey(KeyPrefix::EcGcAllocation, identity);
+  CO_RETURN_ON_ERROR(oldKey);
+  auto old = co_await load<EcGcAllocationRecord>(txn, *oldKey);
+  CO_RETURN_ON_ERROR(old);
+  if (*old && ((**old).object != object || !same((**old).allocation.identity, identity) || !(**old).claimId.is_nil()))
+    co_return makeError(StatusCode::kDataCorruption, "GC allocation conflicts with source protection");
+  if (r.registered == std::numeric_limits<uint64_t>::max()) co_return makeError(StatusCode::kDataCorruption);
+  ++r.registered;
+  ++r.active;
   co_return co_await store(txn, *key, r);
 }
-CoTryTask<Void> activeAccounting(Tx &txn, const EcTreeSourcePinRecord &r) {
+CoTryTask<Void> activeAccounting(Tx &txn,
+                                const EcTreeSourcePinRecord &r,
+                                std::array<EcTreeSourceAllocationRecord, 12> *accounts) {
   if (r.state == State::Released) co_return Void{};
   Tx::AllocationKeys keys;
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -179,6 +174,7 @@ CoTryTask<Void> activeAccounting(Tx &txn, const EcTreeSourcePinRecord &r) {
     CO_RETURN_ON_ERROR(count);
     CO_RETURN_ON_ERROR(validAllocation(*count, r.intent.object, a.fragment.identity));
     if (!count->active) co_return makeError(StatusCode::kDataCorruption, "live source lost physical protection");
+    if (accounts) (*accounts)[i] = std::move(*count);
   }
   co_return Void{};
 }
@@ -267,7 +263,7 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::observeRelease(
 
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(
     Tx &txn, const EcTreeSourcePinIntent &intent, const EcTreeBirth *checkedBirth,
-    const storage::EcScopeControlKey *control, std::optional<ReleaseObservation> release) {
+    const storage::EcScopeControlKey *control, std::optional<ReleaseObservation> release, ReleaseHolds *holds) {
   CO_RETURN_ON_ERROR(validIntent(intent));
   EcTreeBirth localBirth;
   if (!checkedBirth) {
@@ -300,7 +296,8 @@ CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::queryWithBirth(
   CO_RETURN_ON_ERROR(m);
   if (!same(m->manifest, r->manifest) || (r->state != State::Released && (!m->pins || m->referencesReleased)))
     co_return makeError(StatusCode::kDataCorruption, "source historical manifest lost its pin");
-  CO_RETURN_ON_ERROR(co_await activeAccounting(txn, *r));
+  CO_RETURN_ON_ERROR(co_await activeAccounting(txn, *r, holds ? &holds->accounts : nullptr));
+  if (holds && r->state != State::Released) holds->manifest = std::move(*m);
   co_return *r;
 }
 
@@ -399,7 +396,7 @@ CoTryTask<EcTreeSourcePinEvidence> EcTreeSourcePinCatalog::installSource(
   r.endpoints = *set;
   CO_RETURN_ON_ERROR(validRecord(r, context.birth()));
   for (const auto &allocation : r.allocations)
-    CO_RETURN_ON_ERROR(co_await adjust(txn, intent.object, allocation.fragment.identity, true));
+    CO_RETURN_ON_ERROR(co_await registerAllocation(txn, intent.object, allocation.fragment.identity));
   ++m.pins;
   CO_RETURN_ON_ERROR(
       co_await store(txn,
@@ -521,25 +518,34 @@ CoTryTask<EcV2DrainRecord> ec_tree_detail::recordSourceRetirements(EcFileTreeTxn
 CoTryTask<EcTreeSourcePinRecord> EcTreeSourcePinCatalog::finishRelease(Tx &txn,
                                                                        const EcTreeSourcePinIntent &intent,
                                                                        const storage::EcScopeControlKey &key) {
-  auto r = co_await query(txn, intent);
+  const auto attempt = txn.attempt();
+  const auto mutations = txn.usage().mutationBytes;
+  ReleaseHolds holds;
+  auto r = co_await queryWithBirth(txn, intent, nullptr, nullptr, {}, &holds);
   CO_RETURN_ON_ERROR(r);
   if (!r->drain) co_return makeError(StatusCode::kTokenStale, "source has not closed");
   if (intent.version == kEcSharedHelperSourcePinVersion)
     CO_RETURN_ON_ERROR(co_await requireHelperChildClosure(txn, *r, r->drain->identity.clusterAuthority, &key));
   CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, *r->drain, key, EcTerminalPurpose::ReadRelease));
+  if (txn.attempt() != attempt || txn.poisoned() || txn.usage().mutationBytes != mutations)
+    co_return makeError(StatusCode::kTokenStale, "source release crossed a transaction reset or mutation");
   if (r->state == State::Released) co_return *r;
-  auto m = co_await EcCatalog::getManifest(txn, intent.object, intent.slot.stripe, intent.slot.revision);
-  CO_RETURN_ON_ERROR(m);
-  if (!m->pins || m->referencesReleased) co_return makeError(StatusCode::kDataCorruption);
-  for (const auto &allocation : r->allocations)
-    CO_RETURN_ON_ERROR(co_await adjust(txn, intent.object, allocation.fragment.identity, false));
-  --m->pins;
+  // The query checked the live pin and twelve distinct, positive accounts
+  // under exact read conflicts. Only read-only evidence checks followed.
+  for (auto &account : holds.accounts) {
+    auto accountKey = allocationKey(KeyPrefix::EcTreeSourceAllocation, account.identity);
+    CO_RETURN_ON_ERROR(accountKey);
+    ++account.released;
+    --account.active;
+    CO_RETURN_ON_ERROR(co_await store(txn, std::move(*accountKey), account));
+  }
+  --holds.manifest.pins;
   r->state = State::Released;
   r->drain->state = EcV2DrainState::ReadReleased;
   CO_RETURN_ON_ERROR(
       co_await store(txn,
                      manifestKey(KeyPrefix::EcManifest, intent.object, intent.slot.stripe, intent.slot.revision),
-                     *m));
+                     holds.manifest));
   CO_RETURN_ON_ERROR(co_await store(txn, pinKey(intent), *r));
   co_return *r;
 }
