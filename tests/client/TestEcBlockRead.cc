@@ -4,7 +4,9 @@
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <gtest/gtest.h>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 
 #include "client/ec/EcBlockRead.h"
@@ -786,6 +788,83 @@ TEST(TestEcBlockRead, FixedRepairSourceKeepsOriginalFragmentOperation) {
   EXPECT_EQ(request->request.operationId, fragment.operation);
   grant.claims.fragmentOperationId = grant.claims.scopeId;
   EXPECT_FALSE(makeEcReadBlockRequest(binding, grant, fixed.requests[0].request.vChainId, 0));
+}
+
+// Exercise the same scheduling and cleanup kernel as both read policies.
+// Counting what() keeps the allocation test local to this request.
+struct QuorumFaultPolicy {
+  enum class Input { Read, Validate, Exhaust, Select, Other };
+  using Response = storage::EcReadBlockResultV2;
+  static constexpr bool splitOutputReservation = true;
+  struct NoMemory final : std::bad_alloc {
+    explicit NoMemory(std::atomic<unsigned> &calls)
+        : calls(calls) {}
+    const char *what() const noexcept override {
+      ++calls;
+      return "read allocation failure";
+    }
+    std::atomic<unsigned> &calls;
+  };
+  std::atomic<unsigned> descriptions{0};
+  bool available() const { return true; }
+  Result<Void> validateInput(Input) const { return Void{}; }
+  size_t payloadLength(Input) const { return 128; }
+  size_t required(Input fault) {
+    if (fault == Input::Select) throw NoMemory(descriptions);
+    if (fault == Input::Other) throw std::runtime_error("selection diagnostic");
+    return 10;
+  }
+  CoTryTask<Response> read(Input fault, uint16_t index, Clock::time_point, CancellationToken) {
+    if ((fault == Input::Read && index == 0) || (fault == Input::Exhaust && index < 3))
+      throw NoMemory(descriptions);
+    co_return Response{};
+  }
+  Result<Void> validateResponse(Input fault, uint16_t index, const Response &) {
+    if (fault == Input::Validate && index == 0) throw NoMemory(descriptions);
+    return Void{};
+  }
+};
+
+TEST(TestEcBlockRead, QuorumExceptionsSettleRequestsAndLeases) {
+  using Fault = QuorumFaultPolicy::Input;
+  folly::CPUThreadPoolExecutor pool(2);
+  auto policy = std::make_shared<QuorumFaultPolicy>();
+  detail::EcQuorumRead<QuorumFaultPolicy> reader(policy, pool, {1, 12 * 128, 60s});
+  SCOPE_EXIT { blockingWait(reader.close()); };
+  for (auto fault : {Fault::Read, Fault::Validate, Fault::Exhaust, Fault::Select, Fault::Other}) {
+    SCOPED_TRACE(int(fault));
+    detail::EcQuorumOptions opt;
+    opt.deadline = Clock::now() + 30s;
+    opt.hedgeAfter = 10s;
+    opt.quorumFirst = true;
+    auto handle = reader.start(fault, opt);
+    ASSERT_TRUE(handle);
+    {
+      auto selected = blockingWait(handle->takeReady());
+      if (fault == Fault::Read || fault == Fault::Validate) {
+        ASSERT_TRUE(selected);
+        EXPECT_EQ(selected->responseCount, 10u);
+        EXPECT_EQ(selected->rejected, 1u);
+        for (const auto &shard : selected->shards) EXPECT_NE(shard.index, 0u);
+      } else {
+        ASSERT_FALSE(selected);
+        if (fault == Fault::Select) {
+          EXPECT_EQ(selected.error().code(), StatusCode::kNotEnoughMemory);
+        } else if (fault == Fault::Exhaust) {
+          EXPECT_EQ(selected.error().code(), StorageClientCode::kChecksumMismatch);
+        } else {
+          EXPECT_EQ(selected.error().code(), StatusCode::kUnknown);
+          EXPECT_EQ(selected.error().message(), "selection diagnostic");
+        }
+      }
+    }
+    blockingWait(handle->waitLocalCleanup());
+    const auto final = reader.snapshot();
+    EXPECT_EQ(final.activeOperations, 0u);
+    EXPECT_EQ(final.activeRequests, 0u);
+    EXPECT_EQ(final.reservedPayloadBytes, 0u);
+    EXPECT_EQ(policy->descriptions.exchange(0), 0u);
+  }
 }
 }  // namespace
 }  // namespace hf3fs::client::ec::test
