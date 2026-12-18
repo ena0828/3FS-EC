@@ -656,13 +656,11 @@ TEST_F(TestEcFileTree, IssuedSharedRepairFencesActualOutputTicketsBeforeReleasin
   }
   reopenedMap.release().reset();
 }
-TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
-  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
-  Fixture f;
+void prepareSourceRelease(Fixture &f, SourcePinTargetFixture &targetFixture,
+                          EcTreeSourcePinIntent &intent, EcV2AllocationBindings &allocations) {
   ASSERT_OK(f.initialize(true));
   auto metadata = f.metadata();
   ASSERT_OK(metadata);
-  SourcePinTargetFixture targetFixture;
   ASSERT_NO_FATAL_FAILURE(targetFixture.initialize(*metadata));
   auto slot = f.run([&](Tx &t) { return detail::EcFileTreeTestAccess::assemble(t, f.birth, *metadata); });
   ASSERT_OK(slot);
@@ -674,7 +672,10 @@ TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOn
   ASSERT_OK(f.apply(edit, true));
   root = f.root();
   ASSERT_OK(root);
-  const auto intent = sourceIntent(f, *root, *slot);
+  intent = sourceIntent(f, *root, *slot);
+  allocations = std::move(metadata->allocations);
+}
+void closeSourceWithAcks(Fixture &f, SourcePinTargetFixture &targetFixture, const EcTreeSourcePinIntent &intent) {
   ASSERT_OK(f.run([&](Tx &t) { return SourcePins::pinExactSource(t, intent); }));
   const auto revocation = Uuid::random();
   auto closing = f.run([&](Tx &t) { return SourcePins::startClosing(t, intent, targetFixture.authority, revocation); });
@@ -694,6 +695,15 @@ TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOn
     ASSERT_OK(ack);
     ASSERT_OK(f.run([&](Tx &t) { return SourcePins::recordAck(t, intent, i, *targetFixture.key, *request, *ack); }));
   }
+}
+TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOnce) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  SourcePinTargetFixture targetFixture;
+  EcTreeSourcePinIntent intent;
+  EcV2AllocationBindings allocations;
+  ASSERT_NO_FATAL_FAILURE(prepareSourceRelease(f, targetFixture, intent, allocations));
+  ASSERT_NO_FATAL_FAILURE(closeSourceWithAcks(f, targetFixture, intent));
   auto inner = f.engine->createReadWriteTransaction();
   Tx txn(*inner);
   auto terminal = blockingWait(SourcePins::finishRelease(txn, intent, *targetFixture.key));
@@ -708,11 +718,11 @@ TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOn
   EXPECT_TRUE(same(*terminal, *repeated));
   EXPECT_EQ(repeated->state, EcTreeSourcePinState::Released);
   ASSERT_ERROR(f.run([&](Tx &t) { return SourcePins::reserveIssuance(t, intent); }), StatusCode::kTokenStale);
-  auto m = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, slot->revision); });
+  auto m = f.run([&](Tx &t) { return EcCatalog::getManifest(t, f.birth.object, 0, intent.slot.revision); });
   ASSERT_OK(m);
   EXPECT_EQ(m->pins, 0);
   EXPECT_FALSE(m->referencesReleased);
-  for (const auto &a : metadata->allocations) {
+  for (const auto &a : allocations) {
     auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, a.fragment.identity);
     ASSERT_OK(key);
     auto count = f.run([&](Tx &t) { return require<EcTreeSourceAllocationRecord>(t, *key); });
@@ -724,5 +734,126 @@ TEST_F(TestEcFileTree, RealFdbSourcePinT2RequiresTwelveRealLocalAcksAndReplaysOn
     // Live Data leaf still retains its independent tree hold after source T2.
     ASSERT_ERROR(f.run([&](Tx &t) { return EcFileTreeGcGuard::requireUnheld(t, f.birth.object, a.fragment.identity); }),
                  StatusCode::kTokenStale);
+  }
+}
+TEST_F(TestEcFileTree, RealFdbSourceReleaseReusesOnlyValidatedHolds) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  SourcePinTargetFixture targets;
+  EcTreeSourcePinIntent first;
+  EcV2AllocationBindings allocations;
+  ASSERT_NO_FATAL_FAILURE(prepareSourceRelease(f, targets, first, allocations));
+  auto second = first;
+  second.parent = Uuid::random();
+  second.child = Uuid::random();
+  second.pin = Uuid::random();
+  ASSERT_NO_FATAL_FAILURE(closeSourceWithAcks(f, targets, first));
+  ASSERT_NO_FATAL_FAILURE(closeSourceWithAcks(f, targets, second));
+
+  const auto manifest = manifestKey(kv::KeyPrefix::EcManifest, first.object, first.slot.stripe, first.slot.revision);
+  Tx::AllocationKeys accounts;
+  for (size_t n = 0; n < accounts.size(); ++n) {
+    auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, allocations[n].fragment.identity);
+    ASSERT_OK(key);
+    accounts[n] = std::move(*key);
+  }
+  // Shards 0..10 and 13 older allocations of shard 1 fill the 24-row
+  // probe in any UUID order. Shard 11 needs an ordinary conflict read.
+  auto populate = f.engine->createReadWriteTransaction();
+  std::string neighbor;
+  for (size_t n = 0; n < 13; ++n) {
+    EcTreeSourceAllocationRecord old;
+    old.object = first.object;
+    old.identity = allocations[1].fragment.identity;
+    old.identity.allocation = Uuid::random();
+    old.registered = old.released = 1;
+    auto key = allocationKey(kv::KeyPrefix::EcTreeSourceAllocation, old.identity);
+    ASSERT_OK(key);
+    ASSERT_OK(blockingWait(store(*populate, *key, old)));
+    if (neighbor.empty() || *key < neighbor) neighbor = *key;
+  }
+  ASSERT_OK(blockingWait(populate->commit()));
+
+  for (auto mode : {Tx::SourceAccountReads::Points, Tx::SourceAccountReads::BoundedSpan}) {
+    const bool span = mode == Tx::SourceAccountReads::BoundedSpan;
+    const auto &pin = span ? second : first;
+    const std::string prefix = span ? "release_span_" : "release_points_";
+    SCOPED_TRACE(prefix);
+    auto inner = f.engine->createReadWriteTransaction();
+    Tx txn(*inner, Tx::Profile::Repair, mode);
+    auto finish = [&] { return SourcePins::finishRelease(txn, pin, *targets.key); };
+    // Both prefetch and fallback must see earlier writes in this attempt.
+    for (const auto &key : {accounts.front(), accounts.back()}) {
+      ASSERT_OK(blockingWait(txn.clear(key)));
+      const auto mutations = txn.usage().mutationBytes;
+      ASSERT_ERROR(blockingWait(finish()), StatusCode::kDataCorruption);
+      EXPECT_EQ(txn.usage().mutationBytes, mutations);
+      txn.reset();
+    }
+    for (const auto &key : {accounts.front(), accounts.back(), manifest}) {
+      ASSERT_OK(blockingWait(finish()));
+      auto writer = f.engine->createReadWriteTransaction();
+      auto before = blockingWait(writer->get(key));
+      ASSERT_OK(before);
+      ASSERT_TRUE(*before);
+      if (key == manifest) {
+        auto m = blockingWait(EcCatalog::getManifest(*writer, pin.object, pin.slot.stripe, pin.slot.revision));
+        ASSERT_OK(m);
+        m->pins = 0;
+        ASSERT_OK(blockingWait(store(*writer, key, *m)));
+      } else {
+        // Wrong identity in the first row, balanced but inactive last row.
+        auto row = blockingWait(require<EcTreeSourceAllocationRecord>(*writer, accounts.back()));
+        ASSERT_OK(row);
+        if (key == accounts.back()) {
+          row->active = 0;
+          row->released = row->registered;
+        }
+        ASSERT_OK(blockingWait(store(*writer, key, *row)));
+      }
+      ASSERT_OK(blockingWait(writer->commit()));
+      ASSERT_ERROR(blockingWait(txn.commit()), TransactionCode::kConflict);
+      txn.reset();
+      ASSERT_ERROR(blockingWait(finish()), StatusCode::kDataCorruption);
+      EXPECT_EQ(txn.usage().mutationBytes, 0);
+      ASSERT_OK(f.run([&](Tx &t) { return t.set(key, **before); }));
+      txn.reset();
+    }
+    ASSERT_OK(blockingWait(SourcePins::query(txn, pin)));
+    const auto query = txn.usage();
+    if (span) {
+      EXPECT_GT(query.keyOperations, 18);
+    } else {
+      EXPECT_EQ(query.keyOperations, 18);
+    }
+    txn.reset();
+    auto released = blockingWait(finish());
+    ASSERT_OK(released);
+    ASSERT_EQ(released->state, EcTreeSourcePinState::Released);
+    recordRepairBudget(prefix + "query_", query);
+    recordRepairBudget(prefix, txn.usage());
+    const auto pinKey = idKey(kv::KeyPrefix::EcTreeSourcePin, pin.object, pin.pin);
+    const auto writeKeys = accounts.size() * accounts.front().size() + manifest.size() + pinKey.size();
+    EXPECT_EQ(txn.usage().keyOperations, query.keyOperations + accounts.size() + 2);
+    EXPECT_EQ(txn.usage().readBytes, query.readBytes);
+    EXPECT_EQ(txn.usage().conflictBytes, query.conflictBytes + writeKeys);
+    if (span) ASSERT_OK(f.run([&](Tx &t) { return t.clear(neighbor); }));
+    ASSERT_OK(blockingWait(txn.commit()));
+    txn.reset();
+    auto replay = blockingWait(finish());
+    ASSERT_OK(replay);
+    EXPECT_TRUE(same(*replay, *released));
+    EXPECT_EQ(txn.usage().mutationBytes, 0);
+    auto m = blockingWait(EcCatalog::getManifest(txn, pin.object, pin.slot.stripe, pin.slot.revision));
+    ASSERT_OK(m);
+    EXPECT_EQ(m->pins, span ? 0 : 1);
+    for (size_t n = 0; n < accounts.size(); ++n) {
+      auto row = blockingWait(require<EcTreeSourceAllocationRecord>(txn, accounts[n]));
+      ASSERT_OK(row);
+      EXPECT_TRUE(same(row->identity, allocations[n].fragment.identity));
+      EXPECT_EQ(row->registered, 2);
+      EXPECT_EQ(row->released, span ? 2 : 1);
+      EXPECT_EQ(row->active, m->pins);
+    }
   }
 }
