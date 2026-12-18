@@ -213,6 +213,9 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.BlockFirstPreservesSuppliedBytesAndCanonicalLastShardPadding",
     "TestEcRepairPipeline.LocalCompletionOrderCannotWeakenHelperPrefixChecks",
     "TestEcRepairPipeline.BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends",
+    "TestEcRepairPipeline.BlockFirstPreservesUnconfirmedAppendWithoutMessage",
+    "TestEcRepairPipeline.ReadExceptionsWakeParkedWorkersAndKeepDiagnostics",
+    "TestEcStripeClient.JoinedFragmentErrorsMoveTheSelectedCause",
 }
 CLIENT_MANDATORY |= {
     "TestEcRepairPipeline." + name for name in (
@@ -323,6 +326,7 @@ SERVICE_MANDATORY |= {
 
 CLIENT_MANDATORY |= {
     "EcHealthyCopy.JoinsAdmittedSiblingOnFailure",
+    "EcHealthyCopy.UnconfirmedWritesSurviveEveryCopyWindow",
     "EcHealthyCopy.OnlyAnAdjacentUnconfirmedBeginMayReachTheBarrier",
     "TestEcReadSpool.ReopensNamespaceWithMaximumEscapedCluster",
     "TestEcFilePwritePoll.WaitRequiresAnOptedInRunningJobAndTimeForTheReply",
@@ -711,6 +715,7 @@ def main():
         source / "src/fbs/meta/EcHostFence.cc",
         source / "tests/client/TestEcRpcFrameSizes.cc", source / "tests/client/TestEcRepairPipeline.cc",
         source / "tests/client/TestEcHealthyCopy.cc", source / "tests/client/TestEcReadSpool.cc",
+        source / "tests/client/TestEcStripeClient.cc",
         source / "tests/client/TestEcBlockRead.cc", source / "tests/client/TestEcFilePwriteClient.cc",
         source / "tests/client/TestEcTreeRepairJournal.cc",
         source / "tests/client/TestEcTruncateJournal.cc",
@@ -737,6 +742,8 @@ def main():
         source / "tests/client/TestEcNativeTransportPolicy.cc",
         source / "src/client/ec/detail/EcStripeClientCore.h", source / "src/client/ec/detail/EcPinnedReadRange.h",
         source / "src/client/ec/EcStripeClientCore.cc", source / "src/client/ec/EcStripeClientRead.cc",
+        source / "src/client/ec/EcStripeClientMutation.cc", source / "src/client/ec/EcRepairPipeline.cc",
+        source / "src/client/ec/EcFileRepairClient.cc", source / "src/client/ec/detail/EcHealthyCopy.h",
         source / "src/client/ec/EcFileClientTreeRead.cc", source / "src/client/ec/EcTreeReadJournal.cc",
         source / "tests/client/TestEcTreeReadClient.cc")}
     if args.require_target_retirement:

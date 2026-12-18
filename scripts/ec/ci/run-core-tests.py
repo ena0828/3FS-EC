@@ -90,6 +90,8 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
 REPAIR_CASES = (
     "TestEcFileTree.RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage",
     "TestEcFileTree.RealFdbSharedRepairRetainsSourceConflictsOnRenewal",
+    "TestEcFileTree.RealFdbSharedRepairRenewalChecksEveryInheritedTarget",
+    "TestEcFileTree.RealFdbSourceReleaseReusesOnlyValidatedHolds",
     "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
     "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
     "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",

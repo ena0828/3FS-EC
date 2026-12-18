@@ -298,6 +298,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
         self.assertEqual(cases, (
             "TestEcFileTree.RealFdbRepairIssuanceConflictsWithEverySourceHoldAndRetriesFromStorage",
             "TestEcFileTree.RealFdbSharedRepairRetainsSourceConflictsOnRenewal",
+            "TestEcFileTree.RealFdbSharedRepairRenewalChecksEveryInheritedTarget",
+            "TestEcFileTree.RealFdbSourceReleaseReusesOnlyValidatedHolds",
             "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
             "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
             "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",

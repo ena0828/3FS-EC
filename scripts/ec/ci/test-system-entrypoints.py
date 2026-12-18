@@ -149,6 +149,7 @@ class SystemEntrypoints(unittest.TestCase):
             for path in ("storage/store/TestEcGcExecutor.cc", "storage/store/EcGcAbsentExecutorTests.inc",
                          "storage/store/TestEcEmptyGroupTrim.inc", "storage/store/TestEcHelperDirectAuthorization.cc",
                          "storage/store/TestEcStagingBridge.cc", "client/TestEcRepairPipeline.cc",
+                         "client/TestEcHealthyCopy.cc", "client/TestEcStripeClient.cc",
                          "storage/service/EcHelperStampNativeTests.inc", "storage/service/EcHelperDirectNativeTests.inc",
                          "storage/service/TestEcGcDiscoveryService.cc", "client/TestEcTreeRepairJournal.cc",
                          "client/TestEcTreeReadClient.cc"):
@@ -168,6 +169,7 @@ class SystemEntrypoints(unittest.TestCase):
                 implementation = source / "src/storage" / path
                 self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
             for path in ("detail/EcStripeClientCore.h", "detail/EcPinnedReadRange.h", "EcStripeClientCore.cc",
+                         "detail/EcHealthyCopy.h", "EcRepairPipeline.cc", "EcStripeClientMutation.cc", "EcFileRepairClient.cc",
                          "EcStripeClientRead.cc", "EcFileClientTreeRead.cc"):
                 implementation = source / "src/client/ec" / path
                 self.assertEqual(report["inputs_sha256"][str(implementation)], regression.digest(implementation))
@@ -223,7 +225,9 @@ class SystemEntrypoints(unittest.TestCase):
         # Count the declarations independently of the receipt's required names.
         # The range and padding checks include both previously selected controls.
         required = {
-            "client": (regression.CLIENT_MANDATORY, 58, (
+            "client": (regression.CLIENT_MANDATORY, 62, (
+                "EcHealthyCopy.UnconfirmedWrites", "TestEcStripeClient.JoinedFragmentErrorsMove",
+                "TestEcRepairPipeline.BlockFirstPreservesUnconfirmed", "TestEcRepairPipeline.ReadExceptionsWake",
                 "TestEcBlockRead.ConcurrentClose",
                 "TestEcRepairPipeline.WriteFirst",
                 "TestEcRepairPipeline.VerifiedPrefix", "TestEcTreeReadClient.ReadAndReleasePersist",
