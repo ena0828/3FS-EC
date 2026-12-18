@@ -765,6 +765,18 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   auto pinned = f.runProfile([&](Tx &t) { return SourcePins::query(t, source); }, Tx::Profile::Repair);
   ASSERT_OK(pinned);
   ASSERT_EQ(pinned->state, EcTreeSourcePinState::Active);  // Independent original twelve are not released.
+  const auto progress = [&] {
+    auto result = f.runProfile([&](Tx &t) {
+      return EcFileExecutionCatalog::observe(t, child, EcFileExecutionOwner::Repair, *targets.key);
+    }, Tx::Profile::Repair);
+    measured();
+    return result;
+  };
+  auto beforeRelease = progress();
+  ASSERT_OK(beforeRelease);
+  EXPECT_EQ(beforeRelease->state, EcFileExecutionState::Aborted);
+  EXPECT_TRUE(beforeRelease->drained());
+  EXPECT_FALSE(beforeRelease->sourceReleased);
   const auto identity = (*finished->record.allocations)[0].fragment.identity;
   const auto claimId = Uuid::random();
   auto claim = f.runProfile([&](Tx &t) { return EcExactGcCatalog::claim(t, intent.object, identity, claimId, *targets.key); });
@@ -772,12 +784,15 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   measured();
   const auto lostKey = retirementRecordKey(closing->identity.endpoints.endpoints[21]);
   ASSERT_OK(f.run([&](Tx &t) { return t.clear(lostKey); }));
+  ASSERT_ERROR(progress(), StatusCode::kDataCorruption);
   ASSERT_ERROR(f.runProfile([&](Tx &t) { return EcExactGcCatalog::getClaim(t, intent.object, identity); }),
                StatusCode::kDataCorruption);
   ASSERT_OK(f.run([&](Tx &t) { return store(t, lostKey, completed[21]); }));
   auto changed = completed[21];
   changed.completion->observation.claims.bootNonce = Uuid::random();
   ASSERT_OK(f.run([&](Tx &t) { return store(t, lostKey, changed); }));
+  // The progress query checks the signature before the stored digest.
+  ASSERT_ERROR(progress(), StatusCode::kAuthenticationFail);
   ASSERT_ERROR(f.runProfile([&](Tx &t) { return EcExactGcCatalog::claim(t, intent.object, identity, claimId, *targets.key); }),
                StatusCode::kDataCorruption);
   ASSERT_OK(f.run([&](Tx &t) { return store(t, lostKey, completed[21]); }));
@@ -801,6 +816,11 @@ TEST_F(TestEcFileTree, RealFdbRepairTwentyTwoRetirementsFencePublicationAndReval
   ASSERT_OK(released);
   measured();
   EXPECT_EQ(released->state, EcTreeSourcePinState::Released);
+  auto afterRelease = progress();
+  ASSERT_OK(afterRelease);
+  EXPECT_EQ(afterRelease->state, EcFileExecutionState::Aborted);
+  EXPECT_TRUE(afterRelease->drained());
+  EXPECT_TRUE(afterRelease->sourceReleased);
   // Releasing a source later must not change the fixed output origin claim.
   auto afterSource = f.runProfile([&](Tx &t) { return EcExactGcCatalog::getClaim(t, intent.object, identity); });
   ASSERT_OK(afterSource);
