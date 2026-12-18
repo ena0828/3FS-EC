@@ -65,6 +65,7 @@ class TestTransport final : public EcRepairTransport {
   std::atomic<bool> holdFirstAppend{false}, firstAppendEntered{false};
   std::atomic<bool> holdSecondRead{false}, corruptFirstAfterSecondStarts{false};
   std::atomic<bool> failAppend{false};
+  std::optional<Status> firstAppendErrorAfterWrite;
   bool allowHelper = true;
   enum class ConcurrentReadFailure { None, Timeout, ThrowAfterYield };
   ConcurrentReadFailure readFailureDuringAppend = ConcurrentReadFailure::None;
@@ -149,6 +150,8 @@ class TestTransport final : public EcRepairTransport {
     if (written[target].size() != size_t(block) * kEcIntegrityBlockBytes) co_return makeError(StatusCode::kInvalidArg);
     written[target] += bytes;
     ++appends;  // Mutate the scheduler substitute before throwing its completion.
+    if (block == 0 && target == 0 && firstAppendErrorAfterWrite)
+      co_return makeError(std::move(*firstAppendErrorAfterWrite));
     if (!faultAppendBlock || *faultAppendBlock == block) inject(FaultAt::Append);
     co_return Void{};
   }
@@ -1679,6 +1682,108 @@ TEST(TestEcRepairPipeline, BlockFirstJoinsFailuresAndPreservesUnconfirmedAppends
     EXPECT_EQ(transport->active.load(), 0u);
     EXPECT_EQ(transport->seals.load(), 0u);
     for (const auto &point : observation.snapshot().points) EXPECT_EQ(point.entered, point.finished);
+  }
+}
+
+TEST(TestEcRepairPipeline, BlockFirstPreservesUnconfirmedAppendWithoutMessage) {
+  // Losing the payload or copying it would both change the original outcome.
+  struct Cause {
+    Cause() = default;
+    Cause(const Cause &) { throw std::bad_alloc(); }
+  };
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(kEcIntegrityBlockBytes + 7, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (auto order : {EcClientSourceOrder::Plan, EcClientSourceOrder::BlockFirst}) {
+    for (bool withCause : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << int(order) << "/" << withCause);
+      auto peer = std::make_shared<TestTransport>(data);
+      peer->firstAppendErrorAfterWrite.emplace(StorageCode::kEcSealOutcomeUnknown);
+      if (withCause) peer->firstAppendErrorAfterWrite->emplacePayload<Cause>();
+      peer->readFailureDuringAppend = TestTransport::ConcurrentReadFailure::Timeout;
+      auto result = folly::coro::blockingWait(
+          EcRepairPipeline::run(*plan, peer, EcRepairMode::ClientPipeline, control(), executor, nullptr,
+                                EcRepairDelivery::ClientAppend, order));
+      ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+      EXPECT_TRUE(result.error().message().empty());
+      ASSERT_EQ(result.error().hasPayload(), withCause);
+      if (withCause) {
+        EXPECT_NE(result.error().payload<Cause>(), nullptr);
+      }
+      EXPECT_EQ(peer->startedBlocks.load(), 3u);
+      EXPECT_EQ(peer->appendCalls.load(), 1u);
+      EXPECT_EQ(peer->written[0], data.shards[0].substr(0, kEcIntegrityBlockBytes));
+      EXPECT_TRUE(peer->written[1].empty());
+      EXPECT_EQ(peer->seals.load(), 0u);
+      EXPECT_EQ(peer->active.load(), 0u);
+    }
+  }
+}
+
+TEST(TestEcRepairPipeline, ReadExceptionsWakeParkedWorkersAndKeepDiagnostics) {
+  folly::CPUThreadPoolExecutor executor(1);
+  auto data = repair_test::makeData(2 * kEcIntegrityBlockBytes + 7, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  struct Entry {
+    EcRepairMode mode;
+    EcClientSourceOrder order;
+    EcClientAppendPolicy policy;
+  };
+  const Entry entries[] = {
+      {EcRepairMode::CentralSerial, EcClientSourceOrder::Plan, EcClientAppendPolicy::Sequential},
+      {EcRepairMode::ClientPipeline, EcClientSourceOrder::Plan, EcClientAppendPolicy::Sequential},
+      {EcRepairMode::ClientPipeline, EcClientSourceOrder::BlockFirst, EcClientAppendPolicy::Sequential},
+      {EcRepairMode::ClientPipeline, EcClientSourceOrder::BlockFirst, EcClientAppendPolicy::WriteFirst}};
+  for (const auto &entry : entries) {
+    for (bool standard : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << int(entry.mode) << "/" << int(entry.order) << "/" << int(entry.policy)
+                                       << "/" << standard);
+      const bool serial = entry.mode == EcRepairMode::CentralSerial;
+      auto peer = std::make_shared<TestTransport>(data);
+      folly::coro::Baton release;
+      peer->beforeRead = [&](uint8_t source, uint32_t block) -> CoTryTask<void> {
+        if (source == 0 && block == 0) {
+          co_await release;
+          if (standard) throw std::runtime_error("read failed");
+          throw 17;
+        }
+        co_return Void{};
+      };
+      EcRepairObservation observation;
+      auto task = std::async(std::launch::async, [&] {
+        return folly::coro::blockingWait(EcRepairPipeline::run(*plan, peer, entry.mode, control(), executor,
+                                                               &observation, EcRepairDelivery::ClientAppend,
+                                                               entry.order, entry.policy));
+      });
+      SCOPE_EXIT { release.post(); };
+      if (!serial) {
+        // The second column is complete. Its worker now needs either the first
+        // append, a free column, or the first column's compute notification.
+        ASSERT_TRUE(waitFor([&] { return observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active == 1; }));
+        ASSERT_TRUE(writeFirstFence(executor));
+        EXPECT_EQ(task.wait_for(0ms), std::future_status::timeout);
+      }
+      release.post();
+      ASSERT_EQ(task.wait_for(2s), std::future_status::ready);
+      auto result = task.get();
+      ASSERT_ERROR(result, StatusCode::kIOError);
+      if (serial) {
+        EXPECT_EQ(result.error().message(), standard ? "EC repair raised an exception; retain stages for reconciliation"
+                                                     : "EC repair raised an unknown exception; retain stages");
+      } else {
+        EXPECT_EQ(result.error().message(), standard ? "EC repair child raised an exception"
+                                                     : "EC repair child raised an unknown exception");
+      }
+      EXPECT_EQ(peer->active.load(), 0u);
+      EXPECT_EQ(peer->appendCalls.load(), 0u);
+      EXPECT_EQ(peer->seals.load(), 0u);
+      for (const auto &point : observation.snapshot().points) {
+        EXPECT_EQ(point.active, 0u);
+        EXPECT_EQ(point.entered, point.finished);
+      }
+    }
   }
 }
 

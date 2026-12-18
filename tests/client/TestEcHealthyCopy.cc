@@ -94,6 +94,32 @@ TEST(EcHealthyCopy, WindowBoundsAndExactSlots) {
   }
 }
 
+TEST(EcHealthyCopy, UnconfirmedWritesSurviveEveryCopyWindow) {
+  // A missing reply may carry a cause even when it has no diagnostic text.
+  // The serial fast path must return the same outcome as the concurrent path.
+  for (uint32_t window = 1; window <= detail::kMaxHealthyCopyWindow; ++window) {
+    for (bool throws : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << window << "/" << throws);
+      unsigned failures = 0;
+      auto copy = [&](size_t slot) -> CoTryTask<Void> {
+        if (slot != 4) co_return Void{};
+        ++failures;
+        if (throws) throw std::bad_alloc();
+        co_return makeError(StorageCode::kEcSealOutcomeUnknown, "", slot);
+      };
+      auto result = blockingWait(detail::copyHealthyShards(1 | (1u << 11), window, copy));
+      ASSERT_FALSE(result);
+      EXPECT_EQ(failures, 1u);
+      ASSERT_EQ(result.error().code(), StorageCode::kEcSealOutcomeUnknown);
+      EXPECT_TRUE(result.error().message().empty());
+      if (!throws) {
+        ASSERT_NE(result.error().payload<size_t>(), nullptr);
+        EXPECT_EQ(*result.error().payload<size_t>(), 4u);
+      }
+    }
+  }
+}
+
 TEST(EcHealthyCopy, JoinsAdmittedSiblingOnFailure) {
   for (bool throws : {false, true}) {
     std::promise<void> failing;

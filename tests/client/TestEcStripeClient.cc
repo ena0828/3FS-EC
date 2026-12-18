@@ -318,6 +318,26 @@ TEST(TestEcStripeClient, JoinedFragmentErrorsPreserveFirstDurableUnknownAcrossIn
   }
 }
 
+TEST(TestEcStripeClient, JoinedFragmentErrorsMoveTheSelectedCause) {
+  struct Cause {
+    Cause() = default;
+    Cause(const Cause &) { throw std::bad_alloc(); }
+  };
+  std::vector<Result<storage::EcStageStateV2>> results(12, storage::EcStageStateV2{});
+  results.front() = makeError(StorageClientCode::kTimeout);
+  results.front().error().emplacePayload<Cause>();
+  results[10] = makeError(StorageCode::kEcSealOutcomeUnknown);
+  results[10].error().emplacePayload<Cause>();
+  results[11] = makeError(StorageCode::kEcSealOutcomeUnknown, "later unknown");
+  EcStripeMutationOutcome out;
+  auto error = Core::collectStageResults(out, results);
+  ASSERT_TRUE(error);
+  ASSERT_EQ(error->code(), StorageCode::kEcSealOutcomeUnknown);
+  EXPECT_NE(error->payload<Cause>(), nullptr);
+  EXPECT_TRUE(out.stages[1]);
+  EXPECT_FALSE(out.stages[10]);
+}
+
 CoTryTask<storage::EcStageStateV2> lateUnknown(folly::coro::Baton &entered, folly::coro::Baton &release) {
   entered.post();
   co_await release;
