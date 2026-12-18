@@ -367,7 +367,15 @@ class TestCoreAcceptanceContract(unittest.TestCase):
                 RUNNER.check_meta_receipt(invalid, binary, output, cases, test_filter)
 
     def test_fixed_sets_and_required_cli(self):
-        self.assertEqual(len(set(RUNNER.META_CASES)), 48)
+        self.assertEqual(len(set(RUNNER.META_CASES)), 50)
+        self.assertIn("TestEcMountedTruncateScheduling.*", RUNNER.META_FILTER)
+        scheduled = (Path(__file__).resolve().parents[3] / "tests/meta/EcMountedTruncateNativeTests.inc")
+        selected = [name.split(".")[1] for name in RUNNER.META_CASES
+                    if name.startswith("TestEcMountedTruncateScheduling.")]
+        self.assertEqual(len(selected), 2)
+        source = scheduled.read_text(encoding="utf-8")
+        for name in selected:
+            self.assertIn("TEST_F(TestEcMountedTruncateScheduling, " + name + ")", source)
         self.assertIn("TestEcFileOutputResolution.PublicationChecksLogicalBoundariesParityAndCanonicalPadding",
                       RUNNER.META_CASES)
         source = (Path(__file__).resolve().parents[3] / "tests/meta/EcRmwBindConflictNativeTests.inc").read_text(encoding="utf-8")

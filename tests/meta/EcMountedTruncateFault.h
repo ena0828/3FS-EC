@@ -5,18 +5,52 @@
 #include <cstddef>
 #include <cstdint>
 #include <folly/ScopeGuard.h>
+#include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/Sleep.h>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "common/kv/IKVEngine.h"
 #include "common/utils/SerDeser.h"
 #include "fbs/meta/EcFileTruncate.h"
+#include "fuse/EcFileMount.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
+
+namespace hf3fs::fuse {
+// Only exercise admission closure. The caller must drain each request before
+// public stop(), which also joins the worker and tears down dependencies.
+struct EcTruncateShutdownTestAccess {
+  static bool beginWithReader(EcFileMount &mount) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool enrolled = false;
+    do {
+      {
+        std::lock_guard lock(mount.mutex_);
+        if (mount.closing_ || !mount.active_ || mount.queued_) break;
+        if (!mount.waiters_.empty()) {
+          enrolled = mount.waiters_.size() == 1 && !mount.waiters_.front().async;
+          break;
+        }
+      }
+      std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    // Even on a missed enrollment, wake the reader before its future joins.
+    mount.beginShutdown();
+    return enrolled;
+  }
+  static bool retainsJob(EcFileMount &mount) {
+    std::lock_guard lock(mount.mutex_);
+    return mount.closing_ && mount.active_ && !mount.queued_ && mount.waiters_.empty();
+  }
+};
+}  // namespace hf3fs::fuse
 
 namespace hf3fs::meta::server::detail {
 // Test-owned fault and trace. A selected real FDB transaction first reads a
@@ -51,6 +85,19 @@ class EcMountedTruncateFault {
     status_code_t lastSetupError = StatusCode::kOK;
   };
 
+  // Keep the real competing commit. Only the original transaction's
+  // last step waits; no FDB, RPC or mount result is synthesized here.
+  struct CommitGate {
+    std::promise<void> competingCommitted;
+    folly::coro::Baton proceed;
+  };
+  std::shared_ptr<CommitGate> holdNextConflict() {
+    std::lock_guard lock(mutex_);
+    if (!armed_ || !remaining_ || gate_ || activeFrames_ || activeInjections_)
+      throw std::logic_error("no idle selected conflict");
+    return gate_ = std::make_shared<CommitGate>();
+  }
+
   void arm(const EcObjectRef &object,
            EcFileTruncateState state,
            size_t count,
@@ -59,7 +106,7 @@ class EcMountedTruncateFault {
         count > 64 || delay.count() < 0 || delay > std::chrono::seconds(5))
       throw std::invalid_argument("invalid bounded truncate fault");
     std::lock_guard lock(mutex_);
-    if (activeFrames_ || activeInjections_) throw std::logic_error("truncate fault still has owned work");
+    if (gate_ || activeFrames_ || activeInjections_) throw std::logic_error("truncate fault still has owned work");
     if (generation_ == UINT64_MAX) throw std::overflow_error("truncate fault generation overflow");
     ++generation_;
     objectBytes_ = bytes(object);
@@ -189,9 +236,15 @@ class EcMountedTruncateFault {
     const auto value = std::to_string(ordinal);
     CO_RETURN_ON_ERROR(co_await competing->set(sentinel, value));
     CO_RETURN_ON_ERROR(co_await competing->commit());
+    std::shared_ptr<CommitGate> gate;
     {
       std::lock_guard lock(mutex_);
       ++snapshot_.competingCommits;
+      gate.swap(gate_);
+    }
+    if (gate) {
+      gate->competingCommitted.set_value();
+      co_await gate->proceed;
     }
     if (delay.count()) co_await folly::coro::sleep(delay);
     co_return true;
@@ -217,6 +270,7 @@ class EcMountedTruncateFault {
   }
   mutable std::mutex mutex_;
   Snapshot snapshot_;
+  std::shared_ptr<CommitGate> gate_;
   bool armed_ = false;
   bool writePublication_ = false;
   EcFileTruncateState state_ = EcFileTruncateState::Planned;

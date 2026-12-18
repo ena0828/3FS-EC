@@ -26,6 +26,7 @@ META_SINGLE_CASES = (
 )
 META_FILTER = ":".join((
     "TestEcFileNativeWrite.*", "TestEcMountedTruncateRecovery.*", "TestEcMountedOpenRecovery.*",
+    "TestEcMountedTruncateScheduling.*",
     "TestEcStorageTransportConfig.*", "TestEcFileOutputResolution.*", "TestEcFileNativeAbsent.*",
     "TestEcRmwBindConflict.*", *META_SINGLE_CASES,
 ))
@@ -41,6 +42,9 @@ META_CASES = tuple("TestEcFileNativeWrite." + name for name in (
     "OutputObservationAuthenticatesExactOwnerAndRetainsCandidateDebt",
     "DeniedOpenAndCreateCannotBeResurrectedAfterResolution",
     "OpenAndCancellationConflictOnTheOriginalKey",
+)) + tuple("TestEcMountedTruncateScheduling." + name for name in (
+    "ShutdownJoinsButNeverRetriesConflictingBegin",
+    "ShutdownRetiresAcceptedPlanAfterConflictingPublish",
 )) + tuple("TestEcMountedTruncateRecovery." + name for name in (
     "BeginConflictReplaysOriginalIntent",
     "PublishedConflictAfterDataTailReplaysOriginalIntent",

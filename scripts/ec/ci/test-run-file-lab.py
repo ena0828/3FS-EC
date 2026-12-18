@@ -269,7 +269,7 @@ class FileLabGates(unittest.TestCase):
         source = Path(__file__).resolve().parents[3]
         core = lab.module(source / 'scripts/ec/ci/run-core-tests.py', 'core_gate_fixture')
         common = lab.module(source / 'scripts/ec/test-native-fragments.py', 'core_gate_common_fixture')
-        self.assertEqual((len(core.META_CASES), len(core.FUSE_CASES)), (48, 50))
+        self.assertEqual((len(core.META_CASES), len(core.FUSE_CASES)), (50, 50))
         with tempfile.TemporaryDirectory() as temp:
             parent = Path(temp).resolve()
             build, fdb, output = parent / 'build', parent / 'fdb', parent / 'acceptance'

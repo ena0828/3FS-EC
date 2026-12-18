@@ -149,6 +149,151 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
   hf3fs::fuse::EcMountHandle handle_;
 };
 
+class TestEcMountedTruncateScheduling : public TestEcMountedTruncateRecovery {
+ protected:
+  using Mode = hf3fs::fuse::EcFileMount::AdmissionMode;
+  using Handle = hf3fs::fuse::EcMountHandle;
+
+  void twoFiles() {
+    ASSERT_NO_FATAL_FAILURE(startMount());
+    auto peer = blockingWait(mount_->create(PathAt(parent_, "other-file"), user_, O_RDWR, 0600, kShardBytes));
+    ASSERT_OK(peer);
+    other_ = peer->handle;
+    ASSERT_NE(other_.object.inode, handle_.object.inode);
+    ASSERT_NE(other_.session, handle_.session);
+    const auto fill = [&](const Handle &file, const std::string &payload) {
+      auto written = blockingWait(mount_->write(
+          file, user_, 0, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(payload.data()), payload.size())));
+      ASSERT_OK(written);
+      ASSERT_EQ(*written, payload.size());
+    };
+    ASSERT_NO_FATAL_FAILURE(fill(handle_, firstBytes_));
+    ASSERT_NO_FATAL_FAILURE(fill(other_, otherBytes_));
+  }
+
+  void verifyOriginalsAfterStop() {
+    ASSERT_TRUE(mount_->remoteCleanupComplete());
+    auto live = state_->sessions();
+    ASSERT_OK(live);
+    ASSERT_TRUE(live->empty());
+    mount_.reset();
+    state_.reset();
+    ASSERT_NO_FATAL_FAILURE(attachState(false));
+    ASSERT_OK(blockingWait(mount_->recoverState()));
+    const auto verify = [&](const Handle &old, const std::string &payload) {
+      auto txn = kv_->createReadWriteTransaction();
+      auto inode = blockingWait(Inode::load(*txn, old.object.inode));
+      ASSERT_OK(inode);
+      ASSERT_TRUE(*inode);
+      auto opened = blockingWait(mount_->open(**inode, user_, O_RDONLY));
+      ASSERT_OK(opened);
+      ASSERT_EQ(opened->handle.object, old.object);
+      ASSERT_NE(opened->handle.session, old.session);
+      {
+        auto read = blockingWait(mount_->read(opened->handle, user_, 0, payload.size() + 1, false));
+        ASSERT_OK(read);
+        ASSERT_EQ(read->length, payload.size());
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read->data.bytes().data()), read->data.size()),
+                  payload);
+      }
+      ASSERT_OK(blockingWait(mount_->release(opened->handle, user_)));
+    };
+    ASSERT_NO_FATAL_FAILURE(verify(handle_, firstBytes_));
+    ASSERT_NO_FATAL_FAILURE(verify(other_, otherBytes_));
+  }
+
+  void stopAtConflict(EcFileTruncateState fault) {
+    using namespace std::chrono_literals;
+    ASSERT_NO_FATAL_FAILURE(twoFiles());
+    auto trace = replyDrop_.mountedTruncate;
+    trace->arm(handle_.object, fault, 1);
+    auto gate = trace->holdNextConflict();
+    auto blocked = gate->competingCommitted.get_future();
+    std::future<status_code_t> reader;
+    // Release the service before joining the waiting reader on failure.
+    auto releaseGate = folly::makeGuard([&] { gate->proceed.post(); });
+    auto accepted = mount_->truncate(handle_, user_, 0);
+    ASSERT_EQ(blocked.wait_for(10s), std::future_status::ready);
+    auto selected = trace->snapshot();
+    ASSERT_EQ(selected.competingCommits, 1u);
+    ASSERT_EQ(selected.originalCommits, 0u);
+    ASSERT_TRUE(selected.intent);
+    ASSERT_EQ(selected.intent->session, handle_.session);
+    ASSERT_EQ(selected.intent->object, handle_.object);
+    ASSERT_ERROR(blockingWait(mount_->read(other_, user_, 0, 1, false)), StorageClientCode::kResourceBusy);
+
+    // The waiter can observe Busy only when the mount stops accepting
+    // work. The fixture's admission timeout is 120 s, the gate stays shut.
+    reader = std::async(std::launch::async, [&]() -> status_code_t {
+      auto read = blockingWait(mount_->read(other_, user_, 0, 1, false, Mode::Wait));
+      return read ? StatusCode::kOK : read.error().code();
+    });
+    ASSERT_TRUE(hf3fs::fuse::EcTruncateShutdownTestAccess::beginWithReader(*mount_));
+    ASSERT_EQ(reader.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(reader.get(), StorageClientCode::kResourceBusy);
+    ASSERT_TRUE(hf3fs::fuse::EcTruncateShutdownTestAccess::retainsJob(*mount_));
+    ASSERT_EQ(trace->snapshot().originalCommits, 0u);
+    releaseGate.dismiss();
+    gate->proceed.post();
+    auto result = blockingWait(std::move(accepted));
+    ASSERT_OK(mount_->stop());
+    const auto done = trace->snapshot();
+    ASSERT_FALSE(done.changed || done.overflow);
+    ASSERT_TRUE(done.intent);
+    ASSERT_EQ(done.setupErrors, 0u);
+    ASSERT_EQ(done.injections, 1u);
+    ASSERT_EQ(done.originalCommits, 1u);
+    ASSERT_EQ(done.conflicts, 1u);
+    for (size_t i = 0; i != done.count; ++i) ASSERT_TRUE(done.events[i].finished);
+    const bool planned = fault == EcFileTruncateState::Published;
+    ASSERT_GE(done.count, planned ? 3u : 2u);
+    EXPECT_EQ(done.events[0].method, Method::Query);
+    EXPECT_EQ(done.events[1].method, Method::Begin);
+    EXPECT_EQ(done.events[planned ? 2 : 1].method, planned ? Method::Advance : Method::Begin);
+    EXPECT_EQ(done.events[planned ? 2 : 1].status, TransactionCode::kConflict);
+    // Retirement must query the original journal and close any accepted
+    // plan. It must never begin a new attempt or advance the plan again.
+    EXPECT_GE(calls(done, Method::Query), 2u);
+    EXPECT_EQ(calls(done, Method::Begin), 1u);
+    EXPECT_EQ(calls(done, Method::Advance), planned ? 1u : 0u);
+    EXPECT_EQ(calls(done, Method::Close), planned ? 1u : 0u);
+    EXPECT_FALSE(result);
+    if (!result) EXPECT_EQ(result.error().code(), TransactionCode::kConflict);
+    if (planned) {
+      auto late = request<AdvanceEcFileTruncateReq>();
+      late.intent = *done.intent;
+      late.uuid = done.requests[static_cast<size_t>(Method::Advance)];
+      ASSERT_ERROR(blockingWait(metaClient_->advanceEcFileTruncate(late)), StatusCode::kTokenStale);
+      auto query = request<QueryEcFileTruncateReq>();
+      query.intent = *done.intent;
+      query.uuid = done.requests[static_cast<size_t>(Method::Query)];
+      auto latest = blockingWait(metaClient_->queryEcFileTruncate(query));
+      ASSERT_OK(latest);
+      ASSERT_TRUE(latest->progress.observed);
+      EXPECT_EQ(latest->progress.observed->state, EcFileTruncateState::Aborted);
+      EXPECT_TRUE(latest->progress.observed->outputDrained && latest->progress.observed->sourceReleased);
+    } else {
+      auto late = request<BeginEcFileTruncateReq>();
+      late.intent = *done.intent;
+      late.uuid = done.requests[static_cast<size_t>(Method::Begin)];
+      ASSERT_ERROR(blockingWait(metaClient_->beginEcFileTruncate(late)), StatusCode::kTokenStale);
+    }
+    ASSERT_NO_FATAL_FAILURE(verifyOriginalsAfterStop());
+  }
+
+  Handle other_;
+  std::string firstBytes_ = bytes(257, 113);
+  std::string otherBytes_ = bytes(513, 127);
+};
+
+TEST_F(TestEcMountedTruncateScheduling, ShutdownJoinsButNeverRetriesConflictingBegin) {
+  ASSERT_NO_FATAL_FAILURE(stopAtConflict(EcFileTruncateState::Planned));
+}
+
+TEST_F(TestEcMountedTruncateScheduling, ShutdownRetiresAcceptedPlanAfterConflictingPublish) {
+  ASSERT_NO_FATAL_FAILURE(stopAtConflict(EcFileTruncateState::Published));
+}
+
 TEST_F(TestEcMountedTruncateRecovery, BeginConflictReplaysOriginalIntent) {
   ASSERT_NO_FATAL_FAILURE(startMount());
   replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Planned, 1);

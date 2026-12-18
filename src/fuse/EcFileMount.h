@@ -114,6 +114,7 @@ class EcFileMount final : public std::enable_shared_from_this<EcFileMount> {
 
  private:
   friend struct EcFileMountTestAccess;
+  friend struct EcTruncateShutdownTestAccess;
   friend class EcRingOperation;
   struct Session {
     EcMountOpenRecord original;
