@@ -47,6 +47,7 @@ class EcNativeTxnObservation {
     int64_t approximateMicros = 0;
     int64_t commitMicros = 0;
     uint32_t writtenFamilies = 0;
+    uint64_t pointReads = 0;
   };
   static constexpr size_t kCapacity = 4096;
   uint64_t nextId() noexcept { return created_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -85,13 +86,15 @@ class EcNativeTxnObservation {
     std::array<int64_t, 5> approximate{};
     approximate.fill(-1);
     std::array<size_t, 5> approximateCounts{};
-    std::ostringstream trace;
+    std::ostringstream trace, reads;
+    reads << "raw,raw_attempt,point_reads\n";
     trace << "raw,raw_attempt,budget_attempt,point,profile,limit_bytes,limit_ops,read,mutation,conflict,ops,"
              "poison,budget_commit,budget_error,raw_commit_calls,raw_commit,raw_error,approx_attempted,"
              "approx_available,approx_bytes,approx_error,raw_lifetime_us,approx_us,commit_us,write_call_families,"
              "deliberately_lost_commit_ack\n";
     for (size_t i = 0; i < std::min(count, kCapacity); ++i) {
       const auto &e = events_[i];
+      reads << e.rawId << ',' << e.rawAttempt << ',' << e.pointReads << '\n';
       const auto &b = e.budget;
       const size_t profile = static_cast<size_t>(b.profile);
       EXPECT_LT(profile, totals.size());
@@ -160,6 +163,7 @@ class EcNativeTxnObservation {
     ::testing::Test::RecordProperty("ec_txn_observation_events_dropped", std::to_string(dropped_.load()));
     ::testing::Test::RecordProperty("ec_txn_observation_rmw_events", std::to_string(rmw));
     ::testing::Test::RecordProperty("ec_txn_observation_trace_csv", trace.str());
+    ::testing::Test::RecordProperty("ec_txn_point_reads_csv", reads.str());
     for (size_t p = 0; p < totals.size(); ++p) {
       const auto label = "ec_txn_observation_profile_" + std::to_string(p);
       ::testing::Test::RecordProperty(label + "_max_total_bytes", std::to_string(totals[p]));
@@ -201,6 +205,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   void observeEcTreeBudget(const EcFileTreeTxnBudget::Snapshot &snapshot) noexcept override {
     auto copy = event_;
     copy.budget = snapshot;
+    copy.pointReads = pointReads_.load(std::memory_order_relaxed);
     copy.rawLifetimeMicros = micros(Clock::now() - started_);
     observation_->record(copy);
   }
@@ -208,6 +213,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   CoTryTask<std::optional<String>> snapshotGet(std::string_view k) override { return inner_->snapshotGet(k); }
   CoTryTask<std::optional<String>> get(std::string_view k) override {
     observation_->rootOrder.get(rootCandidate_, k);
+    pointReads_.fetch_add(1, std::memory_order_relaxed);
     return inner_->get(k);
   }
   CoTryTask<GetRangeResult> snapshotGetRange(const KeySelector &a, const KeySelector &b, int32_t n) override {
@@ -221,6 +227,7 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
     inner_->reset();
     const auto id = event_.rawId, nextAttempt = event_.rawAttempt + 1;
     event_ = {};
+    pointReads_.store(0, std::memory_order_relaxed);
     rootCandidate_ = {};
     event_.rawId = id;
     event_.rawAttempt = nextAttempt;
@@ -377,6 +384,8 @@ class EcObservedNativeTransaction final : public kv::IReadWriteTransaction,
   bool wroteAllocation_ = false;
   EcRootCommitOrder::Candidate rootCandidate_;
   EcNativeTxnObservation::Event event_;
+  // Calls forwarded per raw attempt. Logical budget charges include hits.
+  std::atomic<uint64_t> pointReads_{0};
   Clock::time_point started_ = Clock::now();
 };
 
