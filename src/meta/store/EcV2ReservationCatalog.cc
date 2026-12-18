@@ -10,6 +10,15 @@
 namespace hf3fs::meta::server {
 namespace {
 using namespace ec_v2_lifecycle;
+
+// The drain set also includes replaced instances. Only the twelve final
+// destinations must remain assignable, including any unused repair input.
+CoTryTask<Void> requireDestinations(kv::IReadWriteTransaction &txn, const EcV2Reservation &reservation) {
+  for (const auto &slot : reservation.candidates)
+    CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, slot.endpoint));
+  co_return Void{};
+}
+
 Result<Void> validate(const EcV2Reservation &reservation, const EcOperationRecord &current, uint32_t shardBytes) {
   const auto &original = reservation.original;
   if (reservation.version != kEcV2LifecycleVersion || original.version != kEcCatalogVersion ||
@@ -147,9 +156,8 @@ CoTryTask<EcV2Reservation> EcV2ReservationCatalog::reserve(Transaction &txn,
     CO_RETURN_ON_ERROR(co_await EcV2GcCatalog::protectOperation(txn, **existing));
     co_return **existing;
   }
-  for (size_t i = 0; i < 12; ++i)
-    if (op->intent.replacementMask & (1u << i))
-      CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, next.candidates[i].endpoint));
+  // A failed first reservation also rolls back Begin's revision and base pin.
+  CO_RETURN_ON_ERROR(co_await requireDestinations(txn, next));
   CO_RETURN_ON_ERROR(co_await save(txn, key, next));
   CO_RETURN_ON_ERROR(co_await EcV2GcCatalog::protectOperation(txn, next));
   co_return next;
@@ -169,13 +177,8 @@ CoTryTask<Void> EcV2ReservationCatalog::checkIssuanceOpen(Transaction &txn,
     auto op = co_await EcCatalog::getOperation(txn, object, scope);
     CO_RETURN_ON_ERROR(op);
     if (op->state != EcOperationState::Preparing) co_return makeError(StatusCode::kTokenStale);
-    if (op->intent.kind == EcMutationKind::Repair) {
-      // Bind, helper issuance and pre-publication verification all depend
-      // on every final target, even an inherited shard outside the read set.
-      // The broader drain set may also contain a replaced, retired source.
-      for (const auto &candidate : loaded->candidates)
-        CO_RETURN_ON_ERROR(co_await EcTargetRetirementCatalog::requireAssignable(txn, candidate.endpoint));
-    }
+    if (op->intent.kind == EcMutationKind::Repair)
+      CO_RETURN_ON_ERROR(co_await requireDestinations(txn, *loaded));
   } else {
     auto loaded = co_await EcV2BindingCatalog::getPinSnapshot(txn, object, scope, owner);
     CO_RETURN_ON_ERROR(loaded);
