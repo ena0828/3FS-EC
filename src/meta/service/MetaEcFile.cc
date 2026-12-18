@@ -327,10 +327,11 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     co_return makeError(StatusCode::kReadOnlyMode);
   // Validate authenticated owner/session/parent even for a trusted verifier
   // dispatch; the verifier then independently rechecks the accepted child.
-  auto before =
-      co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
-        return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
-      });
+  auto inspect = [&](Tx &txn) {
+    txn.reuseProgressReads();
+    return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
+  };
+  auto before = co_await transaction<EcFilePwriteRsp>(*kvEngine_, inspect);
   CO_RETURN_ON_ERROR(before);
   if (!before->progress.parent) co_return makeError(MetaCode::kNotFound);
   if (req.action == EcFileAdvanceAction::Plan) {
@@ -371,10 +372,7 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     if (installed->planId != p.planId || installed->planDigest != issued->observed.plan->digest() ||
         !storage::client::validEcRmwProgress(*installed, issued->observed.plan->patchBlocks(), 1))
       co_return makeError(StorageCode::kEcSealOutcomeUnknown, "inconsistent RMW install response");
-    auto result =
-        co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
-          return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
-        });
+    auto result = co_await transaction<EcFilePwriteRsp>(*kvEngine_, inspect);
     CO_RETURN_ON_ERROR(result);
     EcFileWorkerAccess access;
     access.worker = worker;
@@ -402,9 +400,7 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     CO_RETURN_ON_ERROR(co_await cleanup(
         *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, control, config_.ec_mutation_source_ack_batch()));
   }
-  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, [&](Tx &txn) {
-    return observe(txn, req, req.child, ecV2Coordinator_->controlKey());
-  });
+  co_return co_await transaction<EcFilePwriteRsp>(*kvEngine_, inspect);
 }
 CoTryTask<CloseEcFileSessionRsp> MetaOperator::closeEcFileSession(CloseEcFileSessionReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcFileSession(req));

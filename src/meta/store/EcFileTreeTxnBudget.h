@@ -87,7 +87,7 @@ class EcFileTreeTxnBudget final : public kv::IReadWriteTransaction {
   int64_t getCommittedVersion() override;
 
  private:
-  // Only the three read-only file progress handlers opt in, before their
+  // Only serial, read-only file progress observations opt in, before the
   // first operation. Every lookup still pays the full logical budget.
   friend class MetaOperator;
   friend class TestEcProgressReads;

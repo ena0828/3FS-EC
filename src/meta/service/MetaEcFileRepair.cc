@@ -299,16 +299,16 @@ CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepair
   });
   CO_RETURN_ON_ERROR(before);
   if (before->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
+  auto inspect = [&](Tx &tx) {
+    tx.reuseProgressReads();
+    return observe(tx, req, ecV2Coordinator_->controlKey());
+  };
   if (before->state == EcFileRepairState::Published)
-    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
-      return observe(tx, req, ecV2Coordinator_->controlKey());
-    });
+    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, inspect);
   if (req.action == EcFileRepairAdvance::Publish) {
     if (isEcSharedRepairVersion(i.version)) {
       CO_RETURN_ON_ERROR(co_await ecRmwVerifier_->publishSharedRepair(i.object, owner, i.child, controlFor(config_)));
-      co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
-        return observe(tx, req, ecV2Coordinator_->controlKey());
-      });
+      co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, inspect);
     }
     auto proof = co_await ecRmwVerifier_->verify(i.object, owner, i.child, controlFor(config_));
     CO_RETURN_ON_ERROR(proof);
@@ -317,9 +317,7 @@ CoTryTask<EcFileRepairRsp> MetaOperator::advanceEcFileRepair(AdvanceEcFileRepair
       CO_RETURN_ON_ERROR(done);
       co_return Void{};
     }));
-    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
-      return observe(tx, req, ecV2Coordinator_->controlKey());
-    });
+    co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, inspect);
   }
   co_return makeError(StatusCode::kInvalidArg);
 }
@@ -345,6 +343,7 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
   if (before->state == EcFileRepairState::Aborted) co_return makeError(StatusCode::kTokenStale);
   if (before->state == EcFileRepairState::Published)
     co_return co_await transaction<EcFileRepairDirectRsp>(*kvEngine_, [&](Tx &tx) {
+      tx.reuseProgressReads();
       return observeDirect(tx, req, ecV2Coordinator_->controlKey());
     });
   CO_RETURN_ON_ERROR(co_await transaction<Void>(*kvEngine_, [&](Tx &tx) -> CoTryTask<Void> {
@@ -377,6 +376,7 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
       !issued->writes || !issued->observed.record.allocations)
     co_return makeError(StatusCode::kDataCorruption);
   auto output = co_await transaction<EcFileRepairDirectRsp>(*kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileRepairDirectRsp> {
+    tx.reuseProgressReads();
     auto out = co_await observeDirect(tx, req, ecV2Coordinator_->controlKey());
     CO_RETURN_ON_ERROR(out);
     if (!out->progress.record || out->progress.record->state != EcFileRepairState::Planned)
@@ -430,6 +430,7 @@ CoTryTask<EcFileRepairRsp> MetaOperator::closeEcFileRepairDebt(CloseEcFileRepair
   CO_RETURN_ON_ERROR(co_await closeDebt(
       *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_), config_.ec_mutation_source_ack_batch()));
   co_return co_await transaction<EcFileRepairRsp>(*kvEngine_, [&](Tx &tx) {
+    tx.reuseProgressReads();
     return observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }
@@ -439,6 +440,8 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
   if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
   const auto &i = req.intent;
   auto inspect = [&](Tx &tx) -> CoTryTask<Rsp> {
+    // The inspections before and after issuance each start a new transaction.
+    tx.reuseProgressReads();
     auto state = co_await observe(tx, req, ecV2Coordinator_->controlKey());
     CO_RETURN_ON_ERROR(state);
     if (!state->progress.record) co_return makeError(MetaCode::kNotFound);

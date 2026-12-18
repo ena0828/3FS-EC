@@ -349,6 +349,7 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
     }
   }
   co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    tx.reuseProgressReads();
     return observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }
@@ -359,6 +360,7 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::closeEcFileTruncateDebt(CloseEcFileTr
   CO_RETURN_ON_ERROR(co_await closeDebt(
       *kvEngine_, *ecRmwStorage_, *ecV2Coordinator_, req, controlFor(config_), config_.ec_mutation_source_ack_batch()));
   co_return co_await transaction<EcFileTruncateRsp>(*kvEngine_, [&](Tx &tx) {
+    tx.reuseProgressReads();
     return observe(tx, req, ecV2Coordinator_->controlKey());
   });
 }
