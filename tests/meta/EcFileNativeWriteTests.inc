@@ -581,8 +581,14 @@ TEST_F(TestEcFileNativeWrite, FreshPublicationRejectsOrphanedPermanentEditBefore
       closing.drain->verifiedContentSha256 = {};
       ASSERT_OK(blockingWait(store(faultTx, key, closing)));
       const auto staged = faultTx.usage().mutationBytes;
-      ASSERT_ERROR(observe(), StatusCode::kDataCorruption);
-      ASSERT_ERROR(finish(faultTx), StatusCode::kDataCorruption);
+      auto damaged = observe();
+      auto drained = finish(faultTx);
+      RecordProperty("missing_manifest_observed", damaged ? 1 : 0);
+      RecordProperty("missing_manifest_aborted", drained && drained->record.state == EcFileExecutionState::Aborted);
+      EXPECT_FALSE(damaged);
+      EXPECT_FALSE(drained);
+      if (!damaged) EXPECT_EQ(damaged.error().code(), StatusCode::kDataCorruption);
+      if (!drained) EXPECT_EQ(drained.error().code(), StatusCode::kDataCorruption);
       EXPECT_EQ(faultTx.usage().mutationBytes, staged);
     }
     {
