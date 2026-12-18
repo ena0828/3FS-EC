@@ -348,6 +348,21 @@ TEST_F(TestEcTargetRetirementNative, FlatRetirementAfterAllAcksConflictsWithFirs
   auto replay = blockingWait(metaClient_->publishEcMutationV2(original.publish));
   ASSERT_OK(replay);
   EXPECT_TRUE(serde::equals(replay->record, published->record));
+
+  // A fully recorded operation can still be replayed after an endpoint
+  // retires. Verify both the drain and the content record without a rewrite.
+  auto raw = kv_->createReadWriteTransaction();
+  RangeCountingTransaction observed(*raw);
+  auto previous = blockingWait(EcV2DrainCatalog::finishPublish(
+      observed, object, original.begin.operation, owner, coordinator.controlKey()));
+  ASSERT_OK(previous);
+  ASSERT_TRUE(serde::equals(*previous, published->record));
+  ASSERT_OK(blockingWait(EcV2PublishedCatalog::record(observed, object, original.begin.operation, owner)));
+  ASSERT_OK(blockingWait(observed.commit()));
+  RecordProperty("flat_replay_sets", observed.sets);
+  RecordProperty("flat_replay_set_bytes", observed.setBytes);
+  EXPECT_EQ(observed.sets, 0u);
+  EXPECT_EQ(observed.clears, 0u);
 }
 
 TEST_F(TestEcTargetRetirementNative, FlatReadAndFencedAbortUseOneRetirementButNeverPublish) {
