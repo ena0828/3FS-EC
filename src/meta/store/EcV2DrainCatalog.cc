@@ -444,8 +444,10 @@ CoTryTask<EcOperationRecord> EcV2DrainCatalog::finishPublish(Transaction &txn,
   EcVerifiedManifest restored(*record->verifiedManifest);
   auto published = co_await EcCatalog::publish(txn, object, operation, restored);
   CO_RETURN_ON_ERROR(published);
-  record->state = EcV2DrainState::Published;
-  CO_RETURN_ON_ERROR(co_await save(txn, drainKey(object, Kind::WriteOperation, operation), *record));
+  if (record->state != EcV2DrainState::Published) {
+    record->state = EcV2DrainState::Published;
+    CO_RETURN_ON_ERROR(co_await save(txn, drainKey(object, Kind::WriteOperation, operation), *record));
+  }
   CO_RETURN_ON_ERROR(co_await EcV2GcCatalog::finishScope(txn, object, Kind::WriteOperation, operation, owner, key));
   co_return published;
 }
