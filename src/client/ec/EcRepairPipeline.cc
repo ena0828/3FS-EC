@@ -48,6 +48,16 @@ Status unknownMutationException(status_code_t code, std::string_view message) no
   }
 }
 
+// A worker must reach Window::fail even if its diagnostic cannot be allocated.
+// Cancellation alone cannot wake peers waiting on a write or compute baton.
+Status repairIoFailure(const char *message) noexcept {
+  try {
+    return Status(StatusCode::kIOError, message);
+  } catch (...) {
+    return Status(StatusCode::kIOError);
+  }
+}
+
 template <typename T, typename MakeTask>
 CoTryTask<T> mutationCall(MakeTask makeTask) {
   try {
@@ -305,7 +315,10 @@ CoTryTask<void> readBlockFirst(const std::shared_ptr<Window> &state, SourceQueue
       if (b != state->firstBlock && !next.firstArrival.exchange(true, std::memory_order_acq_rel)) break;
       next.waiting->success();
       next.waiting->finish();
-      CO_RETURN_ON_ERROR(co_await appendBlock(state, std::move(*next.block), &*next.actor));
+      auto appended = co_await appendBlock(state, std::move(*next.block), &*next.actor);
+      // A bare unknown outcome must reach fail() without formatting or
+      // dropping an attached cause, even after another worker has failed.
+      if (!appended) co_return makeError(std::move(appended.error()));
     }
   }
   co_return Void{};
@@ -398,9 +411,9 @@ CoTask<void> ownedWorker(std::shared_ptr<Window> state, uint32_t index, SourceQu
   } catch (const std::bad_alloc &) {
     state->fail(Status(StatusCode::kNotEnoughMemory));
   } catch (const std::exception &) {
-    state->fail(Status(StatusCode::kIOError, "EC repair child raised an exception"));
+    state->fail(repairIoFailure("EC repair child raised an exception"));
   } catch (...) {
-    state->fail(Status(StatusCode::kIOError, "EC repair child raised an unknown exception"));
+    state->fail(repairIoFailure("EC repair child raised an unknown exception"));
   }
 }
 
@@ -534,9 +547,9 @@ CoTryTask<EcRepairSealed> runOwned(std::shared_ptr<const EcRepairPlan> plan,
   } catch (const std::bad_alloc &) {
     co_return makeError(StatusCode::kNotEnoughMemory);
   } catch (const std::exception &) {
-    co_return makeError(StatusCode::kIOError, "EC repair raised an exception; retain stages for reconciliation");
+    co_return makeError(repairIoFailure("EC repair raised an exception; retain stages for reconciliation"));
   } catch (...) {
-    co_return makeError(StatusCode::kIOError, "EC repair raised an unknown exception; retain stages");
+    co_return makeError(repairIoFailure("EC repair raised an unknown exception; retain stages"));
   }
 }
 
