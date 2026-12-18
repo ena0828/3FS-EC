@@ -74,8 +74,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
 
     def test_target_meta_profile_requires_all_cases_and_exact_commands(self):
         cases, test_filter, fuse = RUNNER.selection("target-meta")
-        self.assertEqual(len(cases), 19)
-        self.assertEqual(len(set(cases)), 19)
+        self.assertEqual(len(cases), 20)
+        self.assertEqual(len(set(cases)), 20)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
         binary, output = Path("/build/tests/test_meta"), Path("/work/meta")
@@ -274,7 +274,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 80)
+        self.assertEqual(len(cases), 85)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
