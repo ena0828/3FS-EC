@@ -163,7 +163,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(ecHelpers_->enterBlock(windowKey, bit, plan->input().maxBlocksInFlight));
     auto releaseWindow = folly::makeGuard([&] { ecHelpers_->leaveBlock(windowKey, bit); });
     const auto binding = helperBinding(*verified, identity);
-    const auto window = ec_helper_direct_detail::inputWindow(*plan, request);
+    auto window = ec_helper_direct_detail::inputWindow(*plan, request);
     auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), window.expiresAtSeconds,
                                       ecAuthorizationNow_());
     CO_RETURN_ON_ERROR(wait);
@@ -198,6 +198,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     if (position != 9) {
       auto stamp = frame.forward(packet, ecAuthorizationNow_());
       CO_RETURN_ON_ERROR(stamp);
+      // A local rollback after signing must not send the new stamp early.
+      window.issuedAtSeconds = std::max(window.issuedAtSeconds, stamp->issuedAtSeconds);
       const auto &next = plan->input().sources[position + 1].endpoint;
       const auto version = request.sourceRouteVersions[position + 1];
       auto nextAddress = address(next, version);
