@@ -27,6 +27,10 @@ class RingMount {
   uint32_t shard = 4096;
   uint64_t fileLength = 4096;
   std::optional<uint64_t> returnedBytes;
+  struct FailedBlock {
+    uint64_t offset, length;
+  };
+  std::optional<FailedBlock> failedBlock;
   unsigned reads = 0;
 
   CoTryTask<EcMountOpenResult> open(const meta::Inode &, const flat::UserInfo &user, int) {
@@ -43,6 +47,13 @@ class RingMount {
     ++reads;
     if (dataFault == ReadCorrupt) co_return makeError(StatusCode::kDataCorruption);
     if (dataFault == ReadThrow) throw StatusException(Status(StatusCode::kTokenStale));
+    const auto clipped = dataFault == WholeReadCorrupt || failedBlock
+                             ? std::min(len, fileLength > off ? fileLength - off : 0) : len;
+    // Model a requested integrity block whose direct and recovery reads fail.
+    // A request clipped to EOF does not depend on any data block.
+    if (failedBlock && clipped && off < failedBlock->offset + failedBlock->length &&
+        failedBlock->offset < off + clipped)
+      co_return makeError(StatusCode::kDataCorruption);
     // Model valid block digests with an inconsistent whole-stripe digest.
     // A local read can succeed while verification of all logical data fails.
     if (dataFault == WholeReadCorrupt && off < fileLength && off % (uint64_t(shard) * 10) == 0 &&
@@ -50,7 +61,6 @@ class RingMount {
       co_return makeError(StatusCode::kDataCorruption);
     auto budget = client::ec::EcFilePayloadBudget::create();
     CO_RETURN_ON_ERROR(budget);
-    const auto clipped = dataFault == WholeReadCorrupt ? std::min(len, fileLength > off ? fileLength - off : 0) : len;
     auto bytes = (*budget)->allocate(dataFault == ReadOversize ? len + 1 : returnedBytes.value_or(clipped));
     CO_RETURN_ON_ERROR(bytes);
     std::fill(bytes->bytes().begin(), bytes->bytes().end(), uint8_t(off));
@@ -564,14 +574,14 @@ TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   EXPECT_EQ(job.buffer, (std::array<uint8_t, 8>{}));
 }
 
-TEST(TestEcRingIo, StripeOriginRequiresEveryRequestToCoverTheEntireGroup) {
+TEST(TestEcRingIo, BatchRequiresEveryRequestToCoverTheEntireGroup) {
   constexpr uint32_t shard = storage::kEcIntegrityBlockBytes;
   constexpr uint64_t stripe = uint64_t(shard) * 10;
   using Holes = EcRingReadBatch::Holes;
   RingJob job;
   auto out = std::span(job.buffer);
   for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
-    for (auto start : {uint64_t{0}, stripe}) {
+    for (auto start : {uint64_t{0}, uint64_t{1}, stripe, stripe + 1}) {
       SCOPED_TRACE(start);
       EcRingReadBatch adjacent(false, false, holes);
       EXPECT_FALSE(adjacent.shouldBatch());
@@ -603,7 +613,7 @@ TEST(TestEcRingIo, StripeOriginRequiresEveryRequestToCoverTheEntireGroup) {
       EcRingReadBatch interior(true, false, holes);
       ASSERT_TRUE(interior.append(start + 2, out.first(1), shard));
       ASSERT_TRUE(interior.append(start + 1, out.first(1), shard));
-      EXPECT_TRUE(interior.shouldBatch());
+      EXPECT_FALSE(interior.shouldBatch());
     }
   }
 }
@@ -648,6 +658,141 @@ TEST(TestEcRingIo, WholeStripeFailureDoesNotReachPartialOrEofRequestsThroughBatc
       EXPECT_EQ(job.mount.releases, 4u);
       EXPECT_EQ(job.maintenance, 0u);
       EXPECT_TRUE(job.mount.closedAfterPayload);
+    }
+  }
+}
+
+TEST(TestEcRingIo, FailedBlockDoesNotReachAdjacentReadThroughBatching) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  using Holes = EcRingReadBatch::Holes;
+  for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
+    for (uint32_t shard : {2 * block, block + block / 2}) {
+      for (uint64_t boundary : {uint64_t(block), uint64_t(shard)}) {
+        for (bool failLeft : {false, true}) {
+          for (bool reverse : {false, true}) {
+            SCOPED_TRACE(testing::Message() << shard << "," << boundary << "," << failLeft << "," << reverse);
+            RingJob job;
+            job.mount.shard = shard;
+            job.mount.fileLength = uint64_t(shard) * 10;
+            job.mount.sequence = true;
+            const auto badByte = failLeft ? boundary - 1 : boundary;
+            const auto badStart = badByte - badByte % shard + (badByte % shard) / block * block;
+            job.mount.failedBlock = RingMount::FailedBlock{badStart, std::min<uint64_t>(block, shard - badStart % shard)};
+            std::array<std::array<uint8_t, 8>, 2> outputs;
+            for (auto &out : outputs) out.fill(0x5a);
+            auto expected = outputs;
+            const auto healthy = failLeft ? 1u : 0u;
+            const auto goodStart = failLeft ? boundary : boundary - 2;
+            expected[healthy][0] = uint8_t(goodStart);
+            expected[healthy][1] = uint8_t(goodStart + 1);
+            std::array<RingItem, 2> items{{{boundary - 2, std::span(outputs[0]).first(2)},
+                                          {boundary, std::span(outputs[1]).first(2)}}};
+            if (reverse) std::reverse(items.begin(), items.end());
+            EcRingReadBatch group(true, true, holes);
+            group.collectGroups(shard, items.size(), items.size(), true,
+                                [&](size_t i) { return std::optional{items.at(i)}; });
+            ASSERT_EQ(group.count(), items.size());
+            ASSERT_EQ(group.offset(), boundary - 2);
+            ASSERT_EQ(group.bytes(), 4u);
+            std::vector<ssize_t> results, expectedResults;
+            for (const auto &item : items)
+              expectedResults.push_back((item.pos < boundary) == failLeft ? -ssize_t(StatusCode::kDataCorruption) : 2);
+            if (group.shouldBatch()) {
+              results = job.batch(group, holes == Holes::Stop);
+            } else {
+              for (const auto &item : items) results.push_back(job.run(true, item.pos, item.out, holes == Holes::Stop));
+            }
+            EXPECT_EQ(results, expectedResults);
+            EXPECT_EQ(outputs, expected);
+            EXPECT_EQ(job.mount.opens, 2u);
+            EXPECT_EQ(job.mount.releases, 2u);
+            EXPECT_EQ(job.observed, 1u);
+            EXPECT_EQ(job.maintenance, 0u);
+            EXPECT_TRUE(job.mount.closedAfterPayload);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(TestEcRingIo, FailedBlockDoesNotReachEofReadInTheSameBlock) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  using Holes = EcRingReadBatch::Holes;
+  for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
+    for (bool reverse : {false, true}) {
+      RingJob job;
+      job.mount.shard = 2 * block;
+      job.mount.fileLength = block + 8;
+      job.mount.failedBlock = RingMount::FailedBlock{block, block};
+      std::array<std::array<uint8_t, 8>, 2> outputs;
+      for (auto &out : outputs) out.fill(0x5a);
+      const auto before = outputs;
+      std::array<RingItem, 2> items{{{block + 4, std::span(outputs[0]).first(4)},
+                                    {block + 8, std::span(outputs[1]).first(4)}}};
+      std::vector<ssize_t> expected{-ssize_t(StatusCode::kDataCorruption), 0};
+      if (reverse) {
+        std::reverse(items.begin(), items.end());
+        std::reverse(expected.begin(), expected.end());
+      }
+      EcRingReadBatch group(true, true, holes);
+      group.collectGroups(job.mount.shard, items.size(), items.size(), true,
+                          [&](size_t i) { return std::optional{items.at(i)}; });
+      ASSERT_EQ(group.count(), items.size());
+      std::vector<ssize_t> results;
+      if (group.shouldBatch()) {
+        results = job.batch(group, holes == Holes::Stop);
+      } else {
+        for (const auto &item : items) results.push_back(job.run(true, item.pos, item.out, holes == Holes::Stop));
+      }
+      EXPECT_EQ(results, expected);
+      EXPECT_EQ(outputs, before);
+      EXPECT_EQ(job.mount.opens, 2u);
+      EXPECT_EQ(job.mount.releases, 2u);
+      EXPECT_EQ(job.observed, 1u);
+      EXPECT_EQ(job.length, job.mount.fileLength);
+      EXPECT_EQ(job.maintenance, 0u);
+      EXPECT_TRUE(job.mount.closedAfterPayload);
+    }
+  }
+}
+
+TEST(TestEcRingIo, IdenticalRangesShareOneReadAndKeepPerRequestBufferBounds) {
+  constexpr uint32_t block = storage::kEcIntegrityBlockBytes;
+  constexpr uint32_t shard = 2 * block;
+  using Holes = EcRingReadBatch::Holes;
+  for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
+    for (uint64_t start : {uint64_t{1}, uint64_t(block - 2), uint64_t(shard) * 10 + 3}) {
+      for (uint64_t visible : {0u, 2u, 4u}) {
+        for (bool corrupt : {false, true}) {
+          SCOPED_TRACE(testing::Message() << start << "," << visible << "," << corrupt);
+          RingJob job;
+          job.mount.shard = shard;
+          job.mount.sequence = true;
+          job.mount.fileLength = start + visible;
+          job.mount.returnedBytes = visible;
+          const auto badStart = start - start % shard + (start % shard) / block * block;
+          if (corrupt) job.mount.failedBlock = RingMount::FailedBlock{badStart, block};
+          job.buffer.fill(0x5a);
+          auto expected = job.buffer;
+          EcRingReadBatch group(true, true, holes);
+          for (size_t i = 0; i < 3; ++i) {
+            ASSERT_TRUE(group.append(start, std::span(job.buffer).subspan(i * 2, 4), shard));
+            if (!corrupt)
+              for (size_t j = 0; j < visible; ++j) expected[i * 2 + j] = uint8_t(start + j);
+          }
+          ASSERT_TRUE(group.shouldBatch());
+          const auto result = corrupt && visible ? -ssize_t(StatusCode::kDataCorruption) : ssize_t(visible);
+          EXPECT_EQ(job.batch(group, holes == Holes::Stop), std::vector<ssize_t>(3, result));
+          EXPECT_EQ(job.buffer, expected);
+          EXPECT_EQ(job.mount.opens, 1u);
+          EXPECT_EQ(job.mount.reads, 1u);
+          EXPECT_EQ(job.mount.releases, 1u);
+          EXPECT_EQ(job.observed, result < 0 ? 0u : 1u);
+          EXPECT_EQ(job.maintenance, 0u);
+          EXPECT_TRUE(job.mount.closedAfterPayload);
+        }
+      }
     }
   }
 }
