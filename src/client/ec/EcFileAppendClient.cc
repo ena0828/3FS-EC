@@ -102,6 +102,9 @@ Result<EcAppendOutcome> EcFileAppendClient::execute(EcAppendJournal &j,
           req.operation = r.appendIntent.operation;
           req.session = r.appendIntent.session;
           req.action = meta::EcFileAdvanceAction::SealPrefix;
+          // Query and its durable observation may consume the caller's budget.
+          // Keep that observation, but do not start a new close after stopping.
+          RETURN_ON_ERROR(check(j, c));
           invoked = true;
           auto closed = blockingWait(meta_->advanceEcFilePwrite(std::move(req)));
           if (!closed) return makeError(std::move(closed.error()));
