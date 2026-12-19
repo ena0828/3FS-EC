@@ -203,6 +203,7 @@ CLIENT_MANDATORY |= {
     "TestEcRepairPipeline.ClientSuffixKeepsOriginalBlockNumbersAndAlwaysSeals",
     "TestEcRepairPipeline.ClientSuffixRejectsInvalidCountsAndFailedRevalidation",
     "TestEcRepairPipeline.HelperReturnChecksTheEntireReplyBeforeEitherTargetAdvances",
+    "TestEcRepairPipeline.HelperReturnDistinguishesOrderedHandoffFromFailureWakeup",
     "TestEcRepairPipeline.VerifiedPrefixPreservesEveryPartialSumAndPacketDigest",
     "TestEcRepairPipeline.VerifiedPrefixStillChecksFirstExcludedByteOfSecondBlock",
     "TestEcRepairPipeline.RejectsNonzeroRepairSourceTailsBeforeAppend",

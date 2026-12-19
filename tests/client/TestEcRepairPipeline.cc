@@ -364,6 +364,7 @@ struct WriteFirstProbe final : EcRepairTransport {
   std::atomic<unsigned> reads{}, writes{}, active{}, peak{}, violations{};
   std::array<std::atomic<unsigned>, kEcIntegrityMaxBlocks> issued{}, confirmed{};
 
+  bool supportsHelperChain() const override { return io.supportsHelperChain(); }
   uint32_t clientResumeBlock() const override { return io.resumeBlock; }
   CoTryTask<void> begin(Plan plan, uint8_t t, EcRepairControl c) override { return io.begin(plan, t, c); }
   CoTryTask<EcFragmentReceiptV2> seal(Plan plan, uint8_t t, EcRepairControl c) override {
@@ -1779,7 +1780,10 @@ TEST(TestEcRepairPipeline, ReadExceptionsWakeParkedWorkersAndKeepDiagnostics) {
       EXPECT_EQ(peer->active.load(), 0u);
       EXPECT_EQ(peer->appendCalls.load(), 0u);
       EXPECT_EQ(peer->seals.load(), 0u);
-      for (const auto &point : observation.snapshot().points) {
+      const auto sample = observation.snapshot();
+      EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).entered, serial ? 0u : 1u);
+      EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).succeeded, 0u);
+      for (const auto &point : sample.points) {
         EXPECT_EQ(point.active, 0u);
         EXPECT_EQ(point.entered, point.finished);
       }
@@ -2053,6 +2057,50 @@ TEST(TestEcRepairPipeline, HelperReturnChecksTheEntireReplyBeforeEitherTargetAdv
     EXPECT_EQ(sample.at(EcRepairPoint::OrderedAppendWait).entered, 1u);
     EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).finished, 2u);
     EXPECT_EQ(sample.at(EcRepairPoint::BlockActor).succeeded, 1u);
+  }
+}
+
+TEST(TestEcRepairPipeline, HelperReturnDistinguishesOrderedHandoffFromFailureWakeup) {
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto data = repair_test::makeData(kEcIntegrityBlockBytes + 13, {0, 11}, 2);
+  auto plan = EcRepairPlan::create(data.input);
+  ASSERT_OK(plan);
+  for (bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    auto probe = std::make_shared<WriteFirstProbe>(data);
+    probe->io.failAppend = fail;
+    EcRepairObservation observation;
+    const auto options = control();
+    probe->beforeAppend = [&](uint8_t target, uint32_t block) -> CoTryTask<void> {
+      if (block == 0 && target == 0) {
+        // Give the short tail a turn on the same executor. Release the first
+        // append only once the tail is waiting for its predecessor.
+        while (!observation.snapshot().at(EcRepairPoint::OrderedAppendWait).active) {
+          if (Clock::now() >= options.deadline) co_return makeError(StorageClientCode::kTimeout);
+          co_await folly::coro::co_reschedule_on_current_executor;
+        }
+      }
+      co_return Void{};
+    };
+    auto result = folly::coro::blockingWait(
+        EcRepairPipeline::run(*plan, probe, EcRepairMode::HelperChain, options, executor, &observation));
+    if (fail) {
+      ASSERT_ERROR(result, StorageCode::kEcSealOutcomeUnknown);
+    } else {
+      ASSERT_OK(result);
+      EXPECT_EQ(probe->io.written[0], data.shards[0]);
+      EXPECT_EQ(probe->io.written[1], data.shards[11]);
+    }
+    probe->checkJoined();
+    EXPECT_EQ(probe->io.helperCalls.load(), 2u);
+    EXPECT_EQ(probe->io.appendCalls.load(), fail ? 1u : 4u);
+    EXPECT_EQ(probe->io.seals.load(), fail ? 0u : 2u);
+    const auto sample = observation.snapshot();
+    const auto &wait = sample.at(EcRepairPoint::OrderedAppendWait);
+    EXPECT_EQ(wait.entered, 2u);
+    EXPECT_EQ(wait.finished, 2u);
+    EXPECT_EQ(wait.active, 0u);
+    EXPECT_EQ(wait.succeeded, fail ? 1u : 2u);
   }
 }
 
