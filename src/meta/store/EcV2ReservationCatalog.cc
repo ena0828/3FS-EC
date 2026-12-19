@@ -2,6 +2,7 @@
 #include "meta/store/EcTargetRetirementCatalog.h"
 
 #include <limits>
+#include <utility>
 
 #include "fbs/meta/EcRequestDigest.h"
 #include "meta/store/EcV2GcCatalog.h"
@@ -66,13 +67,16 @@ Result<Void> validate(const EcV2Reservation &reservation, const EcOperationRecor
   }
   return Void{};
 }
-}  // namespace
 
-CoTryTask<EcV2Reservation> EcV2ReservationCatalog::get(Transaction &txn,
-                                                       const EcObjectRef &object,
-                                                       const Uuid &operation,
-                                                       const EcOwner &owner) {
-  using namespace ec_v2_lifecycle;
+struct ReservedOperation {
+  EcOperationRecord current;
+  EcV2Reservation reservation;
+};
+
+CoTryTask<ReservedOperation> loadReservation(Tx &txn,
+                                             const EcObjectRef &object,
+                                             const Uuid &operation,
+                                             const EcOwner &owner) {
   CO_RETURN_ON_ERROR(co_await EcV2BindingCatalog::requireV2Mode(txn, object));
   auto op = co_await EcCatalog::getOperation(txn, object, operation);
   CO_RETURN_ON_ERROR(op);
@@ -83,7 +87,17 @@ CoTryTask<EcV2Reservation> EcV2ReservationCatalog::get(Transaction &txn,
   CO_RETURN_ON_ERROR(record);
   if (!*record) co_return makeError(StatusCode::kNotImplemented, "V2 operation has no fixed physical reservation");
   CO_RETURN_ON_ERROR(validate(**record, *op, file->shardBytes));
-  co_return **record;
+  co_return ReservedOperation{std::move(*op), std::move(**record)};
+}
+}  // namespace
+
+CoTryTask<EcV2Reservation> EcV2ReservationCatalog::get(Transaction &txn,
+                                                       const EcObjectRef &object,
+                                                       const Uuid &operation,
+                                                       const EcOwner &owner) {
+  auto loaded = co_await loadReservation(txn, object, operation, owner);
+  CO_RETURN_ON_ERROR(loaded);
+  co_return std::move(loaded->reservation);
 }
 
 CoTryTask<EcV2Reservation> EcV2ReservationCatalog::reserve(Transaction &txn,
@@ -165,26 +179,12 @@ CoTryTask<EcV2Reservation> EcV2ReservationCatalog::reserve(Transaction &txn,
   co_return next;
 }
 
-CoTryTask<Void> EcV2ReservationCatalog::checkIssuanceOpen(Transaction &txn,
-                                                          const EcObjectRef &object,
-                                                          storage::EcGrantScope kind,
-                                                          const Uuid &scope,
-                                                          const EcOwner &owner) {
-  using namespace ec_v2_lifecycle;
-  CO_RETURN_ON_ERROR(scopeValid(kind, scope));
-  CO_RETURN_ON_ERROR(co_await EcV2BindingCatalog::requireV2Mode(txn, object));
-  if (kind == storage::EcGrantScope::WriteOperation) {
-    auto loaded = co_await get(txn, object, scope, owner);
-    CO_RETURN_ON_ERROR(loaded);
-    auto op = co_await EcCatalog::getOperation(txn, object, scope);
-    CO_RETURN_ON_ERROR(op);
-    if (op->state != EcOperationState::Preparing) co_return makeError(StatusCode::kTokenStale);
-    if (op->intent.kind == EcMutationKind::Repair)
-      CO_RETURN_ON_ERROR(co_await requireDestinations(txn, *loaded));
-  } else {
-    auto loaded = co_await EcV2BindingCatalog::getPinSnapshot(txn, object, scope, owner);
-    CO_RETURN_ON_ERROR(loaded);
-  }
+namespace {
+CoTryTask<Void> recordIssuance(Tx &txn,
+                               const EcObjectRef &object,
+                               storage::EcGrantScope kind,
+                               const Uuid &scope,
+                               const EcOwner &owner) {
   auto closed = co_await load<EcV2DrainRecord>(txn, drainKey(object, kind, scope));
   CO_RETURN_ON_ERROR(closed);
   if (*closed) co_return makeError(StatusCode::kTokenStale, "V2 scope issuance is permanently closed");
@@ -199,6 +199,40 @@ CoTryTask<Void> EcV2ReservationCatalog::checkIssuanceOpen(Transaction &txn,
   co_return Void{};
 }
 
+// Keep the current operation distinct from the immutable Begin snapshot.
+// Recording issuance writes only ECVI, so Bind can use both ordinary reads
+// until this transaction ends, including when replaying an earlier Bind.
+CoTryTask<ReservedOperation> issueWrite(Tx &txn,
+                                        const EcObjectRef &object,
+                                        const Uuid &operation,
+                                        const EcOwner &owner) {
+  constexpr auto kind = storage::EcGrantScope::WriteOperation;
+  CO_RETURN_ON_ERROR(scopeValid(kind, operation));
+  auto loaded = co_await loadReservation(txn, object, operation, owner);
+  CO_RETURN_ON_ERROR(loaded);
+  if (loaded->current.state != EcOperationState::Preparing) co_return makeError(StatusCode::kTokenStale);
+  if (loaded->current.intent.kind == EcMutationKind::Repair)
+    CO_RETURN_ON_ERROR(co_await requireDestinations(txn, loaded->reservation));
+  CO_RETURN_ON_ERROR(co_await recordIssuance(txn, object, kind, operation, owner));
+  co_return std::move(*loaded);
+}
+}  // namespace
+
+CoTryTask<Void> EcV2ReservationCatalog::checkIssuanceOpen(Transaction &txn,
+                                                          const EcObjectRef &object,
+                                                          storage::EcGrantScope kind,
+                                                          const Uuid &scope,
+                                                          const EcOwner &owner) {
+  if (kind == storage::EcGrantScope::WriteOperation) {
+    CO_RETURN_ON_ERROR(co_await issueWrite(txn, object, scope, owner));
+    co_return Void{};
+  }
+  CO_RETURN_ON_ERROR(ec_v2_lifecycle::scopeValid(kind, scope));
+  CO_RETURN_ON_ERROR(co_await EcV2BindingCatalog::requireV2Mode(txn, object));
+  CO_RETURN_ON_ERROR(co_await EcV2BindingCatalog::getPinSnapshot(txn, object, scope, owner));
+  co_return co_await recordIssuance(txn, object, kind, scope, owner);
+}
+
 CoTryTask<EcV2OperationBinding> EcV2ReservationCatalog::bind(
     Transaction &txn,
     const EcObjectRef &object,
@@ -206,25 +240,23 @@ CoTryTask<EcV2OperationBinding> EcV2ReservationCatalog::bind(
     const EcOwner &owner,
     const std::array<storage::EcIntegrityDescriptor, 12> &descriptors) {
   using namespace ec_v2_lifecycle;
-  CO_RETURN_ON_ERROR(co_await checkIssuanceOpen(txn, object, storage::EcGrantScope::WriteOperation, operation, owner));
-  auto reservation = co_await get(txn, object, operation, owner);
-  CO_RETURN_ON_ERROR(reservation);
-  auto op = co_await EcCatalog::getOperation(txn, object, operation);
-  CO_RETURN_ON_ERROR(op);
+  auto loaded = co_await issueWrite(txn, object, operation, owner);
+  CO_RETURN_ON_ERROR(loaded);
+  const auto &[op, reservation] = *loaded;
   EcV2AllocationBindings allocations;
   for (size_t i = 0; i != 12; ++i) {
-    const auto &reserved = reservation->candidates[i];
+    const auto &reserved = reservation.candidates[i];
     auto &allocation = allocations[i];
     allocation.object = object;
-    allocation.fragment = op->candidate.fragments[i];
+    allocation.fragment = op.candidate.fragments[i];
     allocation.fragment.integrity = descriptors[i];
     allocation.engineUuid = reserved.endpoint.engineUuid;
     allocation.targetIncarnation = reserved.endpoint.targetIncarnation;
     allocation.writer = reserved.writer;
   }
-  auto result = co_await EcV2BindingCatalog::bindPreparing(txn, *op, owner, allocations);
+  auto result = co_await EcV2BindingCatalog::bindPreparing(txn, op, owner, allocations);
   CO_RETURN_ON_ERROR(result);
-  if (!same(result->operationEndpoints, reservation->operationEndpoints)) {
+  if (!same(result->operationEndpoints, reservation.operationEndpoints)) {
     co_return makeError(StatusCode::kDataCorruption, "bound endpoints differ from permanent reservation");
   }
   co_return result;
