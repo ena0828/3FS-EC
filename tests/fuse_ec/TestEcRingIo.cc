@@ -13,7 +13,7 @@ namespace {
 using folly::coro::blockingWait;
 class RingMount {
  public:
-  enum Fault { None, RejectOpen, ReadOversize, ReadCorrupt, ReadThrow, WriteFail, WriteThrow, CloseFail, CloseThrow };
+  enum Fault { None, RejectOpen, ReadOversize, ReadCorrupt, WholeReadCorrupt, ReadThrow, WriteFail, WriteThrow, CloseFail, CloseThrow };
   Fault dataFault = None, closeFault = None;
   unsigned opens = 0, releases = 0;
   Uuid active = Uuid::zero();
@@ -43,9 +43,15 @@ class RingMount {
     ++reads;
     if (dataFault == ReadCorrupt) co_return makeError(StatusCode::kDataCorruption);
     if (dataFault == ReadThrow) throw StatusException(Status(StatusCode::kTokenStale));
+    // Model valid block digests with an inconsistent whole-stripe digest.
+    // A local read can succeed while verification of all logical data fails.
+    if (dataFault == WholeReadCorrupt && off < fileLength && off % (uint64_t(shard) * 10) == 0 &&
+        len >= std::min<uint64_t>(fileLength - off, uint64_t(shard) * 10))
+      co_return makeError(StatusCode::kDataCorruption);
     auto budget = client::ec::EcFilePayloadBudget::create();
     CO_RETURN_ON_ERROR(budget);
-    auto bytes = (*budget)->allocate(dataFault == ReadOversize ? len + 1 : returnedBytes.value_or(len));
+    const auto clipped = dataFault == WholeReadCorrupt ? std::min(len, fileLength > off ? fileLength - off : 0) : len;
+    auto bytes = (*budget)->allocate(dataFault == ReadOversize ? len + 1 : returnedBytes.value_or(clipped));
     CO_RETURN_ON_ERROR(bytes);
     std::fill(bytes->bytes().begin(), bytes->bytes().end(), uint8_t(off));
     if (sequence)
@@ -558,7 +564,7 @@ TEST(TestEcRingIo, BatchNeverCoalescesWritesOrHoleSensitiveReads) {
   EXPECT_EQ(job.buffer, (std::array<uint8_t, 8>{}));
 }
 
-TEST(TestEcRingIo, StripeOriginRequiresOneRequestCoveringTheEntireGroup) {
+TEST(TestEcRingIo, StripeOriginRequiresEveryRequestToCoverTheEntireGroup) {
   constexpr uint32_t shard = storage::kEcIntegrityBlockBytes;
   constexpr uint64_t stripe = uint64_t(shard) * 10;
   using Holes = EcRingReadBatch::Holes;
@@ -583,13 +589,65 @@ TEST(TestEcRingIo, StripeOriginRequiresOneRequestCoveringTheEntireGroup) {
         covered.collectGroups(shard, 16, count, true, [&](size_t i) { return std::optional{items.at(i)}; });
         ASSERT_EQ(covered.count(), count);
         EXPECT_EQ(covered.bytes(), 3u);
-        EXPECT_EQ(covered.shouldBatch(), count == 4);
+        EXPECT_FALSE(covered.shouldBatch());
       }
+
+      EcRingReadBatch repeated(true, false, holes);
+      for (size_t count = 1; count <= 3; ++count) {
+        ASSERT_TRUE(repeated.append(start, out.first(3), shard));
+        EXPECT_EQ(repeated.shouldBatch(), count > 1);
+      }
+      ASSERT_TRUE(repeated.append(start, out.first(2), shard));
+      EXPECT_FALSE(repeated.shouldBatch());
 
       EcRingReadBatch interior(true, false, holes);
       ASSERT_TRUE(interior.append(start + 2, out.first(1), shard));
       ASSERT_TRUE(interior.append(start + 1, out.first(1), shard));
       EXPECT_TRUE(interior.shouldBatch());
+    }
+  }
+}
+
+TEST(TestEcRingIo, WholeStripeFailureDoesNotReachPartialOrEofRequestsThroughBatching) {
+  using Holes = EcRingReadBatch::Holes;
+  constexpr uint32_t shard = storage::kEcIntegrityBlockBytes;
+  for (auto holes : {Holes::Stop, Holes::ZeroFill}) {
+    for (uint64_t start : {uint64_t{0}, uint64_t(shard) * 10}) {
+      SCOPED_TRACE(start);
+      RingJob job;
+      job.mount.shard = shard;
+      job.mount.fileLength = start + 6;
+      job.mount.sequence = true;
+      job.mount.dataFault = RingMount::WholeReadCorrupt;
+      std::array<std::array<uint8_t, 8>, 4> outputs;
+      for (auto &out : outputs) out.fill(0x5a);
+      const auto before = outputs;
+      const std::array<RingItem, 4> items{{{start, std::span(outputs[0]).first(2)},
+                                         {start + 2, std::span(outputs[1]).first(2)},
+                                         {start + 6, std::span(outputs[2]).first(2)},
+                                         {start, outputs[3]}}};
+      EcRingReadBatch group(true, false, holes);
+      group.collect(shard, items.size(), true, [&](size_t i) { return std::optional{items.at(i)}; });
+      ASSERT_EQ(group.count(), items.size());
+      ASSERT_EQ(group.bytes(), 8u);
+      // Follow the ring's choice between a shared transfer and independent SQEs.
+      std::vector<ssize_t> results;
+      if (group.shouldBatch()) {
+        results = job.batch(group, holes == Holes::Stop);
+      } else {
+        for (const auto &item : items) results.push_back(job.run(true, item.pos, item.out, holes == Holes::Stop));
+      }
+      EXPECT_EQ(results, (std::vector<ssize_t>{2, 2, 0, -ssize_t(StatusCode::kDataCorruption)}));
+      auto expected = before;
+      expected[0][0] = uint8_t(start);
+      expected[0][1] = uint8_t(start + 1);
+      expected[1][0] = uint8_t(start + 2);
+      expected[1][1] = uint8_t(start + 3);
+      EXPECT_EQ(outputs, expected);
+      EXPECT_EQ(job.mount.opens, 4u);
+      EXPECT_EQ(job.mount.releases, 4u);
+      EXPECT_EQ(job.maintenance, 0u);
+      EXPECT_TRUE(job.mount.closedAfterPayload);
     }
   }
 }
