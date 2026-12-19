@@ -153,6 +153,36 @@ CoTryTask<EcGcMembership> requiredMember(Tx &txn,
     co_return makeError(StatusCode::kDataCorruption, "GC membership disagrees with scope history");
   co_return value;
 }
+// All callers first checked tracking for this object in this transaction.
+// Scope updates only mutate the scope, membership and allocation families.
+// Keep an ordinary read of each allocation and its claim, including absence.
+CoTryTask<Void> checkAllocation(Tx &txn,
+                                const EcObjectRef &object,
+                                const storage::EcFragmentIdentity &identity,
+                                const EcGcAllocationRecord &record) {
+  CO_RETURN_ON_ERROR(validAllocation(record));
+  if (record.object != object || !same(record.allocation.identity, identity))
+    co_return makeError(StatusCode::kDataCorruption, "GC allocation key mismatch");
+  auto ckey = allocationKey(KeyPrefix::EcGcClaim, identity);
+  CO_RETURN_ON_ERROR(ckey);
+  auto claim = co_await load<EcGcClaim>(txn, *ckey);
+  CO_RETURN_ON_ERROR(claim);
+  if (record.claimId.is_nil() == claim->has_value() ||
+      (*claim && ((**claim).claimId != record.claimId || !same((**claim).allocation.fragment.identity, identity))))
+    co_return makeError(StatusCode::kDataCorruption, "GC claim and allocation state are not atomic");
+  co_return Void{};
+}
+CoTryTask<EcGcAllocationRecord> trackedAllocation(Tx &txn,
+                                                  const EcObjectRef &object,
+                                                  const storage::EcFragmentIdentity &identity) {
+  auto key = allocationKey(KeyPrefix::EcGcAllocation, identity);
+  CO_RETURN_ON_ERROR(key);
+  auto record = co_await load<EcGcAllocationRecord>(txn, *key);
+  CO_RETURN_ON_ERROR(record);
+  if (!*record) co_return makeError(StatusCode::kDataCorruption, "missing allocation protection history");
+  CO_RETURN_ON_ERROR(co_await checkAllocation(txn, object, identity, **record));
+  co_return std::move(**record);
+}
 CoTryTask<Void> protect(Tx &txn, const EcGcScopeRecord &next) {
   CO_RETURN_ON_ERROR(validScope(next));
   const auto key = scopeKey(KeyPrefix::EcGcScope, next.object, next.kind, next.scopeId);
@@ -178,10 +208,9 @@ CoTryTask<Void> protect(Tx &txn, const EcGcScopeRecord &next) {
       co_return makeError(StatusCode::kTokenStale, "allocation no longer accepts protections");
     EcGcAllocationRecord record;
     if (*loaded) {
-      auto checked = co_await EcV2GcCatalog::getAllocation(txn, next.object, slot.identity);
-      CO_RETURN_ON_ERROR(checked);
-      record = *checked;
-      if (record.object != next.object || !same(record.allocation, slot))
+      CO_RETURN_ON_ERROR(co_await checkAllocation(txn, next.object, slot.identity, **loaded));
+      record = std::move(**loaded);
+      if (!same(record.allocation, slot))
         co_return makeError(StatusCode::kDataCorruption, "GC allocation registration changed");
       if (!record.claimId.is_nil()) co_return makeError(StatusCode::kTokenStale, "allocation is irreversibly claimed");
     } else {
@@ -282,22 +311,7 @@ CoTryTask<EcGcAllocationRecord> EcV2GcCatalog::getAllocation(Transaction &txn,
   auto enabled = co_await tracked(txn, object);
   CO_RETURN_ON_ERROR(enabled);
   if (!*enabled) co_return makeError(StatusCode::kNotImplemented, "legacy V2 objects have no GC history");
-  auto key = allocationKey(KeyPrefix::EcGcAllocation, identity);
-  CO_RETURN_ON_ERROR(key);
-  auto record = co_await load<EcGcAllocationRecord>(txn, *key);
-  CO_RETURN_ON_ERROR(record);
-  if (!*record) co_return makeError(StatusCode::kDataCorruption, "missing allocation protection history");
-  CO_RETURN_ON_ERROR(validAllocation(**record));
-  if ((**record).object != object || !same((**record).allocation.identity, identity))
-    co_return makeError(StatusCode::kDataCorruption, "GC allocation key mismatch");
-  auto ckey = allocationKey(KeyPrefix::EcGcClaim, identity);
-  CO_RETURN_ON_ERROR(ckey);
-  auto claim = co_await load<EcGcClaim>(txn, *ckey);
-  CO_RETURN_ON_ERROR(claim);
-  if ((**record).claimId.is_nil() == claim->has_value() ||
-      (*claim && ((**claim).claimId != (**record).claimId || !same((**claim).allocation.fragment.identity, identity))))
-    co_return makeError(StatusCode::kDataCorruption, "GC claim and allocation state are not atomic");
-  co_return **record;
+  co_return co_await trackedAllocation(txn, object, identity);
 }
 
 CoTryTask<Void> EcV2GcCatalog::protectOperation(Transaction &txn, const EcV2Reservation &reservation) {
@@ -385,7 +399,7 @@ CoTryTask<Void> EcV2GcCatalog::requireProtectedScope(Transaction &txn,
   for (size_t i = 0; i < scope->count; ++i) {
     const auto &slot = scope->slots[i].allocation;
     CO_RETURN_ON_ERROR(co_await requiredMember(txn, *scope, slot.identity));
-    auto allocation = co_await getAllocation(txn, object, slot.identity);
+    auto allocation = co_await trackedAllocation(txn, object, slot.identity);
     CO_RETURN_ON_ERROR(allocation);
     if (!same(allocation->allocation, slot) || !allocation->active || !allocation->claimId.is_nil())
       co_return makeError(StatusCode::kDataCorruption, "active GC scope lost its protection");
@@ -415,7 +429,7 @@ CoTryTask<Void> EcV2GcCatalog::finishScope(Transaction &txn,
     const auto &slot = scope->slots[i].allocation;
     auto member = co_await requiredMember(txn, *scope, slot.identity);
     CO_RETURN_ON_ERROR(member);
-    auto allocation = co_await getAllocation(txn, object, slot.identity);
+    auto allocation = co_await trackedAllocation(txn, object, slot.identity);
     CO_RETURN_ON_ERROR(allocation);
     if (!same(allocation->allocation, slot)) co_return makeError(StatusCode::kDataCorruption);
     if (released) continue;

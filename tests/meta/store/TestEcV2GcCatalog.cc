@@ -315,7 +315,7 @@ TYPED_TEST(TestEcV2GcCatalog, RepairProtectsEntireBaseAndCandidatesAndReadAddsSe
       EcFileTreeTxnBudget pending(*raw, EcFileTreeTxnBudget::Profile::Gc);
       ASSERT_OK(blockingWait(EcV2GcCatalog::requireProtectedScope(pending, f.object, kind, id, f.owner)));
       const auto &usage = pending.usage();
-      EXPECT_EQ(usage.keyOperations, 4u + 6u * (reading ? 12u : 13u));
+      EXPECT_EQ(usage.keyOperations, 4u + 3u * (reading ? 12u : 13u));
       EXPECT_EQ(usage.mutationBytes, 0u);
       if (family == kv::KeyPrefix::EcV2ObjectMode) {
         const std::string prefix = reading ? "read_" : "repair_";
@@ -372,7 +372,7 @@ TYPED_TEST(TestEcV2GcCatalog, DoubleRepairChecksEveryProtectedAllocationAndAbsen
   EcFileTreeTxnBudget check(*raw, EcFileTreeTxnBudget::Profile::Gc);
   ASSERT_OK(blockingWait(
       EcV2GcCatalog::requireProtectedScope(check, f.object, Kind::WriteOperation, request->operation, f.owner)));
-  EXPECT_EQ(check.usage().keyOperations, 4u + 6u * 14u);
+  EXPECT_EQ(check.usage().keyOperations, 4u + 3u * 14u);
   EXPECT_EQ(check.usage().mutationBytes, 0u);
   this->RecordProperty("repair_keys", std::to_string(check.usage().keyOperations));
   this->RecordProperty("repair_read_bytes", std::to_string(check.usage().readBytes));
@@ -547,7 +547,7 @@ TEST_F(TestEcGcDrainPersistence, ExactClaimRequiresAllAckT2AndSurvivesUnknownCom
       ASSERT_OK(blockingWait(EcV2GcCatalog::finishScope(
           replay, f.object, Kind::WriteOperation, request->operation, f.owner, *key)));
       const auto &usage = replay.usage();
-      EXPECT_EQ(usage.keyOperations, 9u + 6u * 12u);
+      EXPECT_EQ(usage.keyOperations, 9u + 3u * 12u);
       EXPECT_EQ(usage.mutationBytes, 0u);
       const std::string prefix = fdb ? "fdb_release_" : "mem_release_";
       RecordProperty(prefix + "keys", std::to_string(usage.keyOperations));
