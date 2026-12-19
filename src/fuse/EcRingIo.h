@@ -113,13 +113,13 @@ class EcRingReadBatch {
   bool stopsAtHole() const { return holes_ == Holes::Stop; }
 
   // Clipping at the pinned logical end can turn a prefix into a full
-  // stripe read. Never introduce that verification (and its extra failure
-  // dependencies) solely by batching. Check the final span after any
+  // stripe read. Every SQE must already request that entire span, or a smaller
+  // read could inherit an unrelated whole-stripe failure. Check after any
   // backward extensions or SQEs filling a gap, without sampling file size.
   bool shouldBatch() const {
     if (count_ < 2) return false;
     if (start_ % (uint64_t(shard_) * 10) != 0) return true;
-    return std::any_of(outputs_.begin(), outputs_.begin() + count_, [&](const Item &item) {
+    return std::all_of(outputs_.begin(), outputs_.begin() + count_, [&](const Item &item) {
       return item.pos == start_ && item.out.size() == bytes();
     });
   }
