@@ -11,6 +11,7 @@
 #include "fbs/meta/EcRequestDigest.h"
 #include "fdb/FDBKVEngine.h"
 #include "meta/store/EcFileTreeGcGuard.h"
+#include "meta/store/EcFileTreeTxnBudget.h"
 #include "meta/store/EcV2GcCatalog.h"
 #include "meta/store/EcV2LifecycleUtils.h"
 #include "meta/store/detail/EcFileTreeKeys.h"
@@ -291,8 +292,52 @@ TYPED_TEST(TestEcV2GcCatalog, RepairProtectsEntireBaseAndCandidatesAndReadAddsSe
   auto repair = f.begin(*request);
   ASSERT_OK(repair);
   const auto pin = Uuid::random();
-  auto read = f.run([&](auto &txn) { return EcV2BindingCatalog::acquireRead(txn, f.object, 0, pin, f.owner); });
+  auto read = f.run([&](auto &txn) -> CoTryTask<EcV2PinnedRead> {
+    EcFileTreeTxnBudget registration(txn, EcFileTreeTxnBudget::Profile::Gc);
+    auto result = co_await EcV2BindingCatalog::acquireRead(registration, f.object, 0, pin, f.owner);
+    CO_RETURN_ON_ERROR(result);
+    const auto &usage = registration.usage();
+    this->RecordProperty("pin_keys", std::to_string(usage.keyOperations));
+    this->RecordProperty("pin_read_bytes", std::to_string(usage.readBytes));
+    this->RecordProperty("pin_mutation_bytes", std::to_string(usage.mutationBytes));
+    co_return *result;
+  });
   ASSERT_OK(read);
+
+  // Measure the scope check before adding a write to force conflict detection.
+  const auto unchanged = ec_v2_lifecycle::reservationKey(f.object, request->operation);
+  for (const auto kind : {Kind::ReadPin, Kind::WriteOperation}) {
+    const bool reading = kind == Kind::ReadPin;
+    const auto &id = reading ? pin : request->operation;
+    for (const auto family : {kv::KeyPrefix::EcV2ObjectMode, kv::KeyPrefix::EcGcEnrollment, kv::KeyPrefix::EcObject}) {
+      SCOPED_TRACE(std::string(kv::toStr(family)));
+      auto raw = f.engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget pending(*raw, EcFileTreeTxnBudget::Profile::Gc);
+      ASSERT_OK(blockingWait(EcV2GcCatalog::requireProtectedScope(pending, f.object, kind, id, f.owner)));
+      const auto &usage = pending.usage();
+      EXPECT_EQ(usage.keyOperations, 4u + 6u * (reading ? 12u : 13u));
+      EXPECT_EQ(usage.mutationBytes, 0u);
+      if (family == kv::KeyPrefix::EcV2ObjectMode) {
+        const std::string prefix = reading ? "read_" : "repair_";
+        this->RecordProperty(prefix + "keys", std::to_string(usage.keyOperations));
+        this->RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
+        this->RecordProperty(prefix + "conflict_bytes", std::to_string(usage.conflictBytes));
+      }
+      auto bytes = blockingWait(pending.get(unchanged));
+      ASSERT_OK(bytes);
+      ASSERT_TRUE(*bytes);
+      ASSERT_OK(blockingWait(pending.set(unchanged, **bytes)));
+      auto other = f.engine->createReadWriteTransaction();
+      const auto raced = ec_tree_detail::objectKey(family, f.object);
+      auto prior = blockingWait(other->get(raced));
+      ASSERT_OK(prior);
+      ASSERT_TRUE(*prior);
+      ASSERT_OK(blockingWait(other->set(raced, **prior)));
+      ASSERT_OK(blockingWait(other->commit()));
+      ASSERT_ERROR(blockingWait(pending.commit()), TransactionCode::kConflict);
+    }
+  }
+
   for (const auto &fragment : published->candidate.fragments) {
     auto value = f.run([&](auto &txn) { return EcV2GcCatalog::getAllocation(txn, f.object, fragment.identity); });
     ASSERT_OK(value);
@@ -306,6 +351,47 @@ TYPED_TEST(TestEcV2GcCatalog, RepairProtectsEntireBaseAndCandidatesAndReadAddsSe
     return EcV2GcCatalog::finishScope(txn, f.object, Kind::ReadPin, read->snapshot.pin, f.owner, *this->key);
   }),
                StatusCode::kTokenStale);
+}
+
+TYPED_TEST(TestEcV2GcCatalog, DoubleRepairChecksEveryProtectedAllocationAndAbsentClaim) {
+  auto &f = this->fixture;
+  auto published = f.publishedFixture();
+  ASSERT_OK(published);
+  auto request = f.intent(published->candidate.revision, (1u << 0) | (1u << 11));
+  ASSERT_OK(request);
+  auto repair = f.begin(*request);
+  ASSERT_OK(repair);
+  // The last replacement is a separate allocation even when its endpoint
+  // is unchanged. A claim on it must invalidate the entire scan.
+  const auto &last = repair->candidates[11].identity;
+  auto chunk = last.chunkId();
+  ASSERT_OK(chunk);
+  std::string claim(kv::toStr(kv::KeyPrefix::EcGcClaim));
+  claim.append(chunk->data());
+  auto raw = f.engine->createReadWriteTransaction();
+  EcFileTreeTxnBudget check(*raw, EcFileTreeTxnBudget::Profile::Gc);
+  ASSERT_OK(blockingWait(
+      EcV2GcCatalog::requireProtectedScope(check, f.object, Kind::WriteOperation, request->operation, f.owner)));
+  EXPECT_EQ(check.usage().keyOperations, 4u + 6u * 14u);
+  EXPECT_EQ(check.usage().mutationBytes, 0u);
+  this->RecordProperty("repair_keys", std::to_string(check.usage().keyOperations));
+  this->RecordProperty("repair_read_bytes", std::to_string(check.usage().readBytes));
+  this->RecordProperty("repair_conflict_bytes", std::to_string(check.usage().conflictBytes));
+  const auto unchanged = ec_v2_lifecycle::reservationKey(f.object, request->operation);
+  auto bytes = blockingWait(check.get(unchanged));
+  ASSERT_OK(bytes);
+  ASSERT_TRUE(*bytes);
+  ASSERT_OK(blockingWait(check.set(unchanged, **bytes)));
+  auto other = f.engine->createReadWriteTransaction();
+  auto absent = blockingWait(other->get(claim));
+  ASSERT_OK(absent);
+  ASSERT_FALSE(*absent);
+  ASSERT_OK(blockingWait(other->set(claim, serde::serialize(EcGcClaim{}))));
+  ASSERT_OK(blockingWait(other->commit()));
+  ASSERT_ERROR(blockingWait(check.commit()), TransactionCode::kConflict);
+  ASSERT_ERROR(f.run([&](auto &txn) {
+    return EcV2GcCatalog::requireProtectedScope(txn, f.object, Kind::WriteOperation, request->operation, f.owner);
+  }), StatusCode::kDataCorruption);
 }
 
 TYPED_TEST(TestEcV2GcCatalog, IssuanceClosingConflictCannotEscapeTrackedProtection) {
@@ -453,6 +539,21 @@ TEST_F(TestEcGcDrainPersistence, ExactClaimRequiresAllAckT2AndSurvivesUnknownCom
     txn.reset();
     ASSERT_OK(
         f.run([&](auto &next) { return Drain::finishCancel(next, f.object, request->operation, f.owner, *key); }));
+    {
+      // Replaying this all-ACK write release also checks the terminal drain
+      // and operation (five extra point reads). No second release is written.
+      auto raw = f.engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget replay(*raw, EcFileTreeTxnBudget::Profile::Gc);
+      ASSERT_OK(blockingWait(EcV2GcCatalog::finishScope(
+          replay, f.object, Kind::WriteOperation, request->operation, f.owner, *key)));
+      const auto &usage = replay.usage();
+      EXPECT_EQ(usage.keyOperations, 9u + 6u * 12u);
+      EXPECT_EQ(usage.mutationBytes, 0u);
+      const std::string prefix = fdb ? "fdb_release_" : "mem_release_";
+      RecordProperty(prefix + "keys", std::to_string(usage.keyOperations));
+      RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
+      RecordProperty(prefix + "conflict_bytes", std::to_string(usage.conflictBytes));
+    }
     const auto &identity = reserved->candidates[0].identity;
     auto after = f.run([&](auto &next) { return EcV2GcCatalog::getAllocation(next, f.object, identity); });
     ASSERT_OK(after);
