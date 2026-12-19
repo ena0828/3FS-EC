@@ -302,11 +302,12 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingBatchesKeepAdmissionUntilClose) {
   ASSERT_OK(held);
   ASSERT_TRUE(held->allReleased);
 
-  // Four jobs, each with two disjoint destinations in reverse address
-  // order. The second entry crosses EOF. The preceding output forces
-  // contention before any ring session can be created.
+  // Four jobs, each with the same logical range in two disjoint destinations
+  // in reverse address order. Both entries cross EOF. The preceding output
+  // forces contention before any ring session can be created.
   constexpr size_t jobs = 4;
-  std::array<std::array<uint8_t, 9>, jobs> buffers{};
+  constexpr size_t requestBytes = 7;
+  std::array<std::array<uint8_t, 2 * requestBytes + 1>, jobs> buffers{};
   std::array<EcRingReadBatch, jobs> batches;
   std::array<std::optional<CoTryTask<EcMountReadResult>>, jobs> competing;
   std::array<std::optional<uint64_t>, jobs> lengths;
@@ -317,8 +318,13 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingBatchesKeepAdmissionUntilClose) {
   for (size_t i = 0; i < jobs; ++i) {
     buffers[i].fill(0xab);
     auto dst = std::span<uint8_t>(buffers[i]);
-    ASSERT_TRUE(batches[i].append(i + 1, dst.last(1), kShardBytes));
-    ASSERT_TRUE(batches[i].append(i + 2, dst.first(7), kShardBytes));
+    EcRingReadBatch distinct;
+    ASSERT_TRUE(distinct.append(i + 1, dst.last(1), kShardBytes));
+    ASSERT_TRUE(distinct.append(i + 2, dst.first(requestBytes), kShardBytes));
+    EXPECT_FALSE(distinct.shouldBatch());
+    batches[i] = EcRingReadBatch(true);
+    ASSERT_TRUE(batches[i].append(i + 1, dst.last(requestBytes), kShardBytes));
+    ASSERT_TRUE(batches[i].append(i + 1, dst.first(requestBytes), kShardBytes));
     ASSERT_TRUE(batches[i].shouldBatch());
   }
   for (size_t i = 0; i < jobs; ++i) {
@@ -329,7 +335,7 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingBatchesKeepAdmissionUntilClose) {
       competing[i].emplace(mount_->read(handle_, user_, 0, 1, true));
     };
     pending.push_back(hf3fs::fuse::runEcRingSqe(*mount_, **inode, user_, true, i + 1,
-                                               std::span<uint8_t>(buffers[i]).last(1), false, observe,
+                                               std::span<uint8_t>(buffers[i]).last(requestBytes), false, observe,
                                                [&, i] { ++maintenance[i]; }, &batches[i])
                           .scheduleOn(&executor)
                           .start());
@@ -349,12 +355,12 @@ TEST_F(TestEcMountedOpenRecovery, ContendedRingBatchesKeepAdmissionUntilClose) {
     ASSERT_ERROR(blockingWait(std::move(*competing[i])), StorageClientCode::kResourceBusy);
     std::array<ssize_t, 2> counts{};
     batches[i].complete(results[i], counts);
-    EXPECT_EQ(counts[0], 1);
-    EXPECT_EQ(counts[1], results[i] - 1);
-    std::array<uint8_t, 9> expected;
+    EXPECT_EQ(counts[0], results[i]);
+    EXPECT_EQ(counts[1], results[i]);
+    std::array<uint8_t, 2 * requestBytes + 1> expected;
     expected.fill(0xab);
-    expected.back() = sample_[i + 1];
-    std::copy(sample_.begin() + i + 2, sample_.end(), expected.begin());
+    std::copy(sample_.begin() + i + 1, sample_.end(), expected.begin());
+    std::copy(sample_.begin() + i + 1, sample_.end(), std::span(expected).last(requestBytes).begin());
     EXPECT_EQ(buffers[i], expected);
   }
   auto remaining = state_->sessions();
