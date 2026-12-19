@@ -189,6 +189,7 @@ Result<meta::EcFileSyncRecord> EcFileAppendClient::fsync(EcAppendJournal &j, EcS
     meta::SyncEcFileSessionReq req;
     request(req, r.syncIntent.request);
     req.intent = r.syncIntent;
+    RETURN_ON_ERROR(check(j, c));
     invoked = true;
     auto result = blockingWait(meta_->syncEcFileSession(std::move(req)));
     if (!result) return makeError(std::move(result.error()));
