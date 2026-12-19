@@ -5,6 +5,7 @@
 #include "common/kv/KeyPrefix.h"
 #include "common/kv/mem/MemKVEngine.h"
 #include "fdb/FDBKVEngine.h"
+#include "meta/store/EcFileTreeTxnBudget.h"
 #include "meta/store/EcV2BindingCatalog.h"
 #include "tests/GtestHelpers.h"
 #include "tests/fdb/SetupFDB.h"
@@ -349,6 +350,62 @@ TYPED_TEST(TestEcV2BindingCatalog, RepairPreservesHealthyWritersAndIncludesEvery
     ASSERT_OK(pinned);
     ASSERT_EQ(pinned->pins, mask == 1 ? 1 : 2);
   }
+}
+
+TYPED_TEST(TestEcV2BindingCatalog, RepairBindingReadsAndReplayRespectTheReplacementMask) {
+  auto published = this->publishWrite(this->intent());
+  ASSERT_OK(published);
+  this->owner = {flat::Uid(102), Uuid::random()};
+  for (uint16_t mask : {uint16_t{1}, uint16_t{0x801}, kEcAllShards}) {
+    SCOPED_TRACE(mask);
+    auto op = this->begin(this->intent(published->candidate.revision, mask));
+    ASSERT_OK(op);
+    auto values = this->allocations(*op);
+    ASSERT_OK(values);
+    for (bool replay : {false, true}) {
+      auto raw = this->engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Repair);
+      auto result = blockingWait(Bindings::bindPreparing(txn, *op, this->owner, *values));
+      ASSERT_OK(result);
+      ASSERT_EQ(result->allocations, *values);
+      const auto &usage = txn.usage();
+      EXPECT_EQ(usage.mutationBytes == 0, replay);
+      const auto prefix = (replay ? "replay_" : "first_") + std::to_string(mask) + "_";
+      this->RecordProperty(prefix + "keys", std::to_string(usage.keyOperations));
+      this->RecordProperty(prefix + "read_bytes", std::to_string(usage.readBytes));
+      this->RecordProperty(prefix + "mutation_bytes", std::to_string(usage.mutationBytes));
+      ASSERT_OK(blockingWait(txn.commit()));
+    }
+  }
+}
+
+TYPED_TEST(TestEcV2BindingCatalog, RepairBindingConflictsWithChangesToAnyOriginalAllocation) {
+  auto published = this->publishWrite(this->intent());
+  ASSERT_OK(published);
+  auto op = this->begin(this->intent(published->candidate.revision, 0x801));
+  ASSERT_OK(op);
+  auto values = this->allocations(*op);
+  ASSERT_OK(values);
+  for (const auto &fragment : published->candidate.fragments) {
+    SCOPED_TRACE(fragment.identity.shard);
+    const auto key = allocationKey(fragment.identity);
+    auto original = this->run([&](auto &txn) { return txn.get(key); });
+    ASSERT_OK(original);
+    ASSERT_TRUE(original->has_value());
+    auto pending = this->engine->createReadWriteTransaction();
+    ASSERT_OK(blockingWait(Bindings::bindPreparing(*pending, *op, this->owner, *values)));
+    ASSERT_OK(this->run([&](auto &txn) { return txn.clear(key); }));
+    ASSERT_ERROR(blockingWait(pending->commit()), TransactionCode::kConflict);
+    ASSERT_ERROR(this->bind(*op, *values), StatusCode::kNotImplemented);
+    for (size_t shard : {0u, 11u}) {
+      ASSERT_ERROR(this->run([&](auto &txn) {
+                     return Bindings::getAllocationBinding(txn, values->at(shard).fragment.identity);
+                   }),
+                   StatusCode::kNotImplemented);
+    }
+    ASSERT_OK(this->run([&](auto &txn) { return txn.set(key, **original); }));
+  }
+  ASSERT_OK(this->bind(*op, *values));
 }
 
 TYPED_TEST(TestEcV2BindingCatalog, RepairRejectsUnboundBaseEvenWhenEveryCandidateIsNew) {
