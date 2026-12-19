@@ -346,14 +346,22 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
         base->manifest.logicalLength != op->intent.logicalLength) {
       co_return makeError(StatusCode::kTokenStale, "V2 repair base lost its original implicit pin");
     }
-    for (const auto &fragment : base->manifest.fragments) {
+    for (size_t i = 0; i != base->manifest.fragments.size(); ++i) {
+      const auto &fragment = base->manifest.fragments[i];
       auto binding = co_await getAllocationBinding(txn, fragment.identity);
       CO_RETURN_ON_ERROR(binding);
       CO_RETURN_ON_ERROR(matchesFragment(*binding, object, fragment, true));
       CO_RETURN_ON_ERROR(addEndpoint(next.operationEndpoints, binding->endpoint()));
+      // The ordinary read above protects the complete retained binding in
+      // this transaction, including its original writer and physical instance.
+      if (!(op->intent.replacementMask & (1u << i)) && *binding != allocations[i]) {
+        CO_RETURN_ON_ERROR(validAllocation(allocations[i]));
+        co_return makeError(StatusCode::kTokenMismatch, "repair must inherit the original V2 allocation");
+      }
     }
   }
   for (size_t i = 0; i != 12; ++i) {
+    if (!(op->intent.replacementMask & (1u << i))) continue;
     CO_RETURN_ON_ERROR(
         matchesFragment(allocations[i], object, op->candidate.fragments[i], op->intent.kind == EcMutationKind::Repair));
     CO_RETURN_ON_ERROR(addEndpoint(next.operationEndpoints, allocations[i].endpoint()));
@@ -363,15 +371,10 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
     CO_RETURN_ON_ERROR(previous);
     // ECVO and every replacement ECVA are committed atomically. A retry
     // cannot fill a hole or adopt an orphan, even with identical input.
-    const bool replacement = op->intent.replacementMask & (1u << i);
-    if (replacement && previous->has_value() != bound->has_value())
+    if (previous->has_value() != bound->has_value())
       co_return makeError(StatusCode::kDataCorruption, "V2 replacement and operation binding disagree");
-    if (*previous) {
-      if (**previous != allocations[i])
-        co_return makeError(StatusCode::kTokenMismatch, "V2 allocation cannot change physical instance or descriptor");
-    } else if (!replacement) {
-      co_return makeError(StatusCode::kNotImplemented, "healthy V1 fragments cannot be upgraded during repair");
-    }
+    if (*previous && **previous != allocations[i])
+      co_return makeError(StatusCode::kTokenMismatch, "V2 allocation cannot change physical instance or descriptor");
   }
   auto digest = endpointDigest(next.operationEndpoints);
   CO_RETURN_ON_ERROR(digest);
