@@ -141,18 +141,19 @@ CoTryTask<void> appendBlock(std::shared_ptr<Window> state,
                              EcRepairBlock block,
                              EcRepairObservation::Scope *readyActor = nullptr) {
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(*state->plan, block));
-  {
-    // BlockFirst already timed the wait in its slot. Retain the same write
-    // barrier for every strategy, even when it is already posted.
-    EcRepairObservation::Scope waiting(readyActor ? nullptr : state->observation, EcRepairPoint::OrderedAppendWait);
-    co_await state->writeTurn[block.blockIndex];
-    waiting.success();
-  }
+  // BlockFirst already timed the wait in its slot.
+  EcRepairObservation::Scope waiting(readyActor ? nullptr : state->observation, EcRepairPoint::OrderedAppendWait);
+  co_await state->writeTurn[block.blockIndex];
   for (uint8_t target = 0; target != block.targetCount; ++target) {
     // A sibling can fail while the previous target's append is in flight.
     // Join that mutation, but admit each subsequent target separately.
     if (state->stopped())
       co_return makeError(StorageClientCode::kRequestCanceled, "EC repair stopped before ordered append");
+    // fail() also posts every turn. Count only a normal handoff, once per column.
+    if (target == 0) {
+      waiting.success();
+      waiting.finish();
+    }
     CO_RETURN_ON_ERROR(active(state->control));
     auto appended = co_await mutationCall<void>([&] {
       return state->transport->append(state->plan,
