@@ -2024,7 +2024,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     out.publish.object = out.begin.object;
     out.publish.operation = out.begin.operation;
   }
-  void prepareRepairMetadata(Mutation &out, const AcquireEcReadV2Rsp &base, uint16_t mask) {
+  void reserveRepairMetadata(Mutation &out, const AcquireEcReadV2Rsp &base, uint16_t mask) {
     out.begin = request<BeginEcMutationV2Req>();
     out.begin.object = base.manifest.object;
     out.begin.operation = Uuid::random();
@@ -2037,16 +2037,20 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
     for (size_t i = 0; i != 12; ++i) out.begin.fragmentCrc32c[i] = base.manifest.fragments[i].integrity.wholeCrc32c;
     auto begun = blockingWait(metaClient_->beginEcMutationV2(out.begin));
     ASSERT_OK(begun);
+    ASSERT_FALSE(begun->allocations);
     out.bind = request<BindEcMutationV2Req>();
     out.bind.object = out.begin.object;
     out.bind.operation = out.begin.operation;
     for (size_t i = 0; i != 12; ++i) out.bind.descriptors[i] = base.manifest.fragments[i].integrity;
-    auto bound = blockingWait(metaClient_->bindEcMutationV2(out.bind));
-    ASSERT_OK(bound);
-    out.reservation = std::move(*bound);
     out.publish = request<PublishEcMutationV2Req>();
     out.publish.object = out.begin.object;
     out.publish.operation = out.begin.operation;
+  }
+  void prepareRepairMetadata(Mutation &out, const AcquireEcReadV2Rsp &base, uint16_t mask) {
+    ASSERT_NO_FATAL_FAILURE(reserveRepairMetadata(out, base, mask));
+    auto bound = blockingWait(metaClient_->bindEcMutationV2(out.bind));
+    ASSERT_OK(bound);
+    out.reservation = std::move(*bound);
     // No data reads, encoding or recovery are performed by this plan setup.
   }
   PrepareEcRepairV2Req planRequest(const Mutation &mutation) const {
@@ -5634,7 +5638,217 @@ class TestEcV2NativeOwnedMutation : public TestEcV2NativeFileRange {
     key += id.asStringView();
     return key;
   }
+  void checkIssuance(const EcObjectRef &object, const Uuid &operation, uint64_t expected) {
+    auto txn = kv_->createReadWriteTransaction();
+    auto sequence = blockingWait(ec_v2_lifecycle::readIssuanceSequence(
+        *txn, object, storage::EcGrantScope::WriteOperation, operation));
+    ASSERT_OK(sequence);
+    EXPECT_EQ(*sequence, expected);
+  }
+  GetEcOperationV2Req lookup(const EcObjectRef &object, const Uuid &operation) {
+    auto get = request<GetEcOperationV2Req>();
+    get.object = object;
+    get.operation = operation;
+    return get;
+  }
 };
+
+TEST_F(TestEcV2NativeOwnedMutation, UnboundPublicationDoesNotCommitAnIssuance) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "unbound-publication"));
+  BeginEcMutationV2Req begin;
+  ASSERT_NO_FATAL_FAILURE(makeBegin(begin, object));
+  auto begun = blockingWait(metaClient_->beginEcMutationV2(begin));
+  ASSERT_OK(begun);
+  ASSERT_FALSE(begun->allocations);
+  auto publish = request<PublishEcMutationV2Req>();
+  publish.object = object;
+  publish.operation = begin.operation;
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_ERROR(blockingWait(metaClient_->publishEcMutationV2(publish)), StatusCode::kTokenStale);
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, begin.operation, 0));
+  }
+  // Older servers could advance the counter before rejecting an unbound
+  // publish. Such a counter must not rule out the first legitimate Bind.
+  auto txn = kv_->createReadWriteTransaction();
+  ASSERT_OK(blockingWait(EcV2ReservationCatalog::checkIssuanceOpen(
+      *txn, object, storage::EcGrantScope::WriteOperation, begin.operation, begun->record.owner)));
+  ASSERT_OK(blockingWait(txn->commit()));
+  txn.reset();
+  auto get = lookup(object, begin.operation);
+  auto unbound = blockingWait(metaClient_->getEcOperationV2(get));
+  ASSERT_OK(unbound);
+  EXPECT_FALSE(unbound->drain);
+  EXPECT_FALSE(unbound->allocations);
+  ASSERT_OK(blockingWait(metaClient_->queryEcOwnedMutationV2(ownedQuery(object, begin.operation))));
+  auto bind = request<BindEcMutationV2Req>();
+  bind.object = object;
+  bind.operation = begin.operation;
+  auto encoded = storage::EcCodec::encode(bytes(kStripeBytes, 701), kShardBytes);
+  ASSERT_OK(encoded);
+  for (size_t i = 0; i < bind.descriptors.size(); ++i) {
+    auto descriptor = storage::computeEcIntegrity(begun->record.candidate.fragments[i].identity, (*encoded)[i]);
+    ASSERT_OK(descriptor);
+    bind.descriptors[i] = *descriptor;
+  }
+  auto first = blockingWait(metaClient_->bindEcMutationV2(bind));
+  ASSERT_OK(first);
+  ASSERT_TRUE(first->allocations);
+  auto replay = blockingWait(metaClient_->bindEcMutationV2(bind));
+  ASSERT_OK(replay);
+  EXPECT_EQ(first->allocations, replay->allocations);
+  ASSERT_NO_FATAL_FAILURE(checkIssuance(object, begin.operation, 3));
+  auto cancel = request<CancelEcMutationV2Req>();
+  cancel.object = object;
+  cancel.operation = begin.operation;
+  ASSERT_OK(blockingWait(metaClient_->cancelEcMutationV2(cancel)));
+  ASSERT_ERROR(blockingWait(metaClient_->publishEcMutationV2(publish)), StatusCode::kTokenStale);
+  auto terminal = blockingWait(metaClient_->getEcOperationV2(get));
+  ASSERT_OK(terminal);
+  EXPECT_EQ(terminal->record.state, EcOperationState::Aborted);
+  EXPECT_EQ(first->allocations, terminal->allocations);
+  ASSERT_NO_FATAL_FAILURE(checkIssuance(object, begin.operation, 3));
+}
+
+TEST_F(TestEcV2NativeOwnedMutation, IncompleteWriteBindingCannotBeRecreatedByReplay) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "incomplete-write-binding"));
+  Mutation write;
+  ASSERT_NO_FATAL_FAILURE(prepare(write, object, 0, 713));
+  const auto &operation = write.begin.operation;
+  const auto get = lookup(object, operation);
+  const auto observe = ownedQuery(object, operation);
+  ASSERT_TRUE(write.reservation.allocations);
+  auto chunk = write.reservation.allocations->back().fragment.identity.chunkId();
+  ASSERT_OK(chunk);
+  std::string allocationKey(kv::toStr(kv::KeyPrefix::EcV2Allocation));
+  allocationKey += chunk->data();
+  const auto operationKey = idKey(kv::KeyPrefix::EcV2Operation, object, operation);
+  for (const auto &missing : {allocationKey, operationKey}) {
+    SCOPED_TRACE(missing == allocationKey ? "lost ECVA" : "lost ECVO");
+    auto txn = kv_->createReadWriteTransaction();
+    auto saved = blockingWait(txn->get(missing));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    ASSERT_OK(blockingWait(txn->clear(missing)));
+    ASSERT_OK(blockingWait(txn->commit()));
+    auto requireCorruption = [](const auto &result) {
+      ASSERT_FALSE(result);
+      EXPECT_EQ(result.error().code(), StatusCode::kDataCorruption);
+    };
+    requireCorruption(blockingWait(metaClient_->getEcOperationV2(get)));
+    requireCorruption(blockingWait(metaClient_->queryEcOwnedMutationV2(observe)));
+    requireCorruption(blockingWait(metaClient_->beginEcMutationV2(write.begin)));
+    requireCorruption(blockingWait(metaClient_->publishEcMutationV2(write.publish)));
+    requireCorruption(blockingWait(metaClient_->bindEcMutationV2(write.bind)));
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, operation, 1));
+    txn = kv_->createReadWriteTransaction();
+    auto after = blockingWait(txn->get(missing));
+    ASSERT_OK(after);
+    EXPECT_FALSE(*after);
+    ASSERT_OK(blockingWait(txn->set(missing, **saved)));
+    ASSERT_OK(blockingWait(txn->commit()));
+    auto intact = blockingWait(metaClient_->getEcOperationV2(get));
+    ASSERT_OK(intact);
+    EXPECT_EQ(intact->allocations, write.reservation.allocations);
+  }
+  ASSERT_NO_FATAL_FAILURE(writeFragments(write));
+  ASSERT_OK(blockingWait(metaClient_->publishEcMutationV2(write.publish)));
+  ASSERT_NO_FATAL_FAILURE(checkIssuance(object, operation, 2));
+}
+
+class TestEcV2RepairObservation : public TestEcV2NativeOwnedMutation {
+ protected:
+  bool enableHelperIssuance() const override { return true; }
+};
+
+TEST_F(TestEcV2RepairObservation, UnboundRepairNeedsInheritedBindingsAndNoCommittedPlan) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "repair-binding-history"));
+  Mutation original;
+  ASSERT_NO_FATAL_FAILURE(appendStripe(object, 0, original));
+  auto base = blockingWait(metaClient_->acquireEcReadV2(readRequest(object)));
+  ASSERT_OK(base);
+  auto inherited = base->manifest.fragments[10].identity.chunkId();
+  ASSERT_OK(inherited);
+  std::string retained(kv::toStr(kv::KeyPrefix::EcV2Allocation));
+  retained += inherited->data();
+  for (uint16_t mask : {1, 2049}) {
+    SCOPED_TRACE(mask);
+    Mutation repair;
+    ASSERT_NO_FATAL_FAILURE(reserveRepairMetadata(repair, *base, mask));
+    const auto &op = repair.begin.operation;
+    auto get = lookup(object, op);
+    auto observe = ownedQuery(object, op);
+    auto txn = kv_->createReadWriteTransaction();
+    auto saved = blockingWait(txn->get(retained));
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    ASSERT_OK(blockingWait(txn->clear(retained)));
+    ASSERT_OK(blockingWait(txn->commit()));
+    ASSERT_ERROR(blockingWait(metaClient_->getEcOperationV2(get)), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcOwnedMutationV2(observe)), StatusCode::kDataCorruption);
+    txn = kv_->createReadWriteTransaction();
+    ASSERT_OK(blockingWait(txn->set(retained, **saved)));
+    ASSERT_OK(blockingWait(txn->commit()));
+    auto pending = blockingWait(metaClient_->getEcOperationV2(get));
+    ASSERT_OK(pending);
+    EXPECT_FALSE(pending->allocations);
+    ASSERT_OK(blockingWait(metaClient_->queryEcOwnedMutationV2(observe)));
+    ASSERT_ERROR(blockingWait(metaClient_->publishEcMutationV2(repair.publish)), StatusCode::kTokenStale);
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, op, 0));
+    auto bound = blockingWait(metaClient_->bindEcMutationV2(repair.bind));
+    ASSERT_OK(bound);
+    ASSERT_TRUE(bound->allocations);
+    auto plan = planRequest(repair);
+    ASSERT_OK(blockingWait(metaClient_->prepareEcRepairV2(plan)));
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, op, 2));
+    // Remove the operation and every new allocation. A durable plan is
+    // independent evidence that Bind committed before this observation.
+    std::vector<std::string> keys{idKey(kv::KeyPrefix::EcV2Operation, object, op)};
+    for (size_t i = 0; i < 12; ++i) {
+      if (!(mask & (1u << i))) continue;
+      auto chunk = (*bound->allocations)[i].fragment.identity.chunkId();
+      ASSERT_OK(chunk);
+      keys.emplace_back(kv::toStr(kv::KeyPrefix::EcV2Allocation));
+      keys.back() += chunk->data();
+    }
+    std::vector<std::string> records;
+    txn = kv_->createReadWriteTransaction();
+    for (const auto &key : keys) {
+      auto value = blockingWait(txn->get(key));
+      ASSERT_OK(value);
+      ASSERT_TRUE(*value);
+      records.emplace_back(**value);
+      ASSERT_OK(blockingWait(txn->clear(key)));
+    }
+    ASSERT_OK(blockingWait(txn->commit()));
+    ASSERT_ERROR(blockingWait(metaClient_->getEcOperationV2(get)), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcOwnedMutationV2(observe)), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(metaClient_->bindEcMutationV2(repair.bind)), StatusCode::kDataCorruption);
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, op, 2));
+    txn = kv_->createReadWriteTransaction();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      auto current = blockingWait(txn->get(keys[i]));
+      ASSERT_OK(current);
+      ASSERT_FALSE(*current);
+      ASSERT_OK(blockingWait(txn->set(keys[i], records[i])));
+    }
+    ASSERT_OK(blockingWait(txn->commit()));
+    ASSERT_OK(blockingWait(metaClient_->prepareEcRepairV2(plan)));
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, op, 3));
+    auto cancel = request<CancelEcMutationV2Req>();
+    cancel.object = object;
+    cancel.operation = op;
+    auto cancelled = blockingWait(metaClient_->cancelEcMutationV2(cancel));
+    ASSERT_OK(cancelled);
+    EXPECT_EQ(cancelled->record.state, EcOperationState::Aborted);
+  }
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = base->snapshot.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+}
 
 TEST_F(TestEcV2NativeOwnedMutation, RealOwnerCanObserveAfterReadAclRevocationUnlinkAndDeletingWithoutWrites) {
   EcObjectRef object;
@@ -5951,6 +6165,8 @@ TEST_F(TestEcV2NativeOwnedMutation, MissingBirthTamperedHistoricalProofAndWrongC
                                                                  object,
                                                                  preparing.begin.operation,
                                                                  EcOwner{user_.uid, metaClientId_.uuid})));
+  ASSERT_ERROR(blockingWait(metaClient_->getEcOperationV2(lookup(object, preparing.begin.operation))),
+               StatusCode::kDataCorruption);
   ASSERT_ERROR(blockingWait(metaClient_->queryEcOwnedMutationV2(preparingReq)), StatusCode::kDataCorruption);
   txn = kv_->createReadWriteTransaction();
   ASSERT_OK(blockingWait(txn->set(operationKey, **operationBytes)));
