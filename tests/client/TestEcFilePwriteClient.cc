@@ -1,6 +1,8 @@
 #include <filesystem>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <gtest/gtest.h>
 #include <set>
@@ -109,6 +111,7 @@ struct State {
   bool lostBegin = true, completeOnBegin = true, wrongOwner = false, queryMissing = false, t0AlreadyClosed = false;
   bool failCleanup = false;
   bool omitFencedQuery = false, omitCleanupChild = false;
+  std::function<void()> beforeParentReply;
   std::set<Uuid> cleaned;
   std::vector<Uuid> beginIds, operations, queryIds;
 };
@@ -215,6 +218,7 @@ class Service : public meta::MockMetaService {
       co_return makeError(StatusCode::kTokenMismatch);
     if (state_->omitFencedQuery && state_->parent && r.child == state_->parent->fencedChild)
       co_return observed(Uuid::zero());
+    if (r.child.is_nil() && state_->beforeParentReply) state_->beforeParentReply();
     co_return observed(r.child);
   }
   CoTryTask<meta::EcFilePwriteRsp> advanceEcFilePwrite(serde::CallContext &,
@@ -381,6 +385,43 @@ TEST_F(TestEcFilePwriteClient, UnknownBeginReopensSameIdentityAndObservesPublish
   EXPECT_EQ(state_->advances, 2u);  // No new Plan/Publish; only each original source debt.
   EXPECT_EQ(state_->beginIds.front(), journal_->record().beginRequest);
   EXPECT_EQ(state_->operations.front(), journal_->record().operation);
+}
+TEST_F(TestEcFilePwriteClient, BusyCallerCannotReportProgressFromAnotherCallsJournal) {
+  state_->lostBegin = false;
+  auto written = write();
+  ASSERT_FALSE(written.failure);
+  ASSERT_TRUE(written.allCleanupComplete);
+  ASSERT_EQ(written.confirmedPrefix, 100u);
+
+  std::promise<void> entered, release;
+  auto waiting = entered.get_future();
+  auto resume = release.get_future();
+  state_->beforeParentReply = [&] {
+    entered.set_value();
+    resume.wait();
+  };
+  const auto queries = state_->queries;
+  auto running = std::async(std::launch::async, [&] { return client_->query(*journal_, control()); });
+  {
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(waiting.wait_for(10s), std::future_status::ready);
+    auto busy = client_->sealAndCleanup(*journal_, control());
+    ASSERT_TRUE(busy.failure);
+    EXPECT_EQ(busy.failure->code(), StorageClientCode::kResourceBusy);
+    EXPECT_FALSE(busy.observed);
+    EXPECT_FALSE(busy.logicalClosed);
+    EXPECT_FALSE(busy.logicalComplete);
+    EXPECT_FALSE(busy.allCleanupComplete);
+    EXPECT_EQ(busy.confirmedPrefix, 0u);
+    EXPECT_EQ(busy.revalidatedPrefix, 0u);
+  }
+  auto completed = running.get();
+  state_->beforeParentReply = {};
+  ASSERT_FALSE(completed.failure);
+  EXPECT_TRUE(completed.observed);
+  EXPECT_TRUE(completed.allCleanupComplete);
+  EXPECT_EQ(completed.revalidatedPrefix, 100u);
+  EXPECT_EQ(state_->queries, queries + 1 + journal_->record().count);
 }
 TEST_F(TestEcFilePwriteClient, LastSlotIsReservedForFencedCleanupAfterSealReplay) {
   ASSERT_NO_FATAL_FAILURE(restoreFencedChild(false));
