@@ -394,6 +394,66 @@ TYPED_TEST(TestEcV2GcCatalog, DoubleRepairChecksEveryProtectedAllocationAndAbsen
   }), StatusCode::kDataCorruption);
 }
 
+TYPED_TEST(TestEcV2GcCatalog, TrackedBindConflictsWithLostMembershipOnFirstUseAndReplay) {
+  auto &f = this->fixture;
+  auto base = f.publishedFixture();
+  ASSERT_OK(base);
+  for (uint16_t mask : {uint16_t{0}, uint16_t{1}, uint16_t{0x801}, kEcAllShards}) {
+    SCOPED_TRACE(mask);
+    auto request = f.intent(base->candidate.revision, mask);
+    ASSERT_OK(request);
+    auto reserved = f.begin(*request);
+    ASSERT_OK(reserved);
+    auto descriptors = f.descriptors(reserved->original);
+    ASSERT_OK(descriptors);
+    const auto &id = request->operation;
+    auto bind = [&](auto &txn) { return Reserve::bind(txn, f.object, id, f.owner, *descriptors); };
+    auto sequence = [&] {
+      return f.run([&](auto &txn) {
+        return ec_v2_lifecycle::readIssuanceSequence(txn, f.object, Kind::WriteOperation, id);
+      });
+    };
+    const auto key = ec_tree_detail::idKey(kv::KeyPrefix::EcV2Operation, f.object, id);
+    for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+      SCOPED_TRACE(attempt);
+      // The replaced base and the new allocation need separate memberships
+      // even when the physical endpoint stays the same.
+      const auto &identity = mask && attempt == 1 ? base->candidate.fragments[0].identity
+                                                  : reserved->candidates[0].identity;
+      auto member = ec_tree_detail::allocationKey(kv::KeyPrefix::EcGcMembership, identity);
+      ASSERT_OK(member);
+      member->push_back(static_cast<char>(Kind::WriteOperation));
+      member->append(id.asStringView());
+      auto original = f.run([&](auto &txn) { return txn.get(*member); });
+      ASSERT_OK(original);
+      ASSERT_TRUE(*original);
+      auto before = f.run([&](auto &txn) { return txn.get(key); });
+      ASSERT_OK(before);
+      ASSERT_EQ(before->has_value(), attempt == 2);
+      auto pending = f.engine->createReadWriteTransaction();
+      ASSERT_OK(blockingWait(bind(*pending)));
+      ASSERT_OK(f.run([&](auto &txn) { return txn.clear(*member); }));
+      ASSERT_ERROR(blockingWait(pending->commit()), TransactionCode::kConflict);
+      ASSERT_ERROR(f.run(bind), StatusCode::kDataCorruption);
+      ASSERT_RESULT_EQ(attempt - 1, sequence());
+      ASSERT_RESULT_EQ(*before, f.run([&](auto &txn) { return txn.get(key); }));
+      ASSERT_OK(f.run([&](auto &txn) { return txn.set(*member, **original); }));
+
+      auto raw = f.engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Repair);
+      auto bound = blockingWait(bind(txn));
+      ASSERT_OK(bound);
+      EXPECT_EQ(bound->operationEndpoints.digest, reserved->operationEndpoints.digest);
+      const auto prefix = (attempt == 1 ? "first_" : "replay_") + std::to_string(mask) + "_";
+      this->RecordProperty(prefix + "keys", std::to_string(txn.usage().keyOperations));
+      this->RecordProperty(prefix + "read_bytes", std::to_string(txn.usage().readBytes));
+      this->RecordProperty(prefix + "mutation_bytes", std::to_string(txn.usage().mutationBytes));
+      ASSERT_OK(blockingWait(txn.commit()));
+      ASSERT_RESULT_EQ(attempt, sequence());
+    }
+  }
+}
+
 TYPED_TEST(TestEcV2GcCatalog, IssuanceClosingConflictCannotEscapeTrackedProtection) {
   auto &f = this->fixture;
   auto request = f.intent();
