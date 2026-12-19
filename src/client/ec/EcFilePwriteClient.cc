@@ -484,7 +484,9 @@ EcPwriteOutcome EcFilePwriteClient::execute(EcFilePwriteJournal &j,
                                             EcStripeControl control,
                                             bool seal) {
   std::unique_lock lock(mutex_, std::try_to_lock);
-  if (!lock) return outcome(j, Status(StorageClientCode::kResourceBusy));
+  // The admitted call may be updating this journal. Only it can report
+  // which prefix and cleanup records it observed.
+  if (!lock) return {.failure = Status(StorageClientCode::kResourceBusy)};
   mutationInvoked_ = false;
   observed_ = false;
   revalidatedPrefix_ = 0;
