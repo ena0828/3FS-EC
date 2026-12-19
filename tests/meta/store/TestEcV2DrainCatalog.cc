@@ -182,6 +182,45 @@ class TestEcV2DrainCatalog : public hf3fs::testing::SetupFDB {
 using Backends = ::testing::Types<std::false_type, std::true_type>;
 TYPED_TEST_SUITE(TestEcV2DrainCatalog, Backends);
 
+TYPED_TEST(TestEcV2DrainCatalog, BindConsumesOneIssuanceOnlyOnSuccessfulCommit) {
+  auto &f = this->fixture;
+  auto base = f.publishedFixture();
+  ASSERT_OK(base);
+  for (uint16_t mask : {uint16_t{0}, uint16_t{1}, uint16_t{0x801}, kEcAllShards}) {
+    SCOPED_TRACE(mask);
+    auto request = f.intent(base->candidate.revision, mask);
+    ASSERT_OK(request);
+    auto reservation = f.begin(*request);
+    ASSERT_OK(reservation);
+    auto descriptors = f.descriptors(reservation->original);
+    ASSERT_OK(descriptors);
+    const auto &id = request->operation;
+    auto sequence = [&] {
+      return f.run([&](auto &txn) {
+        return ec_v2_lifecycle::readIssuanceSequence(txn, f.object, Kind::WriteOperation, id);
+      });
+    };
+    ASSERT_RESULT_EQ(0u, sequence());
+    for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+      auto invalid = *descriptors;
+      invalid.back().wholeLength = 0;
+      ASSERT_FALSE(f.run([&](auto &txn) { return Reserve::bind(txn, f.object, id, f.owner, invalid); }));
+      ASSERT_RESULT_EQ(attempt - 1, sequence());
+      auto raw = f.engine->createReadWriteTransaction();
+      EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Repair);
+      auto bound = blockingWait(Reserve::bind(txn, f.object, id, f.owner, *descriptors));
+      ASSERT_OK(bound);
+      EXPECT_EQ(bound->operationEndpoints.digest, reservation->operationEndpoints.digest);
+      const auto prefix = (attempt == 1 ? "first_" : "replay_") + std::to_string(mask) + "_";
+      this->RecordProperty(prefix + "keys", std::to_string(txn.usage().keyOperations));
+      this->RecordProperty(prefix + "read_bytes", std::to_string(txn.usage().readBytes));
+      this->RecordProperty(prefix + "mutation_bytes", std::to_string(txn.usage().mutationBytes));
+      ASSERT_OK(blockingWait(txn.commit()));
+      ASSERT_RESULT_EQ(attempt, sequence());
+    }
+  }
+}
+
 TYPED_TEST(TestEcV2DrainCatalog, ReservationFixesInstancesBeforeBindingAndCancelClosesIssuance) {
   auto &f = this->fixture;
   auto request = f.intent();
