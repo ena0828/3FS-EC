@@ -2,13 +2,206 @@
 #include <filesystem>
 #include <folly/experimental/TestUtil.h>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <thread>
 
 #include "client/ec/EcAppendJournal.h"
+#include "client/ec/EcFileAppendClient.h"
+#include "client/storage/StorageClientInMem.h"
+#include "fbs/meta/MockService.h"
+#include "tests/FakeMgmtdClient.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::client::ec {
+namespace {
+struct AppendState {
+  meta::EcFileAppendRecord record;
+  Uuid query, seal;
+  size_t queries = 0, closes = 0;
+  std::function<void()> beforeQueryReply, beforeCloseReply;
+};
+class AppendService : public meta::MockMetaService {
+ public:
+  explicit AppendService(std::shared_ptr<AppendState> state)
+      : state_(std::move(state)) {}
+  CoTryTask<meta::AuthRsp> authenticate(serde::CallContext &, const meta::AuthReq &r) override {
+    auto user = r.user;
+    user.token.clear();
+    co_return meta::AuthRsp{user};
+  }
+  CoTryTask<meta::EcFileAppendRsp> queryEcFileAppend(serde::CallContext &,
+                                                     const meta::QueryEcFileAppendReq &r) override {
+    ++state_->queries;
+    if (r.uuid != state_->query || serde::serialize(r.intent) != serde::serialize(state_->record.intent))
+      co_return makeError(StatusCode::kTokenMismatch);
+    meta::EcFileAppendRsp rsp;
+    rsp.requestId = r.uuid;
+    rsp.record = state_->record;
+    if (state_->beforeQueryReply) state_->beforeQueryReply();
+    co_return rsp;
+  }
+  CoTryTask<meta::EcFilePwriteRsp> advanceEcFilePwrite(serde::CallContext &,
+                                                       const meta::AdvanceEcFilePwriteReq &r) override {
+    ++state_->closes;
+    const auto &i = state_->record.intent;
+    if (r.uuid != state_->seal || r.object != i.object || r.operation != i.operation ||
+        r.session != i.session || r.action != meta::EcFileAdvanceAction::SealPrefix)
+      co_return makeError(StatusCode::kTokenMismatch);
+    state_->record.parent.state = meta::EcFileMutationState::ClosedLogical;
+    meta::EcFilePwriteRsp rsp;
+    rsp.progress.parent = state_->record.parent;
+    if (state_->beforeCloseReply) state_->beforeCloseReply();
+    co_return rsp;
+  }
+
+ private:
+  std::shared_ptr<AppendState> state_;
+};
+class TestEcAppendClient : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    metaConfig_.set_network_type(net::Address::TCP);
+    metaConfig_.retry_default().set_retry_init_wait(0_ms);
+    const meta::EcOwner owner{flat::Uid(123), Uuid::random()};
+    mgmtd_ = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+    storage_ = std::make_shared<storage::client::StorageClientInMem>(ClientId::random(), storageConfig_, *mgmtd_);
+    rmw_ = std::make_shared<storage::client::EcRmwTransport>(netConfig_);
+    state_ = std::make_shared<AppendState>();
+    serde::ClientMockContext mock;
+    mock.setService(std::make_unique<AppendService>(state_));
+    meta_ = std::make_shared<meta::client::MetaClient>(ClientId(owner.client), metaConfig_,
+        std::make_unique<meta::client::MetaClient::StubFactory>(mock), mgmtd_, storage_, false);
+    const flat::UserInfo user{owner.uid, flat::Gid(123), "token"};
+    auto writer = EcFilePwriteClient::connect(meta_, rmw_, mgmtd_, user, owner.client);
+    ASSERT_OK(writer);
+    writer_ = std::move(*writer);
+    auto client = EcFileAppendClient::connect(meta_, *writer_, user, owner.client);
+    ASSERT_OK(client);
+    client_ = std::move(*client);
+    meta::EcFileSessionRecord session;
+    session.intent.object = {meta::InodeId(712), Uuid::random()};
+    session.intent.birth = Uuid::random();
+    session.intent.owner = owner;
+    session.intent.session = Uuid::random();
+    session.intent.openRequest = Uuid::random();
+    session.intent.rights = meta::kEcSessionWrite;
+    const std::array<uint8_t, 17> data{};
+    auto run = prepareEcAppend(session, 64, "append-stop", path("input").string(),
+                               (path("append") / "pwrite").string(), data);
+    ASSERT_OK(run);
+    auto opened = EcAppendJournal::create(path("append"), *run);
+    ASSERT_OK(opened);
+    journal_ = std::move(*opened);
+    state_->query = run->queryRequest;
+    state_->seal = run->sealRequest;
+    auto &a = state_->record;
+    a.intent = run->appendIntent;
+    a.birth = session.intent.birth;
+    a.acceptedRoot.object = session.intent.object;
+    a.acceptedRoot.birth = a.birth;
+    a.acceptedRoot.epoch = 1;
+    a.acceptedRoot.sequence = 1;
+    a.parent.intent.object = a.intent.object;
+    a.parent.intent.owner = owner;
+    a.parent.intent.session = a.intent.session;
+    a.parent.intent.request = a.intent.operation;
+    a.parent.intent.length = a.intent.length;
+    a.parent.intent.inputSha256 = a.intent.inputSha256;
+    a.parent.epoch = 1;
+    a.parent.sessionSequence = 1;
+  }
+  void TearDown() override {
+    client_.reset();
+    writer_.reset();
+    if (meta_) meta_->stop();
+  }
+  std::filesystem::path path(const char *name) const {
+    return std::filesystem::path(temp_.path().string()) / name;
+  }
+  EcStripeControl control() const { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
+  void reopen() {
+    const auto intent = serde::serialize(journal_->record());
+    journal_.reset();
+    auto opened = EcAppendJournal::resume(path("append"));
+    ASSERT_OK(opened);
+    journal_ = std::move(*opened);
+    EXPECT_EQ(serde::serialize(journal_->record()), intent);
+    ASSERT_TRUE(journal_->latest() && journal_->latest()->accepted);
+    EXPECT_EQ(serde::serialize(*journal_->latest()->accepted), serde::serialize(state_->record));
+    EXPECT_FALSE(std::filesystem::exists(path("append") / "pwrite"));
+  }
+  folly::test::TemporaryDirectory temp_;
+  meta::client::MetaClient::Config metaConfig_;
+  storage::client::StorageClient::Config storageConfig_;
+  net::Client::Config netConfig_;
+  std::shared_ptr<AppendState> state_;
+  std::shared_ptr<hf3fs::tests::FakeMgmtdClient> mgmtd_;
+  std::shared_ptr<storage::client::StorageClientInMem> storage_;
+  std::shared_ptr<storage::client::EcRmwTransport> rmw_;
+  std::shared_ptr<meta::client::MetaClient> meta_;
+  std::unique_ptr<EcFilePwriteClient> writer_;
+  std::unique_ptr<EcFileAppendClient> client_;
+  std::unique_ptr<EcAppendJournal> journal_;
+};
+
+TEST_F(TestEcAppendClient, CancelledQueryKeepsAcceptanceWithoutClosingEmptyPrefix) {
+  CancellationSource stop;
+  auto c = control();
+  c.cancellation = stop.getToken();
+  state_->beforeQueryReply = [&] { stop.requestCancellation(); };
+  ASSERT_ERROR(client_->sealAndCleanup(*journal_, c), StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(state_->queries, 1u);
+  EXPECT_EQ(state_->closes, 0u);
+  EXPECT_EQ(state_->record.parent.state, meta::EcFileMutationState::Open);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  state_->beforeQueryReply = {};
+  auto resumed = client_->sealAndCleanup(*journal_, control());
+  ASSERT_OK(resumed);
+  EXPECT_TRUE(resumed->write.logicalClosed);
+  EXPECT_TRUE(resumed->write.allCleanupComplete);
+  EXPECT_EQ(state_->closes, 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+}
+
+TEST_F(TestEcAppendClient, ExpiredQueryKeepsAcceptanceWithoutClosingEmptyPrefix) {
+  auto c = control();
+  c.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  state_->beforeQueryReply = [&] { std::this_thread::sleep_until(c.deadline); };
+  ASSERT_ERROR(client_->sealAndCleanup(*journal_, c), StorageClientCode::kTimeout);
+  EXPECT_EQ(state_->queries, 1u);
+  EXPECT_EQ(state_->closes, 0u);
+  EXPECT_EQ(state_->record.parent.state, meta::EcFileMutationState::Open);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  state_->beforeQueryReply = {};
+  ASSERT_OK(client_->sealAndCleanup(*journal_, control()));
+  EXPECT_EQ(state_->closes, 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+}
+
+TEST_F(TestEcAppendClient, CancellationDuringCloseStillPersistsObservedCompletion) {
+  CancellationSource stop;
+  auto c = control();
+  c.cancellation = stop.getToken();
+  state_->beforeCloseReply = [&] { stop.requestCancellation(); };
+  auto closed = client_->sealAndCleanup(*journal_, c);
+  ASSERT_OK(closed);
+  EXPECT_TRUE(stop.isCancellationRequested());
+  EXPECT_TRUE(closed->write.logicalClosed);
+  EXPECT_TRUE(closed->write.allCleanupComplete);
+  EXPECT_EQ(closed->write.confirmedPrefix, 0u);
+  EXPECT_EQ(state_->closes, 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  state_->beforeCloseReply = {};
+  auto observed = client_->query(*journal_, control());
+  ASSERT_OK(observed);
+  EXPECT_TRUE(observed->write.logicalClosed);
+  EXPECT_TRUE(observed->write.allCleanupComplete);
+  EXPECT_EQ(state_->closes, 1u);
+}
+}  // namespace
+
 TEST(TestEcAppendJournal, AcceptedOffsetAndBarrierSurviveExclusiveResumeWithoutNewParent) {
   meta::EcFileSessionRecord s;
   s.intent.object = {meta::InodeId(710), Uuid::random()};
