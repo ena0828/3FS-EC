@@ -9,6 +9,7 @@
 #include "meta/store/EcCreateCatalog.h"
 #include "meta/store/EcFileAccess.h"
 #include "meta/store/EcNamespaceGuard.h"
+#include "meta/store/EcV2MutationObservation.h"
 #include "meta/store/EcV2PublishedCatalog.h"
 #include "meta/store/EcV2RepairPlanCatalog.h"
 #include "meta/store/Operation.h"
@@ -112,17 +113,6 @@ class CreateEcFileV2Op : public Operation<CreateEcFileRsp> {
   Uuid incarnation_ = Uuid::random();
 };
 
-EcV2DrainProgress progress(const EcV2DrainRecord &record) {
-  EcV2DrainProgress value;
-  value.state = record.state;
-  value.revocation = record.identity.revocationId;
-  value.expectedEndpoints = record.identity.endpoints.count;
-  for (size_t i = 0; i != record.identity.endpoints.count; ++i) {
-    value.acknowledgedEndpoints += record.observations[i].has_value();
-    value.retiredEndpoints += record.retirements[i].has_value();
-  }
-  return value;
-}
 class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
  public:
   EcV2PhaseOp(MetaStore &meta, const EcV2PhaseRequest &req)
@@ -265,24 +255,6 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
           CO_RETURN_ON_ERROR(
               co_await EcV2ReservationCatalog::bind(txn, req_.object, req_.operation, owner, req_.descriptors));
           break;
-        case EcV2Phase::PreparePublish: {
-          auto closing = co_await EcV2DrainCatalog::get(txn,
-                                                        req_.object,
-                                                        storage::EcGrantScope::WriteOperation,
-                                                        req_.operation,
-                                                        owner);
-          CO_RETURN_ON_ERROR(closing);
-          if (!*closing) {
-            CO_RETURN_ON_ERROR(co_await EcV2ReservationCatalog::checkIssuanceOpen(txn,
-                                                                                  req_.object,
-                                                                                  storage::EcGrantScope::WriteOperation,
-                                                                                  req_.operation,
-                                                                                  owner));
-          } else if ((**closing).version != kEcV2LifecycleVersion || !(**closing).verifiedManifest || (**closing).state == EcV2DrainState::Aborted) {
-            co_return makeError(StatusCode::kTokenStale, "V2 scope closed without a publication proof");
-          }
-          break;
-        }
         case EcV2Phase::StartPublish:
           if (!req_.publication) co_return makeError(StatusCode::kInvalidArg);
           if (req_.publication->operation().intent.object != req_.object ||
@@ -333,46 +305,39 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
           }
           break;
         }
+        case EcV2Phase::PreparePublish:  // Check the full binding before issuing below.
         case EcV2Phase::Get:
           break;
         default:
           co_return makeError(StatusCode::kInvalidArg, "invalid V2 operation phase");
       }
     }
-    auto result = co_await mutationResult(txn, owner);
-    CO_RETURN_ON_ERROR(result);
-    result->repair = std::move(repairPlan);
-    co_return result;
+    auto view = co_await EcV2MutationObservation::read(
+        txn, req_.object, req_.operation, owner, req_.coordinator->controlKey());
+    CO_RETURN_ON_ERROR(view);
+    if (req_.phase == EcV2Phase::PreparePublish) {
+      if (!view->allocations)
+        co_return makeError(StatusCode::kTokenStale, "V2 publication requires a bound operation");
+      if (!view->drain) {
+        CO_RETURN_ON_ERROR(co_await EcV2ReservationCatalog::checkIssuanceOpen(
+            txn, req_.object, storage::EcGrantScope::WriteOperation, req_.operation, owner));
+      } else if (view->drain->version != kEcV2LifecycleVersion || !view->drain->verifiedManifest ||
+                 view->drain->state == EcV2DrainState::Aborted) {
+        co_return makeError(StatusCode::kTokenStale, "V2 scope closed without a publication proof");
+      }
+    }
+    EcV2PhaseRsp rsp;
+    rsp.mutation.record = std::move(view->record);
+    rsp.mutation.object = std::move(view->object);
+    rsp.mutation.reservation = std::move(view->reservation);
+    rsp.mutation.allocations = std::move(view->allocations);
+    rsp.mutation.drain = std::move(view->progress);
+    rsp.drain = std::move(view->drain);
+    rsp.repair = std::move(repairPlan);
+    co_return rsp;
   }
 
  private:
-  CoTryTask<EcV2PhaseRsp> mutationResult(IReadWriteTransaction &txn, const EcOwner &owner) {
-    EcV2PhaseRsp rsp;
-    auto record = co_await EcCatalog::getOperation(txn, req_.object, req_.operation);
-    CO_RETURN_ON_ERROR(record);
-    CO_RETURN_ON_ERROR(checkOwner(req_, record->owner));
-    rsp.mutation.record = std::move(*record);
-    auto object = co_await EcCatalog::getObject(txn, req_.object);
-    CO_RETURN_ON_ERROR(object);
-    rsp.mutation.object = std::move(*object);
-    auto reservation = co_await EcV2ReservationCatalog::get(txn, req_.object, req_.operation, owner);
-    CO_RETURN_ON_ERROR(reservation);
-    rsp.mutation.reservation = std::move(*reservation);
-    auto binding = co_await EcV2BindingCatalog::getOperationBinding(txn, req_.object, req_.operation, owner);
-    if (binding)
-      rsp.mutation.allocations = std::move(binding->allocations);
-    else if (binding.error().code() != StatusCode::kNotImplemented)
-      co_return makeError(binding.error());
-    auto drain =
-        co_await EcV2DrainCatalog::get(txn, req_.object, storage::EcGrantScope::WriteOperation, req_.operation, owner);
-    CO_RETURN_ON_ERROR(drain);
-    rsp.drain = std::move(*drain);
-    if (rsp.drain) {
-      CO_RETURN_ON_ERROR(co_await verifyEcPresentEvidence(txn, *rsp.drain, req_.coordinator->controlKey()));
-      rsp.mutation.drain = progress(*rsp.drain);
-    }
-    co_return rsp;
-  }
   CoTryTask<EcV2PhaseRsp> readPhase(IReadWriteTransaction &txn, const EcOwner &owner) {
     EcV2PhaseRsp rsp;
     if (req_.phase == EcV2Phase::AcquireRead) {

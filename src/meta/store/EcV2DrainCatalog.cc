@@ -6,6 +6,7 @@
 #include "meta/store/EcV2GcCatalog.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2LifecycleUtils.h"
+#include "meta/store/EcV2MutationObservation.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -103,6 +104,21 @@ EcV2DrainRecord writeRecord(const EcV2Reservation &reservation, const Uuid &auth
   return record;
 }
 }  // namespace
+
+Result<Void> EcV2MutationObservation::checkDrain(const std::optional<EcV2OperationBinding> &binding) const {
+  RETURN_ON_ERROR(writeMatches(*drain, reservation));
+  const auto expected = record.state == EcOperationState::Preparing   ? EcV2DrainState::Closing
+                        : record.state == EcOperationState::Published ? EcV2DrainState::Published
+                                                                     : EcV2DrainState::Aborted;
+  if (drain->state != expected) return makeError(StatusCode::kDataCorruption, "mutation and drain state disagree");
+  // A verified publication may still be cancelled. Its proof describes
+  // the bound fragments even while the original write candidate is empty.
+  if (drain->verifiedManifest) {
+    if (!binding) return makeError(StatusCode::kDataCorruption, "publication proof lost its operation binding");
+    RETURN_ON_ERROR(proofMatches(*drain->verifiedManifest, drain->verifiedContentSha256, reservation, *binding));
+  }
+  return Void{};
+}
 
 Result<EcVerifiedDrainAck> EcVerifiedDrainAck::verify(const storage::EcScopeControlKey &key,
                                                       const EcV2DrainRecord &record,

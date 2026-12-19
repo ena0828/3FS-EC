@@ -5,6 +5,7 @@
 
 #include "common/kv/KeyPrefix.h"
 #include "meta/store/EcV2GcCatalog.h"
+#include "meta/store/EcV2MutationObservation.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -185,6 +186,35 @@ Result<Void> validateOperationBinding(const EcV2OperationBinding &binding,
     return makeError(StatusCode::kDataCorruption, "V2 operation endpoint digest differs");
   return Void{};
 }
+
+Result<Void> matchesReserved(const EcV2AllocationBinding &allocation, const EcV2ReservedAllocation &reserved) {
+  if (!serde::equals(allocation.fragment.identity, reserved.identity) ||
+      allocation.fragment.operation != reserved.operation || allocation.endpoint() != reserved.endpoint ||
+      !sameOwner(allocation.writer, reserved.writer))
+    return makeError(StatusCode::kDataCorruption, "binding allocation differs from original reservation");
+  return Void{};
+}
+
+CoTryTask<Void> checkBoundAllocations(Tx &txn, const EcV2OperationBinding &binding) {
+  for (const auto &allocation : binding.allocations) {
+    auto current = co_await EcV2BindingCatalog::getAllocationBinding(txn, allocation.fragment.identity);
+    CO_RETURN_ON_ERROR(current);
+    if (*current != allocation)
+      co_return makeError(StatusCode::kDataCorruption, "V2 operation lost immutable allocation binding");
+  }
+  co_return Void{};
+}
+
+// A helper plan can only be committed after Bind. Direct repairs can have
+// bindings without a plan. An issuance sequence alone is inconclusive.
+CoTryTask<Void> checkNoBoundPlan(Tx &txn, const EcMutationIntent &intent) {
+  if (intent.kind == EcMutationKind::Repair) {
+    auto plan = co_await txn.get(idKey(KeyPrefix::EcV2RepairPlan, intent.object.incarnation, intent.operation));
+    CO_RETURN_ON_ERROR(plan);
+    if (*plan) co_return makeError(StatusCode::kDataCorruption, "V2 repair plan lost its operation binding");
+  }
+  co_return Void{};
+}
 }  // namespace
 
 CoTryTask<std::optional<EcV2ObjectMode>> EcV2BindingCatalog::getObjectMode(Tx &txn, const EcObjectRef &object) {
@@ -305,6 +335,10 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
   next.generation = op->candidate.generation;
   next.revision = op->candidate.revision;
   next.allocations = allocations;
+  const auto operationKey = idKey(KeyPrefix::EcV2Operation, object.incarnation, op->intent.operation);
+  auto bound = co_await load<EcV2OperationBinding>(txn, operationKey);
+  CO_RETURN_ON_ERROR(bound);
+  if (!*bound) CO_RETURN_ON_ERROR(co_await checkNoBoundPlan(txn, op->intent));
   if (op->intent.kind == EcMutationKind::Repair) {
     auto base = co_await EcCatalog::getManifest(txn, object, op->intent.stripe, op->intent.expectedRevision);
     CO_RETURN_ON_ERROR(base);
@@ -327,10 +361,15 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
     CO_RETURN_ON_ERROR(key);
     auto previous = co_await load<EcV2AllocationBinding>(txn, *key);
     CO_RETURN_ON_ERROR(previous);
+    // ECVO and every replacement ECVA are committed atomically. A retry
+    // cannot fill a hole or adopt an orphan, even with identical input.
+    const bool replacement = op->intent.replacementMask & (1u << i);
+    if (replacement && previous->has_value() != bound->has_value())
+      co_return makeError(StatusCode::kDataCorruption, "V2 replacement and operation binding disagree");
     if (*previous) {
       if (**previous != allocations[i])
         co_return makeError(StatusCode::kTokenMismatch, "V2 allocation cannot change physical instance or descriptor");
-    } else if (!(op->intent.replacementMask & (1u << i))) {
+    } else if (!replacement) {
       co_return makeError(StatusCode::kNotImplemented, "healthy V1 fragments cannot be upgraded during repair");
     }
   }
@@ -338,12 +377,9 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
   CO_RETURN_ON_ERROR(digest);
   next.operationEndpoints.digest = *digest;
   CO_RETURN_ON_ERROR(validateOperationBinding(next, *op, *file));
-  const auto key = idKey(KeyPrefix::EcV2Operation, object.incarnation, op->intent.operation);
-  auto previous = co_await load<EcV2OperationBinding>(txn, key);
-  CO_RETURN_ON_ERROR(previous);
-  if (*previous) {
-    if (!same(**previous, next)) co_return makeError(StatusCode::kTokenMismatch, "V2 operation binding is immutable");
-    co_return **previous;
+  if (*bound) {
+    if (!same(**bound, next)) co_return makeError(StatusCode::kTokenMismatch, "V2 operation binding is immutable");
+    co_return **bound;
   }
   // All validation precedes writes. The transaction still must be discarded
   // if any later KV operation fails; no partial side-table commit is valid.
@@ -353,7 +389,7 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::bindPreparing(Tx &txn,
     CO_RETURN_ON_ERROR(packed);
     CO_RETURN_ON_ERROR(co_await store(txn, *packed, allocations[i]));
   }
-  CO_RETURN_ON_ERROR(co_await store(txn, key, next));
+  CO_RETURN_ON_ERROR(co_await store(txn, operationKey, next));
   co_return next;
 }
 
@@ -372,13 +408,56 @@ CoTryTask<EcV2OperationBinding> EcV2BindingCatalog::getOperationBinding(Tx &txn,
   auto file = co_await EcCatalog::getObject(txn, object);
   CO_RETURN_ON_ERROR(file);
   CO_RETURN_ON_ERROR(validateOperationBinding(**binding, *op, *file));
-  for (const auto &allocation : (**binding).allocations) {
-    auto current = co_await getAllocationBinding(txn, allocation.fragment.identity);
-    CO_RETURN_ON_ERROR(current);
-    if (*current != allocation)
-      co_return makeError(StatusCode::kDataCorruption, "V2 operation lost immutable allocation binding");
-  }
+  CO_RETURN_ON_ERROR(co_await checkBoundAllocations(txn, **binding));
   co_return **binding;
+}
+
+CoTryTask<Void> EcV2MutationObservation::readBindings(Tx &txn) {
+  const auto &intent = record.intent;
+  if (record.state != EcOperationState::Published && record.candidate != reservation.original.candidate)
+    co_return makeError(StatusCode::kDataCorruption, "V2 candidate changed before publication");
+  const auto key = idKey(KeyPrefix::EcV2Operation, intent.object.incarnation, intent.operation);
+  auto binding = co_await load<EcV2OperationBinding>(txn, key);
+  CO_RETURN_ON_ERROR(binding);
+  if (drain) CO_RETURN_ON_ERROR(checkDrain(*binding));
+  if (*binding) {
+    CO_RETURN_ON_ERROR(validateOperationBinding(**binding, record, object));
+    if (!same((**binding).operationEndpoints, reservation.operationEndpoints))
+      co_return makeError(StatusCode::kDataCorruption, "binding endpoint set differs from original reservation");
+    for (size_t i = 0; i != reservation.candidates.size(); ++i)
+      CO_RETURN_ON_ERROR(matchesReserved((**binding).allocations[i], reservation.candidates[i]));
+    auto checked = co_await checkBoundAllocations(txn, **binding);
+    if (!checked && checked.error().code() == StatusCode::kNotImplemented)
+      co_return makeError(StatusCode::kDataCorruption, "existing operation binding lost a dependent allocation");
+    CO_RETURN_ON_ERROR(checked);
+    allocations = std::move((**binding).allocations);
+    co_return Void{};
+  }
+
+  CO_RETURN_ON_ERROR(validReservation(record, object));
+  if (record.state == EcOperationState::Published)
+    co_return makeError(StatusCode::kDataCorruption, "published mutation lost its operation binding");
+  CO_RETURN_ON_ERROR(co_await checkNoBoundPlan(txn, intent));
+  // Before Bind, each repair survivor still belongs to its original writer.
+  // Check absence for new slots with normal conflict reads in this same txn.
+  for (size_t i = 0; i != reservation.candidates.size(); ++i) {
+    const auto &reserved = reservation.candidates[i];
+    auto packed = allocationKey(reserved.identity);
+    CO_RETURN_ON_ERROR(packed);
+    auto current = co_await load<EcV2AllocationBinding>(txn, *packed);
+    CO_RETURN_ON_ERROR(current);
+    if (intent.replacementMask & (1u << i)) {
+      if (*current) co_return makeError(StatusCode::kDataCorruption, "unbound V2 operation has a new allocation");
+      continue;
+    }
+    if (!*current) co_return makeError(StatusCode::kDataCorruption, "unbound V2 repair lost an inherited allocation");
+    CO_RETURN_ON_ERROR(matchesReserved(**current, reserved));
+    CO_RETURN_ON_ERROR(matchesFragment(**current, intent.object, record.candidate.fragments[i], true));
+    const auto &descriptor = (**current).fragment.integrity;
+    if (descriptor.wholeLength != object.shardBytes || descriptor.wholeCrc32c != intent.fragmentCrc32c[i])
+      co_return makeError(StatusCode::kDataCorruption, "inherited allocation differs from the repair intent");
+  }
+  co_return Void{};
 }
 
 CoTryTask<EcV2PinnedRead> EcV2BindingCatalog::acquireRead(Tx &txn,
