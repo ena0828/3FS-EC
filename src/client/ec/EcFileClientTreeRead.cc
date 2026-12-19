@@ -6,15 +6,11 @@
 
 namespace hf3fs::client::ec::detail {
 namespace {
-bool same(const auto &a, const auto &b) {
-  const auto left = serde::serialize(a), right = serde::serialize(b);
-  return std::string_view(left) == std::string_view(right);
-}
 Result<Void> validateTreeRun(const EcFileClientCore &core, const EcTreeReadJournal &j) {
   RETURN_ON_ERROR(j.record().validate());
   if (j.poisoned())
     return makeError(StatusCode::kIOError, "tree journal needs explicit resume after persistence failure");
-  if (!same(j.record().intent.owner, core.owner))
+  if (!serde::equals(j.record().intent.owner, core.owner))
     return makeError(MetaCode::kNoPermission, "tree range differs from actual authenticated owner");
   return Void{};
 }
@@ -63,7 +59,7 @@ Result<meta::EcTreeReadRecord> rememberTree(EcTreeReadJournal &j,
 Result<Void> validateRead(const meta::EcTreeReadRecord &record, size_t index, const meta::AcquireEcReadV2Rsp &read) {
   if (index >= record.stripeCount) return makeError(StatusCode::kInvalidArg);
   const auto &s = record.stripes[index];
-  if (s.slot.kind != meta::EcTreeSlotKind::Data || !s.snapshot || !same(read.snapshot, *s.snapshot) ||
+  if (s.slot.kind != meta::EcTreeSlotKind::Data || !s.snapshot || !serde::equals(read.snapshot, *s.snapshot) ||
       read.manifest.object != record.intent.selection.object || read.manifest.stripe != s.slot.stripe ||
       read.manifest.revision != s.slot.revision || read.manifest.generation != s.slot.generation ||
       read.manifest.logicalLength != s.slot.logicalLength || read.contentSha256 != s.slot.contentSha256)
@@ -201,7 +197,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       if (!part)
         error = std::move(part.error());
       else if ((control.verifyWholeStripe && !part->verifiedWholeStripe) ||
-               !same(part->pinned.snapshot, *entry.snapshot) ||
+               !serde::equals(part->pinned.snapshot, *entry.snapshot) ||
                !part->logicalData.empty() || range->stagedBytes != range->length ||
                range->stagingOffset != copied || range->staging.size() != fixed->readableLength ||
                part->contentSha256 != entry.slot.contentSha256)

@@ -1,14 +1,20 @@
 #include <algorithm>
 #include <set>
+#include <type_traits>
 
 #include "EcTreeReadJournal.h"
 #include "fbs/storage/EcScopeControl.h"
 
 namespace hf3fs::client::ec {
 namespace {
-bool same(const auto &a, const auto &b) {
-  const auto left = serde::serialize(a), right = serde::serialize(b);
-  return std::string_view(left) == std::string_view(right);
+bool sameStripe(const meta::EcTreeReadStripe &a, const meta::EcTreeReadStripe &b) {
+  // EcV2ReadEndpoint::operator== explicitly compares identity, operation and endpoint.
+  static_assert(serde::count<meta::EcV2ReadEndpoint>() == 3);
+  // The optional pin has no operator==. Compare both its presence and every field.
+  const auto &[leftSlot, leftPin] = a;
+  const auto &[rightSlot, rightPin] = b;
+  return serde::equals(leftSlot, rightSlot) && leftPin.has_value() == rightPin.has_value() &&
+         (!leftPin || serde::equals(*leftPin, *rightPin));
 }
 Result<Void> invalid(const char *s) { return makeError(StatusCode::kInvalidFormat, s); }
 constexpr size_t maximumBytes = 160u << 10;
@@ -36,7 +42,7 @@ Result<Void> EcTreeReadRun::validate() const {
       session.version != 1 || session.session.is_nil() || session.openRequest.is_nil() || session.birth.is_nil() ||
       !(session.rights & meta::kEcSessionRead) || (session.rights & ~(meta::kEcSessionRead | meta::kEcSessionWrite)) ||
       intent.version != meta::kEcFileTreeVersion || intent.session != session.session ||
-      !same(intent.owner, session.owner) || intent.selection.object != session.object)
+      !serde::equals(intent.owner, session.owner) || intent.selection.object != session.object)
     return invalid("tree read requires the fixed accepted READ session");
   meta::EcManifestLayoutV1 layout;
   layout.incarnation = session.object.incarnation;
@@ -90,7 +96,7 @@ Result<Void> validateEcTreeReadSnapshot(const EcTreeReadRun &r, const meta::EcTr
   RETURN_ON_ERROR(r.validate());
   CHECK_RESULT(plan, planEcFileRead(r.shardBytes, r.intent.selection.offset, r.intent.selection.length));
   CHECK_RESULT(clipped, clipEcFileRead(plan, s.root.visibleLength));
-  if (s.version != meta::kEcFileTreeVersion || !same(s.intent, r.intent) ||
+  if (s.version != meta::kEcFileTreeVersion || !serde::equals(s.intent, r.intent) ||
       s.root.version != meta::kEcFileTreeVersion || s.root.object != r.session.object ||
       s.root.birth != r.session.birth || !s.root.sequence || !s.root.epoch || s.shardBytes != r.shardBytes ||
       s.readableLength != clipped.length || s.stripeCount != clipped.count ||
@@ -102,7 +108,7 @@ Result<Void> validateEcTreeReadSnapshot(const EcTreeReadRun &r, const meta::EcTr
     const auto &entry = s.stripes[n];
     const bool data = n < s.stripeCount && entry.slot.kind == meta::EcTreeSlotKind::Data;
     if (n >= s.stripeCount) {
-      if (!same(entry, meta::EcTreeReadStripe{})) return invalid("unused tree snapshot slot nonzero");
+      if (!sameStripe(entry, meta::EcTreeReadStripe{})) return invalid("unused tree snapshot slot nonzero");
     } else {
       if (entry.slot.stripe != r.intent.selection.pins[n].stripe) return invalid("tree slot stripe changed");
       if (data) {
@@ -114,7 +120,7 @@ Result<Void> validateEcTreeReadSnapshot(const EcTreeReadRun &r, const meta::EcTr
           return invalid("invalid Data tree snapshot");
         const auto &pin = *entry.snapshot;
         if (pin.version != meta::kEcBindingCatalogVersion || pin.object != r.session.object ||
-            !same(pin.owner, r.session.owner) || pin.pin != r.intent.selection.pins[n].pin ||
+            !serde::equals(pin.owner, r.session.owner) || pin.pin != r.intent.selection.pins[n].pin ||
             pin.stripe != entry.slot.stripe || pin.revision != entry.slot.revision ||
             pin.generation != entry.slot.generation)
           return invalid("Data source pin differs");
@@ -138,7 +144,7 @@ Result<Void> validateEcTreeReadSnapshot(const EcTreeReadRun &r, const meta::EcTr
       } else {
         meta::EcTreeSlot zero;
         zero.stripe = entry.slot.stripe;
-        if (entry.snapshot || !same(entry.slot, zero)) return invalid("Zero slot contains Data state");
+        if (entry.snapshot || !serde::equals(entry.slot, zero)) return invalid("Zero slot contains Data state");
       }
     }
     const auto expected = (s.state != meta::EcTreeReadState::Active && data) ? r.revocations[n] : Uuid::zero();
@@ -147,12 +153,23 @@ Result<Void> validateEcTreeReadSnapshot(const EcTreeReadRun &r, const meta::EcTr
   return Void{};
 }
 Result<Void> sameEcTreeReadSnapshot(const meta::EcTreeReadRecord &a, const meta::EcTreeReadRecord &b) {
-  auto left = a, right = b;
-  left.state = right.state = meta::EcTreeReadState::Active;
-  left.closeAuthority = right.closeAuthority = Uuid::zero();
-  left.revocations = {};
-  right.revocations = {};
-  if (!same(left, right)) return invalid("fixed tree range root/slots changed");
+  // Only the three release fields may change. Compare all eight slots, including
+  // those outside stripeCount. New reflected fields are immutable by default.
+  const bool fixed = refl::Helper::iterate<meta::EcTreeReadRecord>([&](auto field) {
+    if constexpr (field.name == "state" || field.name == "closeAuthority" || field.name == "revocations") {
+      return true;
+    } else {
+      const auto &left = a.*field.getter;
+      const auto &right = b.*field.getter;
+      if constexpr (field.name == "stripes")
+        return std::equal(left.begin(), left.end(), right.begin(), sameStripe);
+      else if constexpr (serde::SerdeType<std::decay_t<decltype(left)>>)
+        return serde::equals(left, right);
+      else
+        return left == right;
+    }
+  });
+  if (!fixed) return invalid("fixed tree range root/slots changed");
   if (static_cast<uint8_t>(b.state) < static_cast<uint8_t>(a.state) ||
       (!a.closeAuthority.is_nil() && a.closeAuthority != b.closeAuthority))
     return invalid("tree range state regressed");

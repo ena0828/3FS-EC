@@ -993,6 +993,71 @@ TEST_F(TestEcFlatReadClient, JoinsCancelledReadBeforeRetryAndRelease) {
   EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
 }
 
+TEST_F(TestEcTreeReadClient, FixedSnapshotComparisonMatchesCanonicalWire) {
+  ASSERT_NO_FATAL_FAILURE(create(0, 8, 19));
+  ASSERT_NO_FATAL_FAILURE(installData());
+  const auto &original = calls_->record;
+  // Use the original normalized wire comparison as an independent oracle.
+  auto check = [](const auto &before, const auto &after, bool expected) {
+    auto left = before, right = after;
+    left.state = right.state = meta::EcTreeReadState::Active;
+    left.closeAuthority = right.closeAuthority = Uuid::zero();
+    left.revocations = right.revocations = {};
+    const bool accepted = sameBytes(left, right) && before.state <= after.state &&
+                          (before.closeAuthority.is_nil() || before.closeAuthority == after.closeAuthority);
+    EXPECT_EQ(accepted, expected);
+    EXPECT_EQ(bool(sameEcTreeReadSnapshot(before, after)), accepted);
+  };
+  auto reject = [&](auto change) {
+    auto candidate = original;
+    change(candidate);
+    check(original, candidate, false);
+  };
+  check(original, original, true);
+  reject([](auto &r) { ++r.version; });
+  reject([](auto &r) { r.intent.owner.client = Uuid::zero(); });
+  reject([](auto &r) { ++r.intent.selection.pins.back().stripe; });
+  reject([](auto &r) { ++r.root.epoch; });
+  reject([](auto &r) { ++r.shardBytes; });
+  reject([](auto &r) { ++r.readableLength; });
+  reject([](auto &r) { ++r.stripeCount; });
+  reject([](auto &r) { r.stripes[0].snapshot.reset(); });
+  reject([](auto &r) { r.stripes[0].snapshot->owner.uid = flat::Uid(0); });
+  reject([](auto &r) { r.stripes[0].snapshot->endpointSetDigest.back() ^= 1; });
+  for (size_t i = 0; i < original.stripes.size(); ++i) {
+    SCOPED_TRACE(i);
+    reject([i](auto &r) { r.stripes[i].slot.contentSha256.back() ^= 1; });
+  }
+  reject([](auto &r) { r.stripes.back().snapshot.emplace(); });
+  for (size_t i = 0; i < original.stripes[0].snapshot->endpoints.size(); ++i) {
+    SCOPED_TRACE(i);
+    reject([i](auto &r) { ++r.stripes[0].snapshot->endpoints[i].identity.generation; });
+    reject([i](auto &r) { r.stripes[0].snapshot->endpoints[i].operation = Uuid::zero(); });
+    reject([i](auto &r) { r.stripes[0].snapshot->endpoints[i].endpoint.targetIncarnation = Uuid::zero(); });
+  }
+
+  auto closing = original;
+  closing.state = meta::EcTreeReadState::Closing;
+  closing.closeAuthority = journal_->record().releaseRequest;
+  closing.revocations[0] = journal_->record().revocations[0];
+  auto released = closing;
+  released.state = meta::EcTreeReadState::Released;
+  check(original, closing, true);
+  check(closing, closing, true);
+  check(closing, released, true);
+  check(original, released, true);
+  check(released, closing, false);
+  check(closing, original, false);
+  auto changed = released;
+  changed.closeAuthority = journal_->record().queryRequest;
+  check(closing, changed, false);
+  changed = released;
+  changed.revocations.back() = journal_->record().queryRequest;
+  check(closing, changed, true);  // Identity comparison excludes revocations; snapshot validation checks them.
+  ASSERT_OK(validateEcTreeReadSnapshot(journal_->record(), released));
+  EXPECT_FALSE(validateEcTreeReadSnapshot(journal_->record(), changed));
+}
+
 TEST_F(TestEcTreeReadClient, ReadAndReleasePersistSixBoundariesAndRetireEveryPrefix) {
   using State = meta::EcTreeReadState;
   create(0, 80, 80);
