@@ -303,6 +303,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcFileTree.RealFdbSourceReleaseReusesOnlyValidatedHolds",
             "TestEcFileNativeRepair.IssuedRepairRequiresItsOriginalExecutionBeforeRetryOrRelease",
             "TestEcFileNativeRepair.UnreservedRepairRequiresAbortedParentReleasedSourceAndMissingExecution",
+            "TestEcFileNativeRepair.StopsBeforeNewMutationsAfterCancellation",
             "TestEcFileNativeRepair.ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit",
             "TestEcFileNativeRepair.HealthyCopyPendingIntentResumesSameJournalAfterEngineReopen",
             "TestEcFileNativeRepair.ProbesPreservePartialWritesAndReconcileUncertainReservations",

@@ -349,6 +349,7 @@ CoTryTask<Void> EcFileRepairClient::transfer(meta::EcFileRepairAccess a,
                                            uint32_t healthyCopyWindow, EcClientSourceOrder sourceOrder,
                                            std::optional<EcHelperDirectDelegation> direct, bool reusePrefix,
                                            EcClientAppendPolicy appendPolicy) {
+  CO_RETURN_ON_ERROR(active(c));
   if ((r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) != direct.has_value())
     co_return makeError(StatusCode::kTokenMismatch);
   // Keep the exact plan validated against the accepted record and delegation.
@@ -534,6 +535,14 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
          (appendPolicy != EcClientAppendPolicy::WriteFirst || sourceOrder != EcClientSourceOrder::BlockFirst)))
       return fail(Status(StatusCode::kInvalidArg));
     auto state = j.latest().value_or(EcTreeRepairState{});
+    // A previous RPC or journal fsync may have consumed the remaining time.
+    // Stop only new calls. Always process and journal an already returned
+    // reply, even when cancellation raced a committed mutation.
+    auto dispatch = [&](EcRepairPoint point, auto call) -> decltype(call()) {
+      if (auto ready = active(c); !ready) return makeError(std::move(ready.error()));
+      if (point != EcRepairPoint::Query) invoked = true;
+      return observeResult(metrics, point, call, true);
+    };
     auto remember = [&](const auto &rsp, Uuid id) -> Result<Void> {
       if (rsp.requestId != id) return makeError(StatusCode::kTokenMismatch);
       state.issued = state.issued || rsp.progress.record.has_value();
@@ -547,8 +556,7 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     };
     meta::QueryEcFileRepairReq q;
     request(q, r, r.queryRequest);
-    auto observed = observeResult(
-        metrics, EcRepairPoint::Query, [&] { return blockingWait(meta_->queryEcFileRepair(std::move(q))); }, true);
+    auto observed = dispatch(EcRepairPoint::Query, [&] { return blockingWait(meta_->queryEcFileRepair(std::move(q))); });
     if (!observed) return fail(std::move(observed.error()));
     ok = remember(*observed, r.queryRequest);
     if (!ok) return fail(std::move(ok.error()));
@@ -559,23 +567,24 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
       request(close, r, r.closeRequest);
       close.outputRevocation = r.outputRevocation;
       close.sourceRevocation = r.sourceRevocation;
-      invoked = true;
-      auto closed = observeResult(
-          metrics, EcRepairPoint::CloseDebt, [&] { return blockingWait(meta_->closeEcFileRepairDebt(std::move(close))); }, true);
+      auto closed = dispatch(EcRepairPoint::CloseDebt,
+                             [&] { return blockingWait(meta_->closeEcFileRepairDebt(std::move(close))); });
       if (!closed) return fail(std::move(closed.error()));
       ok = remember(*closed, r.closeRequest);
       if (!ok) return fail(std::move(ok.error()));
       return finish();
     }
     if (!state.progress.record) {
+      // Avoid recording an intention to send Begin if already stopped.
+      // dispatch checks again after the write-ahead record is durable.
+      if (auto ready = active(c); !ready) return fail(std::move(ready.error()));
       state.issued = true;
       ok = observeResult(metrics, EcRepairPoint::Journal, [&] { return j.append(state); });
       if (!ok) return fail(std::move(ok.error()));
       meta::BeginEcFileRepairReq begin;
       request(begin, r, r.intent.request);
-      invoked = true;
-      auto accepted = observeResult(
-          metrics, EcRepairPoint::Begin, [&] { return blockingWait(meta_->beginEcFileRepair(std::move(begin))); }, true);
+      auto accepted = dispatch(EcRepairPoint::Begin,
+                               [&] { return blockingWait(meta_->beginEcFileRepair(std::move(begin))); });
       if (!accepted) return fail(std::move(accepted.error()));
       ok = remember(*accepted, r.intent.request);
       if (!ok) return fail(std::move(ok.error()));
@@ -595,11 +604,10 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
       std::optional<meta::EcSharedFileRepairAccess> access;
       std::optional<std::array<EcHelperCapability, 10>> helpers;
       std::optional<EcHelperDirectDelegation> direct;
-      invoked = true;
       auto prepare = [&](auto req, auto method, auto takeAccess) -> Result<Void> {
         request(req, r, r.prepareRequest);
-        auto response = observeResult(metrics, EcRepairPoint::Prepare,
-            [&] { return blockingWait((meta_.get()->*method)(std::move(req))); }, true);
+        auto response = dispatch(EcRepairPoint::Prepare,
+                                 [&] { return blockingWait((meta_.get()->*method)(std::move(req))); });
         if (!response) return makeError(std::move(response.error()));
         RETURN_ON_ERROR(remember(*response, r.prepareRequest));
         if (response->access) takeAccess(std::move(*response->access));
@@ -631,12 +639,11 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     } else if (!state.dataComplete && !state.progress.outputClosing) {
       std::optional<meta::EcFileRepairAccess> access;
       std::optional<EcHelperDirectDelegation> direct;
-      invoked = true;
       if (r.intent.mode == meta::EcFileRepairMode::HelperChainDirect) {
         meta::PrepareEcFileRepairDirectReq prepare;
         request(prepare, r, r.prepareRequest);
-        auto response = observeResult(metrics, EcRepairPoint::Prepare,
-            [&] { return blockingWait(meta_->prepareEcFileRepairDirect(std::move(prepare))); }, true);
+        auto response = dispatch(EcRepairPoint::Prepare,
+                                 [&] { return blockingWait(meta_->prepareEcFileRepairDirect(std::move(prepare))); });
         if (!response) return fail(std::move(response.error()));
         ok = remember(*response, r.prepareRequest);
         if (!ok) return fail(std::move(ok.error()));
@@ -649,8 +656,8 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
         meta::AdvanceEcFileRepairReq prepare;
         request(prepare, r, r.prepareRequest);
         prepare.action = meta::EcFileRepairAdvance::Prepare;
-        auto response = observeResult(metrics, EcRepairPoint::Prepare,
-            [&] { return blockingWait(meta_->advanceEcFileRepair(std::move(prepare))); }, true);
+        auto response = dispatch(EcRepairPoint::Prepare,
+                                 [&] { return blockingWait(meta_->advanceEcFileRepair(std::move(prepare))); });
         if (!response) return fail(std::move(response.error()));
         ok = remember(*response, r.prepareRequest);
         if (!ok) return fail(std::move(ok.error()));
@@ -678,9 +685,8 @@ EcTreeRepairOutcome EcFileRepairClient::execute(EcTreeRepairJournal &j,
     meta::AdvanceEcFileRepairReq publish;
     request(publish, r, r.publishRequest);
     publish.action = meta::EcFileRepairAdvance::Publish;
-    invoked = true;
-    auto result = observeResult(
-        metrics, EcRepairPoint::Publish, [&] { return blockingWait(meta_->advanceEcFileRepair(std::move(publish))); }, true);
+    auto result = dispatch(EcRepairPoint::Publish,
+                           [&] { return blockingWait(meta_->advanceEcFileRepair(std::move(publish))); });
     if (!result) return fail(std::move(result.error()));
     ok = remember(*result, r.publishRequest);
     if (!ok) return fail(std::move(ok.error()));

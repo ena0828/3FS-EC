@@ -171,8 +171,8 @@ struct PublishReplyDrop {
   Uuid ownerBeginArmed = Uuid::zero(), ownerQueryArmed = Uuid::zero();
   size_t ownerBeginCalls = 0, ownerQueryCalls = 0;
   std::optional<EcV2MutationRsp> ownerBeginCommitted;
-  // Stop the caller after a real Query or Begin has completed, but before
-  // its reply can trigger the next file repair RPC.
+  // Stop the caller after the real operation completes, before it receives
+  // the reply and decides whether to dispatch another repair phase.
   Uuid stopRepairReply = Uuid::zero();
   std::shared_ptr<CancellationSource> repairCancellation;
   SteadyClock::time_point repairDeadline{};
@@ -315,6 +315,17 @@ class DropPublishMetaService : public MetaSerdeService {
   }
   CoTryTask<EcFileRepairRsp> beginEcFileRepair(serde::CallContext &ctx, const BeginEcFileRepairReq &req) {
     auto response = co_await MetaSerdeService::beginEcFileRepair(ctx, req);
+    if (response) co_await fault_.stopAfterRepair(req.uuid);
+    co_return response;
+  }
+  CoTryTask<PrepareEcSharedFileRepairRsp> prepareEcSharedFileRepair(serde::CallContext &ctx,
+                                                                    const PrepareEcSharedFileRepairReq &req) {
+    auto response = co_await MetaSerdeService::prepareEcSharedFileRepair(ctx, req);
+    if (response) co_await fault_.stopAfterRepair(req.uuid);
+    co_return response;
+  }
+  CoTryTask<EcFileRepairRsp> advanceEcFileRepair(serde::CallContext &ctx, const AdvanceEcFileRepairReq &req) {
+    auto response = co_await MetaSerdeService::advanceEcFileRepair(ctx, req);
     if (response) co_await fault_.stopAfterRepair(req.uuid);
     co_return response;
   }

@@ -587,12 +587,61 @@ TEST_F(TestEcFileNativeRepair, StopsBeforeNewMutationsAfterCancellation) {
     // Planned alone does not distinguish a prior issuance from a bare Begin.
     ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs)), MetaCode::kNotFound);
   }
-  const auto repaired = (*client)->repair(**journal, ctl(), true);
-  ASSERT_FALSE(repaired.failure);
-  ASSERT_TRUE(repaired.progress.record);
-  EXPECT_EQ(repaired.progress.record->state, EcFileRepairState::Published);
-  EXPECT_EQ(repaired.metrics.at(EcRepairPoint::Begin).entered, 0u);
-  ASSERT_OK(blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs)));
+  auto cancelOnReply = [&](Uuid requestId) {
+    auto control = ctl();
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.stopRepairReply = requestId;
+    replyDrop_.repairCancellation = std::make_shared<CancellationSource>();
+    control.cancellation = replyDrop_.repairCancellation->getToken();
+    return control;
+  };
+  // Prepare has already reserved physical output. Persist the response
+  // without starting the transfer, then reopen and repair that same target.
+  const auto prepared = (*client)->repair(**journal, cancelOnReply(run->prepareRequest), true);
+  ASSERT_TRUE(prepared.failure);
+  EXPECT_EQ(prepared.failure->code(), StorageClientCode::kRequestCanceled);
+  EXPECT_TRUE(prepared.metrics.cancellationRequested);
+  EXPECT_TRUE(prepared.revalidated);
+  EXPECT_EQ(prepared.metrics.at(EcRepairPoint::Prepare).succeeded, 1u);
+  EXPECT_EQ(prepared.metrics.at(EcRepairPoint::SelectedRepair).entered, 0u);
+  EXPECT_EQ(prepared.metrics.at(EcRepairPoint::Publish).entered, 0u);
+  for (const auto &method : prepared.metrics.storageRpc.methods) EXPECT_EQ(method.entered, 0u);
+  auto reserved = blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs));
+  ASSERT_OK(reserved);
+  EXPECT_EQ(reserved->observation.state, EcSharedRepairOutputState::Issued);
+  journal->reset();
+  journal = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(journal);
+  ASSERT_TRUE((*journal)->latest());
+  EXPECT_FALSE((*journal)->latest()->dataComplete);
+  EXPECT_EQ(serde::serialize((*journal)->latest()->progress), serde::serialize(prepared.progress));
+
+  // Once Publish returns its commit, a simultaneous cancellation must still
+  // produce durable Published evidence. Replay must only query this repair.
+  const auto published = (*client)->repair(**journal, cancelOnReply(run->publishRequest), true);
+  ASSERT_FALSE(published.failure);
+  EXPECT_TRUE(published.metrics.cancellationRequested);
+  EXPECT_EQ(published.metrics.at(EcRepairPoint::Begin).entered, 0u);
+  EXPECT_EQ(published.metrics.at(EcRepairPoint::Publish).succeeded, 1u);
+  ASSERT_TRUE(published.progress.record);
+  EXPECT_EQ(published.progress.record->state, EcFileRepairState::Published);
+  auto committed = blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs));
+  ASSERT_OK(committed);
+  EXPECT_EQ(committed->observation.state, EcSharedRepairOutputState::Published);
+  EXPECT_EQ(serde::serialize(committed->observation.first), serde::serialize(reserved->observation.first));
+  journal->reset();
+  journal = EcTreeRepairJournal::resume(path);
+  ASSERT_OK(journal);
+  ASSERT_TRUE((*journal)->latest());
+  EXPECT_TRUE((*journal)->latest()->dataComplete);
+  EXPECT_EQ(serde::serialize((*journal)->latest()->progress), serde::serialize(published.progress));
+  const auto replay = (*client)->repair(**journal, ctl(), true);
+  ASSERT_FALSE(replay.failure);
+  EXPECT_EQ(serde::serialize(replay.progress), serde::serialize(published.progress));
+  EXPECT_EQ(replay.metrics.at(EcRepairPoint::Query).succeeded, 1u);
+  for (auto point : {EcRepairPoint::Begin, EcRepairPoint::Prepare, EcRepairPoint::Publish})
+    EXPECT_EQ(replay.metrics.at(point).entered, 0u);
+  for (const auto &method : replay.metrics.storageRpc.methods) EXPECT_EQ(method.entered, 0u);
   const auto closed = (*client)->closeDebt(**journal, ctl());
   ASSERT_FALSE(closed.failure);
   EXPECT_TRUE(closed.progress.outputDrained);
