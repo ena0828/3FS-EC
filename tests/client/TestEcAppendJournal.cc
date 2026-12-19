@@ -1,4 +1,5 @@
 #include <array>
+#include <cerrno>
 #include <filesystem>
 #include <folly/experimental/TestUtil.h>
 #include <fstream>
@@ -6,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <thread>
+#include <utility>
 
 #include "client/ec/EcAppendJournal.h"
 #include "client/ec/EcFileAppendClient.h"
@@ -14,12 +16,58 @@
 #include "tests/FakeMgmtdClient.h"
 #include "tests/GtestHelpers.h"
 
+extern "C" int __real_fsync(int);
+
 namespace hf3fs::client::ec {
 namespace {
+// Test-executable-only interception, armed after creating the journal.
+// The synchronous append runs on the arming thread. Other threads pass through.
+struct JournalSyncStop {
+  dev_t device;
+  ino_t inode;
+  CancellationSource &stop;
+  size_t captures = 0;
+  size_t interceptionErrors = 0;
+};
+thread_local JournalSyncStop *journalSyncStop = nullptr;
+class ScopedJournalSyncStop {
+ public:
+  explicit ScopedJournalSyncStop(JournalSyncStop &stop)
+      : previous_(std::exchange(journalSyncStop, &stop)) {}
+  ~ScopedJournalSyncStop() { journalSyncStop = previous_; }
+  ScopedJournalSyncStop(const ScopedJournalSyncStop &) = delete;
+  ScopedJournalSyncStop &operator=(const ScopedJournalSyncStop &) = delete;
+
+ private:
+  JournalSyncStop *previous_;
+};
+int syncJournalAndCancel(int fd) noexcept {
+  const int result = __real_fsync(fd);
+  const int saved = errno;
+  auto *stop = journalSyncStop;
+  if (stop && result == 0) {
+    struct stat info {};
+    if (::fstat(fd, &info) != 0) {
+      ++stop->interceptionErrors;
+    } else if (S_ISDIR(info.st_mode) && info.st_dev == stop->device && info.st_ino == stop->inode) {
+      // Disarm before invoking cancellation callbacks. The real fsync succeeded.
+      journalSyncStop = nullptr;
+      ++stop->captures;
+      try {
+        stop->stop.requestCancellation();
+      } catch (...) {
+        ++stop->interceptionErrors;
+      }
+    }
+  }
+  errno = saved;
+  return result;
+}
 struct AppendState {
   meta::EcFileAppendRecord record;
   Uuid query, seal;
-  size_t queries = 0, closes = 0;
+  size_t queries = 0, closes = 0, syncs = 0;
+  std::optional<meta::EcFileSyncRecord> sync;
   std::function<void()> beforeQueryReply, beforeCloseReply;
 };
 class AppendService : public meta::MockMetaService {
@@ -53,6 +101,18 @@ class AppendService : public meta::MockMetaService {
     meta::EcFilePwriteRsp rsp;
     rsp.progress.parent = state_->record.parent;
     if (state_->beforeCloseReply) state_->beforeCloseReply();
+    co_return rsp;
+  }
+
+  CoTryTask<meta::SyncEcFileSessionRsp> syncEcFileSession(serde::CallContext &,
+                                                            const meta::SyncEcFileSessionReq &r) override {
+    ++state_->syncs;
+    if (!state_->sync || r.uuid != state_->sync->intent.request ||
+        serde::serialize(r.intent) != serde::serialize(state_->sync->intent))
+      co_return makeError(StatusCode::kTokenMismatch);
+    meta::SyncEcFileSessionRsp rsp;
+    rsp.requestId = r.uuid;
+    rsp.record = *state_->sync;
     co_return rsp;
   }
 
@@ -145,6 +205,76 @@ class TestEcAppendClient : public ::testing::Test {
   std::unique_ptr<EcFileAppendClient> client_;
   std::unique_ptr<EcAppendJournal> journal_;
 };
+
+TEST_F(TestEcAppendClient, CancellationAfterSyncIntentPersistenceSendsNoBarrierAndResumes) {
+  const auto session = journal_->record().session;
+  auto run = prepareEcSync(session, "sync-stop");
+  ASSERT_OK(run);
+  auto opened = EcAppendJournal::create(path("sync"), *run);
+  ASSERT_OK(opened);
+  auto sync = std::move(*opened);
+  state_->sync.emplace();
+  state_->sync->intent = run->syncIntent;
+  state_->sync->root.object = session.intent.object;
+  state_->sync->root.birth = session.intent.birth;
+  state_->sync->root.epoch = 1;
+  state_->sync->root.sequence = 1;
+  state_->sync->sessionSequence = session.acceptedSequence;
+  const auto fixed = serde::serialize(sync->record());
+
+  struct stat directory {};
+  ASSERT_EQ(::stat(path("sync").c_str(), &directory), 0);
+  ASSERT_TRUE(S_ISDIR(directory.st_mode));
+  CancellationSource stop;
+  auto c = control();
+  c.cancellation = stop.getToken();
+  JournalSyncStop interception{directory.st_dev, directory.st_ino, stop};
+  ASSERT_EQ(journalSyncStop, nullptr);
+  ASSERT_FALSE(stop.isCancellationRequested());
+  auto stopped = [&] {
+    ScopedJournalSyncStop armed(interception);
+    return client_->fsync(*sync, c);
+  }();
+  ASSERT_EQ(interception.captures, 1u);
+  ASSERT_EQ(interception.interceptionErrors, 0u);
+  ASSERT_TRUE(stop.isCancellationRequested());
+  EXPECT_TRUE(stopped.hasError());
+  if (stopped.hasError()) {
+    EXPECT_EQ(stopped.error().code(), StorageClientCode::kRequestCanceled)
+        << stopped.error().describe();
+  }
+  EXPECT_EQ(state_->syncs, 0u);
+  EXPECT_FALSE(sync->poisoned());
+  ASSERT_TRUE(sync->latest());
+  EXPECT_TRUE(sync->latest()->issued);
+  EXPECT_FALSE(sync->latest()->synced);
+  EXPECT_EQ(sync->latest()->sequence, 0u);
+
+  sync.reset();
+  opened = EcAppendJournal::resume(path("sync"));
+  ASSERT_OK(opened);
+  sync = std::move(*opened);
+  EXPECT_EQ(serde::serialize(sync->record()), fixed);
+  ASSERT_TRUE(sync->latest());
+  EXPECT_TRUE(sync->latest()->issued);
+  EXPECT_FALSE(sync->latest()->synced);
+  EXPECT_EQ(sync->latest()->sequence, 0u);
+  auto completed = client_->fsync(*sync, control());
+  ASSERT_OK(completed);
+  EXPECT_EQ(state_->syncs, 1u);
+  EXPECT_EQ(serde::serialize(*completed), serde::serialize(*state_->sync));
+  ASSERT_TRUE(sync->latest() && sync->latest()->synced);
+  EXPECT_EQ(sync->latest()->sequence, 1u);
+
+  sync.reset();
+  opened = EcAppendJournal::resume(path("sync"));
+  ASSERT_OK(opened);
+  sync = std::move(*opened);
+  EXPECT_EQ(serde::serialize(sync->record()), fixed);
+  ASSERT_TRUE(sync->latest() && sync->latest()->synced);
+  EXPECT_EQ(serde::serialize(*sync->latest()->synced), serde::serialize(*state_->sync));
+  EXPECT_EQ(state_->syncs, 1u);
+}
 
 TEST_F(TestEcAppendClient, CancelledQueryKeepsAcceptanceWithoutClosingEmptyPrefix) {
   CancellationSource stop;
@@ -360,3 +490,8 @@ TEST(TestEcAppendJournal, ResumeRejectsUnboundOrUnsafeChildrenAndKeepsSyncStrict
   }
 }
 }  // namespace hf3fs::client::ec
+
+// GNU/lld --wrap only changes unresolved references in this opted-in test binary.
+extern "C" int __wrap_fsync(int fd) {
+  return hf3fs::client::ec::syncJournalAndCancel(fd);
+}
