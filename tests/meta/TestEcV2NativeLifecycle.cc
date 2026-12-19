@@ -171,6 +171,28 @@ struct PublishReplyDrop {
   Uuid ownerBeginArmed = Uuid::zero(), ownerQueryArmed = Uuid::zero();
   size_t ownerBeginCalls = 0, ownerQueryCalls = 0;
   std::optional<EcV2MutationRsp> ownerBeginCommitted;
+  // Stop the caller after a real Query or Begin has completed, but before
+  // its reply can trigger the next file repair RPC.
+  Uuid stopRepairReply = Uuid::zero();
+  std::shared_ptr<CancellationSource> repairCancellation;
+  SteadyClock::time_point repairDeadline{};
+  CoTask<void> stopAfterRepair(const Uuid &request) {
+    std::shared_ptr<CancellationSource> cancel;
+    SteadyClock::time_point deadline;
+    {
+      std::lock_guard lock(mutex);
+      if (request != stopRepairReply) co_return;
+      stopRepairReply = Uuid::zero();
+      cancel = std::move(repairCancellation);
+      deadline = repairDeadline;
+    }
+    if (cancel) {
+      cancel->requestCancellation();
+    } else {
+      const auto now = SteadyClock::now();
+      if (now < deadline) co_await folly::coro::sleep(std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
+    }
+  }
   // File-client recovery seam: lose a bounded number of actual committed
   // replies, including retries of that same operation. Never fabricate state.
   Uuid fileBeginDropOperation = Uuid::zero(), filePublishDropOperation = Uuid::zero();
@@ -286,6 +308,16 @@ class DropPublishMetaService : public MetaSerdeService {
     co_return response;
   }
 
+  CoTryTask<EcFileRepairRsp> queryEcFileRepair(serde::CallContext &ctx, const QueryEcFileRepairReq &req) {
+    auto response = co_await MetaSerdeService::queryEcFileRepair(ctx, req);
+    if (response) co_await fault_.stopAfterRepair(req.uuid);
+    co_return response;
+  }
+  CoTryTask<EcFileRepairRsp> beginEcFileRepair(serde::CallContext &ctx, const BeginEcFileRepairReq &req) {
+    auto response = co_await MetaSerdeService::beginEcFileRepair(ctx, req);
+    if (response) co_await fault_.stopAfterRepair(req.uuid);
+    co_return response;
+  }
   CoTryTask<EcFileRepairDirectRsp> prepareEcFileRepairDirect(
       serde::CallContext &ctx, const PrepareEcFileRepairDirectReq &req) {
     auto response = co_await MetaSerdeService::prepareEcFileRepairDirect(ctx, req);

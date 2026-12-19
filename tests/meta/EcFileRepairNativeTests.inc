@@ -505,6 +505,104 @@ TEST_F(TestEcFileNativeRepair, FullLegacyRepairJournalRecoversCommittedBeginAndC
   end.session = open.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
 }
+TEST_F(TestEcFileNativeRepair, StopsBeforeNewMutationsAfterCancellation) {
+  using namespace hf3fs::client::ec;
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "repair-stop");
+  open.shardBytes = kShardBytes;
+  open.session = Uuid::random();
+  open.rights = 3;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq write;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 17, 53), false, write));
+  opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  auto run = prepareEcTreeRepair(opened->session, opened->root, "repair-stop", 0, 1,
+                                 EcFileRepairMode::ClientPipeline, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 2,
+                                 hf3fs::client::ec::EcFileRepairLayout::Shared);
+  ASSERT_OK(run);
+  auto borrowed = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
+  auto client = EcFileRepairClient::connect(borrowed, storageClient_, mgmtd_, user_, metaClientId_.uuid);
+  ASSERT_OK(client);
+  const auto path = std::filesystem::path(traces_.path().string()) / "repair-stop";
+  auto journal = EcTreeRepairJournal::create(path, *run);
+  ASSERT_OK(journal);
+  const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
+  const auto &i = run->intent;
+  auto admin = fileOutputRequest({i.object, i.owner, i.operation, i.child, EcFileOutputOwner::Repair});
+  ASSERT_OK(admin);
+  auto outputs = request<QueryEcSharedRepairOutputsReq>();
+  outputs.user = admin->user;
+  outputs.identity = admin->identity;
+  enum class Stop { BeforeBegin, ExpireBeforeBegin, AfterBegin, BeforePrepare, BeforeClose };
+  for (auto stop : {Stop::BeforeBegin, Stop::ExpireBeforeBegin, Stop::AfterBegin, Stop::BeforePrepare, Stop::BeforeClose}) {
+    SCOPED_TRACE(int(stop));
+    const bool expired = stop == Stop::ExpireBeforeBegin;
+    const bool begin = stop == Stop::AfterBegin;
+    const bool planned = begin || stop == Stop::BeforePrepare || stop == Stop::BeforeClose;
+    auto control = ctl();
+    {
+      std::lock_guard lock(replyDrop_.mutex);
+      replyDrop_.stopRepairReply = begin ? run->intent.request : run->queryRequest;
+      if (expired) {
+        control.deadline = SteadyClock::now() + std::chrono::milliseconds(500);
+        replyDrop_.repairDeadline = control.deadline;
+      } else {
+        replyDrop_.repairCancellation = std::make_shared<CancellationSource>();
+        control.cancellation = replyDrop_.repairCancellation->getToken();
+      }
+    }
+    const auto result = stop == Stop::BeforeClose ? (*client)->closeDebt(**journal, control, true)
+                                                  : (*client)->repair(**journal, control, true);
+    ASSERT_TRUE(result.failure);
+    EXPECT_EQ(result.failure->code(), expired ? StorageClientCode::kTimeout : StorageClientCode::kRequestCanceled);
+    EXPECT_TRUE(result.revalidated);
+    EXPECT_EQ(result.metrics.cancellationRequested, !expired);
+    EXPECT_EQ(result.metrics.deadlineExpired, expired);
+    EXPECT_EQ(result.metrics.at(EcRepairPoint::Query).succeeded, 1u);
+    EXPECT_EQ(result.metrics.at(EcRepairPoint::Begin).succeeded, begin ? 1u : 0u);
+    for (auto point : {EcRepairPoint::Prepare, EcRepairPoint::CloseDebt, EcRepairPoint::Publish})
+      EXPECT_EQ(result.metrics.at(point).entered, 0u);
+    for (const auto &method : result.metrics.storageRpc.methods) EXPECT_EQ(method.entered, 0u);
+
+    // Reopen after every stop. Even cancellation during Begin must preserve
+    // its committed identity. A cancelled close must leave it publishable.
+    journal->reset();
+    journal = EcTreeRepairJournal::resume(path);
+    ASSERT_OK(journal);
+    const auto &saved = (*journal)->latest();
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(saved->issued, planned);
+    ASSERT_EQ(saved->progress.record.has_value(), planned);
+    if (planned) EXPECT_EQ(saved->progress.record->state, EcFileRepairState::Planned);
+    EXPECT_EQ(serde::serialize(saved->progress), serde::serialize(result.progress));
+    auto query = request<QueryEcFileRepairReq>();
+    query.intent = run->intent;
+    const auto remote = blockingWait(metaClient_->queryEcFileRepair(query));
+    ASSERT_OK(remote);
+    EXPECT_EQ(serde::serialize(remote->progress), serde::serialize(saved->progress));
+    // Planned alone does not distinguish a prior issuance from a bare Begin.
+    ASSERT_ERROR(blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs)), MetaCode::kNotFound);
+  }
+  const auto repaired = (*client)->repair(**journal, ctl(), true);
+  ASSERT_FALSE(repaired.failure);
+  ASSERT_TRUE(repaired.progress.record);
+  EXPECT_EQ(repaired.progress.record->state, EcFileRepairState::Published);
+  EXPECT_EQ(repaired.metrics.at(EcRepairPoint::Begin).entered, 0u);
+  ASSERT_OK(blockingWait(metaClient_->queryEcSharedRepairOutputs(outputs)));
+  const auto closed = (*client)->closeDebt(**journal, ctl());
+  ASSERT_FALSE(closed.failure);
+  EXPECT_TRUE(closed.progress.outputDrained);
+  EXPECT_TRUE(closed.progress.sourceReleased);
+  auto end = request<CloseEcFileSessionReq>();
+  end.object = run->intent.object;
+  end.session = open.session;
+  ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
+
 TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDebtExplicit) {
   using namespace hf3fs::client::ec;
   const auto directory = std::filesystem::path(traces_.path().string());
