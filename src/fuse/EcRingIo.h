@@ -112,13 +112,13 @@ class EcRingReadBatch {
   uint32_t shardBytes() const { return shard_; }
   bool stopsAtHole() const { return holes_ == Holes::Stop; }
 
-  // Clipping at the pinned logical end can turn a prefix into a full
-  // stripe read. Every SQE must already request that entire span, or a smaller
-  // read could inherit an unrelated whole-stripe failure. Check after any
-  // backward extensions or SQEs filling a gap, without sampling file size.
+  // A shared result is valid only for identical requested ranges. A wider
+  // range can fail on a block another SQE never reads, or include an EOF-only
+  // SQE that should succeed without reading data. At the stripe origin it can
+  // also require whole-stripe verification. Check the final group, including
+  // backward extensions and filled gaps, without sampling mutable file size.
   bool shouldBatch() const {
     if (count_ < 2) return false;
-    if (start_ % (uint64_t(shard_) * 10) != 0) return true;
     return std::all_of(outputs_.begin(), outputs_.begin() + count_, [&](const Item &item) {
       return item.pos == start_ && item.out.size() == bytes();
     });
