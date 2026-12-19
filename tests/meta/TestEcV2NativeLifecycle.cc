@@ -6078,6 +6078,7 @@ TEST_F(TestEcV2NativeOwnedMutation, MissingBirthTamperedHistoricalProofAndWrongC
   incomplete.observations[0].reset();
   ASSERT_OK(blockingWait(txn->set(key, serde::serialize(incomplete))));
   ASSERT_OK(blockingWait(txn->commit()));
+  ASSERT_ERROR(blockingWait(metaClient_->getEcOperationV2(lookup(object, req.operation))), StatusCode::kDataCorruption);
   ASSERT_ERROR(blockingWait(metaClient_->queryEcOwnedMutationV2(req)), StatusCode::kDataCorruption);
   auto changed = record;
   ++changed.observations[0]->ack.claims.inflight;
@@ -6106,6 +6107,7 @@ TEST_F(TestEcV2NativeOwnedMutation, MissingBirthTamperedHistoricalProofAndWrongC
   ASSERT_TRUE(*provenance);
   ASSERT_OK(blockingWait(txn->clear(content)));
   ASSERT_OK(blockingWait(txn->commit()));
+  ASSERT_ERROR(blockingWait(metaClient_->getEcOperationV2(lookup(object, req.operation))), StatusCode::kDataCorruption);
   ASSERT_ERROR(blockingWait(metaClient_->queryEcOwnedMutationV2(req)), StatusCode::kDataCorruption);
   txn = kv_->createReadWriteTransaction();
   ASSERT_OK(blockingWait(txn->set(content, **provenance)));

@@ -373,8 +373,20 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             with self.subTest(broken=broken), self.assertRaises(ValueError):
                 RUNNER.check_meta_receipt(invalid, binary, output, cases, test_filter)
 
+    def test_mutation_observations_cover_both_query_paths(self):
+        import re
+        source = Path(__file__).resolve().parents[3] / "tests/meta/TestEcV2NativeLifecycle.cc"
+        suites = ("TestEcV2NativeOwnedMutation", "TestEcV2RepairObservation")
+        declared = [suite + "." + case for suite, case in re.findall(
+            r"TEST_F\(\s*(\w+)\s*,\s*(\w+)\s*\)", source.read_text(encoding="utf-8")) if suite in suites]
+        selected = [name for name in RUNNER.META_CASES if name.split(".")[0] in suites]
+        self.assertEqual(len(declared), 7)
+        RUNNER.exact_names(declared, selected)
+        for name in declared:
+            self.assertIn(name, RUNNER.META_FILTER.split(":"))
+
     def test_fixed_sets_and_required_cli(self):
-        self.assertEqual(len(set(RUNNER.META_CASES)), 50)
+        self.assertEqual(len(set(RUNNER.META_CASES)), 57)
         self.assertIn("TestEcMountedTruncateScheduling.*", RUNNER.META_FILTER)
         scheduled = (Path(__file__).resolve().parents[3] / "tests/meta/EcMountedTruncateNativeTests.inc")
         selected = [name.split(".")[1] for name in RUNNER.META_CASES

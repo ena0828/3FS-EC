@@ -22,6 +22,13 @@ META_SINGLE_CASES = (
     "TestEcLayoutGuards.InodeChmodRetriesAgainstCurrentOwnerAndRejectsLegacyBatchPeers",
     "TestEcV2NativeLifecycle.InodeChmodRevokesNewAccessAndPreservesPublishedFragments",
     "TestEcV2NativeLifecycle.PlacementAndWorkerSelectionRequireOneConsistentServingRoute",
+    "TestEcV2NativeOwnedMutation.UnboundPublicationDoesNotCommitAnIssuance",
+    "TestEcV2NativeOwnedMutation.IncompleteWriteBindingCannotBeRecreatedByReplay",
+    "TestEcV2RepairObservation.UnboundRepairNeedsInheritedBindingsAndNoCommittedPlan",
+    "TestEcV2NativeOwnedMutation.MissingBirthTamperedHistoricalProofAndWrongControlKeyFailClosed",
+    "TestEcV2NativeOwnedMutation.RepairAndRetiredHistoricalPublicationDoNotDependOnTheCurrentHead",
+    "TestEcV2NativeOwnedMutation.MissingLostBeginAndLostQueryReplyPreserveIdentityAndObserveAbort",
+    "TestEcV2NativeOwnedMutation.RealOwnerCanObserveAfterReadAclRevocationUnlinkAndDeletingWithoutWrites",
     "TestEcFileLifecycle.RecoverOriginalOpenChecksIdentityAndNeverSynthesizesMissingHistory",
 )
 META_FILTER = ":".join((
