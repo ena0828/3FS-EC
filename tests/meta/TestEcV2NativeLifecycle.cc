@@ -5769,14 +5769,16 @@ TEST_F(TestEcV2RepairObservation, UnboundRepairNeedsInheritedBindingsAndNoCommit
   ASSERT_NO_FATAL_FAILURE(appendStripe(object, 0, original));
   auto base = blockingWait(metaClient_->acquireEcReadV2(readRequest(object)));
   ASSERT_OK(base);
-  auto inherited = base->manifest.fragments[10].identity.chunkId();
-  ASSERT_OK(inherited);
-  std::string retained(kv::toStr(kv::KeyPrefix::EcV2Allocation));
-  retained += inherited->data();
   for (uint16_t mask : {1, 2049}) {
     SCOPED_TRACE(mask);
     Mutation repair;
     ASSERT_NO_FATAL_FAILURE(reserveRepairMetadata(repair, *base, mask));
+    // With only shard 0 missing, shard 11 is retained but not used by the
+    // ten-source plan. The reservation still depends on its binding.
+    auto inherited = base->manifest.fragments[mask == 1 ? 11 : 10].identity.chunkId();
+    ASSERT_OK(inherited);
+    std::string retained(kv::toStr(kv::KeyPrefix::EcV2Allocation));
+    retained += inherited->data();
     const auto &op = repair.begin.operation;
     auto get = lookup(object, op);
     auto observe = ownedQuery(object, op);
@@ -5843,6 +5845,54 @@ TEST_F(TestEcV2RepairObservation, UnboundRepairNeedsInheritedBindingsAndNoCommit
     auto cancelled = blockingWait(metaClient_->cancelEcMutationV2(cancel));
     ASSERT_OK(cancelled);
     EXPECT_EQ(cancelled->record.state, EcOperationState::Aborted);
+  }
+  auto release = request<ReleaseEcReadV2Req>();
+  release.object = object;
+  release.pin = base->snapshot.pin;
+  ASSERT_OK(blockingWait(metaClient_->releaseEcReadV2(release)));
+}
+
+TEST_F(TestEcV2NativeOwnedMutation, FirstRepairBindAndObservedClosingSerializeInEitherOrder) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "repair-bind-close"));
+  Mutation original;
+  ASSERT_NO_FATAL_FAILURE(appendStripe(object, 0, original));
+  auto base = blockingWait(metaClient_->acquireEcReadV2(readRequest(object)));
+  ASSERT_OK(base);
+  auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(key);
+  const EcOwner owner{user_.uid, metaClientId_.uuid};
+  for (bool bindFirst : {false, true}) {
+    SCOPED_TRACE(bindFirst);
+    Mutation repair;
+    ASSERT_NO_FATAL_FAILURE(reserveRepairMetadata(repair, *base, 2049));
+    const auto &id = repair.begin.operation;
+    auto binder = kv_->createReadWriteTransaction();
+    auto closer = kv_->createReadWriteTransaction();
+    auto closing = blockingWait(EcV2DrainCatalog::startCancel(*closer, object, id, owner, authority_, Uuid::random()));
+    ASSERT_OK(closing);
+    // A full cancellation observes the operation after writing T0. A bare
+    // startCancel does not depend on the absence of the binding.
+    auto view = blockingWait(EcOwnedMutationCatalog::query(*closer, ownedQuery(object, id), **key));
+    ASSERT_OK(view);
+    ASSERT_TRUE(view->drain);
+    EXPECT_EQ(view->drain->state, EcV2DrainState::Closing);
+    auto bound = blockingWait(EcV2ReservationCatalog::bind(*binder, object, id, owner, repair.bind.descriptors));
+    ASSERT_OK(bound);
+    ASSERT_OK(blockingWait((bindFirst ? binder : closer)->commit()));
+    ASSERT_ERROR(blockingWait((bindFirst ? closer : binder)->commit()), TransactionCode::kConflict);
+    binder.reset();
+    closer.reset();
+    auto cancel = request<CancelEcMutationV2Req>();
+    cancel.object = object;
+    cancel.operation = id;
+    auto terminal = blockingWait(metaClient_->cancelEcMutationV2(cancel));
+    ASSERT_OK(terminal);
+    ASSERT_EQ(terminal->record.state, EcOperationState::Aborted);
+    ASSERT_EQ(terminal->allocations.has_value(), bindFirst);
+    if (bindFirst) EXPECT_EQ(*terminal->allocations, bound->allocations);
+    ASSERT_ERROR(blockingWait(metaClient_->bindEcMutationV2(repair.bind)), StatusCode::kTokenStale);
+    ASSERT_NO_FATAL_FAILURE(checkIssuance(object, id, bindFirst ? 1 : 0));
   }
   auto release = request<ReleaseEcReadV2Req>();
   release.object = object;

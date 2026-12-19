@@ -25,6 +25,7 @@ META_SINGLE_CASES = (
     "TestEcV2NativeOwnedMutation.UnboundPublicationDoesNotCommitAnIssuance",
     "TestEcV2NativeOwnedMutation.IncompleteWriteBindingCannotBeRecreatedByReplay",
     "TestEcV2RepairObservation.UnboundRepairNeedsInheritedBindingsAndNoCommittedPlan",
+    "TestEcV2NativeOwnedMutation.FirstRepairBindAndObservedClosingSerializeInEitherOrder",
     "TestEcV2NativeOwnedMutation.MissingBirthTamperedHistoricalProofAndWrongControlKeyFailClosed",
     "TestEcV2NativeOwnedMutation.RepairAndRetiredHistoricalPublicationDoNotDependOnTheCurrentHead",
     "TestEcV2NativeOwnedMutation.MissingLostBeginAndLostQueryReplyPreserveIdentityAndObserveAbort",
