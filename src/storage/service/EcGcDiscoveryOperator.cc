@@ -1,3 +1,5 @@
+#include <folly/experimental/coro/WithCancellation.h>
+
 #include "storage/service/Components.h"
 #include "storage/service/StorageOperator.h"
 
@@ -5,6 +7,10 @@ namespace hf3fs::storage {
 CoTryTask<EcGcProbeChallengeRsp> StorageOperator::challengeEcGcProbe(const EcGcProbeRequest &request) {
   EcGcProbeChallengeRsp response;
   switch (request.kind) {
+    case EcGcProbeKind::Target:
+      response.result = ecDiscovery_ ? ecDiscovery_->challengeProbe(request)
+                                    : Result<EcGcProbeChallenge>{makeError(StatusCode::kAuthenticationFail)};
+      break;
     case EcGcProbeKind::Gc:
       response.result = ecGc_ ? ecGc_->challengeProbe(request)
                               : Result<EcGcProbeChallenge>{makeError(StatusCode::kAuthenticationFail)};
@@ -38,6 +44,34 @@ CoTryTask<EcGcProbeObservationRsp> StorageOperator::observeEcGcProbe(const EcGcP
     });
   };
   switch (request.kind) {
+    case EcGcProbeKind::Target: {
+      if (!ecDiscovery_) {
+        response.result = makeError(StatusCode::kAuthenticationFail);
+        break;
+      }
+      auto valid = ecDiscovery_->validateProbe(confirmation);
+      if (!valid) {
+        response.result = makeError(valid.error());
+        break;
+      }
+      auto found = components_.targetMap.getByTargetId(request.targetId);
+      if (!found || !(*found)->storageTarget) {
+        response.result = makeError(StorageCode::kTargetStateInvalid);
+        break;
+      }
+      auto actual = (*found)->storageTarget;
+      response.result = co_await folly::coro::co_withCancellation(
+          {}, ecDiscovery_->observeProbe(confirmation, actual));
+      if (response.result) {
+        auto current = components_.targetMap.getByTargetId(request.targetId);
+        if (!current || (*current)->storageTarget != actual) {
+          response.result = makeError(StorageCode::kTargetStateInvalid, "loaded EC target changed during discovery");
+        } else if (auto check = ecDiscovery_->validateProbe(confirmation); !check) {
+          response.result = makeError(check.error());
+        }
+      }
+      break;
+    }
     case EcGcProbeKind::Gc:
       response.result = observe(ecGc_);
       break;

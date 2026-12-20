@@ -16,7 +16,7 @@ using Challenge = EcGcProbeChallenge;
 using Confirmation = EcGcProbeConfirmation;
 using Observation = EcGcProbeObservation;
 
-bool known(EcGcProbeKind kind) {
+bool gcRole(EcGcProbeKind kind) {
   return kind == EcGcProbeKind::Gc || kind == EcGcProbeKind::Absent;
 }
 
@@ -26,20 +26,27 @@ const Request &intent(const Confirmation &c) { return c.challenge.request; }
 const Request &intent(const Observation &o) { return intent(o.confirmation); }
 
 std::string_view domain(const Request &r) {
+  if (r.kind == EcGcProbeKind::Target) return "3FSCPQ01";
   return r.kind == EcGcProbeKind::Gc ? "3FSGPQ01" : "3FSAPQ01";
 }
 std::string_view domain(const Challenge &c) {
+  if (intent(c).kind == EcGcProbeKind::Target) return "3FSCPC01";
   return intent(c).kind == EcGcProbeKind::Gc ? "3FSGPC01" : "3FSAPC01";
 }
 std::string_view domain(const Confirmation &c) {
+  if (intent(c).kind == EcGcProbeKind::Target) return "3FSCPA01";
   return intent(c).kind == EcGcProbeKind::Gc ? "3FSGPA01" : "3FSAPA01";
 }
 std::string_view domain(const Observation &o) {
+  if (intent(o).kind == EcGcProbeKind::Target) return "3FSCPR01";
   return intent(o).kind == EcGcProbeKind::Gc ? "3FSGPR01" : "3FSAPR01";
 }
 
 bool valid(const Request &r) {
-  return known(r.kind) && !r.keyId.is_nil() && !r.authority.is_nil() && !r.nonce.is_nil() &&
+  const bool permitted = r.kind == EcGcProbeKind::Target
+                             ? r.keyId.is_nil() && r.lifetimeMicros <= kEcTargetProbeMaxMicros
+                             : gcRole(r.kind) && !r.keyId.is_nil();
+  return permitted && !r.authority.is_nil() && !r.nonce.is_nil() &&
          r.nodeId != NodeId{} && r.chainId != ChainId{} && r.targetId != TargetId{} &&
          r.lifetimeMicros && r.lifetimeMicros <= kEcGcProbeMaxMicros;
 }
@@ -53,11 +60,14 @@ bool valid(const Observation &o) {
   const auto &r = intent(o);
   const auto &c = o.confirmation.challenge;
   const auto &e = o.endpoint;
-  return valid(c) && e.nodeId == r.nodeId && e.chainId == r.chainId && e.targetId == r.targetId &&
-         !e.engineUuid.is_nil() && !e.targetIncarnation.is_nil() && o.dataProtocol == 2 && o.diskFormat == 3 &&
-         ecGcProtocolSupports(o.gcProtocol, r.kind == EcGcProbeKind::Gc ? 1 : 2) &&
-         (o.capabilities == 2 || o.capabilities == 3) &&
-         c.issuedBootMicros <= o.observedBootMicros && o.observedBootMicros < c.expiresBootMicros;
+  if (!valid(c) || e.nodeId != r.nodeId || e.chainId != r.chainId || e.targetId != r.targetId ||
+      e.engineUuid.is_nil() || e.targetIncarnation.is_nil() || o.dataProtocol != 2 ||
+      o.observedBootMicros < c.issuedBootMicros || o.observedBootMicros >= c.expiresBootMicros)
+    return false;
+  if (r.kind == EcGcProbeKind::Target)
+    return !o.diskFormat && !o.gcProtocol && !o.capabilities;
+  return o.diskFormat == 3 && ecGcProtocolSupports(o.gcProtocol, r.kind == EcGcProbeKind::Gc ? 1 : 2) &&
+         (o.capabilities == 2 || o.capabilities == 3);
 }
 
 struct Writer {
@@ -208,9 +218,16 @@ Result<T> Codec::decode(std::string_view bytes) {
 }
 
 template <typename T>
-Result<Void> Codec::sign(const EcGcKey &key, T &value) {
-  if (!valid(value) || intent(value).keyId != key.keyId())
-    return makeError(StatusCode::kInvalidArg, "invalid GC probe binding");
+Result<Void> Codec::sign(const auto &key, T &value) {
+  const auto &r = intent(value);
+  if (!valid(value)) return makeError(StatusCode::kInvalidArg, "invalid discovery binding");
+  if constexpr (std::is_same_v<std::remove_cvref_t<decltype(key)>, EcGcKey>) {
+    if (!gcRole(r.kind) || r.keyId != key.keyId())
+      return makeError(StatusCode::kInvalidArg, "invalid GC probe binding");
+  } else {
+    static_assert(std::is_same_v<std::remove_cvref_t<decltype(key)>, EcScopeControlKey>);
+    if (r.kind != EcGcProbeKind::Target) return makeError(StatusCode::kInvalidArg, "invalid target probe binding");
+  }
   auto bytes = frame(value);
   CHECK_RESULT(mac, Crypto::authenticate(*key.key_, {bytes.data(), bytes.size() - value.signature_.size()}));
   value.signature_ = mac;
@@ -218,7 +235,7 @@ Result<Void> Codec::sign(const EcGcKey &key, T &value) {
 }
 
 template <typename T>
-Result<Void> Codec::verify(const EcGcKey &key, const T &value) {
+Result<Void> Codec::verify(const auto &key, const T &value) {
   auto copy = value;
   RETURN_ON_ERROR(sign(key, copy));
   if (!Crypto::constantTimeEqual(copy.signature_, value.signature_))
@@ -236,7 +253,7 @@ template Result<Confirmation> Codec::decode<Confirmation>(std::string_view);
 template Result<Observation> Codec::decode<Observation>(std::string_view);
 }  // namespace ec_gc_probe_detail
 
-EcGcProbeSession::EcGcProbeSession(std::shared_ptr<const EcGcKey> key, EcGcProbeClock clock)
+EcGcProbeSession::EcGcProbeSession(Key key, EcGcProbeClock clock)
     : key_(std::move(key)), clock_(std::move(clock)) {}
 
 Result<std::shared_ptr<EcGcProbeSession>> EcGcProbeSession::start(std::shared_ptr<const EcGcKey> key,
@@ -247,7 +264,23 @@ Result<std::shared_ptr<EcGcProbeSession>> EcGcProbeSession::start(std::shared_pt
                                                                  TargetId target,
                                                                  uint64_t lifetimeMicros,
                                                                  EcGcProbeClock clock) {
-  if (!key || !clock || !lifetimeMicros || lifetimeMicros > kEcGcProbeMaxMicros)
+  if (!key || !gcRole(kind)) return makeError(StatusCode::kInvalidArg);
+  const auto id = key->keyId();
+  return startImpl(std::move(key), kind, id, authority, node, chain, target, lifetimeMicros, std::move(clock));
+}
+
+Result<std::shared_ptr<EcGcProbeSession>> EcGcProbeSession::startTarget(
+    std::shared_ptr<const EcScopeControlKey> key, const Uuid &authority, NodeId node, ChainId chain, TargetId target,
+    uint64_t lifetimeMicros, EcGcProbeClock clock) {
+  if (!key || lifetimeMicros > kEcTargetProbeMaxMicros) return makeError(StatusCode::kInvalidArg);
+  return startImpl(std::move(key), EcGcProbeKind::Target, Uuid::zero(), authority, node, chain, target,
+                   lifetimeMicros, std::move(clock));
+}
+
+Result<std::shared_ptr<EcGcProbeSession>> EcGcProbeSession::startImpl(
+    Key key, EcGcProbeKind kind, const Uuid &id, const Uuid &authority, NodeId node, ChainId chain, TargetId target,
+    uint64_t lifetimeMicros, EcGcProbeClock clock) {
+  if (!clock || !lifetimeMicros || lifetimeMicros > kEcGcProbeMaxMicros)
     return makeError(StatusCode::kInvalidArg, "invalid GC probe session");
   auto session = std::shared_ptr<EcGcProbeSession>(new EcGcProbeSession(std::move(key), std::move(clock)));
   CHECK_RESULT(now, sample(session->clock_, session->last_, session->failed_));
@@ -256,14 +289,14 @@ Result<std::shared_ptr<EcGcProbeSession>> EcGcProbeSession::start(std::shared_pt
   session->deadline_ = now + lifetimeMicros;
   auto &r = session->request_;
   r.kind = kind;
-  r.keyId = session->key_->keyId();
+  r.keyId = id;
   r.authority = authority;
   r.nodeId = node;
   r.chainId = chain;
   r.targetId = target;
   r.nonce = Uuid::random();
   r.lifetimeMicros = lifetimeMicros;
-  RETURN_ON_ERROR(Codec::sign(*session->key_, r));
+  RETURN_ON_ERROR(std::visit([&](const auto &signer) { return Codec::sign(*signer, r); }, session->key_));
   return session;
 }
 
@@ -281,12 +314,12 @@ Result<Void> EcGcProbeSession::check() {
 Result<Confirmation> EcGcProbeSession::confirm(const Challenge &challenge) {
   std::lock_guard lock(mutex_);
   RETURN_ON_ERROR(checkLocked());
-  RETURN_ON_ERROR(Codec::verify(*key_, challenge));
+  RETURN_ON_ERROR(std::visit([&](const auto &key) { return Codec::verify(*key, challenge); }, key_));
   if (confirmation_ || Codec::frame(challenge.request) != Codec::frame(request_))
     return makeError(StatusCode::kAuthenticationFail, "unexpected or repeated GC challenge");
   Confirmation confirmation;
   confirmation.challenge = challenge;
-  RETURN_ON_ERROR(Codec::sign(*key_, confirmation));
+  RETURN_ON_ERROR(std::visit([&](const auto &key) { return Codec::sign(*key, confirmation); }, key_));
   RETURN_ON_ERROR(checkLocked());
   confirmation_ = confirmation;
   return confirmation;
@@ -295,7 +328,7 @@ Result<Confirmation> EcGcProbeSession::confirm(const Challenge &challenge) {
 Result<Void> EcGcProbeSession::verify(const Observation &observation) {
   std::lock_guard lock(mutex_);
   RETURN_ON_ERROR(checkLocked());
-  RETURN_ON_ERROR(Codec::verify(*key_, observation));
+  RETURN_ON_ERROR(std::visit([&](const auto &key) { return Codec::verify(*key, observation); }, key_));
   if (!confirmation_ || Codec::frame(observation.confirmation) != Codec::frame(*confirmation_))
     return makeError(StatusCode::kAuthenticationFail, "GC observation does not bind this call");
   return checkLocked();
@@ -308,7 +341,7 @@ void EcGcProbeRuntime::stop() {
   stopped_ = true;
 }
 
-Result<Challenge> EcGcProbeRuntime::challenge(const EcGcKey &key,
+Result<Challenge> EcGcProbeRuntime::challengeImpl(const auto &key,
                                               EcGcProbeKind kind,
                                               const Uuid &authority,
                                               NodeId node,
@@ -330,9 +363,19 @@ Result<Challenge> EcGcProbeRuntime::challenge(const EcGcKey &key,
   return c;
 }
 
+Result<Challenge> EcGcProbeRuntime::challenge(const EcGcKey &key, EcGcProbeKind kind, const Uuid &authority,
+                                              NodeId node, const Uuid &bootNonce, const Request &request) {
+  return challengeImpl(key, kind, authority, node, bootNonce, request);
+}
+
+Result<Challenge> EcGcProbeRuntime::challenge(const EcScopeControlKey &key, EcGcProbeKind kind, const Uuid &authority,
+                                              NodeId node, const Uuid &bootNonce, const Request &request) {
+  return challengeImpl(key, kind, authority, node, bootNonce, request);
+}
+
 // Check each domain and its original time window. An authenticated challenge
 // alone cannot trigger the observation, even while that challenge is current.
-Result<uint64_t> EcGcProbeRuntime::verifyLocked(const EcGcKey &key,
+Result<uint64_t> EcGcProbeRuntime::verifyLocked(const auto &key,
                                                EcGcProbeKind kind,
                                                const Uuid &authority,
                                                NodeId node,
@@ -359,6 +402,28 @@ Result<Void> EcGcProbeRuntime::verify(const EcGcKey &key,
   std::lock_guard lock(mutex_);
   RETURN_ON_ERROR(verifyLocked(key, kind, authority, node, bootNonce, confirmation));
   return Void{};
+}
+
+Result<Void> EcGcProbeRuntime::verify(const EcScopeControlKey &key, EcGcProbeKind kind, const Uuid &authority,
+                                      NodeId node, const Uuid &bootNonce, const Confirmation &confirmation) {
+  std::lock_guard lock(mutex_);
+  RETURN_ON_ERROR(verifyLocked(key, kind, authority, node, bootNonce, confirmation));
+  return Void{};
+}
+
+Result<Observation> EcGcProbeRuntime::observeTarget(const EcScopeControlKey &key, const Uuid &authority,
+                                                   NodeId node, const Uuid &bootNonce,
+                                                   const Confirmation &confirmation, const EcScopeEndpoint &endpoint) {
+  std::lock_guard lock(mutex_);
+  CHECK_RESULT(now, verifyLocked(key, EcGcProbeKind::Target, authority, node, bootNonce, confirmation));
+  Observation observation;
+  observation.confirmation = confirmation;
+  observation.endpoint = endpoint;
+  observation.dataProtocol = 2;
+  observation.observedBootMicros = now;
+  if (!valid(observation)) return makeError(StorageCode::kTargetStateInvalid);
+  RETURN_ON_ERROR(Codec::sign(key, observation));
+  return observation;
 }
 
 Result<Observation> EcGcProbeRuntime::observe(const EcGcKey &key,

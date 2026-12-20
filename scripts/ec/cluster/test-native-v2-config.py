@@ -328,6 +328,24 @@ class NativeGcConfiguration(unittest.TestCase):
                 with self.subTest(field=field, value=value):
                     self.assertTrue(profile_config_problems(manifest, wrong))
 
+    def test_receiver_exports_keep_the_same_instances_without_mixing_protocols(self):
+        manifest, observations = self.observation_fixture()
+        expected = pool_from_observations(manifest, observations)
+        control = [dict(row, schema=2, verification="control_probe_mac_verified") for row in observations]
+        self.assertEqual(pool_from_observations(manifest, control), expected)
+        for mismatch in (dict(schema=1), dict(verification="control_mac_verified"), dict(schema=2.0)):
+            with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
+                pool_from_observations(manifest, [dict(control[0], **mismatch), *control[1:]])
+        manifest, _, pool, observations = self.gc_fixture()
+        expected = gc_inventory_from_observations(manifest, pool, observations, 1000)
+        updated = [dict(row, schema=2, discovery_protocol=3, verification="gc_probe_mac_verified")
+                   for row in observations]
+        self.assertEqual(gc_inventory_from_observations(manifest, pool, updated, 1000), expected)
+        for mismatch in (dict(schema=1), dict(discovery_protocol=2), dict(verification="gc_mac_verified"),
+                         dict(observed_at_seconds=939), dict(verified_at_seconds=1001)):
+            with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
+                gc_inventory_from_observations(manifest, pool, [dict(updated[0], **mismatch), *updated[1:]], 1000)
+
     def test_gc_inventory_preserves_instances_but_not_old_boot_observations(self):
         manifest, _, pool, observed = self.gc_fixture()
         inventory = gc_inventory_from_observations(manifest, pool, observed, 1000)

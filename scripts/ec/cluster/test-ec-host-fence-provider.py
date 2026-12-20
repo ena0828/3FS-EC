@@ -314,6 +314,11 @@ class HostFenceProvider(unittest.TestCase):
                       engine_uuid=uid(5), target_incarnation=uid(6), protocol=2,
                       observed_at_seconds=100, verified_at_seconds=101, verification='control_mac_verified')
         self.assertEqual(m.discovery_identity(actual, self.identity, 102), self.identity)
+        receiver = dict(actual, schema=2, verification='control_probe_mac_verified')
+        self.assertEqual(m.discovery_identity(receiver, self.identity, 102), self.identity)
+        for mismatch in (dict(schema=1), dict(verification='control_mac_verified'), dict(observed_at_seconds=71)):
+            with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
+                m.discovery_identity(dict(receiver, **mismatch), self.identity, 102)
         for key, value in [('engine_uuid', uid(99)), ('target_incarnation', uid(99)),
                            ('node', 10002), ('schema', True), ('protocol', 1),
                            ('observed_at_seconds', 1), ('verification', 'unverified')]:

@@ -3,14 +3,19 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <variant>
 
 #include "fbs/storage/EcBootClock.h"
 #include "fbs/storage/EcGcControl.h"
 
 namespace hf3fs::storage {
 class EcGcAbsentExecutor;
+class EcTargetDiscoveryExecutor;
 inline constexpr uint64_t kEcGcProbeMaxMicros = 60'000'000;
-enum class EcGcProbeKind : uint8_t { Gc = 1, Absent = 2 };
+inline constexpr uint64_t kEcTargetProbeMaxMicros = 30'000'000;
+// Target uses the separate C key. Its observation conveys identity only,
+// with no GC key ID, disk format, GC protocol or capability flags.
+enum class EcGcProbeKind : uint8_t { Gc = 1, Absent = 2, Target = 0x43 };
 
 // Every phase authenticates the entire preceding frame. The request contains
 // only a duration. Only the receiving executor compares the boot timestamps.
@@ -87,15 +92,22 @@ class EcGcProbeSession final {
                                                         TargetId,
                                                         uint64_t lifetimeMicros = kEcGcProbeMaxMicros,
                                                         EcGcProbeClock = ecHelperBootMicros);
+  static Result<std::shared_ptr<EcGcProbeSession>> startTarget(
+      std::shared_ptr<const EcScopeControlKey>, const Uuid &authority, NodeId, ChainId, TargetId,
+      uint64_t lifetimeMicros = kEcTargetProbeMaxMicros, EcGcProbeClock = ecHelperBootMicros);
   const EcGcProbeRequest &request() const { return request_; }
   Result<Void> check();
   Result<EcGcProbeConfirmation> confirm(const EcGcProbeChallenge &);
   Result<Void> verify(const EcGcProbeObservation &);
 
  private:
-  EcGcProbeSession(std::shared_ptr<const EcGcKey>, EcGcProbeClock);
+  using Key = std::variant<std::shared_ptr<const EcGcKey>, std::shared_ptr<const EcScopeControlKey>>;
+  EcGcProbeSession(Key, EcGcProbeClock);
+  static Result<std::shared_ptr<EcGcProbeSession>> startImpl(
+      Key, EcGcProbeKind, const Uuid &keyId, const Uuid &authority, NodeId, ChainId, TargetId,
+      uint64_t lifetimeMicros, EcGcProbeClock);
   Result<Void> checkLocked();
-  std::shared_ptr<const EcGcKey> key_;
+  Key key_;
   EcGcProbeClock clock_;
   EcGcProbeRequest request_;
   std::mutex mutex_;
@@ -114,16 +126,26 @@ class EcGcProbeRuntime final {
                                        NodeId, const Uuid &bootNonce, const EcGcProbeRequest &);
   Result<Void> verify(const EcGcKey &, EcGcProbeKind, const Uuid &authority,
                       NodeId, const Uuid &bootNonce, const EcGcProbeConfirmation &);
+  Result<EcGcProbeChallenge> challenge(const EcScopeControlKey &, EcGcProbeKind, const Uuid &authority,
+                                       NodeId, const Uuid &bootNonce, const EcGcProbeRequest &);
+  Result<Void> verify(const EcScopeControlKey &, EcGcProbeKind, const Uuid &authority,
+                      NodeId, const Uuid &bootNonce, const EcGcProbeConfirmation &);
   void stop();
 
  private:
   friend class EcGcExecutor;
   friend class EcGcAbsentExecutor;
+  friend class EcTargetDiscoveryExecutor;
+  Result<EcGcProbeObservation> observeTarget(const EcScopeControlKey &, const Uuid &authority,
+                                             NodeId, const Uuid &bootNonce, const EcGcProbeConfirmation &,
+                                             const EcScopeEndpoint &);
   Result<EcGcProbeObservation> observe(const EcGcKey &, EcGcProbeKind, const Uuid &authority,
                                        NodeId, const Uuid &bootNonce, const EcGcProbeConfirmation &,
                                        const EcGcLocalTarget &, uint16_t capabilities);
   Result<uint64_t> sampleLocked();
-  Result<uint64_t> verifyLocked(const EcGcKey &, EcGcProbeKind, const Uuid &, NodeId,
+  Result<EcGcProbeChallenge> challengeImpl(const auto &, EcGcProbeKind, const Uuid &, NodeId,
+                                          const Uuid &, const EcGcProbeRequest &);
+  Result<uint64_t> verifyLocked(const auto &, EcGcProbeKind, const Uuid &, NodeId,
                                 const Uuid &, const EcGcProbeConfirmation &);
   EcGcProbeClock clock_;
   std::mutex mutex_;
@@ -143,9 +165,9 @@ class Codec {
   friend class ::hf3fs::storage::EcGcProbeSession;
   friend class ::hf3fs::storage::EcGcProbeRuntime;
   template <typename T>
-  static Result<Void> sign(const EcGcKey &, T &);
+  static Result<Void> sign(const auto &, T &);
   template <typename T>
-  static Result<Void> verify(const EcGcKey &, const T &);
+  static Result<Void> verify(const auto &, const T &);
 };
 
 template <typename T>

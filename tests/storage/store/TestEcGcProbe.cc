@@ -118,6 +118,56 @@ class TestEcGcProbe : public ::testing::Test {
   bool clientThrows_ = false, receiverThrows_ = false;
 };
 
+TEST_F(TestEcGcProbe, IdentityOnlyUsesTheControlRoleAndIndependentDeadlines) {
+  // Use identical fixture bytes under both types to test the role checks
+  // independently of production key-file separation.
+  auto loaded = EcScopeControlKey::loadFile(std::filesystem::path((directory_.path() / "g.key").string()));
+  ASSERT_OK(loaded);
+  std::shared_ptr<const EcScopeControlKey> control(std::move(*loaded));
+  constexpr auto identity = EcGcProbeKind::Target;
+  auto start = [&](uint64_t ttl) {
+    return EcGcProbeSession::startTarget(control, authority_, node_, chain_, target_, ttl, clientClock());
+  };
+  EXPECT_FALSE(session(identity));
+  EXPECT_FALSE(start(0));
+  EXPECT_FALSE(start(kEcTargetProbeMaxMicros + 1));
+  auto call = start(lifetime);
+  ASSERT_OK(call);
+  const auto &request = (*call)->request();
+  EXPECT_EQ(request.kind, identity);
+  EXPECT_TRUE(request.keyId.is_nil());
+  const auto frame = bytes(Codec::frame(request));
+  EXPECT_EQ(frame.substr(0, 8), "3FSCPQ01");
+  EXPECT_EQ(frame.substr(frame.size() - 32), tag(frame.substr(0, frame.size() - 32)));
+  roundTrip(request, "EcGcProbeRequest(REDACTED)");
+  EcGcProbeRuntime runtime(receiverClock());
+  EXPECT_FALSE(runtime.challenge(*key_, identity, authority_, node_, boot_, request));
+  for (auto kind : kinds) {
+    auto gc = session(kind);
+    ASSERT_OK(gc);
+    EXPECT_FALSE(runtime.challenge(*control, kind, authority_, node_, boot_, (*gc)->request()));
+    EXPECT_FALSE(runtime.challenge(*control, identity, authority_, node_, boot_, (*gc)->request()));
+  }
+  auto challenge = runtime.challenge(*control, identity, authority_, node_, boot_, request);
+  ASSERT_OK(challenge);
+  EXPECT_EQ(bytes(Codec::frame(*challenge)).substr(0, 8), "3FSCPC01");
+  roundTrip(*challenge, "EcGcProbeChallenge(REDACTED)");
+  auto confirmation = (*call)->confirm(*challenge);
+  ASSERT_OK(confirmation);
+  EXPECT_FALSE((*call)->confirm(*challenge));
+  EXPECT_EQ(bytes(Codec::frame(*confirmation)).substr(0, 8), "3FSCPA01");
+  roundTrip(*confirmation, "EcGcProbeConfirmation(REDACTED)");
+  EXPECT_FALSE(runtime.verify(*key_, identity, authority_, node_, boot_, *confirmation));
+  EXPECT_FALSE(runtime.verify(*control, identity, authority_, node_, uuid(0x60), *confirmation));
+  *receiver_ += lifetime - 1;
+  ASSERT_OK(runtime.verify(*control, identity, authority_, node_, boot_, *confirmation));
+  ++*receiver_;
+  EXPECT_FALSE(runtime.verify(*control, identity, authority_, node_, boot_, *confirmation));
+  ASSERT_OK((*call)->check());
+  *client_ += lifetime;
+  EXPECT_FALSE((*call)->check());
+}
+
 TEST_F(TestEcGcProbe, CanonicalDomainsFullPredecessorsAndBinaryRoundtrip) {
   for (const auto kind : kinds) {
     SCOPED_TRACE(static_cast<int>(kind));

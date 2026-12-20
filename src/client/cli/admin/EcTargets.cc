@@ -9,16 +9,40 @@
 
 #include "AdminEnv.h"
 #include "client/cli/common/Utils.h"
-#include "fbs/storage/EcGcDiscovery.h"
-#include "fbs/storage/EcTargetDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 
 namespace hf3fs::client::cli {
 namespace {
-uint64_t nowSeconds() {
-  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+// Schema 2 dates are a conservative local interval for the observation.
+// Neither endpoint of this audit interval authorizes a Storage request.
+struct VerifiedDiscovery {
+  storage::EcGcProbeObservation value;
+  uint64_t started;
+  uint64_t finished;
+};
+CoTryTask<VerifiedDiscovery> probe(AdminEnv &env, std::shared_ptr<storage::EcGcProbeSession> session) {
+  const auto seconds = [] {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  };
+  CO_RETURN_ON_ERROR(co_await env.mgmtdClientGetter()->refreshRoutingInfo(true));
+  storage::client::EcRequestControl control;
+  control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  control.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
+  const auto started = seconds();
+  auto observed = co_await env.storageClientGetter()->getEcGcProbeControlled(session, control);
+  CO_RETURN_ON_ERROR(observed);
+  CO_RETURN_ON_ERROR(session->verify(*observed));
+  const auto finished = seconds();
+  if (started <= 0 || finished < started || finished - started > 30)
+    co_return makeError(StatusCode::kInvalidArg, "cannot date the local discovery export");
+  if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+  CO_RETURN_ON_ERROR(session->check());
+  co_return VerifiedDiscovery{std::move(*observed), uint64_t(started), uint64_t(finished)};
 }
 struct DiscoveryExport {
-  SERDE_STRUCT_FIELD(schema, uint16_t{1});
+  SERDE_STRUCT_FIELD(schema, uint16_t{2});
   SERDE_STRUCT_FIELD(authority, std::string{});
   SERDE_STRUCT_FIELD(node, uint32_t{});
   SERDE_STRUCT_FIELD(chain, uint32_t{});
@@ -28,7 +52,7 @@ struct DiscoveryExport {
   SERDE_STRUCT_FIELD(protocol, uint16_t{2});
   SERDE_STRUCT_FIELD(observed_at_seconds, uint64_t{});
   SERDE_STRUCT_FIELD(verified_at_seconds, uint64_t{});
-  SERDE_STRUCT_FIELD(verification, std::string{"control_mac_verified"});
+  SERDE_STRUCT_FIELD(verification, std::string{"control_probe_mac_verified"});
 };
 Result<Void> writeNewExport(const Path &path, std::string_view contents) {
   // Explicit output only; never replace an existing manifest or follow a final
@@ -66,25 +90,13 @@ CoTryTask<Dispatcher::OutputTable> discover(IEnv &ienv,
   auto key = storage::EcScopeControlKey::loadFile(std::filesystem::path(parser.get<std::string>("--control-key-file")));
   CO_RETURN_ON_ERROR(key);
   std::shared_ptr<const storage::EcScopeControlKey> shared(std::move(*key));
-  storage::EcTargetDiscoveryClaims claims;
-  claims.clusterAuthority = *authority;
-  claims.nodeId = flat::NodeId(parser.get<uint32_t>("--node-id"));
-  claims.chainId = storage::ChainId(parser.get<uint32_t>("--chain-id"));
-  claims.targetId = storage::TargetId(parser.get<uint64_t>("--target-id"));
-  claims.nonce = Uuid::random();
-  claims.issuedAtSeconds = nowSeconds();
-  claims.expiresAtSeconds = claims.issuedAtSeconds + 30;
-  auto request = storage::signEcTargetDiscovery(*shared, claims, claims.issuedAtSeconds);
-  CO_RETURN_ON_ERROR(request);
-  CO_RETURN_ON_ERROR(co_await env.mgmtdClientGetter()->refreshRoutingInfo(true));
-  storage::client::EcRequestControl control;
-  control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-  control.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
-  auto observed = co_await env.storageClientGetter()->getEcTargetIdentityControlled(*request, shared, control);
+  auto session = storage::EcGcProbeSession::startTarget(
+      shared, *authority, flat::NodeId(parser.get<uint32_t>("--node-id")),
+      storage::ChainId(parser.get<uint32_t>("--chain-id")), storage::TargetId(parser.get<uint64_t>("--target-id")));
+  CO_RETURN_ON_ERROR(session);
+  auto observed = co_await probe(env, *session);
   CO_RETURN_ON_ERROR(observed);
-  // Client verified the MAC, live nonce and complete logical binding. Export
-  // only normalized observations, never a signing key or bearer request.
-  const auto &endpoint = observed->claims.endpoint;
+  const auto &endpoint = observed->value.endpoint;
   DiscoveryExport out;
   out.authority = authority->toHexString();
   out.node = endpoint.nodeId.toUnderType();
@@ -92,15 +104,16 @@ CoTryTask<Dispatcher::OutputTable> discover(IEnv &ienv,
   out.target = endpoint.targetId.toUnderType();
   out.engine_uuid = endpoint.engineUuid.toHexString();
   out.target_incarnation = endpoint.targetIncarnation.toHexString();
-  out.observed_at_seconds = observed->claims.observedAtSeconds;
-  out.verified_at_seconds = nowSeconds();
+  out.observed_at_seconds = observed->started;
+  out.verified_at_seconds = observed->finished;
+  CO_RETURN_ON_ERROR((*session)->check());
   CO_RETURN_ON_ERROR(writeNewExport(Path(parser.get<std::string>("--output")), serde::toJsonString(out) + "\n"));
   co_return Dispatcher::OutputTable{{"Verified loaded V2 target; wrote explicit instance export"}};
 }
-// RPC29 is separate from the existing C-role identity discovery. Protocol 2
-// does not imply disk format 3, and neither observation is a GC authorization.
+// Identity, disk format and GC support are independent. Only G can
+// report the latter two. Neither observation is a GC authorization.
 struct GcDiscoveryExport {
-  SERDE_STRUCT_FIELD(schema, uint16_t{1});
+  SERDE_STRUCT_FIELD(schema, uint16_t{2});
   SERDE_STRUCT_FIELD(discovery_protocol, uint16_t{});
   SERDE_STRUCT_FIELD(authority, std::string{});
   SERDE_STRUCT_FIELD(key_id, std::string{});
@@ -116,7 +129,7 @@ struct GcDiscoveryExport {
   SERDE_STRUCT_FIELD(boot_nonce, std::string{});
   SERDE_STRUCT_FIELD(observed_at_seconds, uint64_t{});
   SERDE_STRUCT_FIELD(verified_at_seconds, uint64_t{});
-  SERDE_STRUCT_FIELD(verification, std::string{"gc_mac_verified"});
+  SERDE_STRUCT_FIELD(verification, std::string{"gc_probe_mac_verified"});
 };
 auto gcDiscoveryParser() {
   argparse::ArgumentParser parser("discover-ec-gc-target");
@@ -144,32 +157,18 @@ CoTryTask<Dispatcher::OutputTable> discoverGc(IEnv &ienv,
   auto key = storage::EcGcKey::loadFile(std::filesystem::path(parser.get<std::string>("--gc-key-file")), *keyId, {});
   CO_RETURN_ON_ERROR(key);
   std::shared_ptr<const storage::EcGcKey> shared(std::move(*key));
-  storage::EcGcDiscoveryClaims claims;
-  claims.keyId = *keyId;
-  claims.authority = *authority;
-  claims.nodeId = flat::NodeId(parser.get<uint32_t>("--node-id"));
-  claims.chainId = storage::ChainId(parser.get<uint32_t>("--chain-id"));
-  claims.targetId = storage::TargetId(parser.get<uint64_t>("--target-id"));
-  claims.nonce = Uuid::random();
-  claims.issuedAtSeconds = nowSeconds();
-  claims.expiresAtSeconds = claims.issuedAtSeconds + 30;
-  auto request = storage::signEcGcDiscovery(*shared, claims, claims.issuedAtSeconds);
-  CO_RETURN_ON_ERROR(request);
-  CO_RETURN_ON_ERROR(co_await env.mgmtdClientGetter()->refreshRoutingInfo(true));
-  storage::client::EcRequestControl control;
-  control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-  control.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
-  auto observed = co_await env.storageClientGetter()->getEcGcCapabilityControlled(*request, shared, control);
+  auto session = storage::EcGcProbeSession::start(
+      shared, storage::EcGcProbeKind::Gc, *authority, flat::NodeId(parser.get<uint32_t>("--node-id")),
+      storage::ChainId(parser.get<uint32_t>("--chain-id")), storage::TargetId(parser.get<uint64_t>("--target-id")),
+      30'000'000);
+  CO_RETURN_ON_ERROR(session);
+  auto observed = co_await probe(env, *session);
   CO_RETURN_ON_ERROR(observed);
-  // Keep verification at the export boundary as well as in the real client.
-  // Never serialize the request, signature, bearer, or key into the report.
-  const auto verifiedAt = nowSeconds();
-  CO_RETURN_ON_ERROR(storage::verifyEcGcDiscoveryObservation(*shared, *observed, *request, verifiedAt));
-  const auto &actual = observed->claims;
+  const auto &actual = observed->value;
   GcDiscoveryExport out;
-  out.discovery_protocol = actual.version;
-  out.authority = actual.authority.toHexString();
-  out.key_id = actual.keyId.toHexString();
+  out.discovery_protocol = 3;  // G challenge + confirmation (RPCs 59 and 60).
+  out.authority = authority->toHexString();
+  out.key_id = keyId->toHexString();
   out.node = actual.endpoint.nodeId.toUnderType();
   out.chain = actual.endpoint.chainId.toUnderType();
   out.target = actual.endpoint.targetId.toUnderType();
@@ -179,12 +178,13 @@ CoTryTask<Dispatcher::OutputTable> discoverGc(IEnv &ienv,
   out.disk_format = actual.diskFormat;
   out.gc_protocol = actual.gcProtocol;
   out.capabilities = actual.capabilities;
-  out.boot_nonce = actual.bootNonce.toHexString();
-  out.observed_at_seconds = actual.observedAtSeconds;
-  out.verified_at_seconds = verifiedAt;
+  out.boot_nonce = actual.confirmation.challenge.bootNonce.toHexString();
+  out.observed_at_seconds = observed->started;
+  out.verified_at_seconds = observed->finished;
+  CO_RETURN_ON_ERROR((*session)->check());
   CO_RETURN_ON_ERROR(writeNewExport(Path(parser.get<std::string>("--output")), serde::toJsonString(out) + "\n"));
   co_return Dispatcher::OutputTable{
-      {"Verified live GC capability through RPC29; wrote observation, not deletion evidence"}};
+      {"Verified live GC capability through RPCs 59 and 60, wrote observation only"}};
 }
 auto createParser() {
   argparse::ArgumentParser parser("create-ec-target");

@@ -184,8 +184,9 @@ def discovery_identity(value, requested, now):
           'observed_at_seconds verified_at_seconds verification')
     for name in ('schema', 'node', 'chain', 'target', 'protocol', 'observed_at_seconds', 'verified_at_seconds'):
         require(type(value[name]) is int, 'Discovery numeric type differs')
-    require(value['schema'] == 1 and value['protocol'] == 2 and
-            value['verification'] == 'control_mac_verified' and
+    require(value['protocol'] == 2 and
+            (value['schema'], value['verification']) in ((1, 'control_mac_verified'),
+                                                        (2, 'control_probe_mac_verified')) and
             0 < value['observed_at_seconds'] <= value['verified_at_seconds'] <= now and
             now - value['observed_at_seconds'] <= 30, 'Fresh actual C-authenticated discovery required')
     actual = {'authority': value['authority'], 'endpoint': {key: value[key] for key in requested['endpoint']}}

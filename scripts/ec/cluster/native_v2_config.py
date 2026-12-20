@@ -729,9 +729,10 @@ def pool_from_observations(manifest, observations):
     pool = []
     for expected, observation in zip(manifest["endpoints"], observations, strict=True):
         if any(type(observation.get(k)) is not int for k in ("schema", "protocol", "node", "chain", "target")) or \
-                observation.get("schema") != 1 or observation.get("protocol") != 2 or \
+                observation.get("protocol") != 2 or \
                 observation.get("authority") != manifest["authority"] or \
-                observation.get("verification") != "control_mac_verified" or \
+                (observation["schema"], observation.get("verification")) not in \
+                ((1, "control_mac_verified"), (2, "control_probe_mac_verified")) or \
                 any(observation.get(k) != v for k, v in expected.items()):
             raise ValueError("Discovery observation does not bind the expected logical endpoint")
         item = dict(expected)
@@ -751,7 +752,7 @@ def pool_from_observations(manifest, observations):
 
 
 def gc_inventory_from_observations(manifest, pool, observations, now_seconds):
-    """Cross-check fresh verified RPC29 exports against C-discovered instances.
+    """Cross-check fresh verified G exports against C-discovered instances.
 
     Exports are audit observations, never a reusable authorization or receipt.
     Boot nonce and timestamps remain in each run's exports, not the persistent
@@ -769,8 +770,8 @@ def gc_inventory_from_observations(manifest, pool, observations, now_seconds):
         if any(type(observed.get(key)) is not int for key in integers) or \
                 any(type(endpoint.get(key)) is not int for key in ("node", "chain", "target")):
             raise ValueError("G discovery identity/version fields must be integers, not booleans or floats")
-        if observed.get("schema") != 1 or observed.get("discovery_protocol") != 2 or \
-                observed.get("verification") != "gc_mac_verified" or \
+        if (observed["schema"], observed["discovery_protocol"], observed.get("verification")) not in \
+                ((1, 2, "gc_mac_verified"), (2, 3, "gc_probe_mac_verified")) or \
                 observed.get("authority") != gc["authority"] or observed.get("key_id") != gc["key_id"] or \
                 any(observed.get(key) != value for key, value in endpoint.items()):
             raise ValueError("G observation does not bind the configured authority and actual C instance")

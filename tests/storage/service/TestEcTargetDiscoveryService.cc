@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
+#include <future>
 #include <linux/magic.h>
+#include <new>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <thread>
 
 #include "client/storage/StorageClient.h"
 #include "common/net/Server.h"
@@ -17,6 +21,15 @@
 #include "tests/storage/service/EcAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
+class EcTargetProbeExecutorTestAccess {
+ public:
+  static CoTryTask<EcGcProbeObservation> observe(EcTargetDiscoveryExecutor &executor,
+                                                 EcGcProbeConfirmation confirmation,
+                                                 std::shared_ptr<StorageTarget> target,
+                                                 void (*beforeAwait)()) {
+    return executor.observeProbeImpl(std::move(confirmation), std::move(target), beforeAwait);
+  }
+};
 namespace {
 using folly::coro::blockingWait;
 void smallDiscoveryThreads(net::ThreadPoolGroup::Config &config) {
@@ -42,6 +55,7 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
   virtual bool enableDiscovery() const { return true; }
   std::atomic<int> storageOffset{0};
   std::atomic<uint64_t> frozenSecond{0};
+  std::atomic<size_t> wallSamples{0};
   void checkAdjacentClock(int offset) {
     storageOffset.store(offset);
     auto intent = claims();
@@ -101,8 +115,13 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
     }
     smallDiscoveryClient(config.client());
     smallDiscoveryClient(config.forward_client());
+    ASSERT_NO_FATAL_FAILURE(openStorage(true));
+    ASSERT_NO_FATAL_FAILURE(startNetwork());
+  }
+  void openStorage(bool createTarget) {
     components = std::make_unique<Components>(config);
     StorageEcAuthorizationTestAccess::clock(components->storageOperator, [this] {
+      ++wallSamples;
       const auto fixed = frozenSecond.load();
       return fixed ? fixed : static_cast<uint64_t>(static_cast<int64_t>(now()) + storageOffset.load());
     });
@@ -110,20 +129,23 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
     ASSERT_OK(components->storageTargets.load(loader));
     ASSERT_OK(components->storageOperator.init(1));
     initialized = true;
-    CreateTargetReq create;
-    create.chainId = chainId;
-    create.targetId = targetId;
-    create.onlyChunkEngine = true;
-    EcCreateTargetReq createRequest;
-    createRequest.settings = create;
-    ASSERT_OK(blockingWait(components->storageOperator.createEcTarget(createRequest)));
+    if (createTarget) {
+      CreateTargetReq create;
+      create.chainId = chainId;
+      create.targetId = targetId;
+      create.onlyChunkEngine = true;
+      EcCreateTargetReq createRequest;
+      createRequest.settings = create;
+      ASSERT_OK(blockingWait(components->storageOperator.createEcTarget(createRequest)));
+    }
     auto found = components->targetMap.getByTargetId(targetId);
     ASSERT_OK(found);
     auto state = (*found)->storageTarget->ecScopeState();
     ASSERT_OK(state);
     scope = state->first;
     identity = state->second;
-
+  }
+  void startNetwork() {
     smallDiscoveryThreads(serverConfig.thread_pool());
     smallDiscoveryThreads(serverConfig.independent_thread_pool());
     serverConfig.set_groups_length(1);
@@ -168,12 +190,13 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
     storageClient = client::StorageClient::create(ClientId::random(), clientConfig, *mgmtd->asCommon());
     ASSERT_NE(storageClient, nullptr);
   }
-  void TearDown() override {
+  void closeStorage() {
     if (storageClient) storageClient->stop();
     if (server) server->stopAndJoin();
     if (components && initialized) {
       auto stopped = components->storageOperator.stopAndJoin();
       EXPECT_TRUE(stopped);
+      initialized = false;
     }
     storageClient.reset();
     server.reset();
@@ -187,6 +210,33 @@ class TestEcTargetDiscoveryService : public ::testing::Test {
       EXPECT_TRUE(components->storageTargets.globalFileStore().clear(loader));
       components.reset();
     }
+  }
+  void TearDown() override { closeStorage(); }
+  Result<std::shared_ptr<EcGcProbeSession>> targetSession(uint64_t lifetime = 5'000'000) const {
+    return EcGcProbeSession::startTarget(key, authority, nodeId, chainId, targetId, lifetime);
+  }
+  void expectTargetProbe(const EcGcProbeObservation &observed) const {
+    EXPECT_EQ(observed.endpoint.nodeId, nodeId);
+    EXPECT_EQ(observed.endpoint.chainId, chainId);
+    EXPECT_EQ(observed.endpoint.targetId, targetId);
+    EXPECT_EQ(observed.endpoint.engineUuid, fromBytes(identity.engine));
+    EXPECT_EQ(observed.endpoint.targetIncarnation, fromBytes(identity.incarnation));
+    EXPECT_EQ(observed.dataProtocol, 2);
+    EXPECT_EQ(observed.diskFormat, 0);
+    EXPECT_EQ(observed.gcProtocol, 0);
+    EXPECT_EQ(observed.capabilities, 0);
+    EXPECT_EQ(observed.confirmation.challenge.request.kind, EcGcProbeKind::Target);
+    EXPECT_TRUE(observed.confirmation.challenge.request.keyId.is_nil());
+    EXPECT_FALSE(observed.confirmation.challenge.bootNonce.is_nil());
+    using Codec = ec_gc_probe_detail::Codec;
+    const auto bytes = Codec::frame(observed);
+    const std::string_view frame(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    EXPECT_EQ(frame.substr(0, 8), "3FSCPR01");
+    EcGcProbeObservation decoded;
+    ASSERT_OK(serde::deserialize(decoded, serde::serialize(observed)));
+    EXPECT_EQ(Codec::frame(decoded), bytes);
+    EXPECT_EQ(fmt::format("{}", observed), "EcGcProbeObservation(REDACTED)");
+    EXPECT_EQ(serde::toJsonString(observed), "\"EcGcProbeObservation(REDACTED)\"");
   }
   EcTargetDiscoveryClaims claims() const {
     EcTargetDiscoveryClaims value;
@@ -357,6 +407,182 @@ TEST_F(TestEcTargetDiscoveryService, ControlledClientRejectsMissingKeyCancellati
   stopped.cancellation = cancellation.getToken();
   ASSERT_ERROR(blockingWait(storageClient->getEcTargetIdentityControlled(*request, key, stopped)),
                StorageClientCode::kRequestCanceled);
+}
+
+TEST_F(TestEcTargetDiscoveryDisabled, ReceiverProbeRequiresConfiguredControlAuthority) {
+  auto session = targetSession();
+  ASSERT_OK(session);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*session, control())),
+               StatusCode::kAuthenticationFail);
+}
+
+TEST_F(TestEcTargetDiscoveryService, ReceiverProbeUsesRealTcpWithoutWallTimeOrGcAuthority) {
+  frozenSecond.store(1);
+  wallSamples.store(0);
+  auto session = targetSession();
+  ASSERT_OK(session);
+  auto observed = blockingWait(storageClient->getEcGcProbeControlled(*session, control()));
+  ASSERT_OK(observed);
+  ASSERT_NO_FATAL_FAILURE(expectTargetProbe(*observed));
+  ASSERT_OK((*session)->verify(*observed));
+  ASSERT_OK((*session)->verify(*observed));
+  EXPECT_EQ(wallSamples.load(), 0u);
+  auto other = targetSession();
+  ASSERT_OK(other);
+  ASSERT_FALSE((*other)->verify(*observed));
+  auto changed = *observed;
+  changed.endpoint.engineUuid.data[0] ^= 1;
+  ASSERT_FALSE((*session)->verify(changed));
+  // The same actual target remains discoverable by the explicitly old RPC.
+  frozenSecond.store(0);
+  auto legacy = signEcTargetDiscovery(*key, claims(), now());
+  ASSERT_OK(legacy);
+  auto old = blockingWait(storageClient->getEcTargetIdentityControlled(*legacy, key, control()));
+  ASSERT_OK(old);
+  EXPECT_EQ(old->claims.endpoint.engineUuid, observed->endpoint.engineUuid);
+  EXPECT_EQ(old->claims.endpoint.targetIncarnation, observed->endpoint.targetIncarnation);
+  EXPECT_GT(wallSamples.load(), 0u);
+}
+
+TEST_F(TestEcTargetDiscoveryService, ReceiverConfirmationIsAuthenticatedBeforeMissingTargetLookup) {
+  auto session = targetSession();
+  ASSERT_OK(session);
+  auto challenge = blockingWait(components->storageOperator.challengeEcGcProbe((*session)->request()));
+  ASSERT_OK(challenge);
+  ASSERT_OK(challenge->result);
+  auto confirmation = (*session)->confirm(*challenge->result);
+  ASSERT_OK(confirmation);
+  auto tampered = *confirmation;
+  tampered.challenge.request.targetId = TargetId(999);
+  ASSERT_FALSE(scope->loadTarget(chainId.toUnderType(), 999));
+  auto denied = blockingWait(components->storageOperator.observeEcGcProbe(tampered));
+  ASSERT_OK(denied);
+  ASSERT_ERROR(denied->result, StatusCode::kAuthenticationFail);
+  ASSERT_FALSE(scope->loadTarget(chainId.toUnderType(), 999));
+  auto wrongAuthority = EcGcProbeSession::startTarget(key, Uuid::random(), nodeId, chainId, targetId);
+  ASSERT_OK(wrongAuthority);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*wrongAuthority, control())),
+               StatusCode::kAuthenticationFail);
+  auto missing = EcGcProbeSession::startTarget(key, authority, nodeId, chainId, TargetId(999));
+  ASSERT_OK(missing);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*missing, control())),
+               StorageCode::kTargetStateInvalid);
+  ASSERT_FALSE(scope->loadTarget(chainId.toUnderType(), 999));
+  auto wrongChain = EcGcProbeSession::startTarget(key, authority, nodeId, ChainId(999), targetId);
+  ASSERT_OK(wrongChain);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*wrongChain, control())), StatusCode::kTokenMismatch);
+  auto replay = blockingWait(components->storageOperator.observeEcGcProbe(*confirmation));
+  ASSERT_OK(replay);
+  ASSERT_OK(replay->result);
+  ASSERT_OK((*session)->verify(*replay->result));
+}
+
+TEST_F(TestEcTargetDiscoveryService, RealEngineReopenPreservesIdentityAndRejectsPreviousRuntimeConfirmation) {
+  auto session = targetSession(kEcTargetProbeMaxMicros);
+  ASSERT_OK(session);
+  auto before = blockingWait(storageClient->getEcGcProbeControlled(*session, control()));
+  ASSERT_OK(before);
+  const auto confirmation = before->confirmation;
+  const auto original = identity;
+  ASSERT_NO_FATAL_FAILURE(closeStorage());
+  ASSERT_NO_FATAL_FAILURE(openStorage(false));
+  ASSERT_NO_FATAL_FAILURE(startNetwork());
+  EXPECT_EQ(identity.engine, original.engine);
+  EXPECT_EQ(identity.incarnation, original.incarnation);
+  auto old = blockingWait(components->storageOperator.observeEcGcProbe(confirmation));
+  ASSERT_OK(old);
+  ASSERT_ERROR(old->result, StatusCode::kAuthenticationFail);
+  auto fresh = targetSession();
+  ASSERT_OK(fresh);
+  auto after = blockingWait(storageClient->getEcGcProbeControlled(*fresh, control()));
+  ASSERT_OK(after);
+  ASSERT_NO_FATAL_FAILURE(expectTargetProbe(*after));
+  EXPECT_NE(after->confirmation.challenge.bootNonce, confirmation.challenge.bootNonce);
+  ASSERT_OK((*fresh)->verify(*after));
+}
+
+TEST_F(TestEcTargetDiscoveryService, ReceiverProbeStopClosesTheRetainedRuntimeOwner) {
+  auto session = targetSession();
+  ASSERT_OK(session);
+  auto observed = blockingWait(storageClient->getEcGcProbeControlled(*session, control()));
+  ASSERT_OK(observed);
+  ASSERT_OK(components->storageOperator.stopAndJoin());
+  initialized = false;
+  auto fresh = targetSession();
+  ASSERT_OK(fresh);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*fresh, control())),
+               StorageClientCode::kResourceBusy);
+  auto old = blockingWait(components->storageOperator.observeEcGcProbe(observed->confirmation));
+  ASSERT_OK(old);
+  ASSERT_ERROR(old->result, StorageClientCode::kResourceBusy);
+}
+
+struct TargetProbeAwaitGate {
+  std::promise<void> entered;
+  std::shared_future<void> release;
+};
+thread_local TargetProbeAwaitGate *targetProbeAwaitGate = nullptr;
+void pauseTargetProbeAwait() {
+  targetProbeAwaitGate->entered.set_value();
+  targetProbeAwaitGate->release.wait();
+}
+void failTargetProbeAwait() { throw std::bad_alloc(); }
+
+TEST_F(TestEcTargetDiscoveryService, ReceiverProbeStopJoinsAnAdmittedObservationBeforeReturning) {
+  std::atomic<size_t> sampledWall{0};
+  auto executor = EcTargetDiscoveryExecutor::create(key, authority, nodeId, [&] {
+    ++sampledWall;
+    return uint64_t{1};
+  });
+  ASSERT_OK(executor);
+  auto session = targetSession(kEcTargetProbeMaxMicros);
+  ASSERT_OK(session);
+  auto challenge = (*executor)->challengeProbe((*session)->request());
+  ASSERT_OK(challenge);
+  auto confirmation = (*session)->confirm(*challenge);
+  ASSERT_OK(confirmation);
+  auto found = components->targetMap.getByTargetId(targetId);
+  ASSERT_OK(found);
+  auto actual = (*found)->storageTarget;
+  ASSERT_ERROR(blockingWait(EcTargetProbeExecutorTestAccess::observe(**executor, *confirmation, actual,
+                                                                     failTargetProbeAwait)),
+               StatusCode::kNotEnoughMemory);
+  // The failed await still joins the real job, releasing its admission slot.
+  auto recovered = blockingWait((*executor)->observeProbe(*confirmation, actual));
+  ASSERT_OK(recovered);
+  ASSERT_OK((*session)->verify(*recovered));
+  std::promise<void> release;
+  TargetProbeAwaitGate gate{{}, release.get_future().share()};
+  auto entered = gate.entered.get_future();
+  std::future<Result<EcGcProbeObservation>> observing;
+  std::future<void> stopping;
+  auto unblock = folly::makeGuard([&] { release.set_value(); });
+  observing = std::async(std::launch::async, [&] {
+    targetProbeAwaitGate = &gate;
+    auto reset = folly::makeGuard([] { targetProbeAwaitGate = nullptr; });
+    return blockingWait(EcTargetProbeExecutorTestAccess::observe(**executor, *confirmation, actual,
+                                                                 pauseTargetProbeAwait));
+  });
+  ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  stopping = std::async(std::launch::async, [&] { (*executor)->stopAndJoin(); });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool closed = false;
+  while (std::chrono::steady_clock::now() < until) {
+    auto next = (*executor)->challengeProbe((*session)->request());
+    if (!next && next.error().code() == StorageClientCode::kResourceBusy) {
+      closed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(closed);
+  EXPECT_EQ(stopping.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  release.set_value();
+  unblock.dismiss();
+  ASSERT_ERROR(observing.get(), StorageClientCode::kResourceBusy);
+  stopping.get();
+  ASSERT_ERROR((*executor)->validateProbe(*confirmation), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(sampledWall.load(), 0u);
 }
 }  // namespace
 }  // namespace hf3fs::storage

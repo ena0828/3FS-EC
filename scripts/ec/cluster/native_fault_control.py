@@ -391,9 +391,10 @@ class FaultController:
         ], stem + '-control.log')
         observed = json.loads(output.read_text(encoding='utf-8'))
         if (any((type(observed.get(k)) is not int for k in ('schema', 'protocol', 'node', 'chain', 'target'))) or
-                observed.get('schema') != 1 or observed.get('protocol') != 2 or
+                observed.get('protocol') != 2 or
                 observed.get('authority') != c.manifest['authority'] or
-                observed.get('verification') != 'control_mac_verified' or
+                (observed['schema'], observed.get('verification')) not in
+                ((1, 'control_mac_verified'), (2, 'control_probe_mac_verified')) or
                 any((observed.get(k) != v for k, v in endpoint.items()))):
             raise RuntimeError('Restarted target changed actual persistent identity')
         gc = gc_settings(c.manifest)
@@ -408,11 +409,12 @@ class FaultController:
         numeric = ('schema', 'discovery_protocol', 'node', 'chain', 'target', 'data_protocol', 'disk_format',
                    'gc_protocol', 'capabilities', 'observed_at_seconds', 'verified_at_seconds')
         if (any((type(value.get(k)) is not int for k in numeric)) or
-                value.get('verification') != 'gc_mac_verified' or value.get('authority') != gc['authority'] or
+                value.get('authority') != gc['authority'] or
                 value.get('key_id') != gc['key_id'] or any((value.get(k) != v for k, v in endpoint.items()))):
             raise RuntimeError('Restarted G observation did not bind the same actual instance')
-        if ((value['schema'], value['discovery_protocol'], value['data_protocol'],
-             value['disk_format'], value['capabilities']) != (1, 2, 2, 3, 3) or
+        if ((value['schema'], value['discovery_protocol'], value.get('verification')) not in
+                ((1, 2, 'gc_mac_verified'), (2, 3, 'gc_probe_mac_verified')) or
+                (value['data_protocol'], value['disk_format'], value['capabilities']) != (2, 3, 3) or
                 value['gc_protocol'] < gc['gc_protocol'] or value['gc_protocol'] not in (1, 2) or
                 not 0 < value['observed_at_seconds'] <= value['verified_at_seconds'] <= now or
                 now - value['observed_at_seconds'] > 60):

@@ -4185,14 +4185,15 @@ CoTryTask<EcTargetDiscoveryObservation> StorageClientImpl::getEcTargetIdentityCo
 CoTryTask<EcGcProbeObservation> StorageClientImpl::getEcGcProbeControlled(
     std::shared_ptr<EcGcProbeSession> session, EcRequestControl control) {
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
-  if (!session) co_return makeError(StatusCode::kAuthenticationFail, "discovery requires its originating G session");
+  if (!session) co_return makeError(StatusCode::kAuthenticationFail, "discovery requires its originating session");
   const auto check = [&]() -> Result<Void> {
     if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
     if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
     return session->check();
   };
   CO_RETURN_ON_ERROR(check());
-  if (!isExplicitEcTransportPolicy(control.transport) || control.workerWindow || control.helperBootDeadlineMicros ||
+  if (!isExplicitEcTransportPolicy(control.transport) || control.workerWindow || control.workerReceiver ||
+      control.helperBootDeadlineMicros ||
       control.deadline - std::chrono::steady_clock::now() > std::chrono::microseconds(kEcGcProbeMaxMicros))
     co_return makeError(StatusCode::kInvalidArg, "discovery requires an explicit transport and its own finite control");
   // Both native Waiters retain this one permit, originating session and fixed
