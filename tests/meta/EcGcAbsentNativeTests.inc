@@ -250,18 +250,41 @@ TEST_F(TestEcFileNativeAbsent, UncommittedClaimAndFailedFreshClosureCommitNeverA
     ++clockCalls;
     throw std::runtime_error("permanent absence issuer sampled wall clock");
   };
+  // Discovery is the existing timed G protocol. Its preparation clock is
+  // separate from the certificate issuer callback that must remain unused.
+  const auto discoveryNow = [] {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+  };
   for (const auto &allocation : run.access.targets) {
     const auto expected = allocation.endpoint().controlEndpoint();
-    auto found = components_->targetMap.getByTargetId(expected.targetId);
-    ASSERT_OK(found);
-    auto actual = (*found)->storageTarget->gcLocalTarget(storageNode_);
-    ASSERT_OK(actual);
-    ASSERT_EQ(actual->endpoint.nodeId, expected.nodeId);
-    ASSERT_EQ(actual->endpoint.chainId, expected.chainId);
-    ASSERT_EQ(actual->endpoint.targetId, expected.targetId);
-    ASSERT_EQ(actual->endpoint.engineUuid, expected.engineUuid);
-    ASSERT_EQ(actual->endpoint.targetIncarnation, expected.targetIncarnation);
-    config.targets.push_back(*actual);
+    storage::EcGcAbsentDiscoveryClaims claims;
+    claims.keyId = gcKey->keyId();
+    claims.authority = gcAuthority();
+    claims.nodeId = expected.nodeId;
+    claims.chainId = expected.chainId;
+    claims.targetId = expected.targetId;
+    claims.nonce = Uuid::random();
+    claims.issuedAtSeconds = discoveryNow();
+    ASSERT_LE(claims.issuedAtSeconds, std::numeric_limits<uint64_t>::max() - 30);
+    claims.expiresAtSeconds = claims.issuedAtSeconds + 30;
+    auto discovery = storage::signEcGcAbsentDiscovery(*gcKey, claims, claims.issuedAtSeconds);
+    ASSERT_OK(discovery);
+    auto observation = blockingWait(storageClient_->getEcGcAbsentCapabilityControlled(*discovery, gcKey, control()));
+    ASSERT_OK(observation);
+    ASSERT_OK(storage::verifyEcGcAbsentDiscoveryObservation(*gcKey, *observation, *discovery, discoveryNow()));
+    const auto &actual = observation->claims;
+    ASSERT_EQ(actual.endpoint.nodeId, expected.nodeId);
+    ASSERT_EQ(actual.endpoint.chainId, expected.chainId);
+    ASSERT_EQ(actual.endpoint.targetId, expected.targetId);
+    ASSERT_EQ(actual.endpoint.engineUuid, expected.engineUuid);
+    ASSERT_EQ(actual.endpoint.targetIncarnation, expected.targetIncarnation);
+    ASSERT_EQ(actual.dataProtocol, 2u);
+    ASSERT_EQ(actual.diskFormat, 3u);
+    ASSERT_EQ(actual.gcProtocol, 2u);
+    ASSERT_EQ(actual.capabilities, storage::kEcGcAbsentDiscoveryConfirmQuery);
+    ASSERT_FALSE(actual.bootNonce.is_nil());
+    config.targets.push_back({actual.endpoint, actual.dataProtocol, actual.diskFormat, actual.gcProtocol, true});
   }
   ASSERT_EQ(config.targets.size(), 12u);
   const auto object = run.run.intent.object;
@@ -350,6 +373,7 @@ TEST_F(TestEcFileNativeAbsent, UncommittedClaimAndFailedFreshClosureCommitNeverA
   }
   RecordProperty("admission_faults", "exact committed G2 claim read; read-only Conflict injected before commit; MaybeCommitted after actual FDB read-only commit; both Confirm and Query remain undispatched");
   RecordProperty("recovery", "new real coordinator confirms one absent fragment and commits its v2 zero-time receipt; independent G/C keys and 12 actual target instances");
+  RecordProperty("inventory", "12 authenticated native TCP absence capability observations; timed discovery preparation is separate from the zero-call certificate issuer clock");
 }
 
 TEST_F(TestEcFileNativeAbsent, MixedBoundCandidatesRequireDistinctCollectedOrAbsentFacts) {
