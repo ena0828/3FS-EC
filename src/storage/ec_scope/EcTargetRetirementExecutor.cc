@@ -77,7 +77,7 @@ CoTryTask<Void> EcTargetRetirementExecutor::awaitValidRequest(EcTargetRetirement
   auto verify = [this, action, &request](uint64_t sampled) {
     return verifyEcTargetRetirement(*key_, request, authority_, node_, action, sampled);
   };
-  return awaitEcControlActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
+  co_return co_await awaitEcControlActivation(request.claims.issuedAtSeconds, clock_, verify, *sessions_, budget_);
 }
 void EcTargetRetirementExecutor::stopAndJoin() {
   if (stopped_.test_and_set()) return;
