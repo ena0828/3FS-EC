@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "storage/ec_codec/EcCodec.h"
+#include "storage/ec_scope/EcReadAuthorizationRuntime.h"
 #include "tests/EcRepairTestData.h"
 #include "tests/GtestHelpers.h"
 #include "tests/storage/EcRmwTestAccess.h"
@@ -894,6 +895,134 @@ TEST(TestEcRmw, CompletionNotificationNeverSubstitutesForAValidatedObservation) 
     EXPECT_EQ(io->binds, 1);
     EXPECT_EQ(io->writes, fail ? 2 : 12);
   }
+}
+
+TEST(TestEcRmw, ReceiverReplayPreservesRunningAndCompletedLegacyJob) {
+  const std::string patch = "mixed-version";
+  auto plan = EcRmwPlan::create(zeroPlan(patch, 31));
+  ASSERT_OK(plan);
+  const auto id = (*plan)->input().planId;
+  const auto node = (*plan)->worker().nodeId;
+  auto key = AuthorizationTestAccess::key();
+  auto legacy = AuthorizationTestAccess::grant(*key, **plan);
+  ASSERT_OK(legacy);
+
+  std::array<uint8_t, 32> bytes{};
+  bytes.fill(17);
+  auto dataKey = std::make_shared<const EcCapabilityKey>(std::span<const uint8_t, 32>(bytes));
+  auto receiver = EcReadAuthorizationRuntime::create(dataKey, node, 1000000,
+                                                     [] { return std::optional<uint64_t>{1000000}; });
+  ASSERT_OK(receiver);
+  const EcStageClockReq request{node, Uuid::from(163, 1), 1000000};
+  auto sample = (*receiver)->sampleStageClock(request);
+  ASSERT_OK(sample);
+  ASSERT_OK(verifyEcStageClockSample(*dataKey, *sample, request));
+  auto fresh = AuthorizationTestAccess::receiverGrant(*key, **plan, sample->window,
+                                                      kEcRmwAllRights, Uuid::from(163, 2));
+  ASSERT_OK(fresh);
+  auto instant = (*receiver)->sampleGrantTime();
+  ASSERT_OK(instant);
+  for (auto right : {EcRmwRight::Install, EcRmwRight::Upload, EcRmwRight::Execute, EcRmwRight::Observe}) {
+    ASSERT_OK(EcRmwAuthorization::verify(*key, *fresh, *plan, (*plan)->worker(),
+                                         fresh->claims.authority, right, *instant));
+  }
+
+  auto io = std::make_shared<MemoryIo>(*plan);
+  auto replacement = std::make_shared<MemoryIo>(*plan);
+  io->delay = true;
+  auto entered = io->entered.get_future();
+  std::atomic<size_t> wallCalls{0};
+  auto runtime = EcRmwRuntime::create(key, legacy->claims.authority, node, [&] {
+    ++wallCalls;
+    return uint64_t{1000};
+  }, *receiver);
+  ASSERT_OK(runtime);
+  auto cleanup = folly::makeGuard([&] {
+    io->resume.post();
+    EXPECT_TRUE(bool((*runtime)->stopAndJoin()));
+  });
+  ASSERT_OK(RuntimeTestAccess::install(**runtime, *plan, *legacy, io));
+  ASSERT_OK((*runtime)->put(id, *legacy, 0, patch));
+  ASSERT_OK((*runtime)->submit(id, *legacy));
+  // The gate, not a timing interval, fixes the worker at its actual Bind call.
+  // Both authorization clocks stay constant; this is not an expiry test.
+  ASSERT_EQ(entered.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  auto running = (*runtime)->query(id, *legacy);
+  ASSERT_OK(running);
+  ASSERT_EQ(running->state, EcRmwLocalState::Running);
+  ASSERT_FALSE(running->sealed);
+  EXPECT_EQ(io->binds, 1u);
+  EXPECT_EQ(io->writes, 0u);
+
+  const auto replay = [&] {
+    const auto before = wallCalls.load();
+    auto prepared = (*runtime)->prepareInstall(*plan, *fresh);
+    ASSERT_OK(prepared);  // The new grant is authentic and locally unexpired.
+    ASSERT_FALSE(prepared->needed);
+    EXPECT_FALSE(prepared->renewal);
+    // StorageOperator follows needed=false with Query. It must not turn a
+    // mixed-version observation into replacement or a legacy-clock fallback.
+    ASSERT_ERROR((*runtime)->query(id, *fresh), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR((*runtime)->put(id, *fresh, 0, patch), StatusCode::kAuthenticationFail);
+    ASSERT_ERROR((*runtime)->submit(id, *fresh), StatusCode::kAuthenticationFail);
+    // Also exercise the final install guard if an installer already passed
+    // admission. The existing Running/successful job must still be retained.
+    ASSERT_OK(RuntimeTestAccess::install(**runtime, *plan, *fresh, replacement));
+    EXPECT_EQ(wallCalls.load(), before);
+    EXPECT_EQ(replacement->reads, 0u);
+    EXPECT_EQ(replacement->binds, 0u);
+    EXPECT_EQ(replacement->writes, 0u);
+  };
+  ASSERT_NO_FATAL_FAILURE(replay());
+  auto retained = (*runtime)->query(id, *legacy);
+  ASSERT_OK(retained);
+  EXPECT_EQ(retained->planId, running->planId);
+  EXPECT_EQ(retained->planDigest, running->planDigest);
+  EXPECT_EQ(retained->state, EcRmwLocalState::Running);
+  EXPECT_EQ(retained->received, running->received);
+  EXPECT_EQ(retained->error, running->error);
+  EXPECT_FALSE(retained->sealed);
+  EXPECT_EQ(io->binds, 1u);
+  EXPECT_EQ(io->writes, 0u);
+
+  io->resume.post();
+  // Wait for actual completion. The deadline only bounds a broken worker;
+  // neither a notification nor an observation timeout satisfies this loop.
+  const auto watchdog = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto done = (*runtime)->query(id, *legacy);
+  ASSERT_OK(done);
+  while (done->state != EcRmwLocalState::Complete) {
+    ASSERT_LT(std::chrono::steady_clock::now(), watchdog);
+    done = blockingWait((*runtime)->waitForCompletion(id, *legacy));
+    ASSERT_OK(done);
+  }
+  ASSERT_EQ(done->error, StatusCode::kOK);
+  ASSERT_TRUE(done->sealed);
+  const auto output = io->output;
+  ASSERT_NO_FATAL_FAILURE(replay());
+  auto completed = (*runtime)->query(id, *legacy);
+  ASSERT_OK(completed);
+  EXPECT_EQ(completed->planId, done->planId);
+  EXPECT_EQ(completed->planDigest, done->planDigest);
+  EXPECT_EQ(completed->state, EcRmwLocalState::Complete);
+  EXPECT_EQ(completed->received, done->received);
+  EXPECT_EQ(completed->error, done->error);
+  ASSERT_TRUE(completed->sealed);
+  EXPECT_EQ(completed->sealed->commitment.planDigest, done->sealed->commitment.planDigest);
+  EXPECT_EQ(completed->sealed->commitment.logicalSha256, done->sealed->commitment.logicalSha256);
+  for (size_t n = 0; n < done->sealed->receipts.size(); ++n) {
+    EXPECT_EQ(serde::serialize(completed->sealed->commitment.descriptors[n]),
+              serde::serialize(done->sealed->commitment.descriptors[n]));
+    EXPECT_EQ(serde::serialize(completed->sealed->receipts[n]), serde::serialize(done->sealed->receipts[n]));
+  }
+  ASSERT_OK((*runtime)->stopAndJoin());
+  EXPECT_EQ(io->output, output);
+  EXPECT_EQ(io->reads, 0u);
+  EXPECT_EQ(io->binds, 1u);
+  EXPECT_EQ(io->writes, 12u);
+  EXPECT_EQ(replacement->reads, 0u);
+  EXPECT_EQ(replacement->binds, 0u);
+  EXPECT_EQ(replacement->writes, 0u);
 }
 
 TEST(TestEcRmw, TransportAffinityRejectsMutationsButKeepsQueryAndJoin) {
