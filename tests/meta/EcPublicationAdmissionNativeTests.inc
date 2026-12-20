@@ -288,7 +288,9 @@ void TestEcPublicationAdmission::checkInterruptedExchange(std::optional<ReceiptC
     return detail::EcRmwClockFault::wall();
   };
   auto route = [&](const EcV2PhysicalEndpoint &ep) { return coordinator.route(ep); };
-  auto verifier = EcRmwPublicationVerifier::create({authority_, tick, route, 1, false, 4}, db, *issuer,
+  // This legacy fault deliberately throws from the wall-clock callback.
+  auto verifier = EcRmwPublicationVerifier::create(
+      {authority_, tick, route, 1, false, 4, EcDrainAuthorization::LegacyTimed}, db, *issuer,
                                                     storageClient_, coordinator.sharedControlKey());
   ASSERT_OK(verifier);
   auto result = blockingWait((*verifier)->verify(publish.object, owner, publish.child, control()));
@@ -353,4 +355,207 @@ void TestEcPublicationAdmission::checkInterruptedExchange(std::optional<ReceiptC
   end.object = publish.object;
   end.session = publish.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+}
+
+// Only the verifier sees this wrapper. Its issuer retains the real engine,
+// so issuance cannot consume the one exact Bound -> Closing commit cut.
+class RmwClosingCommitEngine final : public kv::IKVEngine {
+ public:
+  enum class Cut { Discard, LoseReply };
+  RmwClosingCommitEngine(kv::IKVEngine &db, EcFileExecutionRecord before, Cut cut)
+      : db_(db), before_(std::move(before)), cut_(cut),
+        key_(ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution,
+                                  before_.child.intent.object, before_.child.intent.child)) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw) return raw;
+    return std::make_unique<Transaction>(*this, std::move(raw));
+  }
+  size_t attempts = 0, committed = 0, setupErrors = 0;
+  std::optional<EcV2DrainRecord> closing;
+
+ private:
+  class Transaction final : public RangeCountingTransaction {
+   public:
+    Transaction(RmwClosingCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : RangeCountingTransaction(*raw), parent_(parent), raw_(std::move(raw)) {}
+    CoTryTask<void> set(std::string_view key, std::string_view value) override {
+      EcFileExecutionRecord record;
+      const auto &before = parent_.before_;
+      if (key != parent_.key_ || !serde::deserialize(record, value) ||
+          before.state != EcFileExecutionState::Bound || before.drain ||
+          record.version != kEcFileMutationVersion || record.state != EcFileExecutionState::Closing ||
+          !record.drain || !record.drain->verifiedManifest ||
+          !serde::equals(record.child, before.child) || record.ownerKind != before.ownerKind ||
+          record.planDigest != before.planDigest || record.contentSha256 != before.contentSha256 ||
+          !ec_v2_lifecycle::same(record.allocations, before.allocations) ||
+          !ec_v2_lifecycle::same(record.candidates, before.candidates)) {
+        ++parent_.setupErrors;
+        co_return makeError(StatusCode::kDataCorruption);
+      }
+      const auto &drain = *record.drain;
+      if (!ec_v2_lifecycle::drainValid(drain) || drain.state != EcV2DrainState::Closing ||
+          drain.identity.object != before.child.intent.object || drain.identity.scopeId != before.child.intent.child ||
+          drain.identity.kind != storage::EcGrantScope::WriteOperation ||
+          !serde::equals(drain.identity.owner, before.child.owner) ||
+          drain.identity.endpoints.count != 12 || drain.verifiedContentSha256 != before.contentSha256 ||
+          std::any_of(drain.observations.begin(), drain.observations.end(), [](const auto &ack) { return bool(ack); }) ||
+          std::any_of(drain.retirements.begin(), drain.retirements.end(), [](const auto &ref) { return bool(ref); })) {
+        ++parent_.setupErrors;
+        co_return makeError(StatusCode::kDataCorruption);
+      }
+      if (parent_.closing || sets || clears) {
+        ++parent_.setupErrors;
+        co_return makeError(StatusCode::kDataCorruption);
+      }
+      parent_.closing = drain;
+      co_return co_await RangeCountingTransaction::set(key, value);
+    }
+    CoTryTask<void> clear(std::string_view) override { return unexpectedMutation(); }
+    CoTryTask<void> setVersionstampedKey(std::string_view, uint32_t, std::string_view) override {
+      return unexpectedMutation();
+    }
+    CoTryTask<void> setVersionstampedValue(std::string_view, std::string_view, uint32_t) override {
+      return unexpectedMutation();
+    }
+    CoTryTask<void> commit() override {
+      if (!sets && !clears) co_return co_await RangeCountingTransaction::commit();
+      if (sets != 1 || clears || !parent_.closing || ++parent_.attempts != 1) {
+        ++parent_.setupErrors;
+        co_return makeError(StatusCode::kDataCorruption);
+      }
+      if (parent_.cut_ == Cut::Discard) co_return makeError(TransactionCode::kMaybeCommitted);
+      CO_RETURN_ON_ERROR(co_await RangeCountingTransaction::commit());
+      ++parent_.committed;
+      co_return makeError(TransactionCode::kMaybeCommitted);
+    }
+
+   private:
+    CoTryTask<void> unexpectedMutation() {
+      ++parent_.setupErrors;
+      co_return makeError(StatusCode::kDataCorruption);
+    }
+    RmwClosingCommitEngine &parent_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+  };
+  kv::IKVEngine &db_;
+  const EcFileExecutionRecord before_;
+  const Cut cut_;
+  const std::string key_;
+};
+
+TEST_F(TestEcPublicationAdmission, CertificatePublicationDoesNotRevokeAcrossAnUnknownClosingCommit) {
+  using Cut = RmwClosingCommitEngine::Cut;
+  for (const auto cut : {Cut::Discard, Cut::LoseReply}) {
+    const bool committed = cut == Cut::LoseReply;
+    SCOPED_TRACE(committed ? "committed-closing" : "discarded-closing");
+    auto open = request<OpenEcFileSessionReq>();
+    open.createNew = true;
+    open.path = PathAt(parent_, committed ? "closing-lost-reply" : "closing-discarded");
+    open.shardBytes = kShardBytes;
+    open.session = Uuid::random();
+    open.rights = kEcSessionWrite;
+    open.perm = Permission{0600};
+    auto created = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(created);
+    AdvanceEcFilePwriteReq publish;
+    ASSERT_NO_FATAL_FAILURE(writePatch(*created, 0, bytes(3 * kShardBytes + 19, 79), false, publish, true));
+    publish.action = EcFileAdvanceAction::Publish;
+    const EcOwner owner{user_.uid, metaClientId_.uuid};
+    auto observe = [&] {
+      auto raw = kv_->createReadWriteTransaction();
+      EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+      return blockingWait(EcFileExecutionCatalog::get(tx, owner, publish.object, publish.child));
+    };
+    auto before = observe();
+    ASSERT_OK(before);
+    ASSERT_EQ(before->record.state, EcFileExecutionState::Bound);
+    ASSERT_FALSE(before->record.drain);
+    EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+    ASSERT_OK(coordinator.checkEnabled());
+    auto identities = coordinator.loadedKeyFileIdentities();
+    ASSERT_OK(identities);
+    auto rmw = storage::EcRmwKey::loadFile(rmwKeyPath_.string(), *identities);
+    ASSERT_OK(rmw);
+    // The issuer's ordinary issuance transaction stays on the real engine.
+    auto issuer = EcRmwPlanIssuer::create(
+        {authority_, metaConfig_.ec_rmw_grant_ttl_seconds(), detail::EcRmwClockFault::wall}, kv_,
+        std::shared_ptr<const storage::EcRmwKey>(std::move(*rmw)), coordinator.sharedDataKey());
+    ASSERT_OK(issuer);
+    auto cutEngine = std::make_shared<RmwClosingCommitEngine>(*kv_, before->record, cut);
+    std::atomic<size_t> wallSamples{0};
+    auto wall = [&] {
+      return wallSamples.fetch_add(1) % 2 ? uint64_t{0} : std::numeric_limits<uint64_t>::max();
+    };
+    auto route = [&](const EcV2PhysicalEndpoint &endpoint) { return coordinator.route(endpoint); };
+    const EcRmwPublicationVerifier::Config config{
+        authority_, wall, route, 1, false, 4, EcDrainAuthorization::Certificate};
+    auto verifier = EcRmwPublicationVerifier::create(config, cutEngine, *issuer,
+                                                    storageClient_, coordinator.sharedControlKey());
+    ASSERT_OK(verifier);
+    auto revokes = [&] {
+      std::lock_guard lock(controlFault_.mutex);
+      return controlFault_.actualRevokes;
+    };
+    const auto prior = revokes();
+    ASSERT_ERROR(blockingWait((*verifier)->verify(publish.object, owner, publish.child, control())),
+                 TransactionCode::kMaybeCommitted);
+    ASSERT_EQ(cutEngine->attempts, 1u);
+    ASSERT_EQ(cutEngine->committed, committed ? 1u : 0u);
+    ASSERT_EQ(cutEngine->setupErrors, 0u);
+    ASSERT_TRUE(cutEngine->closing);
+    ASSERT_EQ(revokes(), prior);
+    ASSERT_EQ(wallSamples.load(), 0u);
+    auto stopped = observe();
+    ASSERT_OK(stopped);
+    ASSERT_EQ(stopped->record.state, committed ? EcFileExecutionState::Closing : EcFileExecutionState::Bound);
+    ASSERT_EQ(stopped->record.drain.has_value(), committed);
+    if (committed) ASSERT_TRUE(serde::equals(*stopped->record.drain, *cutEngine->closing));
+    auto unchanged = blockingWait(metaClient_->openEcFileSession(open));
+    ASSERT_OK(unchanged);
+    ASSERT_EQ(unchanged->root.sequence, created->root.sequence);
+    ASSERT_EQ(unchanged->root.root, created->root.root);
+    // Reconstruct the verifier on the real engine. Only its fresh committed
+    // observation may resume an acknowledged or previously ambiguous T0.
+    verifier->reset();
+    auto recovered = EcRmwPublicationVerifier::create(config, kv_, *issuer,
+                                                     storageClient_, coordinator.sharedControlKey());
+    ASSERT_OK(recovered);
+    ASSERT_OK(blockingWait((*recovered)->verify(publish.object, owner, publish.child, control())));
+    ASSERT_EQ(wallSamples.load(), 0u);
+    ASSERT_EQ(revokes(), prior + 12u);
+    auto drained = observe();
+    ASSERT_OK(drained);
+    ASSERT_EQ(drained->record.state, EcFileExecutionState::Drained);
+    ASSERT_TRUE(drained->record.drain);
+    const auto &d = *drained->record.drain;
+    if (committed) ASSERT_TRUE(serde::equals(d.identity, cutEngine->closing->identity));
+    for (size_t i = 0; i != d.identity.endpoints.count; ++i) {
+      ASSERT_TRUE(d.observations[i]);
+      const auto &ack = *d.observations[i];
+      ASSERT_EQ(ack.request.claims.version, storage::kEcScopeControlCertificateVersion);
+      ASSERT_EQ(ack.ack.claims.version, storage::kEcScopeControlCertificateVersion);
+      ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), d, i, ack.request, ack.ack));
+    }
+    ASSERT_OK(blockingWait(metaClient_->advanceEcFilePwrite(publish)));
+    ASSERT_EQ(revokes(), prior + 12u);
+    auto published = observe();
+    ASSERT_OK(published);
+    ASSERT_EQ(published->record.state, EcFileExecutionState::Published);
+    ASSERT_TRUE(published->record.drain);
+    ASSERT_TRUE(serde::equals(published->record.drain->identity, d.identity));
+    publish.action = EcFileAdvanceAction::CleanupChild;
+    publish.outputRevocation = Uuid::random();
+    publish.sourceRevocation = Uuid::random();
+    auto cleaned = blockingWait(metaClient_->advanceEcFilePwrite(publish));
+    ASSERT_OK(cleaned);
+    EXPECT_TRUE(cleaned->progress.outputDrained && cleaned->progress.sourceReleased);
+    auto end = request<CloseEcFileSessionReq>();
+    end.object = publish.object;
+    end.session = publish.session;
+    ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
+  }
 }

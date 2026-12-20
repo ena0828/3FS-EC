@@ -1,15 +1,18 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
 #include <limits>
 #include <sys/stat.h>
+#include <thread>
 #include <type_traits>
 
 #include "common/kv/KeyPrefix.h"
 #include "common/kv/mem/MemKVEngine.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fdb/FDBKVEngine.h"
+#include "meta/components/EcDrainExchange.h"
 #include "meta/store/EcFileTreeTxnBudget.h"
 #include "meta/store/EcTargetRetirementCatalog.h"
 #include "meta/store/EcV2DrainCatalog.h"
@@ -48,6 +51,57 @@ Result<std::shared_ptr<const storage::EcScopeControlKey>> loadKey(const Path &di
   if (!out.good() || ::chmod(path.c_str(), 0600) != 0) return makeError(StatusCode::kIOError);
   CHECK_RESULT(key, storage::EcScopeControlKey::loadFile(std::filesystem::path(path.string())));
   return std::shared_ptr<const storage::EcScopeControlKey>(std::move(key));
+}
+
+TEST(TestEcDrainRound, CertificateRoundExpiresAtItsOriginalSteadyDeadline) {
+  using Clock = std::chrono::steady_clock;
+  using Action = storage::EcScopeControlAction;
+  folly::test::TemporaryDirectory keys;
+  auto key = loadKey(keys.path());
+  ASSERT_OK(key);
+  // Synthetic identity for the local pass budget only; this does not claim
+  // that a catalog transaction committed or that Storage drained a scope.
+  EcV2DrainRecord record;
+  record.state = EcV2DrainState::Closing;
+  auto &id = record.identity;
+  id.kind = Kind::ReadPin;
+  id.object = EcObjectRef{InodeId(1234), Uuid::random()};
+  id.scopeId = Uuid::random();
+  id.owner = EcOwner{flat::Uid(101), Uuid::random()};
+  id.objectEpoch = id.generation = id.revision = 1;
+  id.clusterAuthority = Uuid::random();
+  id.revocationId = Uuid::random();
+  id.endpoints.count = 3;
+  for (size_t i = 0; i != id.endpoints.count; ++i) {
+    id.endpoints.endpoints[i] = {{storage::ChainId(100 + i), storage::TargetId(200 + i), flat::NodeId(300)},
+                                Uuid::random(), Uuid::random()};
+  }
+  auto digest = ec_v2_lifecycle::setDigest(id.endpoints);
+  ASSERT_OK(digest);
+  id.endpoints.digest = *digest;
+  ASSERT_OK(ec_v2_lifecycle::drainValid(record));
+  size_t wallSamples = 0;
+  auto wall = [&] { return ++wallSamples % 2 ? uint64_t{0} : std::numeric_limits<uint64_t>::max(); };
+  EcDrainRound round;
+  const auto before = Clock::now();
+  auto first = round.take(record, 0, **key, Action::Revoke, wall);
+  const auto after = Clock::now();
+  ASSERT_OK(first);
+  ASSERT_EQ(first->claims.version, storage::kEcScopeControlCertificateVersion);
+  const auto deadline = round.deadline();
+  ASSERT_GE(deadline, before + std::chrono::seconds(60));
+  ASSERT_LE(deadline, after + std::chrono::seconds(60));
+  ASSERT_EQ(wallSamples, 0u);
+  // Exercise the real fixed pass deadline, with no caller/RPC timeout and
+  // no configurable production clock or shortened test-only lifetime.
+  std::this_thread::sleep_until(deadline + std::chrono::milliseconds(1));
+  ASSERT_GE(Clock::now(), deadline);
+  ASSERT_ERROR(round.checkLifetime(0), StorageClientCode::kTimeout);
+  ASSERT_ERROR(round.take(record, 1, **key, Action::Revoke, wall), StorageClientCode::kTimeout);
+  ASSERT_ERROR(round.checkLifetime(std::numeric_limits<uint64_t>::max()), StorageClientCode::kTimeout);
+  ASSERT_ERROR(round.take(record, 2, **key, Action::Revoke, wall), StorageClientCode::kTimeout);
+  EXPECT_EQ(round.deadline(), deadline);
+  EXPECT_EQ(wallSamples, 0u);
 }
 
 // Metadata fixtures use computed codewords but synthetic read/seal receipts.

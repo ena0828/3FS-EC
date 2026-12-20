@@ -213,7 +213,7 @@ TEST(TestEcScopeControl, CertificateCanonicalGoldenAndEveryWireByteRemainAuthent
   EXPECT_FALSE(verifyEcScopeControl(**other, decoded, intent.clusterAuthority, intent.nodeId, intent.action, 0));
   EXPECT_FALSE(verifyEcScopeControl(**key, decoded, intent.clusterAuthority, intent.nodeId,
                                     EcScopeControlAction::Query, 0));
-  for (const auto times : {std::pair{uint64_t{1}, uint64_t{0}}, std::pair{uint64_t{0}, uint64_t{1}},
+  for (const auto &times : {std::pair{uint64_t{1}, uint64_t{0}}, std::pair{uint64_t{0}, uint64_t{1}},
                           std::pair{issued, issued + 60}}) {
     auto malformed = intent;
     malformed.issuedAtSeconds = times.first;
