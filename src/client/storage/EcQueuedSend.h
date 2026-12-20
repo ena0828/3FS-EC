@@ -9,6 +9,7 @@
 #include "client/storage/EcRequestControl.h"
 #include "common/net/RequestOptions.h"
 #include "fbs/storage/EcHelperDeadline.h"
+#include "fbs/storage/EcReceiverClockFence.h"
 
 namespace hf3fs::storage::client {
 
@@ -31,13 +32,23 @@ class EcQueuedSend final : public net::FirstWriteBudget {
         clock_(std::move(clock)) {
     if (!boot_) legacy_ = budget;
   }
+  // The caller has capped both deadlines at the local H/D cutoff.
+  EcQueuedSend(const EcHelperDeadline &budget, std::shared_ptr<EcReceiverClockFence> fence)
+      : deadline_(budget.localDeadline), boot_(budget.bootDeadlineMicros), receiver_(std::move(fence)) {
+    if (!receiver_ || !boot_) deadline_ = {};
+  }
 
   Result<Duration> remaining() const noexcept override {
     using namespace std::chrono;
     const auto now = steady_clock::now();
     if (now >= deadline_) return makeError(RPCCode::kTimeout);
     auto left = Duration(deadline_ - now);
-    if (boot_) {
+    if (receiver_) {
+      const auto sample = receiver_->observe(ecHelperBootMicros);
+      if (!sample || !boot_ || *sample >= *boot_ || *boot_ - *sample <= 1) return makeError(RPCCode::kTimeout);
+      const auto boot = *boot_ - *sample - 1;
+      if (boot <= static_cast<uint64_t>(left.asUs().count())) left = Duration(microseconds(boot));
+    } else if (boot_) {
       const auto boot = ecHelperClockRemainingMicros(*boot_);
       if (!boot) return makeError(RPCCode::kTimeout);
       if (boot <= static_cast<uint64_t>(left.asUs().count())) left = Duration(microseconds(boot));
@@ -62,6 +73,7 @@ class EcQueuedSend final : public net::FirstWriteBudget {
   // Simulated clock domains publish a scalar. Never run their callbacks in
   // the network worker. Production samples the local wall clock directly.
   std::shared_ptr<const std::atomic<uint64_t>> clock_;
+  std::shared_ptr<EcReceiverClockFence> receiver_;
 };
 
 }  // namespace hf3fs::storage::client

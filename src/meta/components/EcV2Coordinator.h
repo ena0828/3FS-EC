@@ -28,6 +28,7 @@ class EcStageClocks {
   uint64_t started_ = 0;
   uint64_t lifetime_ = 0;
   SteadyTime admissionDeadline_ = SteadyTime::max();
+  uint16_t required_ = 0;
   std::vector<storage::VerifiedEcStageClock> samples_;
 };
 
@@ -63,8 +64,10 @@ class EcV2Coordinator {
   // checked owner/ACL and loaded these fixed records. Late delivery after T0
   // cannot reopen the corresponding irreversible Storage deny.
   CoTryTask<EcStageClocks> sampleStageClocks(const EcV2MutationRsp &,
-                                             SteadyTime admissionDeadline = SteadyTime::max()) const;
-  Result<Void> addMutationGrants(EcV2MutationRsp &, const EcStageClocks & = {}) const;
+                                             SteadyTime admissionDeadline = SteadyTime::max(),
+                                             uint16_t required = kEcAllShards) const;
+  Result<Void> addMutationGrants(EcV2MutationRsp &, const EcStageClocks & = {},
+                                 const EcV2RepairPlanRecord *repair = nullptr) const;
   Result<Void> addReadGrants(AcquireEcReadV2Rsp &) const;
   Result<uint64_t> receiverReadLifetimeMicros() const;
   Result<Void> checkReadChallenges(const EcReceiverReadDescriptor &,
@@ -76,9 +79,12 @@ class EcV2Coordinator {
                                                    const EcReadReceiverChallenges &) const;
   Result<std::optional<std::array<storage::EcHelperCapability, 10>>> issueRepairHelpers(
       const EcV2RepairPlanRecord &) const;
+  Result<std::optional<std::array<storage::EcHelperCapability, 10>>> issueFlatRepairHelpers(
+      const EcV2RepairPlanRecord &, const EcV2MutationRsp &, const EcStageClocks &,
+      const storage::EcHelperDirectDelegation *direct = nullptr) const;
   // Flat ECRP2, only after its authenticating issuance transaction commits.
   Result<storage::EcHelperDirectDelegation> issueFlatRepairDirect(
-      const EcV2RepairPlanRecord &, const EcV2MutationRsp &) const;
+      const EcV2RepairPlanRecord &, const EcV2MutationRsp &, const EcStageClocks &) const;
   // Internal File mode4 or flat Prepare path, only after committed issuance.
   Result<storage::EcHelperDirectDelegation> issueRepairDirect(
       const EcV2RepairPlanRecord &, std::array<storage::EcCapabilityV2, 2>,

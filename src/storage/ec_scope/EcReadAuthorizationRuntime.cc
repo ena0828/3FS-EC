@@ -33,19 +33,16 @@ Result<std::shared_ptr<EcReadAuthorizationRuntime>> EcReadAuthorizationRuntime::
 }
 Result<uint64_t> EcReadAuthorizationRuntime::sampleLocked() {
   if (stopped_) return makeError(StorageClientCode::kRequestCanceled, "receiver read runtime stopped");
-  if (failed_) return makeError(StorageCode::kEcReadClockInvalid, "receiver read clock is invalid");
   std::optional<uint64_t> now;
   try {
-    now = clock_();
+    now = fence_->observe(clock_);
   } catch (...) {
-    failed_ = true;
+    fence_->close();
     return makeError(StorageCode::kEcReadClockInvalid, "receiver read clock failed");
   }
-  if (!now || (previous_ && *now < *previous_)) {
-    failed_ = true;
+  if (!now) {
     return makeError(StorageCode::kEcReadClockInvalid, "receiver read clock failed or moved backwards");
   }
-  previous_ = *now;
   return *now;
 }
 Result<EcReadReceiverChallenge> EcReadAuthorizationRuntime::challenge(const EcReadPinBinding &binding,
@@ -58,7 +55,7 @@ Result<EcReadReceiverChallenge> EcReadAuthorizationRuntime::challenge(const EcRe
   CHECK_RESULT(now, sampleLocked());
   const auto span = std::min(requested, maximum_);
   if (now > std::numeric_limits<uint64_t>::max() - span) {
-    failed_ = true;
+    fence_->close();
     return makeError(StorageCode::kEcReadClockInvalid);
   }
   EcReadReceiverClaims claims;
@@ -105,7 +102,7 @@ Result<EcStageClockSample> EcReadAuthorizationRuntime::sampleStageClock(const Ec
   CHECK_RESULT(now, sampleLocked());
   const auto span = std::min(request.lifetimeMicros, stageMaximum_);
   if (now > std::numeric_limits<uint64_t>::max() - span) {
-    failed_ = true;
+    fence_->close();
     return makeError(StorageCode::kEcReadClockInvalid);
   }
   const EcDataWindow window{runtime_, now, now + span};
@@ -141,6 +138,7 @@ Result<uint64_t> EcReadAuthorizationRuntime::remainingMicros(const VerifiedEcGra
   return window.expiresBootMicros - now - 1;
 }
 void EcReadAuthorizationRuntime::stop() {
+  fence_->close();
   std::lock_guard lock(mutex_);
   stopped_ = true;
 }

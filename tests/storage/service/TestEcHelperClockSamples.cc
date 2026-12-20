@@ -9,10 +9,12 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <future>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <new>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <thread>
 
@@ -30,6 +32,8 @@
 #include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
+#include "storage/ec_scope/EcReadAuthorizationRuntime.h"
+#include "tests/EcRepairTestData.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
@@ -276,6 +280,250 @@ TEST(TestEcHelperClockSamples, LostPrepareReplyHoldsOnlyItsOriginalInterval) {
     now = end;
     EXPECT_TRUE(registry.prepare(base));
     EXPECT_FALSE(registry.consume(*first, lost->ticket));
+  }
+}
+
+// Ticket binding is a second check after real H authentication. These tests
+// use the public issuers and real keys; they do not forge an accepted grant or
+// give the table responsibility for verifying the complete data batch.
+class TestEcReceiverHelperClockSamples : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    std::array<uint8_t, 32> bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = i + 1;
+    const auto path = directory.path() / "helper.key";
+    std::ofstream output(path.string(), std::ios::binary);
+    output.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    output.close();
+    ASSERT_TRUE(output.good());
+    ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+    auto loaded = EcHelperKey::loadFile(std::filesystem::path(path.string()));
+    ASSERT_OK(loaded);
+    key = std::move(*loaded);
+    dataKey = std::make_shared<EcCapabilityKey>(bytes);
+    auto data = repair_test::makeData(31);
+    auto created = EcRepairPlan::create(data.input);
+    ASSERT_OK(created);
+    plan = *created;
+    binding = proposal();
+    binding.block = 0;
+    binding.planDigest = plan->digest();
+    node = plan->input().sources[binding.position].endpoint.nodeId;
+    auto service = EcReadAuthorizationRuntime::create(dataKey, node, 1'000'000, [&] {
+      return available ? std::optional<uint64_t>(now) : std::nullopt;
+    });
+    ASSERT_OK(service);
+    runtime = *service;
+    batch.front() = 7;
+    auto issued = issue(batch);
+    ASSERT_OK(issued);
+    grant = *issued;
+    ASSERT_OK(authenticate(grant));
+  }
+  Result<EcHelperCapability> issue(const EcSha256 &digest) {
+    EcStageClockReq request{node, Uuid::random(), 1'000'000};
+    CHECK_RESULT(sample, runtime->sampleStageClock(request));
+    CHECK_RESULT(verified, verifyEcStageClockSample(*dataKey, sample, request));
+    return signEcReceiverHelperGrant(*key, *plan, binding.position, 1, verified, 1, digest);
+  }
+  Result<Void> authenticate(const EcHelperCapability &value) {
+    CHECK_RESULT(at, runtime->sampleGrantTime());
+    return verifyEcClockSampleGrant(*key, value, binding, node, at);
+  }
+
+  folly::test::TemporaryDirectory directory;
+  std::unique_ptr<EcHelperKey> key;
+  std::shared_ptr<const EcCapabilityKey> dataKey;
+  std::shared_ptr<const EcRepairPlan> plan;
+  uint64_t now = 100;
+  bool available = true;
+  NodeId node{};
+  EcHelperClockBinding binding;
+  EcSha256 batch{};
+  std::shared_ptr<EcReadAuthorizationRuntime> runtime;
+  EcHelperCapability grant;
+};
+
+TEST_F(TestEcReceiverHelperClockSamples, SameLiveNonceAndTicketRequireTheCompleteAuthenticatedHelper) {
+  EcHelperClockSamples registry([&] { return now; }, 1);
+  const auto receipt = registry.prepare(binding, grant);
+  ASSERT_OK(receipt);
+  EXPECT_LE(serde::serialize(grant).size(), EcHelperClockSamples::kMaximumAuthorityBytes);
+  auto other = issue(batch);
+  ASSERT_OK(other);
+  ASSERT_OK(authenticate(*other));
+  EXPECT_NE(serde::serialize(grant), serde::serialize(*other));
+  EXPECT_FALSE(registry.prepare(binding, *other));
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, *other));
+  auto changedBatch = batch;
+  ++changedBatch.front();
+  auto differentBatch = issue(changedBatch);
+  ASSERT_OK(differentBatch);
+  ASSERT_OK(authenticate(*differentBatch));
+  EXPECT_FALSE(registry.prepare(binding, *differentBatch));
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, *differentBatch));
+  ++now;
+  auto differentWindow = issue(batch);
+  ASSERT_OK(differentWindow);
+  ASSERT_OK(authenticate(*differentWindow));
+  EXPECT_NE(grant.claims.receiver, differentWindow->claims.receiver);
+  EXPECT_FALSE(registry.prepare(binding, *differentWindow));
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, *differentWindow));
+
+  // The signature is opaque in the type but still part of the table binding.
+  // This altered wire is rejected by authentication AND by the table boundary.
+  auto raw = serde::serialize(grant);
+  ASSERT_FALSE(raw.empty());
+  raw.back() ^= 1;
+  EcHelperCapability altered;
+  ASSERT_OK(serde::deserialize(altered, raw));
+  EXPECT_FALSE(authenticate(altered));
+  EXPECT_FALSE(registry.prepare(binding, altered));
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, altered));
+  EXPECT_FALSE(registry.prepare(binding));
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket));
+  auto legacyClaims = makeEcHelperClaims(*plan, binding.position, 1, 1000, 30);
+  ASSERT_OK(legacyClaims);
+  auto legacy = signEcHelperGrant(*key, *legacyClaims, 1000);
+  ASSERT_OK(legacy);
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, *legacy));
+  const auto repeated = registry.prepare(binding, grant);
+  ASSERT_OK(repeated);
+  EXPECT_EQ(repeated->ticket, receipt->ticket);
+  const auto consumed = registry.consume(binding, receipt->ticket, grant);
+  ASSERT_OK(consumed);
+  EXPECT_EQ(*consumed, 1099u);  // All rejected substitutions left the anchor at 100.
+  EXPECT_FALSE(registry.consume(binding, receipt->ticket, grant));
+  EXPECT_NE(serde::toJsonString(grant).find("redacted"), std::string::npos);
+  EcHelperClockPrepareReq request{binding, grant};
+  EXPECT_NE(serde::toJsonString(request).find("redacted"), std::string::npos);
+}
+
+TEST_F(TestEcReceiverHelperClockSamples, ReceiverReplayAndCeilingShorteningKeepTheOriginalBootAnchor) {
+  for (auto mode : {kEcHelperClockReturn, kEcHelperClockDirect,
+                    kEcHelperClockReturnCeiling, kEcHelperClockDirectCeiling}) {
+    for (bool atExpiry : {false, true}) {
+      SCOPED_TRACE(mode);
+      SCOPED_TRACE(atExpiry);
+      binding.mode = mode;
+      binding.nonce = Uuid::random();
+      const auto start = now;
+      EcHelperClockSamples registry([&] { return now; }, 1);
+      ASSERT_OK(authenticate(grant));
+      const auto receipt = registry.prepare(binding, grant);
+      ASSERT_OK(receipt);
+      auto shortened = binding;
+      const uint64_t duration = ecHelperClockAllowsShortening(mode) ? 998 : 999;
+      if (ecHelperClockAllowsShortening(mode)) --shortened.budgetMicros;
+      now = start + duration - 1;
+      const auto duplicate = registry.prepare(binding, grant);
+      ASSERT_OK(duplicate);
+      EXPECT_EQ(duplicate->ticket, receipt->ticket);
+      if (atExpiry) ++now;
+      ASSERT_OK(authenticate(grant));
+      const auto end = registry.consume(shortened, receipt->ticket, grant);
+      if (atExpiry) {
+        ASSERT_FALSE(end);
+        EXPECT_EQ(end.error().code(), StorageClientCode::kTimeout);
+      } else {
+        ASSERT_OK(end);
+        EXPECT_EQ(*end, start + duration);
+      }
+      EXPECT_FALSE(registry.consume(binding, receipt->ticket, grant));
+      ++now;
+    }
+  }
+}
+
+TEST_F(TestEcReceiverHelperClockSamples, LegacyAndReceiverTicketsCannotBeExchangedAndCapacityStaysBounded) {
+  EcHelperClockSamples registry([&] { return now; }, 1);
+  const auto legacy = registry.prepare(binding);
+  ASSERT_OK(legacy);
+  EXPECT_FALSE(registry.prepare(binding, grant));
+  EXPECT_FALSE(registry.consume(binding, legacy->ticket, grant));
+  ASSERT_OK(registry.consume(binding, legacy->ticket));
+  auto current = registry.prepare(binding, grant);
+  ASSERT_OK(current);
+  auto another = binding;
+  another.nonce = Uuid::random();
+  ASSERT_ERROR(registry.prepare(another, grant), StorageClientCode::kResourceBusy);
+  EcHelperClockSamples restarted([&] { return now; }, 1);
+  EXPECT_FALSE(restarted.consume(binding, current->ticket, grant));
+  ASSERT_OK(registry.consume(binding, current->ticket, grant));
+}
+
+TEST_F(TestEcReceiverHelperClockSamples, ConcurrentMismatchedHelpersCannotConsumeTheOneValidTicket) {
+  EcHelperClockSamples registry([&] { return now; });
+  const auto receipt = registry.prepare(binding, grant);
+  ASSERT_OK(receipt);
+  auto other = issue(batch);
+  ASSERT_OK(other);
+  ASSERT_OK(authenticate(*other));
+  std::atomic<size_t> admitted{0}, substituted{0};
+  std::array<std::thread, 8> consumers;
+  for (auto &consumer : consumers) {
+    consumer = std::thread([&] {
+      if (registry.consume(binding, receipt->ticket, *other)) ++substituted;
+      if (registry.consume(binding, receipt->ticket, grant)) ++admitted;
+    });
+  }
+  for (auto &consumer : consumers) consumer.join();
+  EXPECT_EQ(substituted.load(), 0u);
+  EXPECT_EQ(admitted.load(), 1u);
+}
+
+TEST_F(TestEcReceiverHelperClockSamples, AuthenticationUsesReceiverDomainAndFailsAfterRuntimeLoss) {
+  EXPECT_FALSE(verifyEcClockSampleGrant(*key, grant, binding, node, uint64_t{100}));
+  EXPECT_FALSE(verifyEcClockSampleGrant(*key, grant, binding, node, uint64_t{9'000'000'000}));
+  ASSERT_OK(authenticate(grant));
+  auto restarted = EcReadAuthorizationRuntime::create(dataKey, node, 1'000'000, [&] { return now; });
+  ASSERT_OK(restarted);
+  auto otherTime = (*restarted)->sampleGrantTime();
+  ASSERT_OK(otherTime);
+  EXPECT_FALSE(verifyEcClockSampleGrant(*key, grant, binding, node, *otherTime));
+  now = grant.claims.receiver.expiresBootMicros - 1;
+  ASSERT_OK(authenticate(grant));
+  ++now;
+  EXPECT_FALSE(authenticate(grant));
+  runtime->stop();
+  EXPECT_FALSE(runtime->sampleGrantTime());
+  EXPECT_FALSE(authenticate(grant));
+}
+
+TEST_F(TestEcReceiverHelperClockSamples, ClockFailureAndRollbackCloseAuthenticationWithoutBurningTheTicket) {
+  for (bool regress : {false, true}) {
+    SCOPED_TRACE(regress);
+    auto service = EcReadAuthorizationRuntime::create(dataKey, node, 1'000'000, [&] {
+      return available ? std::optional<uint64_t>(now) : std::nullopt;
+    });
+    ASSERT_OK(service);
+    runtime = *service;
+    auto issued = issue(batch);
+    ASSERT_OK(issued);
+    grant = *issued;
+    EcHelperClockSamples registry([&] { return now; }, 1);
+    auto receipt = registry.prepare(binding, grant);
+    ASSERT_OK(receipt);
+    const auto execute = [&]() -> Result<uint64_t> {
+      RETURN_ON_ERROR(authenticate(grant));
+      return registry.consume(binding, receipt->ticket, grant);
+    };
+    const auto sampled = now;
+    if (regress) --now;
+    else available = false;
+    EXPECT_FALSE(execute());
+    available = true;
+    now = sampled + 1;
+    EXPECT_FALSE(execute());
+    // Inspect only the table's surviving state, without claiming this bypass
+    // of the failed runtime is a valid Storage execution.
+    auto unchanged = registry.prepare(binding, grant);
+    ASSERT_OK(unchanged);
+    EXPECT_EQ(unchanged->ticket, receipt->ticket);
+    const auto remaining = registry.consume(binding, receipt->ticket, grant);
+    ASSERT_OK(remaining);
+    EXPECT_EQ(*remaining, sampled + 999);
+    ++now;
   }
 }
 

@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "fbs/storage/EcBootClock.h"
+#include "fbs/storage/EcReceiverClockFence.h"
 #include "fbs/storage/EcReceiverRead.h"
 #include "fbs/storage/EcStageClock.h"
 
@@ -43,6 +44,8 @@ class EcReadAuthorizationRuntime final {
   void stop();
   const EcCapabilityKey *keyIdentity() const noexcept { return key_.get(); }
   const Uuid &runtime() const noexcept { return runtime_; }
+  uint64_t stageMaximumMicros() const noexcept { return stageMaximum_; }
+  std::shared_ptr<EcReceiverClockFence> sendFence() const { return fence_; }
 
  private:
   EcReadAuthorizationRuntime(std::shared_ptr<const EcCapabilityKey>, NodeId, uint64_t, Clock, uint64_t);
@@ -54,8 +57,7 @@ class EcReadAuthorizationRuntime final {
   Clock clock_;
   Uuid runtime_ = Uuid::random();
   std::mutex mutex_;
-  std::optional<uint64_t> previous_;
-  bool failed_ = false;
+  std::shared_ptr<EcReceiverClockFence> fence_ = std::make_shared<EcReceiverClockFence>();
   bool stopped_ = false;
 };
 }  // namespace hf3fs::storage

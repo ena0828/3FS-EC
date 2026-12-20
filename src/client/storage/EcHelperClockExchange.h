@@ -45,6 +45,9 @@ CoTryTask<EcHelperClockConfirmation> prepareEcHelperClockExchange(
     auto response = co_await prepare(request);
     CO_RETURN_ON_ERROR(response);
     if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+      // A receiver grant has no wall-clock activation tick. Preserve the
+      // refusal and never select the legacy wait/reproposal path for it.
+      if (grant.claims.version != kEcHelperVersion) co_return makeError(response->result.error());
       if (cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
       if (attempt != 0) co_return makeError(StatusCode::kAuthenticationFail, "helper grant is not active");
       using Clock = std::chrono::steady_clock;

@@ -49,7 +49,7 @@ EcV2PhaseRequest phaseRequest(const EcOperationReq &req, EcV2Phase phase, const 
   return out;
 }
 // The preliminary read holds no issuance authority. Even with a stale view,
-// the following Bind/PreparePublish still runs all permission, owner, scope,
+// the following Bind/PrepareRepair/PreparePublish still runs all permission, owner, scope,
 // physical binding and conflict checks in a separate transaction.
 CoTryTask<EcStageClocks> inspectStage(const EcV2PhaseRequest &pending, MetaStore &store,
                                      kv::IKVEngine &engine, const Config &config,
@@ -61,12 +61,21 @@ CoTryTask<EcStageClocks> inspectStage(const EcV2PhaseRequest &pending, MetaStore
                                V2WritePolicy::FilesystemMutation, deadline);
   CO_RETURN_ON_ERROR(view);
   // Recovery after a durable T0 never depends on a live data receiver.
-  // Repair Bind still shares its data grants with the old helper protocol.
   const auto &record = view->mutation.record;
-  if (view->drain || record.state != EcOperationState::Preparing ||
-      (pending.phase == EcV2Phase::Bind && record.intent.kind == EcMutationKind::Repair))
-    co_return EcStageClocks{};
-  co_return co_await pending.coordinator->sampleStageClocks(view->mutation, deadline);
+  if (view->drain || record.state != EcOperationState::Preparing) co_return EcStageClocks{};
+  uint16_t required = kEcAllShards;
+  if (record.intent.kind == EcMutationKind::Repair) {
+    if (pending.phase == EcV2Phase::Bind) {
+      required = record.intent.replacementMask;
+    } else if (pending.phase == EcV2Phase::PrepareRepair || pending.phase == EcV2Phase::PrepareRepairDirect) {
+      required = record.intent.replacementMask;
+      for (auto index : pending.repairSelection.sourceOrder) {
+        if (index >= 12 || (required & (1u << index))) co_return makeError(StatusCode::kInvalidArg);
+        required |= uint16_t{1} << index;
+      }
+    }
+  }
+  co_return co_await pending.coordinator->sampleStageClocks(view->mutation, deadline, required);
 }
 EcV2PhaseRequest readRequest(const AcquireEcReadReq &req, EcV2Phase phase, const EcV2Coordinator *coordinator) {
   EcV2PhaseRequest out;
@@ -134,16 +143,20 @@ CoTryTask<PrepareEcRepairV2Rsp> MetaOperator::prepareEcRepairV2(PrepareEcRepairV
   context.repairSelection.planId = req.planId;
   context.repairSelection.sourceOrder = req.sourceOrder;
   context.repairSelection.maxBlocksInFlight = req.maxBlocksInFlight;
-  auto result =
-      co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_, createRetryConfig());
+  const auto deadline = operationDeadline(config_);
+  auto clocks = co_await inspectStage(context, *metaStore_, *kvEngine_, config_, createRetryConfig(), deadline);
+  CO_RETURN_ON_ERROR(clocks);
+  if (!config_.ec_v2_stage_legacy_timing()) CO_RETURN_ON_ERROR(co_await authenticateEcV2(context));
+  auto result = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_,
+                                 createRetryConfig(), V2WritePolicy::FilesystemMutation, deadline);
   CO_RETURN_ON_ERROR(result);
   if (!result->repair) co_return makeError(StatusCode::kDataCorruption);
   PrepareEcRepairV2Rsp response;
   // History has already passed the same WRITE and permanent-delivery checks,
   // but neither increments ECVI nor renews any data/helper authority.
   if (result->mutation.record.state == EcOperationState::Preparing && !result->mutation.drain) {
-    CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation));
-    auto helpers = ecV2Coordinator_->issueRepairHelpers(*result->repair);
+    CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation, *clocks, &*result->repair));
+    auto helpers = ecV2Coordinator_->issueFlatRepairHelpers(*result->repair, result->mutation, *clocks);
     CO_RETURN_ON_ERROR(helpers);
     response.helpers = std::move(*helpers);
   }
@@ -158,17 +171,23 @@ CoTryTask<PrepareEcRepairDirectV2Rsp> MetaOperator::prepareEcRepairDirectV2(Prep
   context.repairSelection.planId = req.planId;
   context.repairSelection.sourceOrder = req.sourceOrder;
   context.repairSelection.maxBlocksInFlight = req.maxBlocksInFlight;
-  auto result = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_, createRetryConfig());
+  const auto deadline = operationDeadline(config_);
+  auto clocks = co_await inspectStage(context, *metaStore_, *kvEngine_, config_, createRetryConfig(), deadline);
+  CO_RETURN_ON_ERROR(clocks);
+  if (!config_.ec_v2_stage_legacy_timing()) CO_RETURN_ON_ERROR(co_await authenticateEcV2(context));
+  auto result = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_,
+                                 createRetryConfig(), V2WritePolicy::FilesystemMutation, deadline);
   CO_RETURN_ON_ERROR(result);
   if (!result->repair) co_return makeError(StatusCode::kDataCorruption);
   PrepareEcRepairDirectV2Rsp response;
   if (result->mutation.record.state == EcOperationState::Preparing && !result->mutation.drain) {
     // Actual ECVI/ECRP commit above precedes every signature below.
-    auto delegation = ecV2Coordinator_->issueFlatRepairDirect(*result->repair, result->mutation);
+    CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation, *clocks, &*result->repair));
+    auto delegation = ecV2Coordinator_->issueFlatRepairDirect(*result->repair, result->mutation, *clocks);
     CO_RETURN_ON_ERROR(delegation);
     response.delegation = std::move(*delegation);
-    CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation));
-    auto helpers = ecV2Coordinator_->issueRepairHelpers(*result->repair);
+    auto helpers = ecV2Coordinator_->issueFlatRepairHelpers(
+        *result->repair, result->mutation, *clocks, &*response.delegation);
     CO_RETURN_ON_ERROR(helpers);
     response.base.helpers = std::move(*helpers);
   }

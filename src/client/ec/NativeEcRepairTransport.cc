@@ -32,7 +32,8 @@ Result<Void> binding(const EcRepairPlan &plan,
   if (request.version != kEcGrantVersionV2 || !serde::equals(request.identity, fragment.identity) ||
       request.operationId != fragment.operationId || request.vChainId.chainId != fragment.endpoint.chainId ||
       request.targetId != fragment.endpoint.targetId || request.integrity != fragment.integrity ||
-      claims.version != kEcGrantVersionV2 || (claims.rights & rights) != rights || (exactRights && claims.rights != rights) ||
+      !ecValidDataGrantTime(claims) || (scope == EcGrantScope::ReadPin && claims.version != kEcGrantVersionV2) ||
+      (claims.rights & rights) != rights || (exactRights && claims.rights != rights) ||
       !serde::equals(claims.identity, fragment.identity) || claims.fragmentOperationId != fragment.operationId ||
       claims.chainId != fragment.endpoint.chainId || claims.targetId != fragment.endpoint.targetId ||
       claims.nodeId != fragment.endpoint.nodeId || claims.engineUuid != fragment.endpoint.engineUuid ||
@@ -164,7 +165,10 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   if (reusePrefix && (direct ? direct->directGrant.claims.blockMask != (1u << plan->blockCount()) - 1
                              : helpers.has_value()))
     return makeError(StatusCode::kInvalidArg, "prefix reuse requires client reads or full direct delegation");
+  const auto dataVersion = bindings.sources[0].grant.claims.version;
   for (size_t i = 0; i != 10; ++i) {
+    if (bindings.sources[i].grant.claims.version != dataVersion)
+      return makeError(StatusCode::kInvalidArg, "repair source authorities mix time domains");
     RETURN_ON_ERROR(binding(*plan,
                             plan->input().sources[i],
                             bindings.sources[i].request,
@@ -179,6 +183,8 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
                                            0));
   }
   for (size_t i = 0; i != plan->input().targetCount; ++i) {
+    if (bindings.targets[i].grant.claims.version != dataVersion)
+      return makeError(StatusCode::kInvalidArg, "repair target authority differs from source time domain");
     RETURN_ON_ERROR(binding(*plan,
                             plan->input().targets[i],
                             bindings.targets[i].request,
@@ -189,6 +195,27 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   if (direct) {
     if (!helpers) return makeError(StatusCode::kInvalidArg, "direct delivery requires native helper capabilities");
     RETURN_ON_ERROR(validateEcHelperDirectDelegation(*plan, *direct, 0));
+  }
+  if (helpers) {
+    const bool receiver = (*helpers)[0].claims.version == kEcReceiverHelperVersion;
+    if (receiver) {
+      if (sourcePin || dataVersion != kEcReceiverGrantVersion ||
+          (direct && direct->directGrant.claims.version != kEcReceiverHelperVersion))
+        return makeError(StatusCode::kInvalidArg, "receiver helpers require matching operation and direct authorities");
+      std::array<EcCapabilityV2, 10> reads;
+      for (size_t i = 0; i != reads.size(); ++i) reads[i] = bindings.sources[i].grant;
+      RETURN_ON_ERROR(validateEcHelperBatch(*plan, *helpers, reads, direct ? &*direct : nullptr));
+      if (direct && direct->directGrant.claims.receiver != (*helpers)[9].claims.receiver)
+        return makeError(StatusCode::kTokenMismatch, "direct and last helper windows differ");
+    } else {
+      if (dataVersion != kEcGrantVersionV2 ||
+          (direct && direct->directGrant.claims.version != kEcHelperDirectVersion) ||
+          std::any_of(helpers->begin(), helpers->end(), [](const auto &h) {
+            return h.claims.version != kEcHelperVersion || h.claims.receiver != EcDataWindow{} ||
+                   h.claims.batchDigest != EcSha256{};
+          }))
+        return makeError(StatusCode::kInvalidArg, "legacy helper batch mixes time domains");
+    }
   }
   return std::shared_ptr<NativeEcRepairTransport>(
       new NativeEcRepairTransport(
@@ -467,7 +494,7 @@ CoTryTask<storage::EcRepairBlock> NativeEcRepairTransport::helperBlock(Plan plan
     request.routeVersions[i] = bindings_.sources[i].request.vChainId.chainVer;
   }
   request.packet = helperPacket(std::move(*seed));
-  const bool clocked = client_->useEcHelperClockHandshake();
+  const bool clocked = usesHelperClockHandshake();
   if (!clocked) {
     request.deadlineUnixMillis = storage::EcHelperDeadline::forSend(control.deadline, control.helperBootDeadlineMicros);
     if (!request.deadlineUnixMillis) co_return makeError(StorageClientCode::kTimeout);
@@ -502,7 +529,7 @@ CoTryTask<void> NativeEcRepairTransport::helperDirectBlock(Plan plan,
     if (!alreadySealed_[target].load()) activeMask |= uint8_t{1} << target;
   }
   bool dispatched = false;
-  const bool clocked = client_->useEcHelperClockHandshake();
+  const bool clocked = usesHelperClockHandshake();
   const auto failure = [&](Status error) {
     bool unknown = dispatched;
     for (uint8_t target = 0; target != plan_->input().targetCount; ++target) {

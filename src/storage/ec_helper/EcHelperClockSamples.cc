@@ -14,6 +14,19 @@ constexpr uint64_t receiverDuration(uint64_t budget) {
   return budget * (scale - rateError) / (scale + rateError);
 }
 
+Result<std::string> helperAuthority(const EcHelperCapability &grant) {
+  if (grant.claims.version == kEcHelperVersion) return std::string{};
+  if (grant.claims.version != kEcReceiverHelperVersion) return makeError(StatusCode::kAuthenticationFail);
+  try {
+    auto bytes = serde::serialize(grant);
+    if (bytes.empty() || bytes.size() > EcHelperClockSamples::kMaximumAuthorityBytes)
+      return makeError(StatusCode::kInvalidFormat, "helper authority exceeds the bounded ticket record");
+    return bytes;
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  }
+}
+
 }  // namespace
 
 Result<uint64_t> EcHelperClockSamples::nowLocked() {
@@ -37,6 +50,17 @@ void EcHelperClockSamples::removeExpiredLocked(uint64_t now) {
 }
 
 Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperClockBinding &binding) {
+  return prepareBound(binding, {});
+}
+
+Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperClockBinding &binding,
+                                                               const EcHelperCapability &grant) {
+  CHECK_RESULT(authority, helperAuthority(grant));
+  return prepareBound(binding, std::move(authority));
+}
+
+Result<EcHelperClockConfirmation> EcHelperClockSamples::prepareBound(const EcHelperClockBinding &binding,
+                                                                    std::string authority) {
   if (!binding.valid()) return makeError(StatusCode::kInvalidArg);
   std::lock_guard lock(mutex_);
   CHECK_RESULT(now, nowLocked());
@@ -45,7 +69,8 @@ Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperCl
   const auto previous = nonces.find(binding.nonce);
   if (previous != nonces.end()) {
     if (previous->deadline > now) {
-      if (previous->confirmation.binding != binding) return makeError(StatusCode::kAuthenticationFail);
+      if (previous->confirmation.binding != binding || previous->authority != authority)
+        return makeError(StatusCode::kAuthenticationFail);
       return previous->confirmation;
     }
     nonces.erase(previous);
@@ -56,7 +81,7 @@ Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperCl
   CHECK_RESULT(ticket, ec_helper_clock_detail::randomId());
   EcHelperClockConfirmation confirmation{binding, ticket};
   try {
-    if (!samples_.insert(Sample{confirmation, now + duration}).second)
+    if (!samples_.insert(Sample{confirmation, now + duration, std::move(authority)}).second)
       return makeError(StatusCode::kIOError, "EC helper clock ticket collision");
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);
@@ -65,11 +90,25 @@ Result<EcHelperClockConfirmation> EcHelperClockSamples::prepare(const EcHelperCl
 }
 
 Result<uint64_t> EcHelperClockSamples::consume(const EcHelperClockBinding &expected, const Uuid &ticket) {
+  return consumeBound(expected, ticket, {});
+}
+
+Result<uint64_t> EcHelperClockSamples::consume(const EcHelperClockBinding &expected, const Uuid &ticket,
+                                             const EcHelperCapability &grant) {
+  CHECK_RESULT(authority, helperAuthority(grant));
+  return consumeBound(expected, ticket, authority);
+}
+
+Result<uint64_t> EcHelperClockSamples::consumeBound(const EcHelperClockBinding &expected, const Uuid &ticket,
+                                                  std::string_view authority) {
   if (!expected.valid() || ticket.is_nil()) return makeError(StatusCode::kInvalidArg);
   std::lock_guard lock(mutex_);
   CHECK_RESULT(now, nowLocked());
   const auto found = samples_.find(ticket);
   if (found == samples_.end()) return makeError(StatusCode::kAuthenticationFail);
+  // A mismatching H must neither consume the original ticket nor change its
+  // anchor. The same applies when switching between legacy and V3 entrypoints.
+  if (found->authority != authority) return makeError(StatusCode::kAuthenticationFail);
   const auto &proposal = found->confirmation.binding;
   auto deadline = found->deadline;
   if (proposal != expected) {

@@ -15,9 +15,9 @@ namespace ec_helper_direct_detail {
 class DirectFrame final {
   friend class ::hf3fs::storage::StorageOperator;
   friend Result<EcHelperDirectStamp> stamp(const EcHelperKey &, const EcRepairPlan &, const EcHelperDirectHopReq &,
-                                            const EcHelperPacket &, uint64_t);
+                                            const EcHelperPacket &, EcGrantTime);
   friend Result<EcHelperDirectHopResult> finish(const EcHelperKey &, const EcRepairPlan &, const EcHelperDirectHopReq &,
-                                                const EcHelperPacket &, std::array<EcStageStateV2, 2>, uint64_t);
+                                                const EcHelperPacket &, std::array<EcStageStateV2, 2>, EcGrantTime);
 
   DirectFrame(const EcHelperKey &key, const EcRepairPlan &plan, const EcHelperDirectHopReq &request)
       : key_(key), plan_(plan), request_(request), requestCheck_(validateEcHelperDirectRequest(plan, request)) {}
@@ -25,13 +25,13 @@ class DirectFrame final {
   DirectFrame &operator=(const DirectFrame &) = delete;
 
   const Result<Void> &requestCheck() const { return requestCheck_; }
-  Result<Void> authenticate(uint64_t now);
-  Result<Void> current(uint64_t now) const;
-  Result<EcHelperDirectStamp> forward(const EcHelperPacket &computed, uint64_t now) const;
+  Result<Void> authenticate(EcGrantTime time);
+  Result<Void> current(EcGrantTime time) const;
+  Result<EcHelperDirectStamp> forward(const EcHelperPacket &computed, EcGrantTime time) const;
   Result<EcHelperDirectHopResult> complete(const EcHelperPacket &computed,
                                            std::array<EcStageStateV2, 2> states,
-                                           uint64_t now) const;
-  Result<Void> verifyResult(const EcHelperDirectHopResult &result, uint64_t now) const;
+                                           EcGrantTime time) const;
+  Result<Void> verifyResult(const EcHelperDirectHopResult &result, EcGrantTime time) const;
 
   const EcHelperKey &key_;
   const EcRepairPlan &plan_;

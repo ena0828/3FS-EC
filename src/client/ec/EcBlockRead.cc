@@ -19,14 +19,13 @@ Result<Void> validateBinding(const EcBlockBinding &binding,
   if (binding.originalOperation.is_nil() || endpoint.engineUuid.is_nil() || endpoint.targetIncarnation.is_nil() ||
       endpoint.nodeId == flat::NodeId{} || endpoint.chainId == storage::ChainId{} ||
       endpoint.targetId == storage::TargetId{} || route.chainId != endpoint.chainId ||
-      block >= binding.integrity.blockCount || claims.version != storage::kEcGrantVersionV2 ||
+      block >= binding.integrity.blockCount || !storage::ecValidDataGrantTime(claims) ||
       claims.grantId.is_nil() || claims.clientNamespace.is_nil() || claims.scopeId.is_nil() ||
       (claims.rights & read) == 0 || (claims.rights & ~storage::kEcGrantAllRightsV2) != 0 ||
       (claims.scopeKind != storage::EcGrantScope::ReadPin &&
        claims.scopeKind != storage::EcGrantScope::WriteOperation) ||
       (claims.scopeKind == storage::EcGrantScope::ReadPin && claims.rights != read) ||
-      claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-      claims.expiresAtSeconds - claims.issuedAtSeconds > storage::kEcGrantMaxTtlSeconds ||
+      (claims.version == storage::kEcReceiverGrantVersion && claims.scopeKind != storage::EcGrantScope::WriteOperation) ||
       !serde::equals(claims.identity, binding.identity) || claims.fragmentOperationId != binding.originalOperation ||
       claims.engineUuid != endpoint.engineUuid || claims.targetIncarnation != endpoint.targetIncarnation ||
       claims.nodeId != endpoint.nodeId || claims.chainId != endpoint.chainId || claims.targetId != endpoint.targetId ||

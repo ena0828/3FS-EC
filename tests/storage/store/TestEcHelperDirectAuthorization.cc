@@ -110,6 +110,94 @@ std::array<EcStageStateV2, 2> states(const EcHelperDirectHopReq &r) {
   return result;
 }
 
+Result<VerifiedEcStageClock> receiverClock(const EcCapabilityKey &key, NodeId node) {
+  EcStageClockReq query;
+  query.nodeId = node;
+  query.nonce = Uuid::random();
+  query.lifetimeMicros = 60'000'000;
+  // Distinct, non-overlapping numeric intervals make accidental cross-node
+  // comparisons fail even if the runtime identity comparison is omitted.
+  const auto start = (uint64_t(node.toUnderType()) + 1) * 100'000'000;
+  EcDataWindow window{Uuid::from(156, node.toUnderType()), start, start + query.lifetimeMicros};
+  CHECK_RESULT(sample, signEcStageClockSample(key, query, window));
+  return verifyEcStageClockSample(key, sample, query);
+}
+
+Result<EcCapabilityV2> receiverDataGrant(const EcRepairPlanInput &plan, const EcRepairFragment &fragment,
+                                        EcGrantRightV2 right, const EcCapabilityKey &key) {
+  CHECK_RESULT(original, dataGrant(plan, fragment, right, key));
+  CHECK_RESULT(clock, receiverClock(key, fragment.endpoint.nodeId));
+  return signEcStageGrant(key, clock, original.claims, uint16_t(right), 60);
+}
+
+Result<EcHelperDirectHopReq> receiverRequest(const repair_test::Data &data, const EcHelperKey &helper,
+                                            uint64_t ttl = 30) {
+  CHECK_RESULT(plan, EcRepairPlan::create(data.input));
+  std::array<uint8_t, 32> secret;
+  secret.fill(61);
+  EcCapabilityKey key(secret);
+  EcHelperDirectHopReq r;
+  r.version = kEcHelperClockedDirectVersion;
+  r.plan = data.input;
+  r.activeTargetMask = uint8_t((1u << data.input.targetCount) - 1);
+  CHECK_RESULT(seed, EcRepairBlockCore::begin(*plan, 0));
+  r.packet = helperPacket(std::move(seed));
+  std::array<EcCapabilityV2, 2> appends{}, queries{};
+  for (size_t i = 0; i != data.input.targetCount; ++i) {
+    CHECK_RESULT(a, receiverDataGrant(data.input, data.input.targets[i], EcGrantRightV2::Append, key));
+    CHECK_RESULT(q, receiverDataGrant(data.input, data.input.targets[i], EcGrantRightV2::Query, key));
+    appends[i] = std::move(a);
+    queries[i] = std::move(q);
+    r.targetRouteVersions[i] = ChainVer(1);
+  }
+  const auto mask = uint16_t((uint32_t{1} << plan->blockCount()) - 1);
+  CHECK_RESULT(last, receiverClock(key, data.input.sources[9].endpoint.nodeId));
+  CHECK_RESULT(d, issueEcReceiverDirectDelegation(helper, *plan, appends, queries, mask, last, ttl));
+  r.delegation = std::move(d);
+  for (size_t i = 0; i != r.reads.size(); ++i) {
+    CHECK_RESULT(read, receiverDataGrant(data.input, data.input.sources[i], EcGrantRightV2::ReadBlock, key));
+    r.reads[i] = std::move(read);
+    r.sourceRouteVersions[i] = ChainVer(1);
+  }
+  CHECK_RESULT(batch, digestEcHelperBatch(*plan, r.reads, &r.delegation));
+  for (uint8_t i = 0; i != r.helpers.size(); ++i) {
+    CHECK_RESULT(clock, receiverClock(key, data.input.sources[i].endpoint.nodeId));
+    CHECK_RESULT(h, signEcReceiverHelperGrant(helper, *plan, i, mask, clock, ttl, batch));
+    r.helpers[i] = std::move(h);
+  }
+  RETURN_ON_ERROR(validateEcHelperDirectRequest(*plan, r));
+  return r;
+}
+
+EcGrantTime hopTime(const EcHelperDirectHopReq &r, uint8_t position) {
+  const auto &window = r.helpers[position].claims.receiver;
+  return EcGrantTime::receiver(window.runtime, window.issuedBootMicros + 1);
+}
+
+void expectReceiverProofMac(const EcHelperDirectStamp &stamp, std::string_view domain) {
+  std::string canonical(domain);
+  const auto number = [&](uint64_t n, size_t width) {
+    for (size_t i = width; i != 0; --i) canonical.push_back(char(n >> ((i - 1) * 8)));
+  };
+  number(3, 2);
+  for (const auto &digest : {stamp.contextDigest, stamp.valueDigest})
+    canonical.append(reinterpret_cast<const char *>(digest.data()), digest.size());
+  number(stamp.senderPosition, 1);
+  number(stamp.recipientPosition, 1);
+  number(0, 8);
+  number(0, 8);
+  ASSERT_EQ(canonical.size(), 92u);
+  std::array<uint8_t, 32> secret, expected;
+  secret.fill(37);
+  unsigned int size = 0;
+  ASSERT_NE(HMAC(EVP_sha256(), secret.data(), secret.size(), reinterpret_cast<const uint8_t *>(canonical.data()),
+                 canonical.size(), expected.data(), &size), nullptr);
+  ASSERT_EQ(size, expected.size());
+  const auto wire = serde::serialize(stamp);
+  EXPECT_EQ(wire.substr(wire.size() - expected.size()),
+            std::string(reinterpret_cast<const char *>(expected.data()), expected.size()));
+}
+
 TEST(TestEcHelperDirectAuthorization, SingleAndDoubleDelegationRoundtripPreservesUnusedSlots) {
   folly::test::TemporaryDirectory directory;
   auto key = keyFile(directory.path());
@@ -632,6 +720,248 @@ TEST(TestEcHelperDirectAuthorization, BoundedWireRejectsArrayCountsOversizeAndEm
   missing = *r;
   missing.reads[0] = {};
   EXPECT_FALSE(serde::deserialize(decoded, serde::serialize(missing)));  // Old read grant rules unchanged.
+}
+TEST(TestEcHelperDirectAuthorization, ReceiverDelegationHasIndependentMacAndOriginalLastHelperWindow) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  auto wrong = keyFile(directory.path(), 38);
+  ASSERT_OK(key);
+  ASSERT_OK(wrong);
+  auto data = repair_test::makeData(31);
+  auto plan = EcRepairPlan::create(data.input);
+  auto r = receiverRequest(data, **key);
+  ASSERT_OK(plan);
+  ASSERT_OK(r);
+  const auto &d = r->delegation;
+  const auto &c = d.directGrant.claims;
+  EXPECT_EQ(c.version, kEcReceiverHelperVersion);
+  EXPECT_EQ(c.issuedAtSeconds, 0u);
+  EXPECT_EQ(c.expiresAtSeconds, 0u);
+  EXPECT_EQ(c.receiver, r->helpers[9].claims.receiver);
+  EXPECT_EQ(c.receiver.expiresBootMicros - c.receiver.issuedBootMicros, 30'000'000u);
+  std::string canonical = "3FSECDG3";
+  const auto number = [&](uint64_t n, size_t width) {
+    for (size_t i = width; i != 0; --i) canonical.push_back(char(n >> ((i - 1) * 8)));
+  };
+  number(3, 2);
+  for (const auto &h : {c.planDigest, c.delegationDigest})
+    canonical.append(reinterpret_cast<const char *>(h.data()), h.size());
+  number(c.lastHelper.nodeId.toUnderType(), 4);
+  number(c.lastHelper.chainId.toUnderType(), 4);
+  number(c.lastHelper.targetId.toUnderType(), 8);
+  canonical.append(c.lastHelper.engineUuid.asStringView());
+  canonical.append(c.lastHelper.targetIncarnation.asStringView());
+  number(c.targetCount, 1);
+  number(c.maxBlocksInFlight, 1);
+  number(c.blockMask, 2);
+  canonical.append(c.grantId.asStringView());
+  number(0, 8);
+  number(0, 8);
+  canonical.append(c.receiver.runtime.asStringView());
+  number(c.receiver.issuedBootMicros, 8);
+  number(c.receiver.expiresBootMicros, 8);
+  ASSERT_EQ(canonical.size(), 190u);
+  std::array<uint8_t, 32> secret, expected;
+  secret.fill(37);
+  unsigned int size = 0;
+  ASSERT_NE(HMAC(EVP_sha256(), secret.data(), secret.size(), reinterpret_cast<const uint8_t *>(canonical.data()),
+                 canonical.size(), expected.data(), &size), nullptr);
+  ASSERT_EQ(size, expected.size());
+  const auto encoded = serde::serialize(d.directGrant);
+  EXPECT_EQ(encoded.substr(encoded.size() - expected.size()),
+            std::string(reinterpret_cast<const char *>(expected.data()), expected.size()));
+  const auto &w = c.receiver;
+  for (auto now : {w.issuedBootMicros - 1, w.issuedBootMicros, w.expiresBootMicros - 1, w.expiresBootMicros}) {
+    EXPECT_EQ(bool(verifyEcHelperDirectDelegation(**key, **plan, d, 0, EcGrantTime::receiver(w.runtime, now))),
+              now >= w.issuedBootMicros && now < w.expiresBootMicros);
+  }
+  EXPECT_FALSE(verifyEcHelperDirectDelegation(**key, **plan, d, 0, w.issuedBootMicros));
+  EXPECT_FALSE(verifyEcHelperDirectDelegation(**key, **plan, d, 0,
+                                             EcGrantTime::receiver(Uuid::random(), w.issuedBootMicros)));
+  EXPECT_FALSE(verifyEcHelperDirectDelegation(**wrong, **plan, d, 0, hopTime(*r, 9)));
+  EcHelperDirectHopReq decoded;
+  ASSERT_OK(serde::deserialize(decoded, serde::serialize(*r)));
+  EXPECT_EQ(serde::serialize(decoded), serde::serialize(*r));
+  ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, decoded, hopTime(decoded, 0)));
+}
+
+TEST(TestEcHelperDirectAuthorization, ReceiverChainUsesEachHopClockAndFixedContentProofs) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(kEcIntegrityBlockBytes + 31);
+  auto plan = EcRepairPlan::create(data.input);
+  auto first = receiverRequest(data, **key);
+  ASSERT_OK(plan);
+  ASSERT_OK(first);
+  auto r = *first;
+  auto context = digestEcHelperDirectContext(**plan, r);
+  ASSERT_OK(context);
+  for (uint8_t i = 0; i != 9; ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, r, hopTime(r, i)));
+    EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, r, hopTime(r, uint8_t(i + 1))));
+    auto computed = advance(data, **plan, r);
+    ASSERT_OK(computed);
+    auto proof = ec_helper_direct_detail::stamp(**key, **plan, r, *computed, hopTime(r, i));
+    ASSERT_OK(proof);
+    EXPECT_EQ(proof->version, kEcReceiverHelperVersion);
+    EXPECT_EQ(proof->issuedAtSeconds, 0u);
+    EXPECT_EQ(proof->expiresAtSeconds, 0u);
+    expectReceiverProofMac(*proof, "3FSECDP3");
+    r = makeForwardedEcHelperDirectRequest(r, std::move(*computed), std::move(*proof));
+    auto forwardedContext = digestEcHelperDirectContext(**plan, r);
+    ASSERT_OK(forwardedContext);
+    EXPECT_EQ(*forwardedContext, *context);
+  }
+  ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, r, hopTime(r, 9)));
+  auto complete = advance(data, **plan, r);
+  ASSERT_OK(complete);
+  auto final = ec_helper_direct_detail::finish(**key, **plan, r, *complete, states(r), hopTime(r, 9));
+  ASSERT_OK(final);
+  EXPECT_EQ(final->version, kEcHelperDirectVersion);
+  EXPECT_EQ(final->finalStamp.version, kEcReceiverHelperVersion);
+  EXPECT_EQ(final->finalStamp.issuedAtSeconds, 0u);
+  EXPECT_EQ(final->finalStamp.expiresAtSeconds, 0u);
+  expectReceiverProofMac(final->finalStamp, "3FSECDF3");
+  ASSERT_OK(verifyEcHelperDirectResult(**key, **plan, *first, *final, hopTime(*first, 0)));
+  ASSERT_OK(verifyEcHelperDirectResult(**key, **plan, r, *final, hopTime(r, 9)));
+  const auto &firstWindow = first->helpers[0].claims.receiver;
+  EXPECT_FALSE(verifyEcHelperDirectResult(**key, **plan, *first, *final,
+                                          EcGrantTime::receiver(firstWindow.runtime, firstWindow.expiresBootMicros)));
+  EXPECT_FALSE(ec_helper_direct_detail::finish(**key, **plan, r, *complete, states(r),
+      EcGrantTime::receiver(r.helpers[9].claims.receiver.runtime, r.helpers[9].claims.receiver.expiresBootMicros)));
+  // The endpoint, not the forwarding helper, authenticates a target D and
+  // compares it with that target's runtime. Other nodes' origins are irrelevant.
+  std::array<uint8_t, 32> dataSecret;
+  dataSecret.fill(61);
+  EcCapabilityKey dataKey(dataSecret);
+  for (const auto &grant : r.delegation.appendGrants) {
+    const auto &w = grant.claims.receiver;
+    ASSERT_OK(verifyEcGrantV2(dataKey, grant, grant.claims, EcGrantRightV2::Append,
+                              EcGrantTime::receiver(w.runtime, w.issuedBootMicros)));
+    EXPECT_FALSE(verifyEcGrantV2(dataKey, grant, grant.claims, EcGrantRightV2::Append, hopTime(r, 9)));
+    EXPECT_FALSE(verifyEcGrantV2(dataKey, grant, grant.claims, EcGrantRightV2::Append,
+                                 EcGrantTime::receiver(w.runtime, w.expiresBootMicros)));
+  }
+}
+
+TEST(TestEcHelperDirectAuthorization, ReceiverBatchAndProofRejectCredentialRoutesMaskAndVersionMixing) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(31);
+  auto plan = EcRepairPlan::create(data.input);
+  auto r = receiverRequest(data, **key);
+  auto fresh = receiverRequest(data, **key);
+  auto legacy = request(data, **key);
+  ASSERT_OK(plan);
+  ASSERT_OK(r);
+  ASSERT_OK(fresh);
+  ASSERT_OK(legacy);
+  auto computed = advance(data, **plan, *r);
+  ASSERT_OK(computed);
+  auto proof = ec_helper_direct_detail::stamp(**key, **plan, *r, *computed, hopTime(*r, 0));
+  ASSERT_OK(proof);
+  r->packet = *computed;
+  r->predecessor = *proof;
+  for (size_t i = 0; i != 10; ++i) {
+    auto bad = *r;
+    bad.reads[i] = fresh->reads[i];
+    EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1))) << i;
+    bad = *r;
+    bad.helpers[i] = fresh->helpers[i];
+    EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1))) << i;
+    bad = *r;
+    bad.helpers[i] = legacy->helpers[i];
+    EXPECT_FALSE(validateEcHelperDirectRequest(**plan, bad)) << i;
+  }
+  auto bad = *r;
+  bad.delegation = fresh->delegation;
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.sourceRouteVersions[8] = ChainVer(2);
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.targetRouteVersions[0] = ChainVer(2);
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.activeTargetMask = 1;
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.version = kEcHelperDirectVersion;
+  bad.deadlineUnixMillis = 1029000;
+  EXPECT_FALSE(validateEcHelperDirectRequest(**plan, bad));
+  bad = *r;
+  bad.predecessor.issuedAtSeconds = 1;
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.predecessor.version = kEcHelperDirectVersion;
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *r;
+  bad.packet.outputs[0].data[0] ^= 1;
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, bad, hopTime(bad, 1)));
+  bad = *legacy;
+  bad.helpers[7] = r->helpers[7];
+  EXPECT_FALSE(validateEcHelperDirectRequest(**plan, bad));
+  ASSERT_OK(verifyEcHelperDirectPredecessor(**key, **plan, *legacy, 1001));
+  EXPECT_FALSE(verifyEcHelperDirectPredecessor(**key, **plan, *legacy, hopTime(*r, 0)));
+}
+
+TEST(TestEcHelperDirectAuthorization, ReceiverDelegationPreservesExactTargetRightsAndLifetimeLimits) {
+  folly::test::TemporaryDirectory directory;
+  auto key = keyFile(directory.path());
+  ASSERT_OK(key);
+  auto data = repair_test::makeData(31, {0});
+  auto plan = EcRepairPlan::create(data.input);
+  auto r = receiverRequest(data, **key);
+  auto old = request(data, **key);
+  ASSERT_OK(plan);
+  ASSERT_OK(r);
+  ASSERT_OK(old);
+  std::array<uint8_t, 32> secret;
+  secret.fill(61);
+  EcCapabilityKey dataKey(secret);
+  auto last = receiverClock(dataKey, data.input.sources[9].endpoint.nodeId);
+  auto other = receiverClock(dataKey, data.input.sources[0].endpoint.nodeId);
+  ASSERT_OK(last);
+  ASSERT_OK(other);
+  const auto &d = r->delegation;
+  const auto issue = [&](std::array<EcCapabilityV2, 2> a, std::array<EcCapabilityV2, 2> q, uint64_t ttl) {
+    return issueEcReceiverDirectDelegation(**key, **plan, std::move(a), std::move(q), 1, *last, ttl);
+  };
+  auto longer = issue(d.appendGrants, d.queryGrants, 120);
+  ASSERT_OK(longer);
+  EXPECT_EQ(longer->directGrant.claims.receiver, last->window());
+  auto sameWindow = issue(d.appendGrants, d.queryGrants, 30);
+  ASSERT_OK(sameWindow);
+  EXPECT_EQ(sameWindow->directGrant.claims.receiver, d.directGrant.claims.receiver);
+  EXPECT_FALSE(issue(d.appendGrants, d.queryGrants, 0));
+  EXPECT_FALSE(issue(d.appendGrants, d.queryGrants, kEcHelperMaxTtlSeconds + 1));
+  EXPECT_FALSE(issue(d.queryGrants, d.appendGrants, 30));
+  EXPECT_FALSE(issue(old->delegation.appendGrants, d.queryGrants, 30));
+  auto bad = d.appendGrants;
+  bad[0].claims.rights |= uint16_t(EcGrantRightV2::Seal);
+  EXPECT_FALSE(issue(bad, d.queryGrants, 30));
+  bad = d.appendGrants;
+  bad[0].claims.targetIncarnation = Uuid::random();
+  EXPECT_FALSE(issue(bad, d.queryGrants, 30));
+  bad = d.appendGrants;
+  bad[1] = bad[0];
+  EXPECT_FALSE(issue(bad, d.queryGrants, 30));
+  EXPECT_FALSE(issueEcReceiverDirectDelegation(**key, **plan, d.appendGrants, d.queryGrants, 1, *other, 30));
+  auto changed = d;
+  changed.directGrant.claims.issuedAtSeconds = 1;
+  EXPECT_FALSE(validateEcHelperDirectDelegation(**plan, changed, 0));
+  changed = old->delegation;
+  changed.directGrant.claims.receiver = d.directGrant.claims.receiver;
+  EXPECT_FALSE(validateEcHelperDirectDelegation(**plan, changed, 0));
+  changed = d;
+  auto bytes = serde::serialize(changed.directGrant);
+  bytes.back() ^= 1;
+  ASSERT_OK(serde::deserialize(changed.directGrant, bytes));
+  ASSERT_OK(validateEcHelperDirectDelegation(**plan, changed, 0));
+  EXPECT_FALSE(verifyEcHelperDirectDelegation(**key, **plan, changed, 0, hopTime(*r, 9)));
 }
 }  // namespace
 }  // namespace hf3fs::storage

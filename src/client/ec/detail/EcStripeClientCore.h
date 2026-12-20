@@ -163,6 +163,7 @@ struct EcStripeClientCore : std::enable_shared_from_this<EcStripeClientCore> {
   static CoTask<void> readOwned(std::shared_ptr<EcStripeClientCore>, std::shared_ptr<EcStripeClientReadState>);
 
   Result<Void> validateObservation(const meta::EcV2MutationRsp &, const meta::BeginEcMutationV2Req &) const;
+  static Result<Void> validateGrantSet(const meta::EcV2MutationRsp &, uint16_t required);
   CoTryTask<meta::EcV2MutationRsp> getOperation(const meta::EcObjectRef &,
                                                 const EcStripeMutationIds &,
                                                 EcStripeControl);

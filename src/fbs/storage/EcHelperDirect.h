@@ -28,6 +28,7 @@ struct EcHelperDirectClaims {
   Uuid grantId = Uuid::zero();
   uint64_t issuedAtSeconds = 0;
   uint64_t expiresAtSeconds = 0;
+  EcDataWindow receiver{};
 };
 struct EcHelperDirectGrant {
   EcHelperDirectClaims claims;
@@ -113,17 +114,9 @@ struct EcHelperDirectHopRsp {
     }                                                                                                         \
   };
 
-EC_HELPER_DIRECT_FIELDS(hf3fs::storage::EcHelperDirectClaims,
-                        value.version,
-                        value.planDigest,
-                        value.delegationDigest,
-                        value.lastHelper,
-                        value.targetCount,
-                        value.maxBlocksInFlight,
-                        value.blockMask,
-                        value.grantId,
-                        value.issuedAtSeconds,
-                        value.expiresAtSeconds)
+template <>
+struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcHelperDirectClaims>
+    : hf3fs::storage::ec_helper_detail::HelperClaimsSerde<hf3fs::storage::EcHelperDirectClaims> {};
 EC_HELPER_DIRECT_FIELDS(hf3fs::storage::EcHelperDirectGrant, value.claims, value.signature_)
 EC_HELPER_DIRECT_FIELDS(hf3fs::storage::EcHelperDirectStamp,
                         value.version,

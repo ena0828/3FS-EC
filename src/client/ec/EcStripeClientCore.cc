@@ -1,5 +1,7 @@
 #include "detail/EcStripeClientCore.h"
 
+#include <algorithm>
+
 #include "client/mgmtd/EcStorageRoute.h"
 #include "fbs/meta/EcRequestDigest.h"
 
@@ -170,6 +172,32 @@ CoTryTask<meta::EcV2MutationRsp> EcStripeClientCore::begin(meta::BeginEcMutation
   }
   co_return makeError(*last);
 }
+Result<Void> EcStripeClientCore::validateGrantSet(const meta::EcV2MutationRsp &rsp, uint16_t required) {
+  const auto &intent = rsp.record.intent;
+  if (!required || (required & ~meta::kEcAllShards) ||
+      (required & intent.replacementMask) != intent.replacementMask)
+    return makeError(StatusCode::kInvalidArg);
+  const auto &grants = rsp.grants;
+  const auto first = std::find_if(grants.begin(), grants.end(), [](const auto &slot) { return slot.has_value(); });
+  if (first == grants.end()) return makeError(StatusCode::kDataCorruption, "missing mutation grants");
+  const auto version = (*first)->claims.version;
+  if (version == storage::kEcGrantVersionV2) required = meta::kEcAllShards;
+  for (size_t i = 0; i != grants.size(); ++i) {
+    if (grants[i].has_value() != bool(required & (1u << i)))
+      return makeError(StatusCode::kDataCorruption, "mutation grant set differs from selected shards");
+    if (!grants[i]) continue;
+    const auto &c = grants[i]->claims;
+    const auto rights = (intent.replacementMask & (1u << i))
+        ? storage::kEcGrantAllRightsV2 : static_cast<uint16_t>(storage::EcGrantRightV2::ReadBlock);
+    if (c.version != version || !storage::ecValidDataGrantTime(c) || c.grantId.is_nil() || c.rights != rights ||
+        c.identity.shard != i || c.scopeKind != storage::EcGrantScope::WriteOperation || c.scopeId != intent.operation ||
+        c.scopeObject != intent.object.incarnation || c.ownerUid != rsp.record.owner.uid ||
+        c.clientNamespace != rsp.record.owner.client)
+      return makeError(StatusCode::kTokenMismatch, "mutation grant differs from the selected operation");
+  }
+  return Void{};
+}
+
 CoTryTask<meta::EcV2MutationRsp> EcStripeClientCore::bind(
     const meta::BeginEcMutationV2Req &beginReq,
     const EcStripeMutationIds &ids,
@@ -188,10 +216,11 @@ CoTryTask<meta::EcV2MutationRsp> EcStripeClientCore::bind(
       CO_RETURN_ON_ERROR(validateObservation(*result, beginReq));
       if (result->record.state != meta::EcOperationState::Preparing || result->drain) co_return std::move(*result);
       if (!result->allocations) co_return makeError(StatusCode::kDataCorruption, "Bind omitted fixed allocations");
+      CO_RETURN_ON_ERROR(validateGrantSet(*result, beginReq.replacementMask));
       for (size_t i = 0; i != 12; ++i) {
         const auto &allocation = (*result->allocations)[i];
         const auto &reserved = result->reservation->candidates[i];
-        if (!result->grants[i] || allocation.object != beginReq.object ||
+        if (allocation.object != beginReq.object ||
             allocation.fragment.integrity != descriptors[i] ||
             !serde::equals(allocation.fragment.identity, reserved.identity) ||
             allocation.fragment.operation != reserved.operation || allocation.endpoint() != reserved.endpoint ||

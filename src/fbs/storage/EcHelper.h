@@ -11,6 +11,7 @@ namespace hf3fs::storage {
 enum class EcHelperRight : uint16_t { Compute = 1, Forward = 2 };
 inline constexpr uint16_t kEcHelperVersion = 1;
 inline constexpr uint16_t kEcHelperClockedStampVersion = 2;
+inline constexpr uint16_t kEcReceiverHelperVersion = 3;
 inline constexpr uint16_t kEcHelperAllRights = 3;
 inline constexpr uint64_t kEcHelperMaxTtlSeconds = 300;
 
@@ -24,6 +25,8 @@ struct EcHelperClaims {
   Uuid grantId = Uuid::zero();
   uint64_t issuedAtSeconds = 0;
   uint64_t expiresAtSeconds = 0;
+  EcDataWindow receiver{};
+  EcSha256 batchDigest{};
 };
 
 // Signatures remain opaque to callers; no readable bearer representation.
@@ -121,6 +124,69 @@ struct FixedArraySerde {
       return makeError(StatusCode::kInvalidFormat, "helper wire requires binary Serde");
   }
 };
+
+// Version 1 keeps its original byte representation. Do not accept a
+// receiver claim in a shorter legacy envelope, even with a valid prefix.
+template <typename T>
+struct HelperClaimsSerde {
+  static auto base(auto &v) {
+    if constexpr (std::is_same_v<T, EcHelperClaims>) {
+      return std::tie(v.version, v.rights, v.planDigest, v.recipient, v.helperPosition,
+                      v.blockMask, v.grantId, v.issuedAtSeconds, v.expiresAtSeconds);
+    } else {
+      return std::tie(v.version, v.planDigest, v.delegationDigest, v.lastHelper, v.targetCount,
+                      v.maxBlocksInFlight, v.blockMask, v.grantId, v.issuedAtSeconds, v.expiresAtSeconds);
+    }
+  }
+  static auto extension(auto &v) {
+    auto &w = v.receiver;
+    if constexpr (std::is_same_v<T, EcHelperClaims>) {
+      return std::tie(w.runtime, w.issuedBootMicros, w.expiresBootMicros, v.batchDigest);
+    } else {
+      return std::tie(w.runtime, w.issuedBootMicros, w.expiresBootMicros);
+    }
+  }
+  static void serialize(const T &value, auto &out) {
+    if constexpr (requires { typename std::decay_t<decltype(out)>::is_binary_out; }) {
+      const T empty{};
+      auto fields = base(value);
+      if (value.version == kEcHelperVersion && extension(value) == extension(empty)) {
+        writeTuple(fields, out, std::make_index_sequence<std::tuple_size_v<decltype(fields)>>{});
+      } else {
+        auto all = std::tuple_cat(fields, extension(value));
+        writeTuple(all, out, std::make_index_sequence<std::tuple_size_v<decltype(all)>>{});
+      }
+    } else {
+      serde::serialize(std::string_view("EC helper claims (redacted)"), out);
+    }
+  }
+  static Result<Void> deserialize(T &value, auto &in) {
+    if constexpr (requires { typename std::decay_t<decltype(in)>::is_binary_in; }) {
+      Varint64 count = 0;
+      RETURN_ON_ERROR(serde::deserialize(count, in));
+      T decoded{};
+      auto prefix = base(decoded);
+      auto suffix = extension(decoded);
+      constexpr size_t legacy = std::tuple_size_v<decltype(prefix)>;
+      constexpr size_t full = legacy + std::tuple_size_v<decltype(suffix)>;
+      if (count != legacy && count != full) return makeError(StatusCode::kInvalidFormat, "bad helper claim extent");
+      RETURN_ON_ERROR(readTuple(prefix, in));
+      if (decoded.version != (count == full ? kEcReceiverHelperVersion : kEcHelperVersion)) {
+        return makeError(StatusCode::kInvalidFormat, "helper claim version and extent disagree");
+      }
+      if (count == full) {
+        if (decoded.issuedAtSeconds || decoded.expiresAtSeconds) {
+          return makeError(StatusCode::kInvalidFormat, "mixed helper clock domains");
+        }
+        RETURN_ON_ERROR(readTuple(suffix, in));
+      }
+      value = std::move(decoded);
+      return Void{};
+    } else {
+      return makeError(StatusCode::kInvalidFormat, "helper wire requires binary Serde");
+    }
+  }
+};
 }  // namespace hf3fs::storage::ec_helper_detail
 
 #define EC_HELPER_FIELDS(Type, ...)                                                                            \
@@ -161,16 +227,9 @@ EC_HELPER_FIELDS(hf3fs::storage::EcRepairFragment,
                  value.writerNamespace,
                  value.endpoint,
                  value.integrity)
-EC_HELPER_FIELDS(hf3fs::storage::EcHelperClaims,
-                 value.version,
-                 value.rights,
-                 value.planDigest,
-                 value.recipient,
-                 value.helperPosition,
-                 value.blockMask,
-                 value.grantId,
-                 value.issuedAtSeconds,
-                 value.expiresAtSeconds)
+template <>
+struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcHelperClaims>
+    : hf3fs::storage::ec_helper_detail::HelperClaimsSerde<hf3fs::storage::EcHelperClaims> {};
 EC_HELPER_FIELDS(hf3fs::storage::EcHelperCapability, value.claims, value.signature_)
 EC_HELPER_FIELDS(hf3fs::storage::EcHelperStamp,
                  value.version,

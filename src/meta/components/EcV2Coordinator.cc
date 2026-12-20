@@ -328,15 +328,19 @@ const storage::VerifiedEcStageClock *EcStageClocks::find(storage::NodeId node) c
 }
 
 CoTryTask<EcStageClocks> EcV2Coordinator::sampleStageClocks(const EcV2MutationRsp &snapshot,
-                                                           SteadyTime admissionDeadline) const {
+                                                           SteadyTime admissionDeadline, uint16_t required) const {
   CO_RETURN_ON_ERROR(checkEnabled());
   if (config_.ec_v2_stage_legacy_timing()) co_return EcStageClocks{};
+  if (!required || (required & ~kEcAllShards) ||
+      (required & snapshot.record.intent.replacementMask) != snapshot.record.intent.replacementMask)
+    co_return makeError(StatusCode::kInvalidArg, "stage samples must cover every replacement");
   if (snapshot.drain || snapshot.record.state != EcOperationState::Preparing)
     co_return makeError(StatusCode::kTokenStale, "cannot sample for a closed stage");
   try {
     EcStageClocks clocks;
     clocks.intent_ = snapshot.record.intent;
     clocks.owner_ = snapshot.record.owner;
+    clocks.required_ = required;
     const auto started = storage::ecHelperBootMicros();
     if (!started) co_return makeError(MetaCode::kOperationTimeout, "stage issuer clock unavailable");
     clocks.started_ = *started;
@@ -353,7 +357,8 @@ CoTryTask<EcStageClocks> EcV2Coordinator::sampleStageClocks(const EcV2MutationRs
     control.deadline = std::min(control.deadline, admissionDeadline);
     if (now >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
     std::set<storage::NodeId> nodes;
-    for (const auto &placement : clocks.intent_.placements) nodes.insert(placement.node);
+    for (size_t i = 0; i != clocks.intent_.placements.size(); ++i)
+      if (required & (1u << i)) nodes.insert(clocks.intent_.placements[i].node);
     // Each receiving process supplies a single sample for all its targets.
     // No data authority is transferred in either direction.
     std::vector<storage::EcStageClockReq> requests;
@@ -431,13 +436,32 @@ Result<storage::EcCapabilityV2> EcV2Coordinator::issueGrant(const EcV2Allocation
   claims.expiresAtSeconds = claims.issuedAtSeconds + config_.ec_grant_ttl_seconds();
   return storage::signEcGrantV2(*dataKey_, claims, claims.issuedAtSeconds, storage::kEcGrantMaxTtlSeconds);
 }
-Result<Void> EcV2Coordinator::addMutationGrants(EcV2MutationRsp &rsp, const EcStageClocks &clocks) const {
+Result<Void> EcV2Coordinator::addMutationGrants(EcV2MutationRsp &rsp, const EcStageClocks &clocks,
+                                                const EcV2RepairPlanRecord *repair) const {
   if (rsp.record.state != EcOperationState::Preparing || rsp.drain || !rsp.allocations)
     return makeError(StatusCode::kTokenStale, "V2 mutation cannot issue grants before binding or after Closing");
-  const bool receiver = rsp.record.intent.kind == EcMutationKind::Write && !config_.ec_v2_stage_legacy_timing();
-  if (receiver) RETURN_ON_ERROR(clocks.check(rsp.record));
-  EcV2Grants grants;
+  const bool receiver = !config_.ec_v2_stage_legacy_timing();
+  uint16_t required = kEcAllShards;
+  if (receiver) {
+    RETURN_ON_ERROR(clocks.check(rsp.record));
+    if (rsp.record.intent.kind == EcMutationKind::Repair) {
+      // Bind has no selected sources. Only a committed repair plan permits
+      // read grants for the ten fixed shards, even on a colocated receiver.
+      required = rsp.record.intent.replacementMask;
+      if (repair) {
+        if (repair->operation != rsp.record.intent.operation || repair->object != rsp.record.intent.object ||
+            repair->owner.uid != rsp.record.owner.uid || repair->owner.client != rsp.record.owner.client)
+          return makeError(StatusCode::kTokenMismatch, "repair plan does not belong to committed operation");
+        RETURN_ON_ERROR(EcV2RepairPlanCatalog::validate(*repair));
+        for (auto index : repair->selection.sourceOrder) required |= uint16_t{1} << index;
+      }
+    }
+    if (required != clocks.required_)
+      return makeError(StatusCode::kTokenMismatch, "sampled shards differ from committed operation");
+  }
+  EcV2Grants grants{};
   for (size_t i = 0; i != 12; ++i) {
+    if (!(required & (1u << i))) continue;
     const bool replacement = rsp.record.intent.replacementMask & (1u << i);
     CHECK_RESULT(grant,
                  issueGrant((*rsp.allocations)[i],
@@ -484,8 +508,47 @@ Result<std::optional<std::array<storage::EcHelperCapability, 10>>> EcV2Coordinat
                              std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds())));
   return std::optional<std::array<storage::EcHelperCapability, 10>>(std::move(grants));
 }
+Result<std::optional<std::array<storage::EcHelperCapability, 10>>> EcV2Coordinator::issueFlatRepairHelpers(
+    const EcV2RepairPlanRecord &record, const EcV2MutationRsp &mutation, const EcStageClocks &clocks,
+    const storage::EcHelperDirectDelegation *direct) const {
+  RETURN_ON_ERROR(checkEnabled());
+  if (config_.ec_v2_stage_legacy_timing()) return issueRepairHelpers(record);
+  if (!helperKey_ && !direct) return std::nullopt;
+  if (!helperKey_ || !mutation.allocations || mutation.drain ||
+      mutation.record.intent.kind != EcMutationKind::Repair || record.object != mutation.record.intent.object ||
+      record.operation != mutation.record.intent.operation || record.owner.uid != mutation.record.owner.uid ||
+      record.owner.client != mutation.record.owner.client ||
+      (record.version == kEcV2RepairDirectVersion) != (direct != nullptr))
+    return makeError(StatusCode::kTokenMismatch, "helper delivery differs from committed repair operation");
+  RETURN_ON_ERROR(clocks.check(mutation.record));
+  CHECK_RESULT(plan, EcV2RepairPlanCatalog::validate(record));
+  const auto blocks = plan->blockCount();
+  if (!blocks || blocks > 16) return makeError(StatusCode::kInvalidArg);
+  const auto mask = static_cast<uint16_t>((uint32_t{1} << blocks) - 1);
+  const auto ttl = std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds());
+  std::array<storage::EcCapabilityV2, 10> reads{};
+  for (size_t i = 0; i != reads.size(); ++i) {
+    const auto &grant = mutation.grants[record.selection.sourceOrder[i]];
+    if (!grant) return makeError(StatusCode::kTokenMismatch, "missing committed source grant");
+    reads[i] = *grant;
+  }
+  CHECK_RESULT(batch, storage::digestEcHelperBatch(*plan, reads, direct));
+  std::array<storage::EcHelperCapability, 10> helpers{};
+  for (uint8_t i = 0; i != helpers.size(); ++i) {
+    const auto *sample = clocks.find(plan->input().sources[i].endpoint.nodeId);
+    if (!sample) return makeError(StatusCode::kTokenMismatch, "missing helper receiver sample");
+    CHECK_RESULT(helper, storage::signEcReceiverHelperGrant(*helperKey_, *plan, i, mask, *sample, ttl, batch));
+    helpers[i] = std::move(helper);
+  }
+  RETURN_ON_ERROR(clocks.check(mutation.record));
+  return std::optional(std::move(helpers));
+}
 Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueFlatRepairDirect(
-    const EcV2RepairPlanRecord &record, const EcV2MutationRsp &mutation) const {
+    const EcV2RepairPlanRecord &record, const EcV2MutationRsp &mutation, const EcStageClocks &clocks) const {
+  RETURN_ON_ERROR(checkEnabled());
+  if (!helperKey_) return makeError(StatusCode::kNotImplemented, "native direct helper key is unavailable");
+  const bool receiver = !config_.ec_v2_stage_legacy_timing();
+  if (receiver) RETURN_ON_ERROR(clocks.check(mutation.record));
   if (record.version != kEcV2RepairDirectVersion || !mutation.allocations || mutation.drain ||
       mutation.record.state != EcOperationState::Preparing ||
       mutation.record.intent.kind != EcMutationKind::Repair || record.object != mutation.record.intent.object ||
@@ -505,13 +568,25 @@ Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueFlatRepairDirect
         endpoint.targetIncarnation != target.endpoint.targetIncarnation)
       return makeError(StatusCode::kDataCorruption, "direct target differs from committed allocation");
     CHECK_RESULT(append, issueGrant(allocation, record.owner, storage::EcGrantScope::WriteOperation,
-                                   record.operation, static_cast<uint16_t>(storage::EcGrantRightV2::Append)));
+                                   record.operation, static_cast<uint16_t>(storage::EcGrantRightV2::Append),
+                                   receiver ? &clocks : nullptr));
     CHECK_RESULT(query, issueGrant(allocation, record.owner, storage::EcGrantScope::WriteOperation,
-                                  record.operation, static_cast<uint16_t>(storage::EcGrantRightV2::Query)));
+                                  record.operation, static_cast<uint16_t>(storage::EcGrantRightV2::Query),
+                                  receiver ? &clocks : nullptr));
     appends[i] = std::move(append);
     queries[i] = std::move(query);
   }
-  return issueRepairDirect(record, std::move(appends), std::move(queries));
+  if (!receiver) return issueRepairDirect(record, std::move(appends), std::move(queries));
+  const auto *last = clocks.find(plan->input().sources.back().endpoint.nodeId);
+  if (!last) return makeError(StatusCode::kTokenMismatch, "missing final helper clock");
+  const auto blocks = plan->blockCount();
+  if (!blocks || blocks > 16) return makeError(StatusCode::kInvalidArg);
+  const auto mask = static_cast<uint16_t>((uint32_t{1} << blocks) - 1);
+  const auto ttl = std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds());
+  CHECK_RESULT(delegation, storage::issueEcReceiverDirectDelegation(
+      *helperKey_, *plan, std::move(appends), std::move(queries), mask, *last, ttl));
+  RETURN_ON_ERROR(clocks.check(mutation.record));
+  return delegation;
 }
 Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueRepairDirect(
     const EcV2RepairPlanRecord &record, std::array<storage::EcCapabilityV2, 2> appends,
@@ -547,7 +622,10 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
                           : storage::client::EcRequestControl::TransportPolicy::TcpOnly;
   std::array<storage::EcCapabilityV2, 12> grants;
   const bool receiver = !config_.ec_v2_stage_legacy_timing();
-  if (receiver) CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
+  if (receiver) {
+    CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
+    if (clocks.required_ != kEcAllShards) co_return makeError(StatusCode::kTokenMismatch);
+  }
   // All grants belong to this committed issuance snapshot. Never refresh an
   // individual block's grant while a concurrent T0 may have closed the scope.
   for (size_t i = 0; i != 12; ++i) {

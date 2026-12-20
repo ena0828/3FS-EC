@@ -4278,6 +4278,12 @@ CoTryTask<EcScopeControlAck> StorageClientImpl::queryEcScopeDrain(const EcScopeC
 
 CoTryTask<EcHelperHopResult> StorageClientImpl::executeEcHelper(EcHelperHopReq request, EcRequestControl control) {
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+  if (std::any_of(request.helpers.begin(), request.helpers.end(), [](const auto &h) {
+        return h.claims.version != kEcHelperVersion;
+      }) || std::any_of(request.reads.begin(), request.reads.end(), [](const auto &d) {
+        return d.claims.version != kEcGrantVersionV2;
+      }))
+    co_return makeError(StatusCode::kInvalidArg, "receiver helpers require the clocked entry point");
   const auto check = [&]() -> Result<Void> {
     if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
     if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
@@ -4338,6 +4344,8 @@ CoTryTask<EcHelperDirectHopResult> StorageClientImpl::executeEcHelperDirect(EcHe
   const auto unknown = [] { return makeError(StorageCode::kEcSealOutcomeUnknown); };
   try {
     if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+    if (request.delegation.directGrant.claims.version != kEcHelperDirectVersion)
+      co_return makeError(StatusCode::kInvalidArg, "receiver direct requires the clocked entry point");
     const auto check = [&]() -> Result<Void> {
       if (ecTimeLeft(control) <= std::chrono::steady_clock::duration::zero()) return makeError(StorageClientCode::kTimeout);
       if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
@@ -4427,6 +4435,8 @@ CoTryTask<Rsp> StorageClientImpl::callClockedEcHelper(Wire &wire, const EcSha256
   auto &request = wire.request;
   const auto position = request.packet.nextHelper;
   if (position != 0 || request.deadlineUnixMillis) co_return makeError(StatusCode::kInvalidArg);
+  if (request.helpers[position].claims.version == kEcReceiverHelperVersion && control.workerWindow)
+    co_return makeError(StatusCode::kInvalidArg, "receiver helpers cannot use a wall-clock worker window");
   if (!ecHelperConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
   auto release = folly::makeGuard([this] { ecHelperConcurrency_.signal(); });
   const auto &source = request.plan.sources[position].endpoint;
@@ -4481,12 +4491,27 @@ CoTryTask<EcHelperHopResult> StorageClientImpl::executeClockedEcHelper(EcHelperH
   auto plan = EcRepairPlan::create(inner.plan);
   CO_RETURN_ON_ERROR(plan);
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validate(**plan, inner.packet, 0));
+  const bool receiver = inner.helpers[0].claims.version == kEcReceiverHelperVersion;
+  if (receiver) {
+    CO_RETURN_ON_ERROR(digestEcHelperReturnContext(**plan, inner));
+  } else {
+    for (size_t i = 0; i != inner.helpers.size(); ++i) {
+      if (inner.helpers[i].claims.version != kEcHelperVersion || inner.reads[i].claims.version != kEcGrantVersionV2)
+        co_return makeError(StatusCode::kInvalidArg, "legacy clocked helper batch mixes time domains");
+    }
+  }
   bool dispatched = false;
   auto response = co_await callClockedEcHelper<EcClockedHelperReq, EcHelperHopRsp,
       &StorageMessenger::executeClockedEcHelper>(wire, (*plan)->digest(), inner.routeVersions[0], control, dispatched);
   CO_RETURN_ON_ERROR(response);
   if (response->result->packet.blockIndex != inner.packet.blockIndex) co_return makeError(StatusCode::kDataCorruption);
   CO_RETURN_ON_ERROR(EcRepairBlockCore::validateComplete(**plan, response->result->packet));
+  if (receiver) {
+    const auto &stamp = response->result->finalStamp;
+    if (stamp.version != kEcReceiverHelperVersion || stamp.issuedAtSeconds || stamp.expiresAtSeconds ||
+        stamp.senderPosition != 9 || stamp.recipientPosition != 255)
+      co_return makeError(StorageClientCode::kProtocolMismatch, "receiver helper returned a legacy or malformed proof");
+  }
   // Completion can hash two full blocks after the messenger's last sample.
   CO_RETURN_ON_ERROR(ecHelperTimeLeft(control));
   co_return std::move(*response->result);

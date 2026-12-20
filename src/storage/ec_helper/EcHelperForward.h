@@ -23,7 +23,8 @@ inline uint64_t forwardBootDeadline(const EcHelperDeadline &budget) {
 // the next send, including the prepare and execute legs of one exchange.
 inline Result<net::UserRequestOptions> requestOptions(
     const EcHelperDeadline &budget, net::Address::Type type, client::EcWorkerWindow window,
-    std::shared_ptr<const std::atomic<uint64_t>> clock = {}) {
+    std::shared_ptr<const std::atomic<uint64_t>> clock = {},
+    std::shared_ptr<EcReceiverClockFence> receiver = {}) {
   if (type != net::Address::TCP && type != net::Address::RDMA) return makeError(StatusCode::kInvalidArg);
   using Clock = EcHelperDeadline::Clock;
   const auto remaining = budget.localDeadline - Clock::now();
@@ -41,7 +42,12 @@ inline Result<net::UserRequestOptions> requestOptions(
     options.timeout = std::min(*options.timeout, Duration(std::chrono::milliseconds(left)));
   }
   options.sendRetryTimes = 0;
-  options.firstWrite = std::make_shared<client::EcQueuedSend>(budget, window, std::move(clock));
+  if (receiver) {
+    if (!budget.bootDeadlineMicros || !receiver->active()) return makeError(StorageClientCode::kTimeout);
+    options.firstWrite = std::make_shared<client::EcQueuedSend>(budget, std::move(receiver));
+  } else {
+    options.firstWrite = std::make_shared<client::EcQueuedSend>(budget, window, std::move(clock));
+  }
   options.requireRdma = type == net::Address::RDMA;
   return options;
 }

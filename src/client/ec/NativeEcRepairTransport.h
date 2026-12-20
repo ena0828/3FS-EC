@@ -50,7 +50,10 @@ class NativeEcRepairTransport final : public EcRepairTransport {
       std::optional<storage::EcHelperDirectDelegation> direct, EcStorageTransportPolicy transport,
       bool reusePrefix = false);
   bool supportsHelperChain() const override { return helpers_.has_value(); }
-  bool usesHelperClockHandshake() const override { return client_->useEcHelperClockHandshake(); }
+  bool usesHelperClockHandshake() const override {
+    return (helpers_ && (*helpers_)[0].claims.version == storage::kEcReceiverHelperVersion) ||
+           client_->useEcHelperClockHandshake();
+  }
   bool supportsHelperDirect() const override { return helpers_.has_value() && direct_.has_value(); }
   CoTryTask<void> begin(Plan, uint8_t target, EcRepairControl) override;
   CoTryTask<std::string> read(Plan, uint8_t source, uint32_t block, EcRepairControl) override;

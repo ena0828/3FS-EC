@@ -23,7 +23,7 @@ class EcHelperSource {
                                        const EcHelperKey &helperKey,
                                        std::shared_ptr<const EcCapabilityKey> dataKey,
                                        const EcLocalTargetV2 &local,
-                                       uint64_t now) {
+                                       EcGrantTime now) {
     const auto &input = plan.input();
     if (position >= input.sources.size() || !dataKey) return makeError(StatusCode::kAuthenticationFail);
     const auto &source = input.sources[position];
@@ -45,6 +45,16 @@ class EcHelperSource {
     read.blockIndex = block;
     read.grant = grant;
     RETURN_ON_ERROR(verifyEcRequestV2(*dataKey, read, local, now));
+    if (now.isReceiver) {
+      const auto &window = helper.claims.receiver;
+      if (claims.rights != static_cast<uint16_t>(EcGrantRightV2::ReadBlock) ||
+          window.runtime != claims.receiver.runtime ||
+          window.issuedBootMicros != claims.receiver.issuedBootMicros ||
+          window.expiresBootMicros > claims.receiver.expiresBootMicros)
+        return makeError(StatusCode::kAuthenticationFail, "helper window not covered by its source grant");
+      return EcHelperSource(std::move(read), plan.digest(), position, &helperKey, std::move(dataKey), local,
+                            window.issuedBootMicros, window.expiresBootMicros);
+    }
     return EcHelperSource(std::move(read), plan.digest(), position, &helperKey, std::move(dataKey), local,
                           std::max(helper.claims.issuedAtSeconds, claims.issuedAtSeconds),
                           std::min(helper.claims.expiresAtSeconds, claims.expiresAtSeconds));
@@ -69,8 +79,11 @@ class EcHelperSource {
   // Call only after resolving the current route and checking the live engine
   // identity. The execution ticket and the enclosing deadline remain separate.
   Result<Void> recheck(const EcHelperKey *helperKey, const EcCapabilityKey *dataKey,
-                       const EcLocalTargetV2 &current, uint64_t now) const {
-    if (helperKey != helperKey_ || dataKey != dataKey_.get() || now < issued_ || now >= expires_)
+                       const EcLocalTargetV2 &current, EcGrantTime time) const {
+    const auto &claims = read_.grant.claims;
+    if (helperKey != helperKey_ || dataKey != dataKey_.get() ||
+        time.isReceiver != (claims.version == kEcReceiverGrantVersion) ||
+        (time.isReceiver && time.runtime != claims.receiver.runtime) || time.now < issued_ || time.now >= expires_)
       return makeError(StatusCode::kAuthenticationFail, "helper source credentials no longer active");
     if (current.vChainId != local_.vChainId || current.targetId != local_.targetId ||
         current.nodeId != local_.nodeId || current.engineUuid != local_.engineUuid ||

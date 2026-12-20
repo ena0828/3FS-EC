@@ -9,6 +9,7 @@
 #include "common/utils/SemaphoreGuard.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "storage/ec_helper/EcHelperForward.h"
+#include "storage/ec_helper/EcHelperHopClock.h"
 #include "storage/ec_helper/EcHelperPrefixWait.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
@@ -40,9 +41,14 @@ auto directUnknown() {
 
 CoTryTask<EcHelperDirectHopRsp> StorageOperator::executeEcHelperDirect(const EcHelperDirectHopReq &request,
                                                                      net::Address::Type transportType) {
-  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
-  if (config_.require_ec_helper_clock_handshake() || request.version != kEcHelperDirectVersion)
+  if (config_.require_ec_helper_clock_handshake() || request.version != kEcHelperDirectVersion ||
+      request.delegation.directGrant.claims.version != kEcHelperDirectVersion ||
+      std::any_of(request.helpers.begin(), request.helpers.end(),
+                  [](const auto &h) { return h.claims.version != kEcHelperVersion; }) ||
+      std::any_of(request.reads.begin(), request.reads.end(),
+                  [](const auto &d) { return d.claims.version != kEcGrantVersionV2; }))
     co_return EcHelperDirectHopRsp{.result = makeError(StatusCode::kInvalidArg, "legacy direct method unavailable for this request")};
+  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
   co_return co_await dispatchEcHelperDirect(request, budget, transportType);
 }
 
@@ -108,7 +114,6 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto position = request.packet.nextHelper;
     const auto block = request.packet.blockIndex;
     if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
-    const auto deadline = budget.localDeadline;
     const auto &source = plan->input().sources[position];
     const auto route = request.sourceRouteVersions[position];
     auto selected = ecTarget({source.endpoint.chainId, route}, source.endpoint.targetId, false);
@@ -128,10 +133,15 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       return target->storageTarget->checkEcScopeTarget(identity);
     };
     CO_RETURN_ON_ERROR(checkTarget());
+    const EcHelperHopClock clock(request.helpers[position], ecReadAuthorization_, ecAuthorizationNow_);
+    auto sampledTime = clock.sample();
+    CO_RETURN_ON_ERROR(sampledTime);
     const auto verified = EcHelperSource::verify(*plan, position, block, route, request.helpers[position],
                                                  request.reads[position], *ecHelpers_->key,
-                                                 components_.sharedEcCapabilityKey(), localTarget(), ecAuthorizationNow_());
+                                                 components_.sharedEcCapabilityKey(), localTarget(), *sampledTime);
     CO_RETURN_ON_ERROR(verified);
+    CO_RETURN_ON_ERROR(clock.constrain(budget, *verified, components_.getEcCapabilityKey()));
+    const auto deadline = budget.localDeadline;
     const auto checkSource = [&](uint64_t now) -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
       return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
@@ -144,18 +154,27 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
       RETURN_ON_ERROR(checkSource(now));
       return ec_helper_direct_detail::verifyDirectGrantAndRequestTimes(*ecHelpers_->key, *plan, request, now);
     };
-    const auto activation = co_await verifyEcHelperProofWhenActive(
-        budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, grantsActive);
-    CO_RETURN_ON_ERROR(activation);
+    EcHelperProofActivation activation;
+    if (clock.receiver()) {
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      CO_RETURN_ON_ERROR(frame.authenticate(*time));
+    } else {
+      auto active = co_await verifyEcHelperProofWhenActive(
+          budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, grantsActive);
+      CO_RETURN_ON_ERROR(active);
+      activation = *active;
+    }
     // Recheck every grant and predecessor lifetime after waits without
     // rehashing the authenticated packet or descriptor.
-    const auto checkAt = [&](uint64_t now) -> Result<Void> {
+    const auto checkAt = [&](EcGrantTime now) -> Result<Void> {
       RETURN_ON_ERROR(verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now));
       return frame.current(now);
     };
     const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
-      return checkAt(sampled ? *sampled : ecAuthorizationNow_());
+      CHECK_RESULT(time, clock.sample(sampled));
+      return checkAt(time);
     };
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
@@ -163,9 +182,9 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     CO_RETURN_ON_ERROR(ecHelpers_->enterBlock(windowKey, bit, plan->input().maxBlocksInFlight));
     auto releaseWindow = folly::makeGuard([&] { ecHelpers_->leaveBlock(windowKey, bit); });
     const auto binding = helperBinding(*verified, identity);
-    auto window = ec_helper_direct_detail::inputWindow(*plan, request);
-    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), window.expiresAtSeconds,
-                                      ecAuthorizationNow_());
+    ec_helper_direct_detail::InputWindow window{};
+    if (!clock.receiver()) window = ec_helper_direct_detail::inputWindow(*plan, request);
+    auto wait = clock.scopeWait(budget, config_.ec_scope_load_wait_ms(), activation, window.expiresAtSeconds);
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());
@@ -181,7 +200,7 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto options = [&]() -> Result<net::UserRequestOptions> {
       RETURN_ON_ERROR(check());
       return ec_helper_detail::requestOptions(budget, transportType, {window.issuedAtSeconds, window.expiresAtSeconds},
-                                              ecHelperQueueClock_);
+                                              ecHelperQueueClock_, clock.fence());
     };
     auto local = co_await readEcHelperSource(*verified, target, budget, check);
     CO_RETURN_ON_ERROR(local);
@@ -196,7 +215,9 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     auto packet = helperPacket(std::move(*computed));
     EcHelperDirectHopResult result;
     if (position != 9) {
-      auto stamp = frame.forward(packet, ecAuthorizationNow_());
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      auto stamp = frame.forward(packet, *time);
       CO_RETURN_ON_ERROR(stamp);
       // A local rollback after signing must not send the new stamp early.
       window.issuedAtSeconds = std::max(window.issuedAtSeconds, stamp->issuedAtSeconds);
@@ -277,7 +298,8 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
             co_return std::move(*response->result);
           }
           const auto delay = ecGrantDelay(response->result.error());
-          if (!delay || retried || !budget.bootDeadlineMicros) co_return makeError(response->result.error());
+          if (clock.receiver() || !delay || retried || !budget.bootDeadlineMicros)
+            co_return makeError(response->result.error());
           retried = true;
           CO_RETURN_ON_ERROR(check());
           if (client::ecHelperClockRemainingMicros(*budget.bootDeadlineMicros) <= uint64_t(delay->count()) * 1000)
@@ -360,7 +382,9 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
         // Keep the authenticated complete packet for finish's hash validation.
         packet.outputs[i].data = std::move(append.payload.data);
       }
-      auto finished = frame.complete(packet, std::move(appended), ecAuthorizationNow_());
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      auto finished = frame.complete(packet, std::move(appended), *time);
       CO_RETURN_ON_ERROR(finished);
       if (plan->input().maxBlocksInFlight > 1)
         ecHelpers_->notifySuccessor(windowKey, block, request.activeTargetMask);
@@ -369,14 +393,28 @@ CoTryTask<EcHelperDirectHopResult> StorageOperator::executeEcHelperDirectOwned(
     const auto finalProof = [&](uint64_t now, uint64_t) {
       return frame.verifyResult(result, now);
     };
-    CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
-        ecAuthorizationNow_, finalProof, check));
+    if (clock.receiver()) {
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      CO_RETURN_ON_ERROR(frame.verifyResult(result, *time));
+    } else {
+      CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
+          ecAuthorizationNow_, finalProof, check));
+    }
     const auto finalFences = [&]() -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
       return ticket->checkExecution();
     };
-    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
-        result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
+    if (clock.receiver()) {
+      CO_RETURN_ON_ERROR(finalFences());
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
+      CO_RETURN_ON_ERROR(checkAt(*time));
+    } else {
+      CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
+          result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
+    }
     co_return result;
   };
   try {

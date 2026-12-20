@@ -777,8 +777,19 @@ struct StageReceiverTrace {
   // Actual RPC entries in method order 40--45, not successful I/O counts.
   std::array<size_t, 6> receiver{}, legacy{}, unexpected{};
 };
+struct HelperReceiverTrace {
+  enum class Fault { DropReply, HoldReply };
+  Uuid operation = Uuid::zero();
+  Fault fault = Fault::DropReply;
+  size_t entries = 0, completed = 0;
+  int shutdown = -1;
+  bool finished = false;
+  PublicationReadGate held;
+  std::condition_variable changed;
+};
 struct ControlFailure {
   std::shared_ptr<StageReceiverTrace> stageReceiver;
+  std::shared_ptr<HelperReceiverTrace> helperReceiver;
   std::shared_ptr<ReceiverReadTrace> receiverRead;
   std::shared_ptr<FirstAppendGate> firstAppends;
   std::optional<RmwActionTrace> rmwActions;
@@ -1437,6 +1448,52 @@ class ControlFailureStorageService : public storage::StorageService {
                                                            const storage::EcClockedHelperReq &req) {
     auto response = co_await storage::StorageService::executeClockedEcHelper(ctx, req);
     if (response && response->result) noteHelper(req.request, true);
+    co_return response;
+  }
+  CoTryTask<storage::EcHelperDirectHopRsp> executeClockedEcHelperDirect(
+      serde::CallContext &ctx, const storage::EcClockedHelperDirectReq &req) {
+    std::shared_ptr<HelperReceiverTrace> trace;
+    {
+      std::lock_guard lock(fault_.mutex);
+      if (fault_.helperReceiver && req.request.packet.nextHelper == 0 &&
+          req.request.plan.operationId == fault_.helperReceiver->operation) {
+        trace = fault_.helperReceiver;
+        ++trace->entries;
+      }
+    }
+    auto response = co_await storage::StorageService::executeClockedEcHelperDirect(ctx, req);
+    if (!trace) co_return response;
+    if (response && response->result) {
+      {
+        std::lock_guard lock(fault_.mutex);
+        ++trace->completed;
+      }
+      // The entire real helper chain and target writes have already joined.
+      // Only this first-hop response is delayed or lost; no ACK is fabricated.
+      if (trace->fault == HelperReceiverTrace::Fault::HoldReply) {
+        {
+          std::lock_guard lock(trace->held.mutex);
+          trace->held.entered = true;
+        }
+        trace->held.changed.notify_one();
+        co_await trace->held.release;
+      } else {
+        const auto transport = ctx.transport();
+        int result = -1;
+        if (transport->isTCP()) {
+          const auto &handler = static_cast<const net::EventLoop::EventHandler &>(*transport);
+          result = ::shutdown(handler.fd(), SHUT_RDWR);
+        }
+        transport->invalidate(false);
+        std::lock_guard lock(fault_.mutex);
+        trace->shutdown = result;
+      }
+    }
+    {
+      std::lock_guard lock(fault_.mutex);
+      trace->finished = true;
+    }
+    trace->changed.notify_all();
     co_return response;
   }
 
@@ -3344,8 +3401,11 @@ TEST_F(TestEcV2NativeHelperPlan, CommittedPlanRenewalRetainsSelectionAndClosingS
   ASSERT_OK(plan);
   auto key = storage::EcHelperKey::loadFile(helperKeyPath_.string());
   ASSERT_OK(key);
-  const uint64_t now =
-      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto boot = storage::ecHelperBootMicros();
+  ASSERT_TRUE(boot);
+  ASSERT_TRUE(prepared->mutation.allocations);
+  EXPECT_TRUE(ec_v2_lifecycle::same(prepared->mutation.allocations, replacement.reservation.allocations));
+  EXPECT_TRUE(ec_v2_lifecycle::same(prepared->mutation.record.owner, replacement.reservation.record.owner));
   for (size_t i = 0; i != 10; ++i) {
     const auto shard = planReq.sourceOrder[i];
     EXPECT_TRUE(serde::equals(prepared->plan.sources[i].identity, base->manifest.fragments[shard].identity));
@@ -3357,9 +3417,14 @@ TEST_F(TestEcV2NativeHelperPlan, CommittedPlanRenewalRetainsSelectionAndClosingS
                                            prepared->plan.sources[i].endpoint,
                                            static_cast<uint8_t>(i),
                                            0,
-                                           now));
+                                           storage::EcGrantTime::receiver((*prepared->helpers)[i].claims.receiver.runtime,
+                                                                          *boot)));
+    EXPECT_EQ((*prepared->helpers)[i].claims.version, storage::kEcReceiverHelperVersion);
+    EXPECT_EQ((*prepared->helpers)[i].claims.issuedAtSeconds, 0u);
+    EXPECT_EQ((*prepared->helpers)[i].claims.expiresAtSeconds, 0u);
     EXPECT_EQ((*prepared->helpers)[i].claims.planDigest, (*plan)->digest());
     ASSERT_TRUE(prepared->mutation.grants[shard]);
+    EXPECT_EQ(prepared->mutation.grants[shard]->claims.version, storage::kEcReceiverGrantVersion);
     EXPECT_EQ(prepared->mutation.grants[shard]->claims.scopeId, replacement.begin.operation);
   }
   auto renewed = blockingWait(metaClient_->prepareEcRepairV2(planReq));
@@ -4008,6 +4073,8 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
   ASSERT_OK(issued);
   ASSERT_TRUE(issued->helpers);
   ASSERT_TRUE(issued->mutation.allocations);
+  EXPECT_TRUE(ec_v2_lifecycle::same(issued->mutation.allocations, replacement.reservation.allocations));
+  EXPECT_TRUE(ec_v2_lifecycle::same(issued->mutation.record.owner, replacement.reservation.record.owner));
   auto originalPlan = storage::EcRepairPlan::create(issued->plan);
   ASSERT_OK(originalPlan);
   ASSERT_EQ((*originalPlan)->blockCount(), 2);
@@ -4018,6 +4085,7 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
   ASSERT_OK(originalShards);
   for (const auto shard : {uint16_t{0}, uint16_t{11}}) {
     ASSERT_TRUE(issued->mutation.grants[shard]);
+    ASSERT_EQ(issued->mutation.grants[shard]->claims.version, storage::kEcReceiverGrantVersion);
     storage::EcBeginStageV2Req begin;
     begin.request = access((*issued->mutation.allocations)[shard]);
     begin.grant = *issued->mutation.grants[shard];
@@ -4048,20 +4116,52 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
   EXPECT_EQ(metaServer_.get(), sameMetaServer);
   EXPECT_EQ(kv_.get(), sameFdb);
 
+  // Reopening the same physical allocations creates a new authorization
+  // runtime. Durable prefix recovery is not permission to reuse old H/D.
   for (const auto shard : {uint16_t{0}, uint16_t{11}}) {
     storage::EcQueryStageV2Req query;
     query.request = access((*issued->mutation.allocations)[shard]);
     query.grant = *issued->mutation.grants[shard];
+    ASSERT_ERROR(blockingWait(storageClient_->queryEcStageV2Controlled(std::move(query), control())),
+                 StatusCode::kAuthenticationFail);
+  }
+  storage::EcHelperHopReq staleHelper;
+  staleHelper.plan = issued->plan;
+  staleHelper.helpers = *issued->helpers;
+  auto seed = storage::EcRepairBlockCore::begin(**originalPlan, 0);
+  ASSERT_OK(seed);
+  staleHelper.packet = storage::helperPacket(*seed);
+  for (size_t i = 0; i < 10; ++i) {
+    const auto shard = planReq.sourceOrder[i];
+    ASSERT_TRUE(issued->mutation.grants[shard]);
+    staleHelper.reads[i] = *issued->mutation.grants[shard];
+    staleHelper.routeVersions[i] = storage::ChainVer{1};
+  }
+  ASSERT_ERROR(blockingWait(storageClient_->executeClockedEcHelper(staleHelper, control())),
+               StatusCode::kAuthenticationFail);
+  auto renewed = blockingWait(metaClient_->prepareEcRepairV2(planReq));
+  ASSERT_OK(renewed);
+  ASSERT_EQ(renewed->mutation.record.state, EcOperationState::Preparing);
+  ASSERT_FALSE(renewed->mutation.drain);
+  ASSERT_TRUE(renewed->mutation.allocations);
+  ASSERT_TRUE(renewed->helpers);
+  EXPECT_TRUE(ec_v2_lifecycle::same(renewed->mutation.allocations, issued->mutation.allocations));
+  EXPECT_TRUE(ec_v2_lifecycle::same(renewed->mutation.record.owner, issued->mutation.record.owner));
+  EXPECT_NE(renewed->helpers->front().claims.receiver.runtime, issued->helpers->front().claims.receiver.runtime);
+  for (const auto shard : {uint16_t{0}, uint16_t{11}}) {
+    ASSERT_TRUE(renewed->mutation.grants[shard]);
+    EXPECT_EQ(renewed->mutation.grants[shard]->claims.version, storage::kEcReceiverGrantVersion);
+    EXPECT_NE(renewed->mutation.grants[shard]->claims.receiver.runtime,
+              issued->mutation.grants[shard]->claims.receiver.runtime);
+    storage::EcQueryStageV2Req query;
+    query.request = access((*renewed->mutation.allocations)[shard]);
+    query.grant = *renewed->mutation.grants[shard];
     auto restored = blockingWait(storageClient_->queryEcStageV2Controlled(std::move(query), control()));
     ASSERT_OK(restored);
     ASSERT_EQ(restored->state, 1);
     ASSERT_EQ(restored->prefixBytes, storage::kEcIntegrityBlockBytes);
     ASSERT_TRUE(restored->needsReconcile);
   }
-  auto renewed = blockingWait(metaClient_->prepareEcRepairV2(planReq));
-  ASSERT_OK(renewed);
-  ASSERT_EQ(renewed->mutation.record.state, EcOperationState::Preparing);
-  ASSERT_FALSE(renewed->mutation.drain);
   auto restoredPlan = storage::EcRepairPlan::create(renewed->plan);
   ASSERT_OK(restoredPlan);
   EXPECT_EQ((*restoredPlan)->digest(), planDigest);
@@ -4072,6 +4172,19 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
         serde::equals(renewed->mutation.record.candidate.fragments[i].identity, fixedCandidate.fragments[i].identity));
     EXPECT_EQ(renewed->mutation.record.candidate.fragments[i].operation, fixedCandidate.fragments[i].operation);
   }
+
+  auto wallCalls = std::make_shared<std::atomic<size_t>>(0);
+  storage::StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [wallCalls]() -> uint64_t {
+    ++*wallCalls;
+    throw std::runtime_error("receiver helper/data must not sample the wall clock");
+  });
+  const auto restoreWall = [&] {
+    storage::StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [] {
+      return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+    });
+  };
+  auto restoreClock = folly::makeGuard(restoreWall);
 
   connected = blockingWait(
       EcStripeClient::connect(borrowedMeta, storageClient_, mgmtd_, user_, metaClientId_.uuid, executor, {}));
@@ -4105,6 +4218,9 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
   auto repaired = blockingWait(manager->repair(resume, managerControl()));
   ASSERT_TRUE(repaired.published()) << (repaired.failure ? repaired.failure->describe() : "not published");
   ASSERT_TRUE(repaired.observation);
+  EXPECT_EQ(wallCalls->load(), 0u);
+  restoreWall();
+  restoreClock.dismiss();
   {
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_GE(controlFault_.actualPartialReconciles[0], 1u);
@@ -4115,6 +4231,8 @@ TEST_F(TestEcV2NativeHelperPlan, PartialRepairSurvivesStorageReopenAndPublishesT
   EXPECT_EQ(repaired.operation, replacement.begin.operation);
   EXPECT_EQ(repaired.observation->record.candidate.generation, base->manifest.generation);
   EXPECT_EQ(repaired.observation->record.candidate.revision, fixedCandidate.revision);
+  EXPECT_TRUE(ec_v2_lifecycle::same(repaired.observation->allocations, issued->mutation.allocations));
+  EXPECT_TRUE(ec_v2_lifecycle::same(repaired.observation->record.owner, issued->mutation.record.owner));
   for (size_t i = 0; i != 12; ++i) {
     EXPECT_TRUE(serde::equals(repaired.observation->record.candidate.fragments[i].identity,
                               fixedCandidate.fragments[i].identity));
@@ -6506,6 +6624,7 @@ TEST_F(TestEcV2NativeHelperPlan, RefusedRepairBeginPreservesTheBaseAndReplaysThe
 
 #include "EcReceiverReadNativeTests.inc"
 #include "EcStageReceiverNativeTests.inc"
+#include "EcHelperReceiverNativeTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::meta::server

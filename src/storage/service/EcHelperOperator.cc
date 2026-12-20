@@ -4,6 +4,7 @@
 
 #include "client/mgmtd/EcStorageRoute.h"
 #include "storage/ec_helper/EcHelperForward.h"
+#include "storage/ec_helper/EcHelperHopClock.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
 #include "storage/ec_helper/EcHelperSource.h"
 #include "storage/service/Components.h"
@@ -57,9 +58,13 @@ Result<Void> StorageOperator::initEcHelpers() {
 
 CoTryTask<EcHelperHopRsp> StorageOperator::executeEcHelper(const EcHelperHopReq &request,
                                                          net::Address::Type transportType) {
-  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
-  if (config_.require_ec_helper_clock_handshake())
+  if (config_.require_ec_helper_clock_handshake() ||
+      std::any_of(request.helpers.begin(), request.helpers.end(),
+                  [](const auto &h) { return h.claims.version != kEcHelperVersion; }) ||
+      std::any_of(request.reads.begin(), request.reads.end(),
+                  [](const auto &d) { return d.claims.version != kEcGrantVersionV2; }))
     co_return EcHelperHopRsp{.result = makeError(StatusCode::kInvalidArg, "clock handshake required")};
+  const auto budget = EcHelperDeadline::receive(request.deadlineUnixMillis, config_.ec_helper_clock_uncertainty_ms());
   co_return co_await dispatchEcHelper(request, budget, transportType);
 }
 
@@ -107,7 +112,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     auto plan = std::move(*planResult);
     const uint8_t position = request.packet.nextHelper;
     const uint32_t block = request.packet.blockIndex;
-    if (position >= 10) co_return makeError(StatusCode::kInvalidArg, "helper position is out of range");
+    if (position >= 10 || block >= 16) co_return makeError(StatusCode::kInvalidArg, "helper index is out of range");
     if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
     const auto &source = plan->input().sources[position];
     const auto route = request.routeVersions[position];
@@ -128,10 +133,20 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       return target->storageTarget->checkEcScopeTarget(identity);
     };
     CO_RETURN_ON_ERROR(checkTarget());
+    const EcHelperHopClock clock(request.helpers[position], ecReadAuthorization_, ecAuthorizationNow_);
+    auto initial = clock.sample();
+    CO_RETURN_ON_ERROR(initial);
     const auto verified = EcHelperSource::verify(*plan, position, block, route, request.helpers[position],
                                                  request.reads[position], *ecHelpers_->key,
-                                                 components_.sharedEcCapabilityKey(), localTarget(), ecAuthorizationNow_());
+                                                 components_.sharedEcCapabilityKey(), localTarget(), *initial);
     CO_RETURN_ON_ERROR(verified);
+    CO_RETURN_ON_ERROR(clock.constrain(budget, *verified, components_.getEcCapabilityKey()));
+    std::optional<EcSha256> context;
+    if (clock.receiver()) {
+      auto digest = digestEcHelperReturnContext(*plan, request);
+      CO_RETURN_ON_ERROR(digest);
+      context = *digest;
+    }
     // Forwarding replaces the packet and its predecessor. Keep only the time
     // interval of the authenticated incoming stamp for later local checks.
     struct Lifetime {
@@ -143,24 +158,31 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       }
     };
     std::optional<Lifetime> incomingWindow;
-    const auto checkAt = [&](uint64_t now) -> Result<Void> {
-      if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(now));
-      return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), now);
+    const auto checkAt = [&](EcGrantTime time) -> Result<Void> {
+      if (incomingWindow) RETURN_ON_ERROR(incomingWindow->check(time.now));
+      return verified->recheck(ecHelpers_->key.get(), components_.getEcCapabilityKey(), localTarget(), time);
     };
     const auto validate = [&](std::optional<uint64_t> sampled = std::nullopt) -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
-      return checkAt(sampled ? *sampled : ecAuthorizationNow_());
+      CHECK_RESULT(time, clock.sample(sampled));
+      return checkAt(time);
     };
     CO_RETURN_ON_ERROR(validate());
     const auto predecessor = [&](uint64_t now, uint64_t) {
       return verifyEcHelperPredecessor(*ecHelpers_->key, *plan, request.packet, request.predecessor,
-                                       position, now, budget.bootDeadlineMicros.has_value());
+                                       position, now, budget.bootDeadlineMicros.has_value(), context ? &*context : nullptr);
     };
-    const auto activation = co_await verifyEcHelperProofWhenActive(
-        budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, validate);
-    CO_RETURN_ON_ERROR(activation);
-    if (position)
-      incomingWindow = Lifetime{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
+    EcHelperProofActivation activation;
+    if (context) {
+      CO_RETURN_ON_ERROR(predecessor(0, 0));
+    } else {
+      auto active = co_await verifyEcHelperProofWhenActive(
+          budget, request.predecessor.issuedAtSeconds, ecAuthorizationNow_, predecessor, validate);
+      CO_RETURN_ON_ERROR(active);
+      activation = *active;
+      if (position)
+        incomingWindow = Lifetime{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
+    }
     std::string windowKey(reinterpret_cast<const char *>(plan->digest().data()), plan->digest().size());
     windowKey.push_back(static_cast<char>(position));
     const uint16_t blockBit = uint16_t{1} << block;
@@ -169,9 +191,9 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     const auto binding = helperBinding(*verified, identity);
     // RocksDB cold fence loading runs on the separate helper executor. Do not
     // register a target here or keep any DB transaction across a remote await.
-    auto grantExpires = verified->expires();
-    if (position != 0) grantExpires = std::min(grantExpires, request.predecessor.expiresAtSeconds);
-    auto wait = activation->scopeWait(budget, config_.ec_scope_load_wait_ms(), grantExpires, ecAuthorizationNow_());
+    auto grantExpires = context ? 0 : verified->expires();
+    if (incomingWindow) grantExpires = std::min(grantExpires, incomingWindow->expires);
+    auto wait = clock.scopeWait(budget, config_.ec_scope_load_wait_ms(), activation, grantExpires);
     CO_RETURN_ON_ERROR(wait);
     CO_RETURN_ON_ERROR(scope->first->prepareWait(binding, *wait));
     CO_RETURN_ON_ERROR(validate());
@@ -188,13 +210,14 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
     auto computed = verified->advance(*plan, repairBlock(std::move(request.packet)), *readResponse);
     CO_RETURN_ON_ERROR(computed);
     std::string{}.swap(readResponse->payload.data);
-    const auto now = ecAuthorizationNow_();
+    const auto now = context ? 0 : ecAuthorizationNow_();
     // The issuing time itself must be covered by both local grants, even
     // at the first helper where there is no incoming proof to constrain it.
-    CO_RETURN_ON_ERROR(check(now));
+    CO_RETURN_ON_ERROR(context ? check() : check(now));
     auto packet = helperPacket(std::move(*computed));
     auto stamp =
-        ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, grantExpires, budget.bootDeadlineMicros.has_value());
+        ec_helper_detail::stamp(*ecHelpers_->key, *plan, packet, now, grantExpires,
+                                budget.bootDeadlineMicros.has_value(), context ? &*context : nullptr);
     CO_RETURN_ON_ERROR(stamp);
     EcHelperHopResult result;
     if (position == 9) {
@@ -212,7 +235,7 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       const client::EcWorkerWindow window{request.predecessor.issuedAtSeconds, request.predecessor.expiresAtSeconds};
       const auto options = [&]() -> Result<net::UserRequestOptions> {
         RETURN_ON_ERROR(check());
-        return ec_helper_detail::requestOptions(budget, transportType, window, ecHelperQueueClock_);
+        return ec_helper_detail::requestOptions(budget, transportType, window, ecHelperQueueClock_, clock.fence());
       };
       // The request and ticket stay owned until the selected transport
       // returns. A timeout is not a drain certificate.
@@ -253,15 +276,26 @@ CoTryTask<EcHelperHopResult> StorageOperator::executeEcHelperOwned(EcHelperHopRe
       const auto finalProof = [&](uint64_t now, uint64_t) {
         return verifyEcHelperFinal(*ecHelpers_->key, *plan, result, now, budget.bootDeadlineMicros.has_value());
       };
-      CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
-                                                                ecAuthorizationNow_, finalProof, check));
+      if (!context) {
+        CO_RETURN_ON_ERROR(co_await verifyEcHelperProofWhenActive(budget, result.finalStamp.issuedAtSeconds,
+                                                                  ecAuthorizationNow_, finalProof, check));
+      }
     }
     const auto finalFences = [&]() -> Result<Void> {
       RETURN_ON_ERROR(checkTarget());
       return ticket->checkExecution();
     };
-    CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
-        result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
+    if (context) {
+      CO_RETURN_ON_ERROR(verifyEcHelperFinal(*ecHelpers_->key, *plan, result, 0, true, &*context));
+      CO_RETURN_ON_ERROR(finalFences());
+      auto time = clock.sample();
+      CO_RETURN_ON_ERROR(time);
+      if (budget.expired()) co_return makeError(StorageClientCode::kTimeout);
+      CO_RETURN_ON_ERROR(checkAt(*time));
+    } else {
+      CO_RETURN_ON_ERROR(ec_helper_detail::recheckFinalHandoff(
+          result.finalStamp, budget, ecAuthorizationNow_, finalFences, checkAt));
+    }
     // Owned response construction and the last route/expiry checks happen
     // before ticket destruction. No response is a drain or publication proof.
     co_return result;

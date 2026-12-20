@@ -664,6 +664,13 @@ CoTask<EcStripeMutationOutcome> EcStripeClientCore::repairOwned(EcStripeRepair i
         if (!issued->mutation.allocations || issued->mutation.drain ||
             issued->mutation.record.state != meta::EcOperationState::Preparing)
           co_return fail(Status(StatusCode::kTokenStale, "repair issuance is already closing"));
+        uint16_t required = input.replacementMask;
+        for (auto source : input.sources) {
+          if (source >= 12 || (required & (1u << source))) co_return fail(Status(StatusCode::kInvalidArg));
+          required |= uint16_t{1} << source;
+        }
+        auto grantSet = validateGrantSet(issued->mutation, required);
+        if (!grantSet) co_return fail(grantSet.error());
         if (input.mode == EcRepairMode::HelperChain && !issued->helpers)
           co_return fail(Status(StatusCode::kNotImplemented, "Meta helper signing is unavailable; no fallback selected"));
         if (prepared->delegation.has_value() != (input.delivery == EcRepairDelivery::HelperDirect))
