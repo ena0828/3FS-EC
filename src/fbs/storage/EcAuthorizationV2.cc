@@ -2,13 +2,17 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <openssl/evp.h>
 
 #include "fbs/storage/EcAuthorizationCrypto.h"
+#include "fbs/storage/EcStageClock.h"
 
 namespace hf3fs::storage {
 namespace {
 constexpr std::string_view kGrantDomain("3FSECG\0\2", 8);
+constexpr std::string_view kReceiverDomain("3FSECG\0\3", 8);
+constexpr std::string_view kStageClockDomain = "3FSSCW01";
 constexpr std::string_view kIntegrityDomain("3FSECI\0\2", 8);
 
 template <size_t Size>
@@ -33,6 +37,24 @@ class CanonicalWriter {
  private:
   std::array<uint8_t, Size> bytes{};
   size_t offset = 0;
+};
+
+struct Reader {
+  std::string_view bytes;
+  size_t offset;
+  uint64_t integer(size_t width) {
+    assert(width <= 8 && offset + width <= bytes.size());
+    uint64_t value = 0;
+    for (size_t i = 0; i != width; ++i) value = (value << 8) | static_cast<uint8_t>(bytes[offset++]);
+    return value;
+  }
+  Uuid uuid() {
+    assert(offset + 16 <= bytes.size());
+    Uuid value;
+    std::memcpy(value.data, bytes.data() + offset, 16);
+    offset += 16;
+    return value;
+  }
 };
 
 bool oneRight(EcGrantRightV2 right) {
@@ -61,21 +83,40 @@ Result<Void> validateBinding(const EcGrantBindingV2 &binding) {
   return Void{};
 }
 
+bool validTime(const EcGrantClaimsV2 &claims, uint64_t maximum) {
+  if (!maximum || maximum > kEcGrantMaxTtlSeconds) return false;
+  const auto &w = claims.receiver;
+  if (claims.version == kEcReceiverGrantVersion) {
+    return !claims.issuedAtSeconds && !claims.expiresAtSeconds && !w.runtime.is_nil() &&
+           w.expiresBootMicros > w.issuedBootMicros &&
+           w.expiresBootMicros - w.issuedBootMicros <= maximum * 1000000;
+  }
+  return claims.version == kEcGrantVersionV2 && w == EcDataWindow{} &&
+         claims.expiresAtSeconds > claims.issuedAtSeconds &&
+         claims.expiresAtSeconds - claims.issuedAtSeconds <= maximum;
+}
+
 Result<Void> validateClaims(const EcGrantClaimsV2 &claims, uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(validateBinding(claims));
-  if (claims.version != kEcGrantVersionV2 || claims.grantId.is_nil() || claims.rights == 0 ||
+  if (claims.grantId.is_nil() || claims.rights == 0 ||
       (claims.rights & ~kEcGrantAllRightsV2) != 0 ||
       (claims.scopeKind == EcGrantScope::ReadPin &&
        claims.rights != static_cast<uint16_t>(EcGrantRightV2::ReadBlock)) ||
-      maxTtlSeconds == 0 || maxTtlSeconds > kEcGrantMaxTtlSeconds ||
-      claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-      claims.expiresAtSeconds - claims.issuedAtSeconds > maxTtlSeconds) {
+      !validTime(claims, maxTtlSeconds)) {
     return makeError(StatusCode::kInvalidArg, "invalid V2 EC rights, version or bounded lifetime");
   }
   return Void{};
 }
 
-Result<Void> checkTime(const EcGrantClaimsV2 &claims, uint64_t nowSeconds) {
+Result<Void> checkTime(const EcGrantClaimsV2 &claims, EcGrantTime t) {
+  if (claims.version == kEcReceiverGrantVersion) {
+    const auto &w = claims.receiver;
+    if (!t.isReceiver || t.runtime != w.runtime || t.now < w.issuedBootMicros || t.now >= w.expiresBootMicros)
+      return makeError(StatusCode::kAuthenticationFail, "EC grant outside its receiving runtime or window");
+    return Void{};
+  }
+  if (t.isReceiver) return makeError(StatusCode::kAuthenticationFail, "wrong EC grant clock domain");
+  const auto nowSeconds = t.now;
   if (nowSeconds < claims.issuedAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "V2 EC grant is not yet valid at the sampled time");
   }
@@ -86,12 +127,16 @@ Result<Void> checkTime(const EcGrantClaimsV2 &claims, uint64_t nowSeconds) {
 }
 }  // namespace
 
+bool ecValidDataGrantTime(const EcGrantClaimsV2 &claims) { return validTime(claims, kEcGrantMaxTtlSeconds); }
+
 namespace ec_authorization_v2_detail {
 // No native struct layout or Serde framing is part of this MAC input. The last
 // three bytes are reserved zeros; decoders reject noncanonical alternatives.
-std::array<uint8_t, kEcGrantCanonicalBytesV2> encodeClaims(const EcGrantClaimsV2 &claims) {
-  CanonicalWriter<kEcGrantCanonicalBytesV2> out;
-  out.domain(kGrantDomain);
+template <size_t Size>
+std::array<uint8_t, Size> encode(const EcGrantClaimsV2 &claims) {
+  static_assert(Size == kEcGrantCanonicalBytesV2 || Size == kEcReceiverGrantBytes);
+  CanonicalWriter<Size> out;
+  out.domain(Size == kEcReceiverGrantBytes ? kReceiverDomain : kGrantDomain);
   out.integer(claims.version, 2);
   out.integer(claims.identity.version, 2);
   out.uuid(claims.identity.object);
@@ -115,31 +160,40 @@ std::array<uint8_t, kEcGrantCanonicalBytesV2> encodeClaims(const EcGrantClaimsV2
   out.uuid(claims.scopeObject);
   out.integer(static_cast<uint8_t>(claims.scopeKind), 1);
   out.uuid(claims.scopeId);
-  out.integer(claims.issuedAtSeconds, 8);
-  out.integer(claims.expiresAtSeconds, 8);
-  out.integer(0, 3);
+  if constexpr (Size == kEcReceiverGrantBytes) {
+    out.uuid(claims.receiver.runtime);
+    out.integer(claims.receiver.issuedBootMicros, 8);
+    out.integer(claims.receiver.expiresBootMicros, 8);
+    out.integer(claims.issuedAtSeconds || claims.expiresAtSeconds, 3);
+  } else {
+    out.integer(claims.issuedAtSeconds, 8);
+    out.integer(claims.expiresAtSeconds, 8);
+    out.integer(!(claims.receiver == EcDataWindow{}), 3);
+  }
   return out.finish();
 }
 
+std::array<uint8_t, kEcGrantCanonicalBytesV2> encodeClaims(const EcGrantClaimsV2 &claims) {
+  return encode<kEcGrantCanonicalBytesV2>(claims);
+}
+std::array<uint8_t, kEcReceiverGrantBytes> encodeReceiverClaims(const EcGrantClaimsV2 &claims) {
+  return encode<kEcReceiverGrantBytes>(claims);
+}
+
 Result<EcGrantClaimsV2> decodeClaims(std::string_view bytes) {
-  if (bytes.size() != kEcGrantCanonicalBytesV2 || bytes.substr(0, kGrantDomain.size()) != kGrantDomain ||
+  const bool receiver = bytes.size() == kEcReceiverGrantBytes;
+  if ((!receiver && bytes.size() != kEcGrantCanonicalBytesV2) ||
+      bytes.substr(0, kGrantDomain.size()) != (receiver ? kReceiverDomain : kGrantDomain) ||
       bytes.substr(bytes.size() - 3) != std::string_view("\0\0\0", 3)) {
     return makeError(StatusCode::kInvalidFormat, "V2 EC capability extent, domain or reserved bytes differ");
   }
-  size_t offset = kGrantDomain.size();
-  const auto integer = [&](size_t width) {
-    uint64_t value = 0;
-    for (size_t i = 0; i != width; ++i) value = (value << 8) | static_cast<uint8_t>(bytes[offset++]);
-    return value;
-  };
-  const auto uuid = [&]() {
-    Uuid value;
-    std::memcpy(value.data, bytes.data() + offset, 16);
-    offset += 16;
-    return value;
-  };
+  Reader reader{bytes, kGrantDomain.size()};
+  const auto integer = [&](size_t width) { return reader.integer(width); };
+  const auto uuid = [&]() { return reader.uuid(); };
   EcGrantClaimsV2 claims;
   claims.version = integer(2);
+  if (claims.version != (receiver ? kEcReceiverGrantVersion : kEcGrantVersionV2))
+    return makeError(StatusCode::kInvalidFormat, "EC grant version does not match its frame");
   claims.identity.version = integer(2);
   claims.identity.object = uuid();
   claims.identity.stripe = integer(8);
@@ -154,8 +208,8 @@ Result<EcGrantClaimsV2> decodeClaims(std::string_view bytes) {
   claims.expectedCrc32c = integer(4);
   claims.engineUuid = uuid();
   claims.targetIncarnation = uuid();
-  std::memcpy(claims.integrityDigest.data(), bytes.data() + offset, 32);
-  offset += 32;
+  std::memcpy(claims.integrityDigest.data(), bytes.data() + reader.offset, 32);
+  reader.offset += 32;
   claims.rights = integer(2);
   claims.grantId = uuid();
   claims.ownerUid = flat::Uid(integer(4));
@@ -163,8 +217,15 @@ Result<EcGrantClaimsV2> decodeClaims(std::string_view bytes) {
   claims.scopeObject = uuid();
   claims.scopeKind = static_cast<EcGrantScope>(integer(1));
   claims.scopeId = uuid();
-  claims.issuedAtSeconds = integer(8);
-  claims.expiresAtSeconds = integer(8);
+  if (receiver) {
+    claims.receiver.runtime = uuid();
+    claims.receiver.issuedBootMicros = integer(8);
+    claims.receiver.expiresBootMicros = integer(8);
+  } else {
+    claims.issuedAtSeconds = integer(8);
+    claims.expiresAtSeconds = integer(8);
+  }
+  assert(reader.offset + 3 == bytes.size());
   RETURN_ON_ERROR(validateClaims(claims, kEcGrantMaxTtlSeconds));
   return claims;
 }
@@ -176,6 +237,87 @@ struct Access {
   }
 };
 }  // namespace ec_authorization_v2_detail
+
+Result<Void> validateEcStageClockRequest(const EcStageClockReq &r) {
+  if (r.nodeId == NodeId{} || r.nonce.is_nil() || !r.lifetimeMicros || r.lifetimeMicros > kEcStageClockMaxMicros)
+    return makeError(StatusCode::kInvalidArg, "invalid EC stage clock request");
+  return Void{};
+}
+
+Result<Void> validateEcStageClockSample(const EcStageClockSample &sample, const EcStageClockReq &expected) {
+  RETURN_ON_ERROR(validateEcStageClockRequest(expected));
+  const auto &r = sample.request;
+  const auto &w = sample.window;
+  if (r.nodeId != expected.nodeId || r.nonce != expected.nonce || r.lifetimeMicros != expected.lifetimeMicros ||
+      w.runtime.is_nil() || w.expiresBootMicros <= w.issuedBootMicros ||
+      w.expiresBootMicros - w.issuedBootMicros > r.lifetimeMicros)
+    return makeError(StatusCode::kAuthenticationFail, "different EC stage clock request or invalid receiver window");
+  return Void{};
+}
+
+namespace ec_stage_clock_detail {
+using Crypto = ec_authorization_detail::Access;
+std::array<uint8_t, EcStageClockSample::kFrameBytes> Codec::encode(const EcStageClockSample &sample) {
+  CanonicalWriter<EcStageClockSample::kFrameBytes> out;
+  out.domain(kStageClockDomain);
+  out.integer(sample.request.nodeId.toUnderType(), 4);
+  out.uuid(sample.request.nonce);
+  out.integer(sample.request.lifetimeMicros, 8);
+  out.uuid(sample.window.runtime);
+  out.integer(sample.window.issuedBootMicros, 8);
+  out.integer(sample.window.expiresBootMicros, 8);
+  out.raw(sample.signature_);
+  return out.finish();
+}
+
+Result<EcStageClockSample> Codec::decode(std::string_view bytes) {
+  if (bytes.size() != EcStageClockSample::kFrameBytes || bytes.substr(0, kStageClockDomain.size()) != kStageClockDomain)
+    return makeError(StatusCode::kInvalidFormat, "wrong EC stage clock domain or extent");
+  Reader r{bytes, kStageClockDomain.size()};
+  EcStageClockSample sample;
+  sample.request.nodeId = NodeId(r.integer(4));
+  sample.request.nonce = r.uuid();
+  sample.request.lifetimeMicros = r.integer(8);
+  sample.window.runtime = r.uuid();
+  sample.window.issuedBootMicros = r.integer(8);
+  sample.window.expiresBootMicros = r.integer(8);
+  if (r.offset + sample.signature_.size() != bytes.size() || !validateEcStageClockSample(sample, sample.request))
+    return makeError(StatusCode::kInvalidFormat, "invalid EC stage clock frame");
+  std::memcpy(sample.signature_.data(), bytes.data() + r.offset, sample.signature_.size());
+  return sample;
+}
+
+Result<EcStageClockSample> Codec::sign(const EcCapabilityKey &key, const EcStageClockReq &request,
+                                       const EcDataWindow &window) {
+  EcStageClockSample sample;
+  sample.request = request;
+  sample.window = window;
+  RETURN_ON_ERROR(validateEcStageClockSample(sample, request));
+  const auto bytes = encode(sample);
+  CHECK_RESULT(signature, Crypto::authenticate(key, {bytes.data(), bytes.size() - sample.signature_.size()}));
+  sample.signature_ = signature;
+  return sample;
+}
+
+Result<VerifiedEcStageClock> Codec::verify(const EcCapabilityKey &key, const EcStageClockSample &sample,
+                                           const EcStageClockReq &expected) {
+  RETURN_ON_ERROR(validateEcStageClockSample(sample, expected));
+  CHECK_RESULT(original, sign(key, expected, sample.window));
+  if (!Crypto::constantTimeEqual(original.signature_, sample.signature_))
+    return makeError(StatusCode::kAuthenticationFail, "invalid EC stage clock authentication");
+  return VerifiedEcStageClock(key, sample);
+}
+}  // namespace ec_stage_clock_detail
+
+Result<EcStageClockSample> signEcStageClockSample(const EcCapabilityKey &key, const EcStageClockReq &request,
+                                                  const EcDataWindow &window) {
+  return ec_stage_clock_detail::Codec::sign(key, request, window);
+}
+
+Result<VerifiedEcStageClock> verifyEcStageClockSample(const EcCapabilityKey &key, const EcStageClockSample &sample,
+                                                       const EcStageClockReq &expected) {
+  return ec_stage_clock_detail::Codec::verify(key, sample, expected);
+}
 
 Result<EcSha256> digestEcIntegrityV2(const EcFragmentIdentity &identity, const EcIntegrityDescriptor &descriptor) {
   RETURN_ON_ERROR(validateEcIntegrity(identity, descriptor));
@@ -215,6 +357,8 @@ Result<EcCapabilityV2> signEcGrantV2(const EcCapabilityKey &key,
                                      const EcGrantClaimsV2 &claims,
                                      uint64_t nowSeconds,
                                      uint64_t maxTtlSeconds) {
+  if (claims.version != kEcGrantVersionV2)
+    return makeError(StatusCode::kInvalidArg, "legacy EC issuer requires a wall-clock grant");
   RETURN_ON_ERROR(validateClaims(claims, maxTtlSeconds));
   RETURN_ON_ERROR(checkTime(claims, nowSeconds));
   CHECK_RESULT(signature,
@@ -225,32 +369,61 @@ Result<EcCapabilityV2> signEcGrantV2(const EcCapabilityKey &key,
   return grant;
 }
 
-Result<Void> VerifiedEcGrantV2::checkLifetime(uint64_t nowSeconds) const {
-  return checkTime(claims_, nowSeconds);
+Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &key,
+                                      const VerifiedEcStageClock &sample,
+                                      const EcGrantBindingV2 &binding,
+                                      uint16_t rights,
+                                      uint64_t maxTtlSeconds) {
+  if (sample.keyIdentity() != &key || sample.node() != binding.nodeId ||
+      binding.scopeKind != EcGrantScope::WriteOperation)
+    return makeError(StatusCode::kAuthenticationFail, "different EC data role, node or scope");
+  // The caller may have reloaded a different key at the same address.
+  RETURN_ON_ERROR(verifyEcStageClockSample(key, sample.sample(), sample.sample().request));
+  EcCapabilityV2 grant;
+  auto &claims = grant.claims;
+  static_cast<EcGrantBindingV2 &>(claims) = binding;
+  claims.version = kEcReceiverGrantVersion;
+  claims.rights = rights;
+  claims.grantId = Uuid::random();
+  claims.receiver = sample.window();
+  RETURN_ON_ERROR(validateClaims(claims, maxTtlSeconds));
+  CHECK_RESULT(signature,
+               ec_authorization_detail::Access::authenticate(key, ec_authorization_v2_detail::encodeReceiverClaims(claims)));
+  ec_authorization_v2_detail::Access::setSignature(grant, signature);
+  return grant;
+}
+
+Result<Void> VerifiedEcGrantV2::checkLifetime(EcGrantTime time) const {
+  return checkTime(claims_, time);
 }
 
 Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
                                           const EcCapabilityV2 &grant,
                                           const EcGrantBindingV2 &expected,
                                           EcGrantRightV2 requiredRight,
-                                          uint64_t nowSeconds,
+                                          EcGrantTime time,
                                           uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(validateClaims(grant.claims, maxTtlSeconds));
   RETURN_ON_ERROR(validateBinding(expected));
   if (!oneRight(requiredRight))
     return makeError(StatusCode::kInvalidArg, "V2 EC verification requires one known right");
-  const auto canonical = ec_authorization_v2_detail::encodeClaims(grant.claims);
-  CHECK_RESULT(signature, ec_authorization_detail::Access::authenticate(key, canonical));
-  if (!ec_authorization_v2_detail::Access::matches(grant, signature)) {
-    return makeError(StatusCode::kAuthenticationFail, "V2 EC capability authentication failed");
+  const auto authenticate = [&](auto encode) -> Result<Void> {
+    const auto canonical = encode(grant.claims);
+    CHECK_RESULT(signature, ec_authorization_detail::Access::authenticate(key, canonical));
+    if (!ec_authorization_v2_detail::Access::matches(grant, signature))
+      return makeError(StatusCode::kAuthenticationFail, "V2 EC capability authentication failed");
+    auto checked = grant.claims;
+    static_cast<EcGrantBindingV2 &>(checked) = expected;
+    if (encode(checked) != canonical || !(grant.claims.rights & static_cast<uint16_t>(requiredRight)))
+      return makeError(StatusCode::kAuthenticationFail, "V2 EC capability does not authorize this request");
+    return Void{};
+  };
+  if (grant.claims.version == kEcReceiverGrantVersion) {
+    RETURN_ON_ERROR(authenticate(ec_authorization_v2_detail::encodeReceiverClaims));
+  } else {
+    RETURN_ON_ERROR(authenticate(ec_authorization_v2_detail::encodeClaims));
   }
-  auto checked = grant.claims;
-  static_cast<EcGrantBindingV2 &>(checked) = expected;
-  if (ec_authorization_v2_detail::encodeClaims(checked) != canonical ||
-      !(grant.claims.rights & static_cast<uint16_t>(requiredRight))) {
-    return makeError(StatusCode::kAuthenticationFail, "V2 EC capability does not authorize this request");
-  }
-  RETURN_ON_ERROR(checkTime(grant.claims, nowSeconds));
+  RETURN_ON_ERROR(checkTime(grant.claims, time));
   return VerifiedEcGrantV2(grant.claims, requiredRight);
 }
 }  // namespace hf3fs::storage

@@ -180,6 +180,11 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
     return storageOperator_.beginEcStageV2(request);
   }
 
+  CoTryTask<EcStageClockRsp> sampleEcStageClock(serde::CallContext &ctx, const EcStageClockReq &request) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.sampleEcStageClock(request);
+  }
+
   CoTryTask<EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const EcAppendStageV2Req &request) {
     reportUpdateQueueLatency(ctx);
     return storageOperator_.appendEcStageV2(request);

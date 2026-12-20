@@ -363,6 +363,9 @@ struct StageReplyDropState {
   size_t beginCalls = 0;
   size_t queryCalls = 0;
   size_t reconcileCalls = 0;
+  size_t stageClockCalls = 0;
+  std::vector<EcStageClockReq> stageClockRequests;
+  std::shared_ptr<ReadDelay> delayedStageClock;
   std::optional<uint16_t> delayedReadShard;
   std::shared_ptr<ConcurrentWindow> concurrentWindow;
   std::condition_variable directChanged;
@@ -609,6 +612,24 @@ class StageReplyDropStorageService : public StorageService {
     }
     auto result = co_await StorageService::executeEcHelper(ctx, request);
     observeFinal(request, result);
+    co_return result;
+  }
+  CoTryTask<EcStageClockRsp> sampleEcStageClock(serde::CallContext &ctx, const EcStageClockReq &request) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.stageClockCalls;
+      fault_.stageClockRequests.push_back(request);
+    }
+    auto result = co_await StorageService::sampleEcStageClock(ctx, request);
+    std::shared_ptr<StageReplyDropState::ReadDelay> delay;
+    if (result && result->result) {
+      std::lock_guard lock(fault_.mutex);
+      delay = std::move(fault_.delayedStageClock);
+    }
+    if (delay) {
+      delay->entered.set_value();
+      co_await delay->resume;
+    }
     co_return result;
   }
   CoTryTask<EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const EcBeginStageV2Req &request) {
@@ -3798,8 +3819,8 @@ TEST_F(TestEcStageService, BlockQuorumReadyPrecedesRealTcpLateCleanup) {
 }
 
 #include "EcResumeInteractionTests.inc"
-#include "EcStageClockNativeTests.inc"
 #include "EcReceiverReadNativeTests.inc"
+#include "EcStageClockNativeTests.inc"
 #include "EcRetiredWriteNativeTests.inc"
 #include "EcRmwNativeTests.inc"
 

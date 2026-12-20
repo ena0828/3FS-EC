@@ -3167,7 +3167,12 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     CO_RETURN_ON_ERROR(validateEcReadReceiverChallengeBinding(wire.grant.challenge, claims));
     CO_RETURN_ON_ERROR(validateEcReadPinRequest(claims, req, wire.blockIndex));
   } else {
-    if (claims.version != kEcGrantVersionV2) co_return makeError(StatusCode::kInvalidArg);
+    // Preserve legacy SDK shape checks. A new grant has a receiver-owned
+    // window; its absolute boot values are never compared to this client's clock.
+    if (claims.version != kEcGrantVersionV2 && !ecValidDataGrantTime(claims))
+      co_return makeError(StatusCode::kInvalidArg);
+    if (claims.version != kEcGrantVersionV2 && control.workerWindow)
+      co_return makeError(StatusCode::kInvalidArg, "receiver data grants cannot use a legacy worker window");
   }
   if constexpr (std::is_same_v<WireReq, EcAppendStageV2Req>) {
     CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(req.identity, req.integrity, wire.blockIndex, wire.payload.data));
@@ -3235,7 +3240,8 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     co_return makeError(durable ? ecSealOutcomeUnknown(error) : error);
   }
   if constexpr (!std::is_same_v<WireReq, EcReadBlockBoundV2Req>) {
-    if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+    if (claims.version == kEcGrantVersionV2 && !response->result &&
+        response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
       // Only a matching application reply proves that this attempt never entered
       // admission. A lost reply or transport timeout retains its original status.
       *dispatched = false;
@@ -3419,6 +3425,90 @@ CoTryTask<EcReadReceiverChallenge> StorageClientImpl::challengeEcReadPinControll
   } catch (const OperationCancelled &) {
     co_return makeError(std::chrono::steady_clock::now() >= control.deadline ? StorageClientCode::kTimeout
                                                                           : StorageClientCode::kRequestCanceled);
+  }
+}
+
+CoTryTask<EcStageClockSample> StorageClientImpl::sampleEcStageClockControlled(const EcStageClockReq &request,
+                                                                            EcRequestControl control) {
+  // Copy before returning a lazy task. The caller may release its request
+  // while this task waits for admission or a native RPC completion.
+  return sampleEcStageClockOwned(request, std::move(control));
+}
+
+CoTryTask<EcStageClockSample> StorageClientImpl::sampleEcStageClockOwned(EcStageClockReq request,
+                                                                       EcRequestControl control) {
+  const auto check = [&]() -> Result<Void> {
+    const auto left = ecTimeLeft(control);
+    if (left <= left.zero()) return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    return Void{};
+  };
+  CO_RETURN_ON_ERROR(check());
+  if (!isExplicitEcTransportPolicy(control.transport))
+    co_return makeError(StatusCode::kNotImplemented, "stage clock sampling requires an explicit transport");
+  if (control.workerWindow || control.deadline - std::chrono::steady_clock::now() > std::chrono::hours(1))
+    co_return makeError(StatusCode::kInvalidArg, "stage clock sampling requires its own finite control");
+  if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+  CO_RETURN_ON_ERROR(validateEcStageClockRequest(request));
+  const auto locate = [&]() -> Result<flat::NodeInfo> {
+    const auto routing = getCurrentRoutingInfo();
+    if (!routing || !routing->raw()) return makeError(StorageClientCode::kRoutingError);
+    auto node = getNodeInfo(routing, request.nodeId);
+    RETURN_ON_ERROR(node);
+    if (node->app.nodeId != request.nodeId || node->type != flat::NodeType::STORAGE)
+      return makeError(StorageClientCode::kRoutingVersionMismatch);
+    return std::move(*node);
+  };
+  const auto execute = [&]() -> CoTryTask<EcStageClockSample> {
+    auto node = locate();
+    CO_RETURN_ON_ERROR(node);
+    auto semaphore = readConcurrencyLimit_.getPerServerSemaphore(request.nodeId);
+    SemaphoreGuard perServer(*semaphore);
+    co_await perServer.coWait();
+    CO_RETURN_ON_ERROR(check());
+    SemaphoreGuard global(readConcurrencyLimit_.getConcurrencySemaphore());
+    co_await global.coWait();
+    CO_RETURN_ON_ERROR(check());
+    node = locate();
+    CO_RETURN_ON_ERROR(node);
+    const DebugOptions debug;
+    ClientRequestContext context(MethodType::sampleEcStageClock, flat::UserInfo(), debug,
+                                 config_, 1, 0, Duration(ecTimeLeft(control)));
+    context.ecControl = &control;
+    CO_RETURN_ON_ERROR(check());
+    // The same request and permits outlive the real Waiter. Cancellation
+    // still prevents a queued first write through the immutable control snapshot.
+    auto response = co_await folly::coro::co_withCancellation({},
+        callMessengerMethod<EcStageClockReq, EcStageClockRsp, &StorageMessenger::sampleEcStageClock>(
+            messenger_, context, *node, request, 0, nullptr, true,
+            control.transport == EcTransportPolicy::TcpOnly, nullptr,
+            control.transport == EcTransportPolicy::RdmaOnly));
+    if (!response) {
+      if (response.error().code() == RPCCode::kTimeout)
+        co_return makeError(response.error().convert(StorageClientCode::kTimeout));
+      co_return makeError(response.error());
+    }
+    CO_RETURN_ON_ERROR(response->result);
+    CO_RETURN_ON_ERROR(validateEcStageClockSample(*response->result, request));
+    CO_RETURN_ON_ERROR(check());
+    // This is consistency checking only. Meta must authenticate the sample
+    // independently before its issuance transaction can use the fixed window.
+    co_return std::move(*response->result);
+  };
+  const auto remaining = ecTimeLeft(control);
+  if (remaining <= remaining.zero()) co_return makeError(StorageClientCode::kTimeout);
+  try {
+    co_return co_await folly::coro::co_withCancellation(control.cancellation,
+        folly::coro::timeout(execute(), std::chrono::ceil<std::chrono::microseconds>(remaining)));
+  } catch (const folly::FutureTimeout &) {
+    co_return makeError(StorageClientCode::kTimeout);
+  } catch (const OperationCancelled &) {
+    co_return makeError(ecTimeLeft(control) <= remaining.zero() ? StorageClientCode::kTimeout
+                                                             : StorageClientCode::kRequestCanceled);
+  } catch (const std::bad_alloc &) {
+    co_return makeError(StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    co_return makeError(StatusCode::kIOError);
   }
 }
 

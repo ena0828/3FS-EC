@@ -103,6 +103,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) override;
   CoTryTask<EcReadReceiverChallenge> challengeEcReadPinControlled(EcReadPinChallengeReq, EcRequestControl) override;
   CoTryTask<EcReadBlockResultV2> readEcBlockBoundV2Controlled(EcReadBlockBoundV2Req, EcRequestControl) override;
+  CoTryTask<EcStageClockSample> sampleEcStageClockControlled(const EcStageClockReq &, EcRequestControl) override;
   CoTryTask<EcReadbackResultV2> readbackEcReplacementV2Controlled(EcReadbackV2Req, EcRequestControl) override;
   CoTryTask<EcFragmentReceipt> authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &req) override;
 
@@ -132,6 +133,7 @@ class StorageClientImpl : public StorageClient {
   CoTryTask<ChunkMetaVector> getAllChunkMetadata(const ChainId &chainId, const TargetId &targetId) override;
 
  private:
+  CoTryTask<EcStageClockSample> sampleEcStageClockOwned(EcStageClockReq, EcRequestControl);
   CoTryTask<EcTargetRetirementObservation> controlEcTargetRetirement(
       EcTargetRetirementRequest, std::shared_ptr<const EcScopeControlKey>, EcRequestControl, EcTargetRetirementAction);
   template <typename WireReq>

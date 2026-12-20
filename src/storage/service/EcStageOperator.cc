@@ -59,6 +59,23 @@ EcFragmentReceiptV2 receipt(const EcFragmentAccessV2 &request, const EcScopeTarg
 }
 }  // namespace
 
+CoTryTask<EcStageClockRsp> StorageOperator::sampleEcStageClock(const EcStageClockReq &request) {
+  EcStageClockRsp response;
+  response.result = [&]() -> Result<EcStageClockSample> {
+    const auto runtime = ecReadAuthorization_;
+    if (!runtime || components_.getEcCapabilityKey() != runtime->keyIdentity())
+      return makeError(StatusCode::kAuthenticationFail, "stage clock authority is unavailable");
+    if (request.nodeId != components_.appInfo.nodeId)
+      return makeError(StatusCode::kTokenMismatch, "stage clock sample belongs to another node");
+    CHECK_RESULT(sample, runtime->sampleStageClock(request));
+    if (ecReadAuthorization_ != runtime || components_.getEcCapabilityKey() != runtime->keyIdentity() ||
+        request.nodeId != components_.appInfo.nodeId)
+      return makeError(StatusCode::kAuthenticationFail, "stage clock authority changed before delivery");
+    return sample;
+  }();
+  co_return response;
+}
+
 EcScopeBinding StorageOperator::helperBinding(const EcHelperSource &source, const EcScopeTargetIdentity &target) {
   return scopeBinding(source.read().grant.claims, target);
 }
@@ -120,6 +137,10 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
   }
   const auto key = components_.sharedEcCapabilityKey();
   if (!key) co_return makeError(StatusCode::kAuthenticationFail, "V2 data capability key is not configured");
+  const bool receiverGrant = wire.grant.claims.version == kEcReceiverGrantVersion;
+  const auto runtime = receiverGrant ? ecReadAuthorization_ : nullptr;
+  if (receiverGrant && (!runtime || runtime->keyIdentity() != key.get()))
+    co_return makeError(StatusCode::kAuthenticationFail, "receiver stage authority is unavailable");
   auto scope = target->storageTarget->ecScopeState();
   CO_RETURN_ON_ERROR(scope);
   const auto identity = scope->second;
@@ -138,21 +159,30 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     local.nodeId = components_.appInfo.nodeId;
     return local;
   };
-  const auto validateAt = [&](uint64_t now) -> Result<VerifiedEcGrantV2> {
+  const auto validateAt = [&](EcGrantTime now) -> Result<VerifiedEcGrantV2> {
     CHECK_RESULT(local, liveTarget());
     return verifyEcRequestV2(*key, wire, local, now);
   };
-  const auto now = ecAuthorizationNow_();
-  const auto issued = wire.grant.claims.issuedAtSeconds;
-  if (issued > now && issued - now == 1) {
-    auto atIssue = validateAt(issued);
-    // No V2 data admission, durable job or queue item
-    // exists. Checking at the signed start time can only produce a refusal.
-    if (atIssue) co_return makeError(ecGrantRefusalAfterCheck(now, ecAuthorizationNow_));
-    if (atIssue.error().code() == StatusCode::kAuthenticationFail) co_return makeError(atIssue.error());
-    // A malformed block or changed route retains the original check order.
-  }
-  const auto verified = validateAt(now);
+  const auto verified = [&]() -> Result<VerifiedEcGrantV2> {
+    if (receiverGrant) {
+      CHECK_RESULT(now, runtime->sampleGrantTime());
+      CHECK_RESULT(accepted, validateAt(now));
+      RETURN_ON_ERROR(runtime->recheck(accepted));
+      return accepted;
+    }
+    const auto now = ecAuthorizationNow_();
+    const auto issued = wire.grant.claims.issuedAtSeconds;
+    if (issued > now && issued - now == 1) {
+      auto atIssue = validateAt(issued);
+      // No V2 data admission, durable job or queue item exists. Checking at
+      // the signed start time can only produce a refusal. Keep this legacy
+      // adjacent-second policy entirely separate from receiver time.
+      if (atIssue) return makeError(ecGrantRefusalAfterCheck(now, ecAuthorizationNow_));
+      if (atIssue.error().code() == StatusCode::kAuthenticationFail) return makeError(atIssue.error());
+      // A malformed block or changed route retains the original check order.
+    }
+    return validateAt(now);
+  }();
   CO_RETURN_ON_ERROR(verified);
   // Reject instead of waiting with additional owned payloads. The generic
   // receiver and the disk queue retain independent bounded-resource limits.
@@ -181,10 +211,16 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     // matched separately because the grant binds the chain ID, not its version.
     // Also recheck both time bounds at every admission, execution and reply.
     const auto validateAccess = [&]() -> Result<Void> {
-      const auto sampled = ecAuthorizationNow_();
+      const auto wall = receiverGrant ? 0 : ecAuthorizationNow_();
       CHECK_RESULT(local, liveTarget());
       if (components_.getEcCapabilityKey() != key.get())
         return makeError(StatusCode::kAuthenticationFail, "V2 EC capability key changed during admission");
+      if (!receiverGrant) return recheckEcPlacementV2(*verified, confirmed.vChainId, local, wall);
+      if (ecReadAuthorization_ != runtime)
+        return makeError(StatusCode::kAuthenticationFail, "receiver stage runtime changed during admission");
+      // Target and policy lookups may take time. Sample the receiver after
+      // them so that waiting on a target cannot conceal an expired window.
+      CHECK_RESULT(sampled, runtime->sampleGrantTime());
       return recheckEcPlacementV2(*verified, confirmed.vChainId, local, sampled);
     };
     EcAdmissionJob admission(scopeBinding(verified->claims(), identity),
@@ -192,7 +228,11 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
                              *session,
                              target->storageTarget,
                              validateAccess,
-                             [&]() {
+                             [&]() -> Result<uint32_t> {
+                               if (receiverGrant) {
+                                 CHECK_RESULT(remaining, runtime->remainingMicros(*verified));
+                                 return loadBudget.remainingReceiver(EcScopeLoadBudget::Clock::now(), remaining);
+                               }
                                return loadBudget.remaining(EcScopeLoadBudget::Clock::now(),
                                                            verified->claims().expiresAtSeconds,
                                                            ecAuthorizationNow_());
@@ -210,7 +250,8 @@ CoTryTask<StorageOperator::EcStageExecution> StorageOperator::executeEcStageV2(c
     co_await folly::coro::co_withCancellation(folly::CancellationToken{}, job.complete());
     auto result = job.takeResult();
     CO_RETURN_ON_ERROR(result);
-    co_return EcStageExecution{std::move(*result), confirmed, blockIndex};
+    co_return EcStageExecution{std::move(*result), confirmed, blockIndex,
+                               receiverGrant ? std::make_optional(*verified) : std::nullopt};
   } catch (...) {
     // Borrowed jobs retain their owning frame, ticket and payload until the
     // actual worker completes, even if creating complete() itself throws.
@@ -238,6 +279,9 @@ CoTryTask<EcReadbackV2Rsp> StorageOperator::readbackEcReplacementV2(const EcRead
   auto readback = [&]() -> CoTryTask<EcReadbackResultV2> {
     CO_RETURN_ON_ERROR(validateEcReadbackRequestV2(request));
     EcReadBlockV2Req read{request.request, 0, request.grant};
+    const bool receiverGrant = read.grant.claims.version == kEcReceiverGrantVersion;
+    const auto runtime = receiverGrant ? ecReadAuthorization_ : nullptr;
+    const auto key = receiverGrant ? components_.sharedEcCapabilityKey() : nullptr;
     EcReadbackResultV2 result;
     // Exactly the normal block execution path. Each iteration re-enters
     // admission, rechecks the live target/scope and joins the disk worker.
@@ -255,6 +299,15 @@ CoTryTask<EcReadbackV2Rsp> StorageOperator::readbackEcReplacementV2(const EcRead
       auto block = measureEcIntegrityBlock(read.request.identity, read.request.integrity, i, executed->result.data);
       CO_RETURN_ON_ERROR(block);
       result.blocks[i] = *block;
+      if (receiverGrant) {
+        // The owned read and immutable verification result survive every
+        // suspension. Measuring the final block must not conceal expiry or a
+        // stop observed after the worker's own postcheck.
+        if (!runtime || !key || !executed->receiverGrant || ecReadAuthorization_ != runtime ||
+            key.get() != runtime->keyIdentity() || components_.getEcCapabilityKey() != key.get())
+          co_return makeError(StatusCode::kAuthenticationFail, "receiver readback authority changed before delivery");
+        CO_RETURN_ON_ERROR(runtime->recheck(*executed->receiverGrant));
+      }
     }
     co_return result;
   };

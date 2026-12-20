@@ -127,7 +127,8 @@ Result<storage::EcBeginStageV2Req> EcStripeClientCore::stageRequest(const meta::
   constexpr uint16_t required = uint16_t(EcGrantRightV2::Begin) | uint16_t(EcGrantRightV2::Append) |
                                 uint16_t(EcGrantRightV2::Query) | uint16_t(EcGrantRightV2::Reconcile) |
                                 uint16_t(EcGrantRightV2::Seal);
-  if (claims.version != kEcGrantVersionV2 || (claims.rights & required) != required ||
+  if ((claims.version != kEcGrantVersionV2 && !ecValidDataGrantTime(claims)) ||
+      (claims.rights & required) != required ||
       !serde::equals(claims.identity, allocation.fragment.identity) ||
       claims.fragmentOperationId != allocation.fragment.operation || claims.engineUuid != endpoint.engineUuid ||
       claims.targetIncarnation != endpoint.targetIncarnation || claims.nodeId != endpoint.nodeId ||

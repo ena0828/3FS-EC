@@ -1,5 +1,6 @@
 #include "meta/store/EcTerminalEvidence.h"
 #include <folly/experimental/coro/Sleep.h>
+#include <type_traits>
 
 #include "meta/components/EcDrainExchange.h"
 #include "meta/service/MetaOperator.h"
@@ -9,17 +10,22 @@
 namespace hf3fs::meta::server {
 namespace {
 enum class V2WritePolicy { FilesystemMutation, ReferenceMaintenance };
+SteadyTime operationDeadline(const Config &config) {
+  const auto limit = config.operation_timeout();
+  return limit == 0_s ? SteadyTime::max() : SteadyClock::now() + limit;
+}
 template <typename Rsp, typename Req>
 CoTryTask<Rsp> driveV2(MetaStore::OpPtr<Rsp> operation,
                        const Req &req,
                        kv::IKVEngine &engine,
                        const Config &config,
                        kv::FDBRetryStrategy::Config retry,
-                       V2WritePolicy policy = V2WritePolicy::FilesystemMutation) {
+                       V2WritePolicy policy = V2WritePolicy::FilesystemMutation,
+                       std::optional<SteadyTime> originalDeadline = std::nullopt) {
   CO_RETURN_ON_ERROR(req.valid());
-  auto deadline = config.operation_timeout() == 0_s
-                      ? std::optional<SteadyTime>{}
-                      : std::optional<SteadyTime>{SteadyClock::now() + config.operation_timeout()};
+  const auto cutoff = originalDeadline ? *originalDeadline : operationDeadline(config);
+  std::optional<SteadyTime> deadline;
+  if (cutoff != SteadyTime::max()) deadline = cutoff;
   auto transaction = engine.createReadWriteTransaction();
   if (!transaction) co_return makeError(StatusCode::kKVStoreNotFound, "V2 transaction could not be created");
   auto driver = OperationDriver(*operation, req, deadline);
@@ -27,7 +33,13 @@ CoTryTask<Rsp> driveV2(MetaStore::OpPtr<Rsp> operation,
   // metadata only. They still commit actual transactions in filesystem readonly
   // mode; never disguise these writes as an isReadOnly operation.
   const bool enforceReadonly = policy == V2WritePolicy::FilesystemMutation && config.readonly();
-  co_return co_await driver.run(std::move(transaction), std::move(retry), enforceReadonly, config.grv_cache());
+  bool useGrvCache = config.grv_cache();
+  if constexpr (std::is_same_v<Req, EcV2PhaseRequest>) {
+    // A Bind often follows Begin immediately. A cached read version could
+    // hide the new operation or ask a closed scope to contact dead targets.
+    if (req.phase == EcV2Phase::InspectStage) useGrvCache = false;
+  }
+  co_return co_await driver.run(std::move(transaction), std::move(retry), enforceReadonly, useGrvCache);
 }
 EcV2PhaseRequest phaseRequest(const EcOperationReq &req, EcV2Phase phase, const EcV2Coordinator *coordinator) {
   EcV2PhaseRequest out;
@@ -35,6 +47,26 @@ EcV2PhaseRequest phaseRequest(const EcOperationReq &req, EcV2Phase phase, const 
   out.phase = phase;
   out.coordinator = coordinator;
   return out;
+}
+// The preliminary read holds no issuance authority. Even with a stale view,
+// the following Bind/PreparePublish still runs all permission, owner, scope,
+// physical binding and conflict checks in a separate transaction.
+CoTryTask<EcStageClocks> inspectStage(const EcV2PhaseRequest &pending, MetaStore &store,
+                                     kv::IKVEngine &engine, const Config &config,
+                                     kv::FDBRetryStrategy::Config retry, SteadyTime deadline) {
+  if (config.ec_v2_stage_legacy_timing()) co_return EcStageClocks{};
+  if (config.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
+  auto inspect = phaseRequest(pending, EcV2Phase::InspectStage, pending.coordinator);
+  auto view = co_await driveV2(makeEcV2PhaseOp(store, inspect), inspect, engine, config, std::move(retry),
+                               V2WritePolicy::FilesystemMutation, deadline);
+  CO_RETURN_ON_ERROR(view);
+  // Recovery after a durable T0 never depends on a live data receiver.
+  // Repair Bind still shares its data grants with the old helper protocol.
+  const auto &record = view->mutation.record;
+  if (view->drain || record.state != EcOperationState::Preparing ||
+      (pending.phase == EcV2Phase::Bind && record.intent.kind == EcMutationKind::Repair))
+    co_return EcStageClocks{};
+  co_return co_await pending.coordinator->sampleStageClocks(view->mutation, deadline);
 }
 EcV2PhaseRequest readRequest(const AcquireEcReadReq &req, EcV2Phase phase, const EcV2Coordinator *coordinator) {
   EcV2PhaseRequest out;
@@ -85,10 +117,14 @@ CoTryTask<EcV2MutationRsp> MetaOperator::bindEcMutationV2(BindEcMutationV2Req re
   CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
   auto context = phaseRequest(req, EcV2Phase::Bind, ecV2Coordinator_.get());
   context.descriptors = req.descriptors;
-  auto result =
-      co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_, createRetryConfig());
+  const auto deadline = operationDeadline(config_);
+  auto clocks = co_await inspectStage(context, *metaStore_, *kvEngine_, config_, createRetryConfig(), deadline);
+  CO_RETURN_ON_ERROR(clocks);
+  if (!config_.ec_v2_stage_legacy_timing()) CO_RETURN_ON_ERROR(co_await authenticateEcV2(context));
+  auto result = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_,
+                                 createRetryConfig(), V2WritePolicy::FilesystemMutation, deadline);
   CO_RETURN_ON_ERROR(result);
-  CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation));
+  CO_RETURN_ON_ERROR(ecV2Coordinator_->addMutationGrants(result->mutation, *clocks));
   co_return std::move(result->mutation);
 }
 CoTryTask<PrepareEcRepairV2Rsp> MetaOperator::prepareEcRepairV2(PrepareEcRepairV2Req req) {
@@ -191,11 +227,15 @@ CoTryTask<EcV2MutationRsp> MetaOperator::publishEcMutationV2(PublishEcMutationV2
   CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
   if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
   auto context = phaseRequest(req, EcV2Phase::PreparePublish, ecV2Coordinator_.get());
-  auto prepared =
-      co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_, createRetryConfig());
+  const auto deadline = operationDeadline(config_);
+  auto clocks = co_await inspectStage(context, *metaStore_, *kvEngine_, config_, createRetryConfig(), deadline);
+  CO_RETURN_ON_ERROR(clocks);
+  if (!config_.ec_v2_stage_legacy_timing()) CO_RETURN_ON_ERROR(co_await authenticateEcV2(context));
+  auto prepared = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context), context, *kvEngine_, config_,
+                                   createRetryConfig(), V2WritePolicy::FilesystemMutation, deadline);
   CO_RETURN_ON_ERROR(prepared);
   if (!prepared->drain) {
-    auto evidence = co_await ecV2Coordinator_->verifyForPublish(prepared->mutation);
+    auto evidence = co_await ecV2Coordinator_->verifyForPublish(prepared->mutation, *clocks);
     CO_RETURN_ON_ERROR(evidence);
     CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
     static_cast<EcOperationReq &>(context) = req;

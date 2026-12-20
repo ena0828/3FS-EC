@@ -18,7 +18,7 @@ Result<VerifiedEcGrantV2> verify(const EcCapabilityKey &key,
                                  const EcCapabilityV2 &grant,
                                  const EcLocalTargetV2 &local,
                                  EcGrantRightV2 right,
-                                 uint64_t nowSeconds,
+                                 EcGrantTime time,
                                  uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(request.identity.validate());
   if (request.version != kEcGrantVersionV2 || request.operationId.is_nil()) {
@@ -44,27 +44,27 @@ Result<VerifiedEcGrantV2> verify(const EcCapabilityKey &key,
   expected.scopeObject = request.identity.object;
   expected.scopeKind = grant.claims.scopeKind;
   expected.scopeId = grant.claims.scopeId;
-  return verifyEcGrantV2(key, grant, expected, right, nowSeconds, maxTtlSeconds);
+  return verifyEcGrantV2(key, grant, expected, right, time, maxTtlSeconds);
 }
 }  // namespace
 
 Result<Void> recheckEcPlacementV2(const VerifiedEcGrantV2 &verified, const VersionedChainId &original,
-                                  const EcLocalTargetV2 &local, uint64_t nowSeconds) {
+                                  const EcLocalTargetV2 &local, EcGrantTime time) {
   const auto &claims = verified.claims();
   RETURN_ON_ERROR(checkLocalRoute(original, claims.targetId, local));
   if (claims.chainId != original.chainId || local.nodeId != claims.nodeId || local.engineUuid != claims.engineUuid ||
       local.targetIncarnation != claims.targetIncarnation)
     return makeError(StatusCode::kAuthenticationFail, "V2 EC capability does not authorize this request");
-  return verified.checkLifetime(nowSeconds);
+  return verified.checkLifetime(time);
 }
 
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcReadBlockV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
   CHECK_RESULT(verified,
-               verify(key, req.request, req.grant, local, EcGrantRightV2::ReadBlock, nowSeconds, maxTtlSeconds));
+               verify(key, req.request, req.grant, local, EcGrantRightV2::ReadBlock, time, maxTtlSeconds));
   if (req.blockIndex >= req.request.integrity.blockCount) {
     return makeError(StatusCode::kInvalidArg, "V2 EC read must select one complete integrity block");
   }
@@ -74,17 +74,17 @@ Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcBeginStageV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
-  return verify(key, req.request, req.grant, local, EcGrantRightV2::Begin, nowSeconds, maxTtlSeconds);
+  return verify(key, req.request, req.grant, local, EcGrantRightV2::Begin, time, maxTtlSeconds);
 }
 
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcAppendStageV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
-  CHECK_RESULT(verified, verify(key, req.request, req.grant, local, EcGrantRightV2::Append, nowSeconds, maxTtlSeconds));
+  CHECK_RESULT(verified, verify(key, req.request, req.grant, local, EcGrantRightV2::Append, time, maxTtlSeconds));
   RETURN_ON_ERROR(
       verifyEcIntegrityBlock(req.request.identity, req.request.integrity, req.blockIndex, req.payload.data));
   return verified;
@@ -93,25 +93,25 @@ Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcQueryStageV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
-  return verify(key, req.request, req.grant, local, EcGrantRightV2::Query, nowSeconds, maxTtlSeconds);
+  return verify(key, req.request, req.grant, local, EcGrantRightV2::Query, time, maxTtlSeconds);
 }
 
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcReconcileStageV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
-  return verify(key, req.request, req.grant, local, EcGrantRightV2::Reconcile, nowSeconds, maxTtlSeconds);
+  return verify(key, req.request, req.grant, local, EcGrantRightV2::Reconcile, time, maxTtlSeconds);
 }
 
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &key,
                                             const EcSealStageV2Req &req,
                                             const EcLocalTargetV2 &local,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds) {
-  return verify(key, req.request, req.grant, local, EcGrantRightV2::Seal, nowSeconds, maxTtlSeconds);
+  return verify(key, req.request, req.grant, local, EcGrantRightV2::Seal, time, maxTtlSeconds);
 }
 
 Result<EcStableStageSpecV2> deriveEcStageSpecV2(const VerifiedEcGrantV2 &begin) {

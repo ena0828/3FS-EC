@@ -13,6 +13,7 @@
 #include "client/storage/EcGrantActivation.h"
 #include "common/utils/SemaphoreGuard.h"
 #include "fbs/meta/EcRequestDigest.h"
+#include "fbs/storage/EcBootClock.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2LifecycleUtils.h"
@@ -306,11 +307,98 @@ Result<EcV2ReservationCatalog::PhysicalPool> EcV2Coordinator::pool(uint16_t repl
     if (replacementMask & (1u << i)) RETURN_ON_ERROR(route(result[i]));
   return result;
 }
+Result<Void> EcStageClocks::check(const EcOperationRecord &record) const {
+  if (samples_.empty() || record.state != EcOperationState::Preparing ||
+      record.owner.uid != owner_.uid || record.owner.client != owner_.client ||
+      !serde::equals(intent_, record.intent))
+    return makeError(StatusCode::kTokenMismatch, "stage clock collection differs from the committed write");
+  // An additional issuer-local bound on the collection and transaction.
+  // Only the receiving Storage can decide its actual remaining lifetime.
+  const auto now = storage::ecHelperBootMicros();
+  if (!now || *now < started_ || *now - started_ >= lifetime_ || SteadyClock::now() >= admissionDeadline_)
+    return makeError(MetaCode::kOperationTimeout, "stage clock collection is no longer current");
+  return Void{};
+}
+
+const storage::VerifiedEcStageClock *EcStageClocks::find(storage::NodeId node) const {
+  for (const auto &sample : samples_) {
+    if (sample.node() == node) return &sample;
+  }
+  return nullptr;
+}
+
+CoTryTask<EcStageClocks> EcV2Coordinator::sampleStageClocks(const EcV2MutationRsp &snapshot,
+                                                           SteadyTime admissionDeadline) const {
+  CO_RETURN_ON_ERROR(checkEnabled());
+  if (config_.ec_v2_stage_legacy_timing()) co_return EcStageClocks{};
+  if (snapshot.drain || snapshot.record.state != EcOperationState::Preparing)
+    co_return makeError(StatusCode::kTokenStale, "cannot sample for a closed stage");
+  try {
+    EcStageClocks clocks;
+    clocks.intent_ = snapshot.record.intent;
+    clocks.owner_ = snapshot.record.owner;
+    const auto started = storage::ecHelperBootMicros();
+    if (!started) co_return makeError(MetaCode::kOperationTimeout, "stage issuer clock unavailable");
+    clocks.started_ = *started;
+    clocks.admissionDeadline_ = admissionDeadline;
+    clocks.lifetime_ = config_.ec_grant_ttl_seconds() * uint64_t{1000000};
+    storage::client::EcRequestControl control;
+    control.cancellation = co_await folly::coro::co_current_cancellation_token;
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    control.transport = config_.ec_storage_transport() == "rdma"
+                            ? storage::client::EcRequestControl::TransportPolicy::RdmaOnly
+                            : storage::client::EcRequestControl::TransportPolicy::TcpOnly;
+    const auto now = SteadyClock::now();
+    control.deadline = std::min(now + config_.ec_verify_timeout(), now + std::chrono::microseconds(clocks.lifetime_));
+    control.deadline = std::min(control.deadline, admissionDeadline);
+    if (now >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
+    std::set<storage::NodeId> nodes;
+    for (const auto &placement : clocks.intent_.placements) nodes.insert(placement.node);
+    // Each receiving process supplies a single sample for all its targets.
+    // No data authority is transferred in either direction.
+    std::vector<storage::EcStageClockReq> requests;
+    for (auto node : nodes) {
+      storage::EcStageClockReq request;
+      request.nodeId = node;
+      request.nonce = Uuid::random();
+      request.lifetimeMicros = clocks.lifetime_;
+      CO_RETURN_ON_ERROR(storage::validateEcStageClockRequest(request));
+      requests.push_back(std::move(request));
+    }
+    std::vector<std::optional<storage::VerifiedEcStageClock>> received(requests.size());
+    auto sample = [&](size_t index) -> CoTryTask<Void> {
+      if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+      auto observed = co_await storage_->sampleEcStageClockControlled(requests[index], control);
+      CO_RETURN_ON_ERROR(observed);
+      auto verified = storage::verifyEcStageClockSample(*dataKey_, *observed, requests[index]);
+      CO_RETURN_ON_ERROR(verified);
+      received[index].emplace(std::move(*verified));
+      co_return Void{};
+    };
+    CO_RETURN_ON_ERROR(co_await forEachPublicationItem(requests.size(), sample));
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    if (SteadyClock::now() >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
+    for (auto &verified : received) {
+      if (!verified) co_return makeError(StatusCode::kAuthenticationFail, "missing stage clock observation");
+      const auto &w = verified->window();
+      clocks.lifetime_ = std::min(clocks.lifetime_, w.expiresBootMicros - w.issuedBootMicros);
+      clocks.samples_.push_back(std::move(*verified));
+    }
+    CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
+    co_return clocks;
+  } catch (const std::bad_alloc &) {
+    co_return makeError(StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    co_return makeError(StatusCode::kIOError, "stage clock sampling did not complete");
+  }
+}
+
 Result<storage::EcCapabilityV2> EcV2Coordinator::issueGrant(const EcV2AllocationBinding &allocation,
                                                             const EcOwner &owner,
                                                             storage::EcGrantScope kind,
                                                             const Uuid &scope,
-                                                            uint16_t rights) const {
+                                                            uint16_t rights,
+                                                            const EcStageClocks *clocks) const {
   RETURN_ON_ERROR(checkEnabled());
   // Availability is checked per actual Storage request. A missing/offline
   // historical target must not prevent issuing the other eleven read grants.
@@ -332,15 +420,23 @@ Result<storage::EcCapabilityV2> EcV2Coordinator::issueGrant(const EcV2Allocation
   claims.scopeObject = fragment.identity.object;
   claims.scopeKind = kind;
   claims.scopeId = scope;
+  if (clocks) {
+    const auto *sample = clocks->find(claims.nodeId);
+    if (!sample) return makeError(StatusCode::kTokenMismatch, "no clock for committed storage node");
+    return storage::signEcStageGrant(*dataKey_, *sample, claims, rights, config_.ec_grant_ttl_seconds());
+  }
   claims.rights = rights;
   claims.grantId = Uuid::random();
   claims.issuedAtSeconds = wallSeconds();
   claims.expiresAtSeconds = claims.issuedAtSeconds + config_.ec_grant_ttl_seconds();
   return storage::signEcGrantV2(*dataKey_, claims, claims.issuedAtSeconds, storage::kEcGrantMaxTtlSeconds);
 }
-Result<Void> EcV2Coordinator::addMutationGrants(EcV2MutationRsp &rsp) const {
+Result<Void> EcV2Coordinator::addMutationGrants(EcV2MutationRsp &rsp, const EcStageClocks &clocks) const {
   if (rsp.record.state != EcOperationState::Preparing || rsp.drain || !rsp.allocations)
     return makeError(StatusCode::kTokenStale, "V2 mutation cannot issue grants before binding or after Closing");
+  const bool receiver = rsp.record.intent.kind == EcMutationKind::Write && !config_.ec_v2_stage_legacy_timing();
+  if (receiver) RETURN_ON_ERROR(clocks.check(rsp.record));
+  EcV2Grants grants;
   for (size_t i = 0; i != 12; ++i) {
     const bool replacement = rsp.record.intent.replacementMask & (1u << i);
     CHECK_RESULT(grant,
@@ -349,9 +445,12 @@ Result<Void> EcV2Coordinator::addMutationGrants(EcV2MutationRsp &rsp) const {
                             storage::EcGrantScope::WriteOperation,
                             rsp.record.intent.operation,
                             replacement ? storage::kEcGrantAllRightsV2
-                                        : static_cast<uint16_t>(storage::EcGrantRightV2::ReadBlock)));
-    rsp.grants[i] = std::move(grant);
+                                        : static_cast<uint16_t>(storage::EcGrantRightV2::ReadBlock),
+                            receiver ? &clocks : nullptr));
+    grants[i] = std::move(grant);
   }
+  if (receiver) RETURN_ON_ERROR(clocks.check(rsp.record));
+  rsp.grants = std::move(grants);
   return Void{};
 }
 Result<Void> EcV2Coordinator::addReadGrants(AcquireEcReadV2Rsp &rsp) const {
@@ -433,7 +532,7 @@ Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueRepairDirect(
       static_cast<uint16_t>((uint32_t{1} << blocks) - 1), now, ttl);
 }
 CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyForPublish(
-    const EcV2MutationRsp &snapshot) {
+    const EcV2MutationRsp &snapshot, const EcStageClocks &clocks) {
   CO_RETURN_ON_ERROR(checkEnabled());
   if (!snapshot.reservation || !snapshot.allocations || snapshot.drain ||
       snapshot.record.state != EcOperationState::Preparing)
@@ -447,6 +546,8 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
                           ? storage::client::EcRequestControl::TransportPolicy::RdmaOnly
                           : storage::client::EcRequestControl::TransportPolicy::TcpOnly;
   std::array<storage::EcCapabilityV2, 12> grants;
+  const bool receiver = !config_.ec_v2_stage_legacy_timing();
+  if (receiver) CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
   // All grants belong to this committed issuance snapshot. Never refresh an
   // individual block's grant while a concurrent T0 may have closed the scope.
   for (size_t i = 0; i != 12; ++i) {
@@ -455,10 +556,12 @@ CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> EcV2Coordinator::verifyFor
                             storage::EcGrantScope::WriteOperation,
                             snapshot.record.intent.operation,
                             static_cast<uint16_t>(storage::EcGrantRightV2::ReadBlock) |
-                                static_cast<uint16_t>(storage::EcGrantRightV2::Seal));
+                                static_cast<uint16_t>(storage::EcGrantRightV2::Seal),
+                            receiver ? &clocks : nullptr);
     CO_RETURN_ON_ERROR(grant);
     grants[i] = std::move(*grant);
   }
+  if (receiver) CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
   EcManifest manifest = snapshot.record.candidate;
   std::array<std::string, 12> bytes;
   std::array<storage::EcCodecShardView, 12> views;

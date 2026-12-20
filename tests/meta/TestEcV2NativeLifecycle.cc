@@ -16,6 +16,7 @@
 #include <future>
 #include <linux/magic.h>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -51,6 +52,7 @@
 #include "fbs/storage/EcAuthorizedV2.h"
 #include "fbs/storage/EcHelperClock.h"
 #include "fbs/storage/EcStageValidationV2.h"
+#include "fbs/storage/EcStageClock.h"
 #include "fdb/FDBKVEngine.h"
 #include "fuse/EcFileMount.h"
 #include "fuse/EcRingIo.h"
@@ -766,7 +768,17 @@ struct FirstAppendGate {
   std::condition_variable changed;
   folly::coro::Baton release;
 };
+struct StageReceiverTrace {
+  Uuid operation = Uuid::zero();
+  std::map<storage::NodeId, size_t> calls;
+  std::vector<storage::EcStageClockSample> samples;
+  std::optional<status_code_t> refuse;
+  std::optional<status_code_t> refuseResult;
+  // Actual RPC entries in method order 40--45, not successful I/O counts.
+  std::array<size_t, 6> receiver{}, legacy{}, unexpected{};
+};
 struct ControlFailure {
+  std::shared_ptr<StageReceiverTrace> stageReceiver;
   std::shared_ptr<ReceiverReadTrace> receiverRead;
   std::shared_ptr<FirstAppendGate> firstAppends;
   std::optional<RmwActionTrace> rmwActions;
@@ -854,6 +866,29 @@ class ControlFailureStorageService : public storage::StorageService {
   ControlFailureStorageService(storage::StorageOperator &op, ControlFailure &fault)
       : StorageService(op),
         fault_(fault) {}
+  CoTryTask<storage::EcStageClockRsp> sampleEcStageClock(serde::CallContext &ctx,
+                                                        const storage::EcStageClockReq &req) {
+    std::shared_ptr<StageReceiverTrace> trace;
+    {
+      std::lock_guard lock(fault_.mutex);
+      trace = fault_.stageReceiver;
+      if (trace) {
+        ++trace->calls[req.nodeId];
+        if (trace->refuse) co_return makeError(*trace->refuse);
+        if (trace->refuseResult) {
+          storage::EcStageClockRsp response;
+          response.result = makeError(*trace->refuseResult);
+          co_return response;
+        }
+      }
+    }
+    auto response = co_await storage::StorageService::sampleEcStageClock(ctx, req);
+    if (trace && response && response->result) {
+      std::lock_guard lock(fault_.mutex);
+      trace->samples.push_back(*response->result);
+    }
+    co_return response;
+  }
   CoTryTask<storage::EcReadbackV2Rsp> readbackEcReplacementV2(serde::CallContext &ctx,
                                                            const storage::EcReadbackV2Req &req) {
     {
@@ -891,6 +926,7 @@ class ControlFailureStorageService : public storage::StorageService {
     co_return response;
   }
   CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::ReadBlock);
     return observeReadBlock(ctx, req, req.grant.claims.scopeKind, req.grant.claims.grantId);
   }
   CoTryTask<storage::EcReadPinChallengeRsp> challengeEcReadPin(serde::CallContext &ctx,
@@ -1034,6 +1070,7 @@ class ControlFailureStorageService : public storage::StorageService {
     co_return response;
   }
   CoTryTask<storage::EcSealStageV2Rsp> sealEcStageV2(serde::CallContext &ctx, const storage::EcSealStageV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::Seal);
     // Count attempts, including rejected seals. Workers carry a combined
     // grant, whereas Meta's verification grant authorizes only Seal.
     {
@@ -1166,6 +1203,7 @@ class ControlFailureStorageService : public storage::StorageService {
     return denied;
   }
   CoTryTask<storage::EcStageV2Rsp> appendEcStageV2(serde::CallContext &ctx, const storage::EcAppendStageV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::Append);
     if (auto denied = rejectCopy(req.request, CopyRefusal::Append)) co_return std::move(*denied);
     auto response = co_await storage::StorageService::appendEcStageV2(ctx, req);
     std::shared_ptr<FirstAppendGate> held;
@@ -1181,6 +1219,7 @@ class ControlFailureStorageService : public storage::StorageService {
     co_return response;
   }
   CoTryTask<storage::EcStageV2Rsp> queryEcStageV2(serde::CallContext &ctx, const storage::EcQueryStageV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::Query);
     auto response = co_await storage::StorageService::queryEcStageV2(ctx, req);
     if (response && !response->result && response->result.error().code() == StorageCode::kChunkMetadataNotFound) {
       std::lock_guard lock(fault_.mutex);
@@ -1190,6 +1229,7 @@ class ControlFailureStorageService : public storage::StorageService {
     co_return response;
   }
   CoTryTask<storage::EcStageV2Rsp> beginEcStageV2(serde::CallContext &ctx, const storage::EcBeginStageV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::Begin);
     if (fault_.rmwClock) {
       std::lock_guard lock(fault_.rmwClock->mutex);
       if (!fault_.rmwClock->firstBegin) fault_.rmwClock->firstBegin = std::chrono::steady_clock::now();
@@ -1330,6 +1370,7 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcStageV2Rsp> reconcileEcStageV2(serde::CallContext &ctx,
                                                       const storage::EcReconcileStageV2Req &req) {
+    noteStageGrant(req.request, req.grant, storage::EcDataMethodV2::Reconcile);
     if (auto denied = rejectCopy(req.request, CopyRefusal::Reconcile)) co_return std::move(*denied);
     decltype(fault_.beforeReconcile) interleave;
     {
@@ -1405,6 +1446,15 @@ class ControlFailureStorageService : public storage::StorageService {
   static auto CollectField(::hf3fs::refl::Rank<>) -> refl::Helper::FieldInfoList<storage::StorageSerde<U>>;
 
  private:
+  void noteStageGrant(const storage::EcFragmentAccessV2 &request,
+                      const storage::EcCapabilityV2 &grant, storage::EcDataMethodV2 method) {
+    std::lock_guard lock(fault_.mutex);
+    if (auto trace = fault_.stageReceiver; trace && trace->operation == request.operationId) {
+      auto &counts = grant.claims.version == storage::kEcReceiverGrantVersion ? trace->receiver
+                      : grant.claims.version == storage::kEcGrantVersionV2 ? trace->legacy : trace->unexpected;
+      ++counts[static_cast<size_t>(method) - static_cast<size_t>(storage::EcDataMethodV2::ReadBlock)];
+    }
+  }
   void noteHelper(const storage::EcHelperHopReq &req, bool clocked) {
     std::lock_guard lock(fault_.mutex);
     if (req.plan.operationId == fault_.observedRepair && req.packet.nextHelper < 10 && req.packet.blockIndex < 16) {
@@ -2615,8 +2665,11 @@ TEST_F(TestEcV2NativeLifecycle, DurableProofResumesAfterActualRevokeAndCoordinat
   Mutation mutation;
   ASSERT_NO_FATAL_FAILURE(prepare(mutation, object, 0, 31));
   ASSERT_NO_FATAL_FAILURE(writeFragments(mutation));
+  auto stageTrace = std::make_shared<StageReceiverTrace>();
+  stageTrace->operation = mutation.begin.operation;
   {
     std::lock_guard lock(controlFault_.mutex);
+    controlFault_.stageReceiver = stageTrace;
     controlFault_.scope = mutation.begin.operation;
     controlFault_.fail = true;
   }
@@ -2644,6 +2697,9 @@ TEST_F(TestEcV2NativeLifecycle, DurableProofResumesAfterActualRevokeAndCoordinat
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_GE(controlFault_.actualRevokes, 1u);
     controlFault_.fail = false;
+    ASSERT_EQ(stageTrace->calls, (std::map<storage::NodeId, size_t>{{storageNode_, 1}}));
+    ASSERT_EQ(stageTrace->samples.size(), 1u);
+    stageTrace->refuse = StatusCode::kNotImplemented;
   }
   // The first target now denies the WriteOperation data scope. Re-reading it
   // would fail; reconstruction must resume from the durable T0 proof instead.
@@ -2656,6 +2712,11 @@ TEST_F(TestEcV2NativeLifecycle, DurableProofResumesAfterActualRevokeAndCoordinat
   ASSERT_OK(published);
   EXPECT_EQ(published->record.state, EcOperationState::Published);
   EXPECT_EQ(published->drain->acknowledgedEndpoints, 12);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(stageTrace->calls, (std::map<storage::NodeId, size_t>{{storageNode_, 1}}));
+    EXPECT_EQ(stageTrace->samples.size(), 1u);
+  }
   auto acquired = blockingWait(metaClient_->acquireEcReadV2(readRequest(object)));
   ASSERT_OK(acquired);
   EXPECT_EQ(acquired->contentSha256, mutation.begin.contentSha256);
@@ -6444,6 +6505,7 @@ TEST_F(TestEcV2NativeHelperPlan, RefusedRepairBeginPreservesTheBaseAndReplaysThe
 }
 
 #include "EcReceiverReadNativeTests.inc"
+#include "EcStageReceiverNativeTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::meta::server

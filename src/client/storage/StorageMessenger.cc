@@ -480,6 +480,12 @@ CoTryTask<EcReadBlockV2Rsp> StorageMessenger::readEcBlockBoundV2(const net::Addr
   co_return co_await callSerdeRpcMethod<EcReadBlockBoundV2Req, EcReadBlockV2Rsp,
       StorageSerde<>::readEcBlockBoundV2<EcFrameSizeContext>>(client_, address, request, options, timestamp, sizes);
 }
+CoTryTask<EcStageClockRsp> StorageMessenger::sampleEcStageClock(const net::Address &address,
+    const EcStageClockReq &request, const net::UserRequestOptions *options,
+    serde::Timestamp *timestamp, serde::RpcCallSizes *sizes) {
+  co_return co_await callSerdeRpcMethod<EcStageClockReq, EcStageClockRsp,
+      StorageSerde<>::sampleEcStageClock<EcFrameSizeContext>>(client_, address, request, options, timestamp, sizes);
+}
 
 CoTryTask<EcStageV2Rsp> StorageMessenger::beginEcStageV2(const net::Address &address,
                                                          const EcBeginStageV2Req &request,

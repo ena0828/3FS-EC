@@ -8,15 +8,19 @@ namespace hf3fs::storage {
 EcReadAuthorizationRuntime::EcReadAuthorizationRuntime(std::shared_ptr<const EcCapabilityKey> key,
                                                        NodeId node,
                                                        uint64_t maximum,
-                                                       Clock clock)
-    : key_(std::move(key)), node_(node), maximum_(maximum), clock_(std::move(clock)) {}
+                                                       Clock clock,
+                                                       uint64_t stageMaximum)
+    : key_(std::move(key)), node_(node), maximum_(maximum), stageMaximum_(stageMaximum), clock_(std::move(clock)) {}
 Result<std::shared_ptr<EcReadAuthorizationRuntime>> EcReadAuthorizationRuntime::create(
-    std::shared_ptr<const EcCapabilityKey> key, NodeId node, uint64_t maximum, Clock clock) {
-  if (!key || node == NodeId{} || !maximum || maximum > kEcReceiverReadMaxLifetimeMicros || !clock)
-    return makeError(StatusCode::kInvalidConfig, "receiver read requires a key, node, clock and bounded lifetime");
+    std::shared_ptr<const EcCapabilityKey> key, NodeId node, uint64_t maximum, Clock clock,
+    std::optional<uint64_t> stageLifetimeMicros) {
+  const auto stageMaximum = stageLifetimeMicros.value_or(maximum);
+  if (!key || node == NodeId{} || !maximum || maximum > kEcReceiverReadMaxLifetimeMicros || !clock ||
+      !stageMaximum || stageMaximum > kEcStageClockMaxMicros)
+    return makeError(StatusCode::kInvalidConfig, "receiver requires a key, node, clock and bounded lifetimes");
   try {
     auto out = std::shared_ptr<EcReadAuthorizationRuntime>(
-        new EcReadAuthorizationRuntime(std::move(key), node, maximum, std::move(clock)));
+        new EcReadAuthorizationRuntime(std::move(key), node, maximum, std::move(clock), stageMaximum));
     std::lock_guard lock(out->mutex_);
     RETURN_ON_ERROR(out->sampleLocked());
     if (out->runtime_.is_nil()) return makeError(StatusCode::kInvalidConfig, "receiver runtime identity is empty");
@@ -92,6 +96,49 @@ Result<uint64_t> EcReadAuthorizationRuntime::remainingMicros(const VerifiedEcRec
   // BOOTTIME was rounded down to microseconds. Reserve its last fractional
   // tick when supplying a duration to a separately timed scope wait.
   return verified.claims().expiresBootMicros - now - 1;
+}
+Result<EcStageClockSample> EcReadAuthorizationRuntime::sampleStageClock(const EcStageClockReq &request) {
+  RETURN_ON_ERROR(validateEcStageClockRequest(request));
+  if (request.nodeId != node_)
+    return makeError(StatusCode::kTokenMismatch, "stage clock sample belongs to another node");
+  std::lock_guard lock(mutex_);
+  CHECK_RESULT(now, sampleLocked());
+  const auto span = std::min(request.lifetimeMicros, stageMaximum_);
+  if (now > std::numeric_limits<uint64_t>::max() - span) {
+    failed_ = true;
+    return makeError(StorageCode::kEcReadClockInvalid);
+  }
+  const EcDataWindow window{runtime_, now, now + span};
+  CHECK_RESULT(sample, signEcStageClockSample(*key_, request, window));
+  // Signing cannot restart the window. Also observe a clock failure during
+  // that work before delivering even this non-authorizing sample.
+  CHECK_RESULT(finished, sampleLocked());
+  if (finished >= window.expiresBootMicros)
+    return makeError(StorageCode::kEcReadReceiverExpired, "stage clock sample expired before delivery");
+  return sample;
+}
+Result<EcGrantTime> EcReadAuthorizationRuntime::sampleGrantTime() {
+  std::lock_guard lock(mutex_);
+  CHECK_RESULT(now, sampleLocked());
+  return EcGrantTime::receiver(runtime_, now);
+}
+Result<Void> EcReadAuthorizationRuntime::recheck(const VerifiedEcGrantV2 &verified) {
+  RETURN_ON_ERROR(remainingMicros(verified));
+  return Void{};
+}
+Result<uint64_t> EcReadAuthorizationRuntime::remainingMicros(const VerifiedEcGrantV2 &verified) {
+  const auto &claims = verified.claims();
+  const auto &window = claims.receiver;
+  if (claims.version != kEcReceiverGrantVersion || claims.nodeId != node_ ||
+      window.expiresBootMicros <= window.issuedBootMicros ||
+      window.expiresBootMicros - window.issuedBootMicros > stageMaximum_)
+    return makeError(StatusCode::kAuthenticationFail, "stage grant exceeds this receiver's window");
+  std::lock_guard lock(mutex_);
+  CHECK_RESULT(now, sampleLocked());
+  RETURN_ON_ERROR(verified.checkLifetime(EcGrantTime::receiver(runtime_, now)));
+  // Match the read-pin wait budget: do not lend the final fractional tick to
+  // a separately timed scope loader, or project BOOTTIME onto a wall clock.
+  return window.expiresBootMicros - now - 1;
 }
 void EcReadAuthorizationRuntime::stop() {
   std::lock_guard lock(mutex_);

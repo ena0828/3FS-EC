@@ -82,7 +82,7 @@ struct EcLocalTargetV2 {
 // Only for a job that owns the exact input already accepted by
 // verifyEcRequestV2. Use the original route version and a fresh local sample.
 Result<Void> recheckEcPlacementV2(const VerifiedEcGrantV2 &, const VersionedChainId &original,
-                                  const EcLocalTargetV2 &, uint64_t nowSeconds);
+                                  const EcLocalTargetV2 &, EcGrantTime time);
 
 // Every overload binds the actual request fields, verified descriptor digest,
 // local instance and exact method right. Read/Append address one complete
@@ -94,32 +94,32 @@ Result<Void> recheckEcPlacementV2(const VerifiedEcGrantV2 &, const VersionedChai
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcReadBlockV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcBeginStageV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcAppendStageV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcQueryStageV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcReconcileStageV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 Result<VerifiedEcGrantV2> verifyEcRequestV2(const EcCapabilityKey &,
                                             const EcSealStageV2Req &,
                                             const EcLocalTargetV2 &,
-                                            uint64_t nowSeconds,
+                                            EcGrantTime time,
                                             uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 
 // Stable protocol-derived staging context, not a caller-selectable wire spec.

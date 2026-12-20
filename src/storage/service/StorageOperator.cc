@@ -63,7 +63,8 @@ Result<Void> StorageOperator::init(uint32_t numberOfDisks) {
   if (auto key = components_.sharedEcCapabilityKey()) {
     CHECK_RESULT(runtime, EcReadAuthorizationRuntime::create(
                               std::move(key), components_.appInfo.nodeId,
-                              config_.ec_receiver_read_max_ttl_seconds() * 1000000));
+                              config_.ec_receiver_read_max_ttl_seconds() * 1000000, ecHelperBootMicros,
+                              config_.ec_receiver_stage_max_ttl_seconds() * 1000000));
     ecReadAuthorization_ = std::move(runtime);
   }
   RETURN_ON_ERROR(initEcScopeControl());

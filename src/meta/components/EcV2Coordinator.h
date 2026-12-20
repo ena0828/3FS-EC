@@ -7,12 +7,30 @@
 #include "client/storage/EcRequestControl.h"
 #include "client/storage/StorageClient.h"
 #include "fbs/meta/Service.h"
+#include "fbs/storage/EcStageClock.h"
 #include "meta/base/Config.h"
 #include "meta/components/EcDrainExchange.h"
 #include "meta/components/EcV2RepairIssuer.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
 namespace hf3fs::meta::server {
+// Non-serializable, request-local observations. The original write transaction
+// is still authoritative for every grant binding and every decision to issue.
+class EcStageClocks {
+ public:
+  Result<Void> check(const EcOperationRecord &) const;
+  const storage::VerifiedEcStageClock *find(storage::NodeId node) const;
+
+ private:
+  friend class EcV2Coordinator;
+  EcMutationIntent intent_;
+  EcOwner owner_;
+  uint64_t started_ = 0;
+  uint64_t lifetime_ = 0;
+  SteadyTime admissionDeadline_ = SteadyTime::max();
+  std::vector<storage::VerifiedEcStageClock> samples_;
+};
+
 class EcV2Coordinator {
  public:
   EcV2Coordinator(const Config &,
@@ -44,7 +62,9 @@ class EcV2Coordinator {
   // Caller must first commit checkIssuanceOpen in the same transaction that
   // checked owner/ACL and loaded these fixed records. Late delivery after T0
   // cannot reopen the corresponding irreversible Storage deny.
-  Result<Void> addMutationGrants(EcV2MutationRsp &) const;
+  CoTryTask<EcStageClocks> sampleStageClocks(const EcV2MutationRsp &,
+                                             SteadyTime admissionDeadline = SteadyTime::max()) const;
+  Result<Void> addMutationGrants(EcV2MutationRsp &, const EcStageClocks & = {}) const;
   Result<Void> addReadGrants(AcquireEcReadV2Rsp &) const;
   Result<uint64_t> receiverReadLifetimeMicros() const;
   Result<Void> checkReadChallenges(const EcReceiverReadDescriptor &,
@@ -63,7 +83,8 @@ class EcV2Coordinator {
   Result<storage::EcHelperDirectDelegation> issueRepairDirect(
       const EcV2RepairPlanRecord &, std::array<storage::EcCapabilityV2, 2>,
       std::array<storage::EcCapabilityV2, 2>) const;
-  CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> verifyForPublish(const EcV2MutationRsp &);
+  CoTryTask<std::shared_ptr<const EcV2PublishEvidence>> verifyForPublish(const EcV2MutationRsp &,
+                                                                        const EcStageClocks &);
   CoTryTask<std::optional<EcVerifiedDrainAck>> observeDrain(const EcV2DrainRecord &,
                                                             size_t index,
                                                             storage::EcScopeControlAction,
@@ -75,7 +96,8 @@ class EcV2Coordinator {
                                              const EcOwner &,
                                              storage::EcGrantScope,
                                              const Uuid &,
-                                             uint16_t rights) const;
+                                             uint16_t rights,
+                                             const EcStageClocks *clocks = nullptr) const;
   const Config &config_;
   std::shared_ptr<client::ICommonMgmtdClient> mgmtd_;
   std::shared_ptr<storage::client::StorageClient> storage_;

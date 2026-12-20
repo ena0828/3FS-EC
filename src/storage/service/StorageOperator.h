@@ -26,6 +26,7 @@
 #include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcStageClock.h"
 #include "fbs/storage/EcReceiverReadRpc.h"
 #include "storage/aio/AioReadWorker.h"
 #include "storage/ec_gc/EcGcExecutor.h"
@@ -65,6 +66,8 @@ class StorageOperator {
     CONFIG_ITEM(allow_unsafe_ec_fragment_rpc_for_testing, false);
     CONFIG_ITEM(ec_capability_key_file, Path{});
     CONFIG_ITEM(ec_receiver_read_max_ttl_seconds, uint64_t{kEcGrantDefaultTtlSeconds},
+                [](auto value) { return value > 0 && value <= kEcGrantMaxTtlSeconds; });
+    CONFIG_ITEM(ec_receiver_stage_max_ttl_seconds, uint64_t{kEcGrantDefaultTtlSeconds},
                 [](auto value) { return value > 0 && value <= kEcGrantMaxTtlSeconds; });
     CONFIG_ITEM(enable_ec_rmw, false);
     CONFIG_ITEM(ec_rmw_key_file, Path{});
@@ -177,6 +180,7 @@ class StorageOperator {
   CoTryTask<EcReadBlockV2Rsp> readEcBlockBoundV2(const EcReadBlockBoundV2Req &request);
   CoTryTask<EcReadbackV2Rsp> readbackEcReplacementV2(const EcReadbackV2Req &request);
   CoTryTask<EcStageV2Rsp> beginEcStageV2(const EcBeginStageV2Req &request);
+  CoTryTask<EcStageClockRsp> sampleEcStageClock(const EcStageClockReq &request);
   CoTryTask<EcStageV2Rsp> appendEcStageV2(const EcAppendStageV2Req &request);
   CoTryTask<EcStageV2Rsp> queryEcStageV2(const EcQueryStageV2Req &request);
   CoTryTask<EcStageV2Rsp> reconcileEcStageV2(const EcReconcileStageV2Req &request);
@@ -287,6 +291,9 @@ class StorageOperator {
     EcStageResult result;
     EcFragmentReceiptV2 receipt;
     uint32_t blockIndex;
+    // Readback measures the returned block after the worker's postcheck. Keep
+    // the verified immutable receiver grant for its final delivery check.
+    std::optional<VerifiedEcGrantV2> receiverGrant = std::nullopt;
   };
   template <typename Request>
   CoTryTask<EcStageExecution> executeEcStageV2(const Request &, EcStageOperation);

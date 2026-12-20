@@ -120,7 +120,7 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
         req_(req) {}
   std::string_view name() const override { return "ecV2Lifecycle"; }
   flat::Uid user() const override { return req_.user.uid; }
-  bool isReadOnly() override { return req_.phase == EcV2Phase::Get; }
+  bool isReadOnly() override { return req_.phase == EcV2Phase::Get || req_.phase == EcV2Phase::InspectStage; }
   CoTryTask<EcV2PhaseRsp> run(IReadWriteTransaction &txn) override {
     CO_RETURN_ON_ERROR(req_.valid());
     CO_RETURN_ON_ERROR(checkConfiguration(config()));
@@ -226,6 +226,18 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
       CO_RETURN_ON_ERROR(current);
       CO_RETURN_ON_ERROR(checkOwner(req_, current->owner));
       switch (req_.phase) {
+        case EcV2Phase::InspectStage: {
+          // Internal lookahead with WRITE permission. Read only the node set
+          // and whether T0 already exists. Never make an issuance write or
+          // hold an FDB transaction while waiting for receiver samples.
+          auto closing = co_await EcV2DrainCatalog::get(
+              txn, req_.object, storage::EcGrantScope::WriteOperation, req_.operation, owner);
+          CO_RETURN_ON_ERROR(closing);
+          EcV2PhaseRsp rsp;
+          rsp.mutation.record = std::move(*current);
+          rsp.drain = std::move(*closing);
+          co_return rsp;
+        }
         case EcV2Phase::PrepareRepair:
         case EcV2Phase::PrepareRepairDirect: {
           const auto delivery = req_.phase == EcV2Phase::PrepareRepairDirect

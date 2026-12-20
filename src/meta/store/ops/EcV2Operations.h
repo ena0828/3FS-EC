@@ -13,6 +13,7 @@ enum class EcV2Phase {
   Bind,
   Get,
   PreparePublish,
+  InspectStage,
   StartPublish,
   StartCancel,
   RecordAck,

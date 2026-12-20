@@ -7,7 +7,11 @@
 namespace hf3fs::storage {
 
 inline constexpr uint16_t kEcGrantVersionV2 = 2;
+// Only the data grant changes version. Methods, fragment requests, receipts
+// and the persistent stage identity keep their existing versions.
+inline constexpr uint16_t kEcReceiverGrantVersion = 3;
 inline constexpr size_t kEcGrantCanonicalBytesV2 = 256;
+inline constexpr size_t kEcReceiverGrantBytes = kEcGrantCanonicalBytesV2 + 16;
 inline constexpr size_t kEcIntegrityCanonicalBytesV2 = 706;
 
 enum class EcGrantRightV2 : uint16_t {
@@ -42,17 +46,42 @@ struct EcGrantBindingV2 {
   Uuid scopeId = Uuid::zero();
 };
 
+struct EcDataWindow {
+  Uuid runtime = Uuid::zero();
+  uint64_t issuedBootMicros = 0;
+  uint64_t expiresBootMicros = 0;
+  bool operator==(const EcDataWindow &) const = default;
+};
+
+// A legacy integer always means wall seconds. Even an empty runtime in a
+// receiver sample cannot implicitly select the legacy verifier.
+struct EcGrantTime {
+  EcGrantTime(uint64_t wallSeconds) : now(wallSeconds) {}
+  static EcGrantTime receiver(const Uuid &runtime, uint64_t bootMicros) {
+    EcGrantTime t(bootMicros);
+    t.runtime = runtime;
+    t.isReceiver = true;
+    return t;
+  }
+  uint64_t now;
+  Uuid runtime = Uuid::zero();
+  bool isReceiver = false;
+};
+
 struct EcGrantClaimsV2 : EcGrantBindingV2 {
   uint16_t version = kEcGrantVersionV2;
   uint16_t rights = 0;
   Uuid grantId = Uuid::zero();
   uint64_t issuedAtSeconds = 0;
   uint64_t expiresAtSeconds = 0;
+  EcDataWindow receiver;
 };
+bool ecValidDataGrantTime(const EcGrantClaimsV2 &);
 
 namespace ec_authorization_v2_detail {
 struct Access;
 std::array<uint8_t, kEcGrantCanonicalBytesV2> encodeClaims(const EcGrantClaimsV2 &claims);
+std::array<uint8_t, kEcReceiverGrantBytes> encodeReceiverClaims(const EcGrantClaimsV2 &claims);
 Result<EcGrantClaimsV2> decodeClaims(std::string_view bytes);
 }  // namespace ec_authorization_v2_detail
 
@@ -71,7 +100,7 @@ Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
                                           const EcCapabilityV2 &grant,
                                           const EcGrantBindingV2 &expected,
                                           EcGrantRightV2 requiredRight,
-                                          uint64_t nowSeconds,
+                                          EcGrantTime time,
                                           uint64_t maxTtlSeconds = kEcGrantMaxTtlSeconds);
 
 // A successful check at one instant, not a renewable authority or drain proof.
@@ -85,14 +114,14 @@ class VerifiedEcGrantV2 {
   EcGrantRightV2 right() const { return right_; }
   // Only a lifetime check on the original, immutable claims. A queued job
   // must independently recheck its key, local route, target and admission.
-  Result<Void> checkLifetime(uint64_t nowSeconds) const;
+  Result<Void> checkLifetime(EcGrantTime time) const;
 
  private:
   friend Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &,
                                                    const EcCapabilityV2 &,
                                                    const EcGrantBindingV2 &,
                                                    EcGrantRightV2,
-                                                   uint64_t,
+                                                   EcGrantTime,
                                                    uint64_t);
   VerifiedEcGrantV2(EcGrantClaimsV2 claims, EcGrantRightV2 right)
       : claims_(std::move(claims)),
@@ -122,10 +151,15 @@ template <>
 struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcCapabilityV2> {
   static void serialize(const storage::EcCapabilityV2 &grant, auto &out) {
     if constexpr (requires { typename std::decay_t<decltype(out)>::is_binary_out; }) {
-      const auto claims = storage::ec_authorization_v2_detail::encodeClaims(grant.claims);
       out.arrayBegin();
       serde::serialize(grant.signature_, out);
-      serde::serialize(std::string_view(reinterpret_cast<const char *>(claims.data()), claims.size()), out);
+      const auto write = [&](const auto &claims) {
+        serde::serialize(std::string_view(reinterpret_cast<const char *>(claims.data()), claims.size()), out);
+      };
+      if (grant.claims.version == storage::kEcReceiverGrantVersion)
+        write(storage::ec_authorization_v2_detail::encodeReceiverClaims(grant.claims));
+      else
+        write(storage::ec_authorization_v2_detail::encodeClaims(grant.claims));
       out.arrayEnd(2);
     } else {
       serde::serialize(grant.serdeToReadable(), out);

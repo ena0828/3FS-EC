@@ -499,3 +499,504 @@ TEST_F(TestEcStageService, ScopeRevocationBetweenRefusalAndRetryPreventsBegin) {
   query.integrity = request.integrity;
   ASSERT_ERROR(storage->executeEcStage(query), StorageCode::kChunkMetadataNotFound);
 }
+
+// Real Storage TCP/Serde, scope admission, worker and Rust engine. This issuer
+// replaces Meta only at the signing boundary; it does not simulate or certify
+// the independent Meta issuance transaction.
+class TestEcStageReceiverService : public TestEcStageService {
+ protected:
+  static constexpr uint64_t kBoot = 10'000'000;
+  static constexpr uint64_t kLifetime = 1'000'000;
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(TestEcStageService::SetUp());
+    ASSERT_OK(install([clock = boot_] { return std::optional<uint64_t>{clock->load()}; }));
+    StorageEcStageAuthorizationTestAccess::clock(components_->storageOperator, [calls = wallCalls_] {
+      ++*calls;
+      return uint64_t{0};
+    });
+  }
+  Result<Void> install(EcReadAuthorizationRuntime::Clock clock) {
+    CHECK_RESULT(runtime, EcReadAuthorizationRuntime::create(components_->sharedEcCapabilityKey(), nodeId_,
+                                                            kLifetime, std::move(clock)));
+    runtime_ = std::move(runtime);
+    StorageEcStageAuthorizationTestAccess::receiverRuntime(components_->storageOperator, runtime_);
+    return Void{};
+  }
+  client::EcRequestControl control(std::chrono::milliseconds duration = std::chrono::seconds(5)) const {
+    return {std::chrono::steady_clock::now() + duration, {}, client::EcRequestControl::TransportPolicy::TcpOnly};
+  }
+  EcStageClockReq sampleRequest() const { return {nodeId_, Uuid::random(), kLifetime}; }
+  Result<EcGrantBindingV2> binding(const EcFragmentAccessV2 &request) const {
+    EcGrantBindingV2 value;
+    std::copy(instance_.engine.begin(), instance_.engine.end(), value.engineUuid.data);
+    std::copy(instance_.incarnation.begin(), instance_.incarnation.end(), value.targetIncarnation.data);
+    value.identity = request.identity;
+    value.fragmentOperationId = request.operationId;
+    value.chainId = request.vChainId.chainId;
+    value.targetId = request.targetId;
+    value.nodeId = nodeId_;
+    value.expectedLength = request.integrity.wholeLength;
+    value.expectedCrc32c = request.integrity.wholeCrc32c;
+    CHECK_RESULT(digest, digestEcIntegrityV2(request.identity, request.integrity));
+    value.integrityDigest = digest;
+    value.ownerUid = flat::Uid{1234};
+    value.clientNamespace = Uuid::from(155, 66);
+    value.scopeObject = request.identity.object;
+    value.scopeKind = EcGrantScope::WriteOperation;
+    value.scopeId = request.operationId;
+    return value;
+  }
+  Result<EcCapabilityV2> issue(const EcFragmentAccessV2 &request, uint16_t rights = kEcGrantAllRightsV2) {
+    auto query = sampleRequest();
+    CHECK_RESULT(sample, blockingWait(client_->sampleEcStageClockControlled(query, control())));
+    CHECK_RESULT(verified, verifyEcStageClockSample(*signingKey_, sample, query));
+    CHECK_RESULT(bound, binding(request));
+    return signEcStageGrant(*signingKey_, verified, bound, rights, kEcGrantMaxTtlSeconds);
+  }
+  EcScopeBinding scopeBinding(const EcGrantBindingV2 &value) const {
+    EcScopeBinding out{};
+    out.target = instance_;
+    out.kind = 2;
+    std::copy_n(value.scopeObject.data, 16, out.object.begin());
+    std::copy_n(value.scopeId.data, 16, out.scope.begin());
+    std::copy_n(value.clientNamespace.data, 16, out.client_namespace.begin());
+    out.owner_uid = value.ownerUid;
+    return out;
+  }
+  std::shared_ptr<std::atomic<uint64_t>> boot_ = std::make_shared<std::atomic<uint64_t>>(kBoot);
+  std::shared_ptr<std::atomic<size_t>> wallCalls_ = std::make_shared<std::atomic<size_t>>(0);
+  std::shared_ptr<EcReadAuthorizationRuntime> runtime_;
+};
+
+TEST_F(TestEcStageReceiverService, OwnedSampleAndAllStageMethodsUseReceiverTimeOverRealTcp) {
+  std::string bytes;
+  const auto request = access(65543, 155001, bytes);
+  auto bound = binding(request);
+  ASSERT_OK(bound);
+  auto target = components_->targetMap.getByTargetId(targetId_);
+  ASSERT_OK(target);
+  auto scope = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(scope);
+  const auto scopeId = scopeBinding(*bound);
+  ASSERT_FALSE(scope->first->tryAdmit(scopeId));
+  auto query = sampleRequest();
+  const auto original = query;
+  auto task = client_->sampleEcStageClockControlled(query, control());
+  // The public const& API must own the original before returning its lazy task.
+  query.nodeId = NodeId{999};
+  query.nonce = Uuid::random();
+  query.lifetimeMicros = 0;
+  auto sample = blockingWait(std::move(task));
+  ASSERT_OK(sample);
+  ASSERT_OK(validateEcStageClockSample(*sample, original));
+  ASSERT_FALSE(scope->first->tryAdmit(scopeId));
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_EQ(replyDrop_.stageClockRequests.size(), 1u);
+    EXPECT_TRUE(serde::equals(replyDrop_.stageClockRequests.front(), original));
+  }
+  auto verified = verifyEcStageClockSample(*signingKey_, *sample, original);
+  ASSERT_OK(verified);
+  auto writer = signEcStageGrant(*signingKey_, *verified, *bound, kEcGrantAllRightsV2, kEcGrantMaxTtlSeconds);
+  ASSERT_OK(writer);
+  auto reader = signEcStageGrant(*signingKey_, *verified, *bound, uint16_t(EcGrantRightV2::ReadBlock),
+                                 kEcGrantMaxTtlSeconds);
+  ASSERT_OK(reader);
+  EXPECT_EQ(writer->claims.version, kEcReceiverGrantVersion);
+  EXPECT_EQ(writer->claims.issuedAtSeconds, 0u);
+  EXPECT_EQ(writer->claims.expiresAtSeconds, 0u);
+  auto begun = blockingWait(client_->beginEcStageV2Controlled({request, *writer}, control()));
+  ASSERT_OK(begun);
+  EXPECT_EQ(begun->receipt.version, kEcGrantVersionV2);
+  EXPECT_EQ(begun->prefixBytes, 0u);
+  for (uint32_t block = 0; block != request.integrity.blockCount; ++block) {
+    EcAppendStageV2Req append;
+    append.request = request;
+    append.blockIndex = block;
+    append.payload.data = bytes.substr(size_t(block) * kEcIntegrityBlockBytes, kEcIntegrityBlockBytes);
+    append.grant = *writer;
+    ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(append, control())));
+  }
+  auto queried = blockingWait(client_->queryEcStageV2Controlled({request, *writer}, control()));
+  ASSERT_OK(queried);
+  EXPECT_EQ(queried->prefixBytes, bytes.size());
+  auto reconciled = blockingWait(client_->reconcileEcStageV2Controlled({request, *writer}, control()));
+  ASSERT_OK(reconciled);
+  EXPECT_FALSE(reconciled->pendingBlock || reconciled->needsReconcile);
+  EXPECT_EQ(reconciled->prefixBytes, bytes.size());
+  auto sealed = blockingWait(client_->sealEcStageV2Controlled({request, *writer}, control()));
+  ASSERT_OK(sealed);
+  ASSERT_OK(validateEcReceiptV2(*sealed, request, writer->claims));
+  std::string restored;
+  for (uint32_t block = 0; block != request.integrity.blockCount; ++block) {
+    auto read = blockingWait(client_->readEcBlockV2Controlled({request, block, *reader}, control()));
+    ASSERT_OK(read);
+    restored += read->payload.data;
+  }
+  EXPECT_EQ(restored, bytes);
+  EcReadbackV2Req readback{request, *reader};
+  auto measured = blockingWait(client_->readbackEcReplacementV2Controlled(readback, control()));
+  ASSERT_OK(measured);
+  ASSERT_OK(validateEcReadbackV2(*measured, readback));
+  EXPECT_EQ(measured->blocks, request.integrity.blocks);
+  EXPECT_EQ(wallCalls_->load(), 0u);
+  EXPECT_EQ(receiverReadAvailableBudget(components_->storageOperator), fragmentAdmissionLimit());
+  RecordProperty("receiver_stage_path", "real TCP sample, Begin/Append/Query/Reconcile/Seal/ReadBlock/readback; no Meta transaction claim");
+}
+
+TEST_F(TestEcStageReceiverService, SampleControlBoundsBothAdmissionQueuesWithoutDispatch) {
+  using namespace std::chrono_literals;
+  const auto request = sampleRequest();
+  checkEcAdmissionDeadlines(*mgmtd_->asCommon(), smallClient, [&](const auto &queued, auto timeout) {
+    timeout(queued->sampleEcStageClockControlled(request, control(120ms)));
+    CancellationSource cancelled;
+    cancelled.requestCancellation();
+    auto denied = control();
+    denied.cancellation = cancelled.getToken();
+    ASSERT_ERROR(blockingWait(queued->sampleEcStageClockControlled(request, denied)),
+                 StorageClientCode::kRequestCanceled);
+  });
+  auto unsupported = control();
+  unsupported.workerWindow = client::EcWorkerWindow{1, UINT64_MAX};
+  ASSERT_ERROR(blockingWait(client_->sampleEcStageClockControlled(request, unsupported)), StatusCode::kInvalidArg);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.stageClockCalls, 0u);
+  }
+  ASSERT_OK(blockingWait(client_->sampleEcStageClockControlled(request, control())));
+  EXPECT_EQ(wallCalls_->load(), 0u);
+}
+
+TEST_F(TestEcStageReceiverService, NewGrantDoesNotRetryALegacyActivationReplyOrReadWallTime) {
+  using namespace std::chrono_literals;
+  std::string bytes;
+  const auto request = access(4097, 155002, bytes);
+  auto token = issue(request);
+  ASSERT_OK(token);
+  auto mixed = control();
+  mixed.workerWindow = client::EcWorkerWindow{1, UINT64_MAX};
+  ASSERT_ERROR(blockingWait(client_->beginEcStageV2Controlled({request, *token}, mixed)), StatusCode::kInvalidArg);
+  boot_->store(kBoot + kLifetime);
+  size_t actualRejections = 0;
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(replyDrop_.beginCalls, 0u);
+    replyDrop_.observeBegin = [&](const auto &, auto &reply, auto &) {
+      if (!reply.result && reply.result.error().code() == StatusCode::kAuthenticationFail) {
+        ++actualRejections;
+        // Fault only after the real receiver rejected the expired authority.
+        reply.result = makeError(ecGrantDelayHint(3ms));
+      }
+    };
+  }
+  SCOPE_EXIT { std::lock_guard lock(replyDrop_.mutex); replyDrop_.observeBegin = {}; };
+  ASSERT_ERROR(blockingWait(client_->beginEcStageV2Controlled({request, *token}, control())),
+               StorageCode::kEcGrantAwaitingActivation);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    EXPECT_EQ(actualRejections, 1u);
+    EXPECT_EQ(replyDrop_.beginCalls, 1u);
+  }
+  EXPECT_EQ(wallCalls_->load(), 0u);
+}
+
+TEST_F(TestEcStageReceiverService, AppendClockFaultsAtActualWorkerBoundariesPreserveRecoverableState) {
+  enum class Boundary { BeforeScope, AfterScope, BeforeData, BeforeDelivery };
+  enum class Fault { Expired, Failed, Backwards };
+  struct Probe {
+    std::atomic<bool> armed{false}, returned{false}, data{false}, cut{false};
+    size_t admission = 0;
+    Boundary boundary;
+    Fault fault;
+  };
+  auto &op = components_->storageOperator;
+  uint64_t index = 155010;
+  for (const auto boundary : {Boundary::BeforeScope, Boundary::AfterScope, Boundary::BeforeData,
+                              Boundary::BeforeDelivery}) {
+    for (const auto fault : {Fault::Expired, Fault::Failed, Fault::Backwards}) {
+      SCOPED_TRACE(::testing::Message() << "boundary=" << int(boundary) << " fault=" << int(fault));
+      auto probe = std::make_shared<Probe>();
+      probe->boundary = boundary;
+      probe->fault = fault;
+      // The runtime serializes its clock callback. No gate is held in that
+      // mutex, and no callback runs after the joined RPC returns below.
+      ASSERT_OK(install([probe, &op]() -> std::optional<uint64_t> {
+        if (!probe->armed) return kBoot;
+        if (!probe->cut) {
+          const bool worker = StorageEcStageAuthorizationTestAccess::onUpdateWorker(op);
+          if (worker && !probe->returned) {
+            ++probe->admission;
+            probe->cut = (probe->boundary == Boundary::BeforeScope && probe->admission == 1) ||
+                         (probe->boundary == Boundary::AfterScope && probe->admission == 3);
+          } else if (worker) {
+            probe->data = true;
+            probe->cut = probe->boundary == Boundary::BeforeData;
+          } else if (probe->admission) {
+            probe->returned = true;
+            probe->cut = probe->data && probe->boundary == Boundary::BeforeDelivery;
+          }
+        }
+        if (!probe->cut) return kBoot;
+        if (probe->fault == Fault::Failed) return std::nullopt;
+        return probe->fault == Fault::Backwards ? kBoot - 1 : kBoot + kLifetime;
+      }));
+      std::string bytes;
+      const auto request = access(4097, index++, bytes);
+      auto token = issue(request);
+      ASSERT_OK(token);
+      ASSERT_OK(blockingWait(client_->beginEcStageV2Controlled({request, *token}, control())));
+      EcAppendStageV2Req append;
+      append.request = request;
+      append.grant = *token;
+      append.payload.data = bytes;
+      probe->armed = true;
+      auto result = blockingWait(client_->appendEcStageV2Controlled(append, control()));
+      const auto clockError = fault == Fault::Expired ? StatusCode::kAuthenticationFail
+                                                     : StorageCode::kEcReadClockInvalid;
+      ASSERT_ERROR(result, boundary == Boundary::BeforeDelivery ? StorageCode::kEcSealOutcomeUnknown : clockError);
+      EXPECT_TRUE(probe->cut.load());
+      if (boundary == Boundary::BeforeDelivery) EXPECT_TRUE(probe->data && probe->returned);
+      EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+      if (fault != Fault::Expired) {
+        // Returning a healthy sample cannot resurrect a runtime whose clock failed.
+        probe->armed = false;
+        ASSERT_ERROR(blockingWait(client_->sampleEcStageClockControlled(sampleRequest(), control())),
+                     StorageCode::kEcReadClockInvalid);
+      }
+      ASSERT_OK(install([] { return std::optional<uint64_t>{kBoot}; }));
+      ASSERT_ERROR(blockingWait(client_->queryEcStageV2Controlled({request, *token}, control())),
+                   StatusCode::kAuthenticationFail);
+      auto recoveredGrant = issue(request);
+      ASSERT_OK(recoveredGrant);
+      auto recovered = blockingWait(client_->reconcileEcStageV2Controlled({request, *recoveredGrant}, control()));
+      ASSERT_OK(recovered);
+      EXPECT_FALSE(recovered->pendingBlock || recovered->needsReconcile);
+      EXPECT_EQ(recovered->prefixBytes, boundary == Boundary::BeforeDelivery ? bytes.size() : 0u);
+      append.grant = *recoveredGrant;
+      // The same allocation/block is safe to resume, including the Append
+      // whose success was withheld only at the final authorization boundary.
+      ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(append, control())));
+      auto sealed = blockingWait(client_->sealEcStageV2Controlled({request, *recoveredGrant}, control()));
+      ASSERT_OK(sealed);
+      auto read = blockingWait(client_->readEcBlockV2Controlled({request, 0, *recoveredGrant}, control()));
+      ASSERT_OK(read);
+      EXPECT_EQ(read->payload.data, bytes);
+      auto target = components_->targetMap.getByTargetId(targetId_);
+      ASSERT_OK(target);
+      auto scope = (*target)->storageTarget->ecScopeState();
+      ASSERT_OK(scope);
+      EcScopeRevocation revoke{};
+      revoke.binding = scopeBinding(recoveredGrant->claims);
+      std::copy_n(Uuid::random().data, 16, revoke.id.begin());
+      revoke.endpoint_set_digest.fill(0x55);
+      auto drained = scope->first->revoke(revoke);
+      ASSERT_OK(drained);
+      EXPECT_TRUE(drained->durable && drained->drained);
+      EXPECT_EQ(drained->inflight, 0u);
+    }
+  }
+  EXPECT_EQ(wallCalls_->load(), 0u);
+  RecordProperty("receiver_clock_boundaries", "12 real TCP Append trials; admission before/after scope preparation, worker I/O entry and result handoff");
+}
+
+TEST_F(TestEcStageReceiverService, StopClosesSamplingAndJoinsAnActuallyQueuedBegin) {
+  using namespace std::chrono_literals;
+  std::string bytes;
+  const auto request = access(4097, 155030, bytes);
+  auto token = issue(request);
+  ASSERT_OK(token);
+  auto target = components_->targetMap.getByTargetId(targetId_);
+  ASSERT_OK(target);
+  auto scope = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(scope);
+  auto &op = components_->storageOperator;
+  auto &worker = StorageEcStageAuthorizationTestAccess::worker(op);
+  ReceiverReadWorkerBlockade blockade(worker, (*target)->storageTarget, scope->first, scopeBinding(token->claims),
+                                     config_.storage().write_worker().num_threads());
+  ASSERT_OK(blockade.start());
+  ASSERT_TRUE(blockade.entered());
+  auto pending = std::async(std::launch::async, [&] {
+    return blockingWait(client_->beginEcStageV2Controlled({request, *token}, control(30s)));
+  });
+  std::future<Result<Void>> stopped;
+  SCOPE_EXIT {
+    blockade.finish();
+    if (pending.valid()) pending.wait();
+    if (stopped.valid()) {
+      auto result = stopped.get();
+      EXPECT_TRUE(result) << result.error().describe();
+      if (result) operatorInitialized_ = false;
+    }
+  };
+  ASSERT_TRUE(receiverReadQueueReaches(op, 1));
+  stopped = std::async(std::launch::async, [&] { return op.stopAndJoin(); });
+  bool closed = false;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto candidate = worker.acquireEcSession();
+    if (!candidate) {
+      ASSERT_ERROR(candidate, StorageClientCode::kResourceBusy);
+      closed = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  ASSERT_TRUE(closed);
+  ASSERT_ERROR(blockingWait(client_->sampleEcStageClockControlled(sampleRequest(), control())),
+               StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(pending.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(stopped.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(StorageEcStageAuthorizationTestAccess::queued(op, 0), 1u);
+  blockade.finish();
+  EXPECT_EQ(blockade.completed(), config_.storage().write_worker().num_threads());
+  ASSERT_EQ(pending.wait_for(5s), std::future_status::ready);
+  ASSERT_ERROR(pending.get(), StorageClientCode::kRequestCanceled);
+  ASSERT_EQ(stopped.wait_for(5s), std::future_status::ready);
+  ASSERT_OK(stopped.get());
+  operatorInitialized_ = false;
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  EXPECT_EQ(wallCalls_->load(), 0u);
+}
+
+TEST_F(TestEcStageReceiverService, LostSealReplyRemainsUnknownAndFreshGrantRecoversTheSameAllocation) {
+  std::string bytes;
+  const auto request = access(4097, 155031, bytes);
+  auto token = issue(request);
+  ASSERT_OK(token);
+  ASSERT_OK(blockingWait(client_->beginEcStageV2Controlled({request, *token}, control())));
+  EcAppendStageV2Req append;
+  append.request = request;
+  append.grant = *token;
+  append.payload.data = bytes;
+  ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(append, control())));
+  replyDrop_.arm(request);
+  ASSERT_ERROR(blockingWait(client_->sealEcStageV2Controlled({request, *token}, control())),
+               StorageCode::kEcSealOutcomeUnknown);
+  const auto dropped = replyDrop_.snapshot();
+  ASSERT_TRUE(dropped.droppedReceipt);
+  ASSERT_EQ(dropped.sealCalls, 1u);
+  ASSERT_OK(validateEcReceiptV2(*dropped.droppedReceipt, request, token->claims));
+  boot_->store(kBoot + kLifetime);
+  ASSERT_ERROR(blockingWait(client_->queryEcStageV2Controlled({request, *token}, control())),
+               StatusCode::kAuthenticationFail);
+  auto renewed = issue(request);
+  ASSERT_OK(renewed);
+  EXPECT_NE(renewed->claims.grantId, token->claims.grantId);
+  EXPECT_EQ(renewed->claims.receiver.runtime, token->claims.receiver.runtime);
+  auto observed = blockingWait(client_->queryEcStageV2Controlled({request, *renewed}, control()));
+  ASSERT_OK(observed);
+  EXPECT_EQ(observed->state, 2u);
+  EXPECT_EQ(observed->prefixBytes, bytes.size());
+  auto retried = blockingWait(client_->sealEcStageV2Controlled({request, *renewed}, control()));
+  ASSERT_OK(retried);
+  EXPECT_TRUE(serde::equals(*retried, *dropped.droppedReceipt));
+  auto reader = issue(request, uint16_t(EcGrantRightV2::ReadBlock));
+  ASSERT_OK(reader);
+  EcReadbackV2Req readback{request, *reader};
+  auto measured = blockingWait(client_->readbackEcReplacementV2Controlled(readback, control()));
+  ASSERT_OK(measured);
+  ASSERT_OK(validateEcReadbackV2(*measured, readback));
+  EXPECT_EQ(wallCalls_->load(), 0u);
+  RecordProperty("recovery", "actual Rust Seal success followed by lost TCP reply; same allocation, expired old grant, fresh test-issued grant and readback");
+}
+
+TEST_F(TestEcStageReceiverService, CancelledSampleJoinsItsSentNativeWaiterBeforeReturning) {
+  using namespace std::chrono_literals;
+  auto delay = std::make_shared<StageReplyDropState::ReadDelay>();
+  auto entered = delay->entered.get_future();
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.delayedStageClock = delay;
+  }
+  CancellationSource cancelled;
+  auto budget = control(30s);
+  budget.cancellation = cancelled.getToken();
+  const auto request = sampleRequest();
+  auto pending = std::async(std::launch::async, [&] {
+    return blockingWait(client_->sampleEcStageClockControlled(request, budget));
+  });
+  SCOPE_EXIT {
+    delay->unblock();
+    if (pending.valid()) pending.wait();
+    std::lock_guard lock(replyDrop_.mutex);
+    replyDrop_.delayedStageClock.reset();
+  };
+  // The hook is entered only after the real Storage runtime produced a valid
+  // sample. The original TCP Waiter still owns the request and response frame.
+  ASSERT_EQ(entered.wait_for(5s), std::future_status::ready);
+  cancelled.requestCancellation();
+  EXPECT_EQ(pending.wait_for(20ms), std::future_status::timeout);
+  {
+    std::lock_guard lock(replyDrop_.mutex);
+    ASSERT_EQ(replyDrop_.stageClockCalls, 1u);
+    ASSERT_EQ(replyDrop_.stageClockRequests.size(), 1u);
+    EXPECT_TRUE(serde::equals(replyDrop_.stageClockRequests.front(), request));
+  }
+  delay->unblock();
+  ASSERT_EQ(pending.wait_for(5s), std::future_status::ready);
+  ASSERT_ERROR(pending.get(), StorageClientCode::kRequestCanceled);
+  // A cancelled call has released both SDK admission permits after the join.
+  ASSERT_OK(blockingWait(client_->sampleEcStageClockControlled(sampleRequest(), control())));
+  EXPECT_EQ(wallCalls_->load(), 0u);
+}
+
+TEST_F(TestEcStageReceiverService, ReadbackRechecksReceiverTimeAfterTheFinalMeasuredBlock) {
+  enum class Fault { Expired, Failed, Backwards };
+  struct Probe {
+    std::atomic<bool> armed{false}, returned{false}, data{false};
+    size_t admission = 0;
+    std::atomic<size_t> afterData{0};
+    Fault fault;
+  };
+  std::string bytes;
+  const auto request = access(4097, 155032, bytes);
+  auto writer = issue(request);
+  ASSERT_OK(writer);
+  ASSERT_OK(blockingWait(client_->beginEcStageV2Controlled({request, *writer}, control())));
+  EcAppendStageV2Req append;
+  append.request = request;
+  append.grant = *writer;
+  append.payload.data = bytes;
+  ASSERT_OK(blockingWait(client_->appendEcStageV2Controlled(append, control())));
+  ASSERT_OK(blockingWait(client_->sealEcStageV2Controlled({request, *writer}, control())));
+  auto &op = components_->storageOperator;
+  for (const auto fault : {Fault::Expired, Fault::Failed, Fault::Backwards}) {
+    SCOPED_TRACE(::testing::Message() << "fault=" << int(fault));
+    auto probe = std::make_shared<Probe>();
+    probe->fault = fault;
+    ASSERT_OK(install([probe, &op]() -> std::optional<uint64_t> {
+      if (!probe->armed) return kBoot;
+      const bool worker = StorageEcStageAuthorizationTestAccess::onUpdateWorker(op);
+      if (worker && !probe->returned) ++probe->admission;
+      else if (worker) probe->data = true;
+      else if (probe->admission) {
+        probe->returned = true;
+        if (probe->data) ++probe->afterData;
+      }
+      // The first caller sample after the data worker is takeResult's access
+      // check. The second is method 56's post-measurement runtime recheck.
+      if (probe->afterData < 2) return kBoot;
+      if (probe->fault == Fault::Failed) return std::nullopt;
+      return probe->fault == Fault::Backwards ? kBoot - 1 : kBoot + kLifetime;
+    }));
+    auto reader = issue(request, uint16_t(EcGrantRightV2::ReadBlock));
+    ASSERT_OK(reader);
+    EcReadbackV2Req readback{request, *reader};
+    probe->armed = true;
+    auto measured = blockingWait(client_->readbackEcReplacementV2Controlled(readback, control()));
+    ASSERT_ERROR(measured, fault == Fault::Expired ? StatusCode::kAuthenticationFail
+                                                   : StorageCode::kEcReadClockInvalid);
+    EXPECT_TRUE(probe->data && probe->returned);
+    EXPECT_EQ(probe->afterData.load(), 2u);
+    EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  }
+  ASSERT_OK(install([] { return std::optional<uint64_t>{kBoot}; }));
+  auto reader = issue(request, uint16_t(EcGrantRightV2::ReadBlock));
+  ASSERT_OK(reader);
+  EcReadbackV2Req readback{request, *reader};
+  auto recovered = blockingWait(client_->readbackEcReplacementV2Controlled(readback, control()));
+  ASSERT_OK(recovered);
+  ASSERT_OK(validateEcReadbackV2(*recovered, readback));
+  EXPECT_EQ(recovered->blocks, request.integrity.blocks);
+  EXPECT_EQ(wallCalls_->load(), 0u);
+}

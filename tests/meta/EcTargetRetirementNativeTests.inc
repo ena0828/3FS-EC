@@ -535,11 +535,13 @@ TEST_F(TestEcTargetRetirementNative, FlatRetirementAfterAllAcksConflictsWithFirs
   ASSERT_OK(coordinator.checkEnabled());
   // Stop just before the final transaction. Obtain the same publication
   // evidence and real endpoint replies used by the public operation.
+  auto clocks = blockingWait(coordinator.sampleStageClocks(next.reservation));
+  ASSERT_OK(clocks);
   auto issuing = kv_->createReadWriteTransaction();
   ASSERT_OK(blockingWait(EcV2ReservationCatalog::checkIssuanceOpen(
       *issuing, object, storage::EcGrantScope::WriteOperation, op, owner)));
   ASSERT_OK(blockingWait(issuing->commit()));
-  auto evidence = blockingWait(coordinator.verifyForPublish(next.reservation));
+  auto evidence = blockingWait(coordinator.verifyForPublish(next.reservation, *clocks));
   ASSERT_OK(evidence);
   auto closing = kv_->createReadWriteTransaction();
   auto drain = blockingWait(EcV2DrainCatalog::startPublish(*closing, **evidence, owner, authority_, Uuid::random()));

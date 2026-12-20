@@ -23,6 +23,7 @@
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcScopeControl.h"
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcStageClock.h"
 #include "fbs/storage/EcReceiverReadRpc.h"
 #include "fbs/storage/EcTargetDiscovery.h"
 #include "fbs/storage/EcTargetRetirementControl.h"
@@ -399,6 +400,7 @@ class StorageClient : public folly::MoveOnly {
     readbackEcReplacementV2,
     challengeEcReadPin,
     readEcBlockBoundV2,
+    sampleEcStageClock,
   };
 
   class RetryConfig : public hf3fs::ConfigBase<RetryConfig> {
@@ -694,6 +696,9 @@ class StorageClient : public folly::MoveOnly {
   }
   virtual CoTryTask<EcReadBlockResultV2> readEcBlockBoundV2Controlled(EcReadBlockBoundV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented);
+  }
+  virtual CoTryTask<EcStageClockSample> sampleEcStageClockControlled(const EcStageClockReq &, EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented, "stage clock sampling requires the RPC storage client");
   }
   virtual CoTryTask<EcReadbackResultV2> readbackEcReplacementV2Controlled(EcReadbackV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "storage-side EC readback is unavailable");
