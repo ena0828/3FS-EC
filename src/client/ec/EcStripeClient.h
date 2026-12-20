@@ -26,6 +26,9 @@ struct EcStripeControl {
   // Flat file reads only. Trust the pinned publication and verify intersecting
   // blocks instead of recomputing the full SHA. verifyWholeStripe takes priority.
   bool flatRangeRead = false;
+  // Explicit protocol selection. A receiver read never falls back to timed
+  // bearer grants when a peer or Meta has not implemented the new methods.
+  bool receiverRead = true;
 };
 
 struct EcFileSlice;
@@ -131,6 +134,9 @@ class EcStripeReadSession {
   CoTask<void> waitLocalCleanup();
   bool ready() const;
   bool localCleanupComplete() const;
+  // A rejection observed after ready cannot revoke already accepted data.
+  // Await cleanup before treating this optional diagnostic as final.
+  std::optional<Status> lateAuthorizationFailure() const;
   const EcStripePinIds &pin() const;
   void cancel();
 
@@ -197,6 +203,8 @@ class EcStripeClient {
   // Meta36 call belongs to this session; its range owner uses Meta55 for T2.
   Result<EcStripeReadSession> startPinnedRead(EcStripePinIds, meta::AcquireEcReadV2Rsp, EcStripeControl,
                                              std::shared_ptr<detail::EcPinnedReadRange>);
+  Result<EcStripeReadSession> startPinnedReceiverRead(EcStripePinIds, meta::AcquireEcReadBoundV2Rsp, EcStripeControl,
+                                                     std::shared_ptr<detail::EcPinnedReadRange>);
   explicit EcStripeClient(std::shared_ptr<detail::EcStripeClientCore>);
   std::shared_ptr<detail::EcStripeClientCore> core_;
 };

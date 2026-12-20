@@ -155,6 +155,37 @@ bool waitStarted(const BlockTransport &transport, size_t count) {
   return transport.started.load() >= count;
 }
 
+TEST(TestEcBlockRead, ReceiverInputKeepsDescriptionSeparateAndRechecksEveryBinding) {
+  const auto original = input();
+  meta::EcReceiverReadDescriptor descriptor;
+  descriptor.manifest = original.pinned.manifest;
+  descriptor.snapshot = original.pinned.snapshot;
+  descriptor.contentSha256[0] = 1;
+  std::array<storage::VersionedChainId, 12> routes;
+  for (size_t i = 0; i < routes.size(); ++i) routes[i] = original.requests[i].request.vChainId;
+  auto fixed = makeEcReceiverBlockReadInput(descriptor, routes, 0);
+  ASSERT_TRUE(fixed) << fixed.error().describe();
+  ASSERT_TRUE(fixed->receiverDescriptor);
+  for (const auto &request : fixed->requests) EXPECT_TRUE(request.grant.claims.grantId.is_nil());
+  folly::CPUThreadPoolExecutor pool(1);
+  auto transport = std::make_shared<BlockTransport>();
+  EcBlockRead reader(transport, pool, {});
+  SCOPE_EXIT { blockingWait(reader.close()); };
+  for (size_t i = 0; i < routes.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto changed = *fixed;
+    changed.receiverRequests[i].operationId = Uuid::random();
+    EXPECT_FALSE(reader.start(std::move(changed), options()));
+    changed = *fixed;
+    changed.receiverBindings[i].descriptorDigest[0] ^= 1;
+    EXPECT_FALSE(reader.start(std::move(changed), options()));
+  }
+  auto changed = *fixed;
+  changed.receiverDescriptor->contentSha256[0] ^= 1;
+  EXPECT_FALSE(reader.start(std::move(changed), options()));
+  EXPECT_EQ(transport->started.load(), 0u);
+}
+
 TEST(TestEcBlockRead, BatchBuildsTheSameRequestsAsIndividualReadsWithFreshTags) {
   auto batch = input(storage::kEcIntegrityBlockBytes + 13, 1);
   for (size_t i = 0; i < batch.requests.size(); ++i) {

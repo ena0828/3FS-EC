@@ -68,6 +68,11 @@ CoTryTask<EcStripeReadOutput> EcStripeReadSession::takeReady() { return takeRead
 CoTask<void> EcStripeReadSession::waitLocalCleanup() { return cleanup(state_); }
 bool EcStripeReadSession::ready() const { return state_ && state_->ready.ready(); }
 bool EcStripeReadSession::localCleanupComplete() const { return state_ && state_->cleaned.ready(); }
+std::optional<Status> EcStripeReadSession::lateAuthorizationFailure() const {
+  if (!state_) return std::nullopt;
+  std::lock_guard lock(state_->mutex);
+  return state_->lateAuthorizationFailure;
+}
 const EcStripePinIds &EcStripeReadSession::pin() const {
   XCHECK(state_);
   return state_->pin;
@@ -205,6 +210,11 @@ Result<EcStripeReadSession> EcStripeClient::startPinnedRead(EcStripePinIds reque
                                                             EcStripeControl control,
                                                             std::shared_ptr<detail::EcPinnedReadRange> range) {
   return core_->startRead(std::move(request), control, std::move(read), std::move(range));
+}
+Result<EcStripeReadSession> EcStripeClient::startPinnedReceiverRead(EcStripePinIds request,
+    meta::AcquireEcReadBoundV2Rsp read, EcStripeControl control, std::shared_ptr<detail::EcPinnedReadRange> range) {
+  if (!control.receiverRead || !range || !range->receiverTree) return makeError(StatusCode::kInvalidArg);
+  return core_->startRead(std::move(request), control, std::nullopt, std::move(range), std::move(read));
 }
 CoTryTask<meta::ReleaseEcReadV2Rsp> EcStripeClient::release(EcStripeReadSession &session, EcStripeControl control) {
   auto state = session.state_;

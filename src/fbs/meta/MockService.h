@@ -52,6 +52,8 @@ class MockMetaService : public serde::ServiceWrapper<MockMetaService, MetaSerde>
   META_MOCK_SERVICE_METHOD(getEcOperationV2, GetEcOperationV2Req, EcV2MutationRsp);
   META_MOCK_SERVICE_METHOD(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
   META_MOCK_SERVICE_METHOD(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+  META_MOCK_SERVICE_METHOD(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
+  META_MOCK_SERVICE_METHOD(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
   META_MOCK_SERVICE_METHOD(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
   META_MOCK_SERVICE_METHOD(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
   META_MOCK_SERVICE_METHOD(collectEcFragmentV2, CollectEcFragmentV2Req, EcGcAdminRsp);

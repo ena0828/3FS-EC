@@ -20,6 +20,7 @@ enum class EcV2Phase {
   FinishPublish,
   FinishCancel,
   AcquireRead,
+  AuthorizeRead,
   StartRelease,
   FinishRelease
 };
@@ -36,6 +37,8 @@ struct EcV2PhaseRequest : EcOperationReq {
   const EcV2Coordinator *coordinator = nullptr;
   std::shared_ptr<const EcV2PublishEvidence> publication;
   std::shared_ptr<const EcVerifiedDrainAck> observation;
+  storage::EcSha256 receiverDescriptorDigest{};
+  std::optional<EcReadReceiverChallenges> receiverChallenges;
 };
 // Serializable for the generic OperationDriver template; never a public RPC.
 struct EcV2PhaseRsp {

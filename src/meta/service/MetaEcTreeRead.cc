@@ -34,6 +34,48 @@ CoTryTask<R> treeReadTransaction(std::shared_ptr<kv::IKVEngine> engine, Fn fn, b
     co_return makeError(commitStarted ? TransactionCode::kMaybeCommitted : StatusCode::kIOError);
   }
 }
+template <typename R, typename Fn>
+CoTryTask<R> receiverReadTransaction(std::shared_ptr<kv::IKVEngine> engine,
+                                     Fn fn,
+                                     kv::FDBRetryStrategy::Config config,
+                                     std::optional<SteadyTime> deadline) {
+  bool commitStarted = false;
+  try {
+    auto inner = engine->createReadWriteTransaction();
+    if (!inner) co_return makeError(StatusCode::kKVStoreNotFound);
+    // Leave an unknown commit visible to the caller. Only transaction errors
+    // known not to have committed may be retried inside this approval call.
+    config.retryMaybeCommitted = false;
+    kv::FDBRetryStrategy retry(config);
+    CO_RETURN_ON_ERROR(retry.init(inner.get()));
+    while (true) {
+      if (deadline && SteadyClock::now() >= *deadline) co_return makeError(MetaCode::kOperationTimeout);
+      commitStarted = false;
+      // Different endpoint approvals update the same source issuance row.
+      // Recreate the budget wrapper after each real transaction reset, and
+      // recheck the entire fixed range rather than reusing earlier evidence.
+      Result<R> value = makeError(StatusCode::kUnknown);
+      {
+        Catalog::Tx txn(*inner, Catalog::transactionProfile());
+        value = co_await fn(txn);
+        if (value) {
+          commitStarted = true;
+          auto committed = co_await txn.commit();
+          if (committed) co_return std::move(*value);
+          value = makeError(committed.error());
+        }
+      }
+      // No capability exists at this point, even when a commit reply was
+      // lost. Only a later, explicitly successful commit can return evidence.
+      if (deadline && SteadyClock::now() >= *deadline) co_return makeError(value.error());
+      CO_RETURN_ON_ERROR(co_await retry.onError(inner.get(), value.error()));
+    }
+  } catch (const std::bad_alloc &) {
+    co_return makeError(commitStarted ? TransactionCode::kMaybeCommitted : StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    co_return makeError(commitStarted ? TransactionCode::kMaybeCommitted : StatusCode::kIOError);
+  }
+}
 EcTreeReadRsp response(EcTreeReadRecord record) {
   EcTreeReadRsp rsp;
   rsp.record = std::move(record);
@@ -70,6 +112,62 @@ CoTryTask<EcTreeReadRsp> MetaOperator::acquireEcTreeRead(AcquireEcTreeReadReq re
   // Only successful durable issuance reservation can produce a bearer. A
   // delayed grant after T0 still meets the irreversible Storage scope deny.
   if (result->read) CO_RETURN_ON_ERROR(ecV2Coordinator_->addReadGrants(*result->read));
+  co_return std::move(*result);
+}
+
+CoTryTask<EcTreeReadBoundRsp> MetaOperator::acquireEcTreeReadBound(AcquireEcTreeReadBoundReq req) {
+  CO_RETURN_ON_ERROR(req.valid());
+  CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
+  CO_RETURN_ON_ERROR(ecV2Coordinator_->checkEnabled());
+  req.intent.owner = EcOwner{req.user.uid, req.client.uuid};
+  const auto *coordinator = ecV2Coordinator_.get();
+  auto work = [request = req, coordinator,
+               key = ecV2Coordinator_->sharedControlKey()](Catalog::Tx &txn) -> CoTryTask<EcTreeReadBoundRsp> {
+    EcTreeReadBoundRsp response;
+    if (!request.stripeIndex) {
+      auto record = co_await Catalog::acquire(txn, request.intent, key.get());
+      CO_RETURN_ON_ERROR(record);
+      response.record = std::move(*record);
+      co_return response;
+    }
+    // This preserves the accepted session's READ right and conflict-reads
+    // every Data source in the range before reserving the selected issuance.
+    // Current inode permissions do not replace accepted-open ownership.
+    auto reserved = co_await Catalog::reserveRangeRead(txn, request.intent, *request.stripeIndex);
+    CO_RETURN_ON_ERROR(reserved);
+    const auto &source = reserved->source.record();
+    response.record = std::move(reserved->range);
+    response.read.emplace();
+    auto &descriptor = response.read->descriptor;
+    descriptor.origin = storage::EcReadOrigin::TreeRange;
+    descriptor.manifest = source.manifest;
+    descriptor.snapshot = *response.record.stripes[*request.stripeIndex].snapshot;
+    descriptor.contentSha256 = source.intent.slot.contentSha256;
+    auto context = ecTreeReadContextDigest(response.record, *request.stripeIndex);
+    CO_RETURN_ON_ERROR(context);
+    descriptor.contextDigest = *context;
+    CO_RETURN_ON_ERROR(validateEcReceiverReadDescriptor(descriptor));
+    if (request.phase == EcReceiverReadPhase::Authorize)
+      CO_RETURN_ON_ERROR(coordinator->checkReadChallenges(descriptor, request.descriptorDigest, request.challenges));
+    co_return response;
+  };
+  const auto deadline = config_.operation_timeout() == 0_s
+                            ? std::optional<SteadyTime>{}
+                            : std::optional<SteadyTime>{SteadyClock::now() + config_.operation_timeout()};
+  auto result = co_await folly::coro::co_withCancellation(
+      {}, receiverReadTransaction<EcTreeReadBoundRsp>(kvEngine_, std::move(work), createRetryConfig(), deadline));
+  CO_RETURN_ON_ERROR(result);
+  if (result->read) {
+    auto maximum = ecV2Coordinator_->receiverReadLifetimeMicros();
+    CO_RETURN_ON_ERROR(maximum);
+    result->read->maxLifetimeMicros = *maximum;
+    if (req.phase == EcReceiverReadPhase::Authorize) {
+      // No bearer is constructed on an unsuccessful or unknown commit.
+      auto grants = ecV2Coordinator_->approveReadChallenges(result->read->descriptor, req.descriptorDigest, req.challenges);
+      CO_RETURN_ON_ERROR(grants);
+      result->read->grants = std::move(*grants);
+    }
+  }
   co_return std::move(*result);
 }
 

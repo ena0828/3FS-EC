@@ -142,7 +142,9 @@ TEST(TestEcStripeCompletion, AcquireExceptionCompletesReadReadyAndCleanup) {
     pin.pin = Uuid::random();
     pin.acquireRequest = Uuid::random();
     pin.releaseRequest = Uuid::random();
-    auto session = core->startRead(pin, {std::chrono::steady_clock::now() + 5s, {}});
+    EcStripeControl control{std::chrono::steady_clock::now() + 5s, {}};
+    control.receiverRead = false;  // Preserve the original throwing Meta35 boundary.
+    auto session = core->startRead(pin, control);
     ASSERT_OK(session);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while ((!session->ready() || !session->localCleanupComplete()) && std::chrono::steady_clock::now() < deadline)
@@ -157,6 +159,79 @@ TEST(TestEcStripeCompletion, AcquireExceptionCompletesReadReadyAndCleanup) {
     blockingWait(Core::close(core));
     EXPECT_EQ(core->activeOperations, 0);
     EXPECT_EQ(core->budget->bytes.load(), 0);
+  }
+}
+
+struct ReceiverMetaQueue {
+  std::atomic<unsigned> entered{0};
+  folly::coro::Baton release;
+  std::shared_ptr<const net::FirstWriteBudget> firstWrite;
+};
+class QueuedReceiverAcquire final : public meta::DummyMetaServiceStub {
+ public:
+  explicit QueuedReceiverAcquire(std::shared_ptr<ReceiverMetaQueue> state) : state_(std::move(state)) {}
+  using meta::DummyMetaServiceStub::acquireEcReadBoundV2;
+  CoTryTask<meta::AcquireEcReadBoundV2Rsp> acquireEcReadBoundV2(const meta::AcquireEcReadBoundV2Req &,
+      const net::UserRequestOptions &options, serde::Timestamp *) override {
+    state_->firstWrite = options.firstWrite;
+    ++state_->entered;
+    co_await state_->release;
+    co_return makeError(StatusCode::kTokenStale, "scripted response after native client admission");
+  }
+
+ private:
+  std::shared_ptr<ReceiverMetaQueue> state_;
+};
+
+TEST(TestEcStripeCompletion, ReceiverMetaQueueDoesNotDispatchAfterCancellationOrOriginalDeadline) {
+  for (const bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    auto routing = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+    meta::client::MetaClient::Config config;
+    config.set_max_concurrent_requests(1);
+    config.retry_default().set_retry_init_wait(0_ms);
+    auto queue = std::make_shared<ReceiverMetaQueue>();
+    auto holder = std::make_shared<meta::MockMetaStubHolder>();
+    holder->setStub(std::make_unique<QueuedReceiverAcquire>(queue));
+    meta::client::MetaClient::StubFactory::MockContext context{holder};
+    const auto clientId = ClientId::random();
+    auto metadata = std::make_shared<meta::client::MetaClient>(clientId, config,
+        std::make_unique<meta::client::MetaClient::StubFactory>(context), routing, nullptr, false);
+    meta::AcquireEcReadBoundV2Req request;
+    request.uuid = Uuid::random();
+    request.object = {meta::InodeId(19821), Uuid::random()};
+    request.pin = Uuid::random();
+    storage::client::EcRequestControl first{std::chrono::steady_clock::now() + 5s, {}};
+    auto firstResult = std::async(std::launch::async, [&] {
+      return blockingWait(metadata->acquireEcReadBoundV2(request, first));
+    });
+    SCOPE_EXIT { queue->release.post(); if (firstResult.valid()) firstResult.wait(); metadata->stop(); };
+    const auto enteredBy = std::chrono::steady_clock::now() + 2s;
+    while (!queue->entered.load() && std::chrono::steady_clock::now() < enteredBy) std::this_thread::sleep_for(1ms);
+    ASSERT_EQ(queue->entered.load(), 1u);
+    ASSERT_TRUE(queue->firstWrite);
+    ASSERT_OK(queue->firstWrite->remaining());
+    CancellationSource canceled;
+    storage::client::EcRequestControl second{std::chrono::steady_clock::now() + 250ms, canceled.getToken()};
+    std::promise<void> secondStarted;
+    auto started = secondStarted.get_future();
+    auto secondResult = std::async(std::launch::async, [&] {
+      secondStarted.set_value();
+      return blockingWait(metadata->acquireEcReadBoundV2(request, second));
+    });
+    SCOPE_EXIT { queue->release.post(); if (secondResult.valid()) secondResult.wait(); };
+    ASSERT_EQ(started.wait_for(2s), std::future_status::ready);
+    if (cancel) {
+      EXPECT_EQ(secondResult.wait_for(10ms), std::future_status::timeout);
+      canceled.requestCancellation();
+    }
+    ASSERT_EQ(secondResult.wait_for(2s), std::future_status::ready);
+    ASSERT_ERROR(secondResult.get(), cancel ? StorageClientCode::kRequestCanceled : StorageClientCode::kTimeout);
+    EXPECT_EQ(queue->entered.load(), 1u);
+    EXPECT_EQ(firstResult.wait_for(10ms), std::future_status::timeout);
+    queue->release.post();
+    ASSERT_ERROR(firstResult.get(), StatusCode::kTokenStale);
+    EXPECT_EQ(queue->entered.load(), 1u);
   }
 }
 

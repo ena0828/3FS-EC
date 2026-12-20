@@ -97,6 +97,7 @@ EcRpcMethod observedEcMethod(StorageClient::MethodType method) noexcept {
   using Method = StorageClient::MethodType;
   switch (method) {
     case Method::readEcBlockV2:
+    case Method::readEcBlockBoundV2:
     case Method::readbackEcReplacementV2:
       return EcRpcMethod::Read;
     case Method::beginEcStageV2:
@@ -3152,12 +3153,21 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   attempt = {};
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   const auto &req = wire.request;
+  const auto &claims = [&]() -> const auto & {
+    if constexpr (std::is_same_v<WireReq, EcReadBlockBoundV2Req>) return wire.grant.challenge.claims;
+    else return wire.grant.claims;
+  }();
   CO_RETURN_ON_ERROR(req.identity.validate());
   CO_RETURN_ON_ERROR(validateEcIntegrity(req.identity, req.integrity));
   if (req.version != kEcGrantVersionV2 || req.operationId.is_nil() || req.vChainId.chainId == ChainId{} ||
-      req.targetId == TargetId{} || wire.grant.claims.version != kEcGrantVersionV2 ||
-      wire.grant.claims.engineUuid.is_nil() || wire.grant.claims.targetIncarnation.is_nil()) {
+      req.targetId == TargetId{} || claims.engineUuid.is_nil() || claims.targetIncarnation.is_nil()) {
     co_return makeError(StatusCode::kInvalidArg, "invalid V2 request or capability shape");
+  }
+  if constexpr (std::is_same_v<WireReq, EcReadBlockBoundV2Req>) {
+    CO_RETURN_ON_ERROR(validateEcReadReceiverChallengeBinding(wire.grant.challenge, claims));
+    CO_RETURN_ON_ERROR(validateEcReadPinRequest(claims, req, wire.blockIndex));
+  } else {
+    if (claims.version != kEcGrantVersionV2) co_return makeError(StatusCode::kInvalidArg);
   }
   if constexpr (std::is_same_v<WireReq, EcAppendStageV2Req>) {
     CO_RETURN_ON_ERROR(verifyEcIntegrityBlock(req.identity, req.integrity, wire.blockIndex, wire.payload.data));
@@ -3180,7 +3190,7 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
   auto node = getEcNodeInfo(getCurrentRoutingInfo(), req.vChainId, req.targetId);
   CO_RETURN_ON_ERROR(node);
   const auto nodeId = node->app.nodeId;
-  if (nodeId != wire.grant.claims.nodeId) {
+  if (nodeId != claims.nodeId) {
     co_return makeError(StorageClientCode::kRoutingVersionMismatch, "V2 capability belongs to another storage node");
   }
   auto &limiter = durable ? writeConcurrencyLimit_ : readConcurrencyLimit_;
@@ -3224,16 +3234,20 @@ CoTryTask<Response> StorageClientImpl::stageRequestV2(const WireReq &wire,
     Status error(StorageClientCode::kProtocolMismatch, "V2 response tag differs from this call");
     co_return makeError(durable ? ecSealOutcomeUnknown(error) : error);
   }
-  if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
-    // Only a matching application reply proves that this attempt never entered
-    // admission. A lost reply or transport timeout retains its original status.
-    *dispatched = false;
-    attempt.activationDelay = ecGrantDelay(response->result.error());
-    co_return makeError(StatusCode::kAuthenticationFail, "V2 grant is not yet active");
+  if constexpr (!std::is_same_v<WireReq, EcReadBlockBoundV2Req>) {
+    if (!response->result && response->result.error().code() == StorageCode::kEcGrantAwaitingActivation) {
+      // Only a matching application reply proves that this attempt never entered
+      // admission. A lost reply or transport timeout retains its original status.
+      *dispatched = false;
+      attempt.activationDelay = ecGrantDelay(response->result.error());
+      co_return makeError(StatusCode::kAuthenticationFail, "V2 grant is not yet active");
+    }
   }
   CO_RETURN_ON_ERROR(response->result);
   auto valid = [&]() -> Result<Void> {
-    if constexpr (std::is_same_v<Response, EcReadBlockV2Rsp>) {
+    if constexpr (std::is_same_v<WireReq, EcReadBlockBoundV2Req>) {
+      return validateEcReceiverReadBlock(*response->result, request.request, request.blockIndex, claims);
+    } else if constexpr (std::is_same_v<Response, EcReadBlockV2Rsp>) {
       return validateEcReadBlockV2(*response->result, request);
     } else if constexpr (std::is_same_v<Response, EcReadbackV2Rsp>) {
       return validateEcReadbackV2(*response->result, request);
@@ -3330,6 +3344,82 @@ CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockV2Controlled(EcRead
           control);
   CO_RETURN_ON_ERROR(response);
   co_return std::move(*response->result);
+}
+CoTryTask<EcReadBlockResultV2> StorageClientImpl::readEcBlockBoundV2Controlled(EcReadBlockBoundV2Req request,
+                                                                             EcRequestControl control) {
+  auto response = co_await boundedStageRequestV2<EcReadBlockBoundV2Req, EcReadBlockV2Rsp,
+      &StorageMessenger::readEcBlockBoundV2>(request, MethodType::readEcBlockBoundV2, false, control);
+  CO_RETURN_ON_ERROR(response);
+  co_return std::move(*response->result);
+}
+CoTryTask<EcReadReceiverChallenge> StorageClientImpl::challengeEcReadPinControlled(EcReadPinChallengeReq request,
+                                                                                  EcRequestControl control) {
+  if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+  if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  if (!isExplicitEcTransportPolicy(control.transport))
+    co_return makeError(StatusCode::kNotImplemented, "receiver reads require an explicit TCP-only or RDMA-only policy");
+  if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+  CO_RETURN_ON_ERROR(validateEcReadPinBinding(request.binding));
+  if (request.vChainId.chainId != request.binding.chainId ||
+      !request.requestedLifetimeMicros || request.requestedLifetimeMicros > kEcReceiverReadMaxLifetimeMicros)
+    co_return makeError(StatusCode::kInvalidArg, "invalid receiver read challenge request");
+  const auto check = [&]() -> Result<Void> {
+    if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    return Void{};
+  };
+  CO_RETURN_ON_ERROR(check());
+  const auto remaining = ecTimeLeft(control);
+  if (remaining > std::chrono::hours(1)) co_return makeError(StatusCode::kInvalidArg);
+  const auto execute = [&]() -> CoTryTask<EcReadReceiverChallenge> {
+    const auto &binding = request.binding;
+    auto node = getEcNodeInfo(getCurrentRoutingInfo(), request.vChainId, binding.targetId);
+    CO_RETURN_ON_ERROR(node);
+    if (node->app.nodeId != binding.nodeId) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
+    auto semaphore = readConcurrencyLimit_.getPerServerSemaphore(binding.nodeId);
+    SemaphoreGuard perServer(*semaphore);
+    co_await perServer.coWait();
+    CO_RETURN_ON_ERROR(check());
+    SemaphoreGuard global(readConcurrencyLimit_.getConcurrencySemaphore());
+    co_await global.coWait();
+    CO_RETURN_ON_ERROR(check());
+    node = getEcNodeInfo(getCurrentRoutingInfo(), request.vChainId, binding.targetId);
+    CO_RETURN_ON_ERROR(node);
+    if (node->app.nodeId != binding.nodeId) co_return makeError(StorageClientCode::kRoutingVersionMismatch);
+    const DebugOptions debug;
+    ClientRequestContext context(MethodType::challengeEcReadPin, flat::UserInfo(), debug,
+                                 config_, 1, 0, Duration(ecTimeLeft(control)));
+    context.ecControl = &control;
+    request.tag = MessageTag(clientId_, RequestId(nextRequestId_.fetch_add(1)));
+    CO_RETURN_ON_ERROR(check());
+    auto response = co_await callMessengerMethod<EcReadPinChallengeReq, EcReadPinChallengeRsp,
+        &StorageMessenger::challengeEcReadPin>(messenger_, context, *node, request, 0, nullptr, true,
+            control.transport == EcTransportPolicy::TcpOnly, nullptr,
+            control.transport == EcTransportPolicy::RdmaOnly);
+    if (!response) {
+      if (response.error().code() == RPCCode::kTimeout)
+        co_return makeError(response.error().convert(StorageClientCode::kTimeout));
+      co_return makeError(response.error());
+    }
+    if (!matchesEcMessageTag(response->tag, request.tag))
+      co_return makeError(StorageClientCode::kProtocolMismatch, "receiver challenge response tag mismatch");
+    CO_RETURN_ON_ERROR(response->result);
+    CO_RETURN_ON_ERROR(validateEcReadReceiverChallengeBinding(*response->result, binding,
+                                                              request.requestedLifetimeMicros));
+    CO_RETURN_ON_ERROR(check());
+    co_return std::move(*response->result);
+  };
+  try {
+    // A sent native Waiter is still joined; cancellation never destroys its
+    // owned request, semaphore guards or response buffer before completion.
+    co_return co_await folly::coro::co_withCancellation(control.cancellation,
+        folly::coro::timeout(execute(), std::chrono::ceil<std::chrono::microseconds>(remaining)));
+  } catch (const folly::FutureTimeout &) {
+    co_return makeError(StorageClientCode::kTimeout);
+  } catch (const OperationCancelled &) {
+    co_return makeError(std::chrono::steady_clock::now() >= control.deadline ? StorageClientCode::kTimeout
+                                                                          : StorageClientCode::kRequestCanceled);
+  }
 }
 
 CoTryTask<EcStageStateV2> StorageClientImpl::beginEcStageV2Controlled(EcBeginStageV2Req request,

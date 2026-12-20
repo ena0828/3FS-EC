@@ -269,6 +269,42 @@ CoTryTask<AcquireEcReadV2Rsp> MetaOperator::acquireEcReadV2(AcquireEcReadV2Req r
   CO_RETURN_ON_ERROR(ecV2Coordinator_->addReadGrants(*result->read));
   co_return std::move(*result->read);
 }
+CoTryTask<AcquireEcReadBoundV2Rsp> MetaOperator::acquireEcReadBoundV2(AcquireEcReadBoundV2Req req) {
+  CO_RETURN_ON_ERROR(req.valid());
+  CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
+  const bool approve = req.phase == EcReceiverReadPhase::Authorize;
+  auto context = readRequest(req, approve ? EcV2Phase::AuthorizeRead : EcV2Phase::AcquireRead, ecV2Coordinator_.get());
+  if (approve) {
+    context.receiverDescriptorDigest = req.descriptorDigest;
+    context.receiverChallenges = req.challenges;
+  }
+  // Both phases commit their actual pin/issuance changes. The non-readonly
+  // OperationDriver returns only after a successful commit, without a cached
+  // response that could bypass the current permission and Closing checks.
+  auto result = co_await driveV2(makeEcV2PhaseOp(*metaStore_, context),
+                                 context,
+                                 *kvEngine_,
+                                 config_,
+                                 createRetryConfig(),
+                                 V2WritePolicy::ReferenceMaintenance);
+  CO_RETURN_ON_ERROR(result);
+  if (!result->read) co_return makeError(StatusCode::kDataCorruption);
+  AcquireEcReadBoundV2Rsp response;
+  response.descriptor.manifest = std::move(result->read->manifest);
+  response.descriptor.snapshot = std::move(result->read->snapshot);
+  response.descriptor.contentSha256 = result->read->contentSha256;
+  CO_RETURN_ON_ERROR(validateEcReceiverReadDescriptor(response.descriptor));
+  auto maximum = ecV2Coordinator_->receiverReadLifetimeMicros();
+  CO_RETURN_ON_ERROR(maximum);
+  response.maxLifetimeMicros = *maximum;
+  if (approve) {
+    auto grants = ecV2Coordinator_->approveReadChallenges(response.descriptor, req.descriptorDigest, req.challenges);
+    CO_RETURN_ON_ERROR(grants);
+    response.grants = std::move(*grants);
+  }
+  co_return response;
+}
+
 CoTryTask<ReleaseEcReadV2Rsp> MetaOperator::releaseEcReadV2(ReleaseEcReadV2Req req) {
   CO_RETURN_ON_ERROR(co_await authenticateEcV2(req));
   CO_RETURN_ON_ERROR(req.valid());

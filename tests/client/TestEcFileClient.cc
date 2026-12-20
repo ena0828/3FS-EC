@@ -180,7 +180,11 @@ class TestEcFileClient : public ::testing::Test {
     ASSERT_OK(result);
     client_ = std::move(*result);
   }
-  EcStripeControl control() { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
+  EcStripeControl control() {
+    EcStripeControl value{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+    value.receiverRead = false;  // This fixture's original methods exercise timed-grant compatibility.
+    return value;
+  }
   void createRead(uint64_t offset, uint64_t length) {
     auto r = prepareEcFileRead(file_, owner_, "file-client-test", offset, length, Uuid::random());
     ASSERT_OK(r);

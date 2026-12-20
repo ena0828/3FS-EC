@@ -77,6 +77,24 @@ template <RequestOrigin origin>
 Result<Void> validateInput(const EcBlockReadInput &input) {
   const auto &manifest = input.pinned.manifest;
   const auto &snapshot = input.pinned.snapshot;
+  if (input.receiverDescriptor) {
+    const auto &descriptor = *input.receiverDescriptor;
+    CHECK_RESULT(bindings, meta::ecReadPinBindings(descriptor));
+    if (serde::serialize(descriptor.manifest) != serde::serialize(manifest) ||
+        serde::serialize(descriptor.snapshot) != serde::serialize(snapshot))
+      return makeError(StatusCode::kInvalidArg, "receiver description differs from fixed block input");
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (storage::ec_receiver_read_detail::Codec::encode(bindings[i]) !=
+          storage::ec_receiver_read_detail::Codec::encode(input.receiverBindings[i]))
+        return makeError(StatusCode::kInvalidArg, "cached receiver binding differs from description");
+      RETURN_ON_ERROR(storage::validateEcReadPinRequest(bindings[i], input.receiverRequests[i], input.blockIndex));
+    }
+    for (size_t i = requiredResponses(input); i < 10; ++i) {
+      const auto &f = manifest.fragments[i];
+      RETURN_ON_ERROR(detail::ecVerifiedPadding(f.identity, f.integrity, input.blockIndex));
+    }
+    return Void{};
+  }
   const uint32_t length = manifest.fragments[0].integrity.wholeLength;
   if (manifest.version != meta::kEcCatalogVersion || manifest.object.incarnation.is_nil() || manifest.generation == 0 ||
       manifest.revision == 0 || length == 0 || length > storage::kEcFragmentRpcMaxBytes ||
@@ -134,10 +152,17 @@ struct BlockPolicy {
                            uint16_t index,
                            std::chrono::steady_clock::time_point deadline,
                            CancellationToken cancellation) const {
+    if (input.receiverDescriptor)
+      return transport->readReceiver(input.receiverRequests[index], input.blockIndex, {deadline, cancellation});
     return transport->read(input.requests[index], {deadline, cancellation});
   }
   Result<Void> validateResponse(const Input &input, uint16_t index, const Response &response) const {
-    RETURN_ON_ERROR(storage::validateEcReadBlockV2(response, input.requests[index]));
+    if (input.receiverDescriptor) {
+      RETURN_ON_ERROR(storage::validateEcReceiverReadBlock(response, input.receiverRequests[index],
+                                                          input.blockIndex, input.receiverBindings[index]));
+    } else {
+      RETURN_ON_ERROR(storage::validateEcReadBlockV2(response, input.requests[index]));
+    }
     if (range) range->verifiedPayloadBytes.fetch_add(response.payload.data.size(), std::memory_order_relaxed);
     return Void{};
   }
@@ -165,6 +190,25 @@ Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
     const auto binding = bindingAt(result.pinned, index);
     RETURN_ON_ERROR(validateBinding(binding, grants[index], routes[index], block));
     fillValidatedRequest(result.requests[index], binding, grants[index], routes[index], block);
+  }
+  RETURN_ON_ERROR(validateInput<RequestOrigin::LocalFactory>(result));
+  return result;
+}
+Result<EcBlockReadInput> makeEcReceiverBlockReadInput(meta::EcReceiverReadDescriptor descriptor,
+    const std::array<storage::VersionedChainId, 12> &routes, uint32_t block) {
+  CHECK_RESULT(bindings, meta::ecReadPinBindings(descriptor));
+  EcBlockReadInput result;
+  result.pinned = {descriptor.manifest, descriptor.snapshot};
+  result.receiverDescriptor = std::move(descriptor);
+  result.receiverBindings = bindings;
+  result.blockIndex = block;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    auto &request = result.receiverRequests[i];
+    request.identity = bindings[i].identity;
+    request.operationId = bindings[i].fragmentOperationId;
+    request.targetId = bindings[i].targetId;
+    request.vChainId = routes[i];
+    request.integrity = result.pinned.manifest.fragments[i].integrity;
   }
   RETURN_ON_ERROR(validateInput<RequestOrigin::LocalFactory>(result));
   return result;

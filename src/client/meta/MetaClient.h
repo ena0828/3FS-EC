@@ -120,6 +120,10 @@ class MetaClient {
   CoTryTask<EcV2MutationRsp> getEcOperationV2(GetEcOperationV2Req req);
   CoTryTask<EcV2MutationRsp> cancelEcMutationV2(CancelEcMutationV2Req req);
   CoTryTask<AcquireEcReadV2Rsp> acquireEcReadV2(AcquireEcReadV2Req req);
+  CoTryTask<AcquireEcReadBoundV2Rsp> acquireEcReadBoundV2(AcquireEcReadBoundV2Req req,
+                                                       storage::client::EcRequestControl control);
+  CoTryTask<EcTreeReadBoundRsp> acquireEcTreeReadBound(AcquireEcTreeReadBoundReq req,
+                                                     storage::client::EcRequestControl control);
   CoTryTask<ReleaseEcReadV2Rsp> releaseEcReadV2(ReleaseEcReadV2Req req);
   CoTryTask<PrepareEcRepairV2Rsp> prepareEcRepairV2(PrepareEcRepairV2Req req);
   CoTryTask<EcGcAdminRsp> collectEcFragmentV2(CollectEcFragmentV2Req req);
@@ -372,7 +376,8 @@ class MetaClient {
     co_return co_await retry(func, req, config_.retry_default());
   }
   template <typename Func, typename Req>
-  auto retry(Func &&func, Req &&req, RetryConfig retryConfig, std::function<void(const Status &)> onError = {})
+  auto retry(Func &&func, Req &&req, RetryConfig retryConfig, std::function<void(const Status &)> onError = {},
+             const storage::client::EcRequestControl *controlled = nullptr)
       -> std::invoke_result_t<Func, Stub::IStub, Req &&, const net::UserRequestOptions &, serde::Timestamp *>;
 
   template <typename Rsp>

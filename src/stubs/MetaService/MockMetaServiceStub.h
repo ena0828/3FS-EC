@@ -64,6 +64,7 @@ class DummyMetaServiceStub : public IMetaServiceStub {
   NOT_IMPLEMENTED_FUNC(getEcOperationV2, GetEcOperationV2Req, EcV2MutationRsp);
   NOT_IMPLEMENTED_FUNC(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
   NOT_IMPLEMENTED_FUNC(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+  NOT_IMPLEMENTED_FUNC(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
   NOT_IMPLEMENTED_FUNC(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
   NOT_IMPLEMENTED_FUNC(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
   NOT_IMPLEMENTED_FUNC(collectEcFragmentV2, CollectEcFragmentV2Req, EcGcAdminRsp);
@@ -83,6 +84,7 @@ class DummyMetaServiceStub : public IMetaServiceStub {
   NOT_IMPLEMENTED_FUNC(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
   NOT_IMPLEMENTED_FUNC(closeEcFileSession, CloseEcFileSessionReq, CloseEcFileSessionRsp);
   NOT_IMPLEMENTED_FUNC(acquireEcTreeRead, AcquireEcTreeReadReq, EcTreeReadRsp);
+  NOT_IMPLEMENTED_FUNC(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
   NOT_IMPLEMENTED_FUNC(queryEcTreeRead, QueryEcTreeReadReq, EcTreeReadRsp);
   NOT_IMPLEMENTED_FUNC(releaseEcTreeRead, ReleaseEcTreeReadReq, EcTreeReadRsp);
   NOT_IMPLEMENTED_FUNC(advanceEcTreeReclaim, AdvanceEcTreeReclaimReq, AdvanceEcTreeReclaimRsp);
@@ -212,6 +214,7 @@ class MetaServiceStub<hf3fs::stubs::StubMockContext<IMetaServiceStub>> : public 
   FORWARD_RPC_FUNC(getEcOperationV2, GetEcOperationV2Req, EcV2MutationRsp);
   FORWARD_RPC_FUNC(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
   FORWARD_RPC_FUNC(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+  FORWARD_RPC_FUNC(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
   FORWARD_RPC_FUNC(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
   FORWARD_RPC_FUNC(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
   FORWARD_RPC_FUNC(collectEcFragmentV2, CollectEcFragmentV2Req, EcGcAdminRsp);
@@ -231,6 +234,7 @@ class MetaServiceStub<hf3fs::stubs::StubMockContext<IMetaServiceStub>> : public 
   FORWARD_RPC_FUNC(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
   FORWARD_RPC_FUNC(closeEcFileSession, CloseEcFileSessionReq, CloseEcFileSessionRsp);
   FORWARD_RPC_FUNC(acquireEcTreeRead, AcquireEcTreeReadReq, EcTreeReadRsp);
+  FORWARD_RPC_FUNC(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
   FORWARD_RPC_FUNC(queryEcTreeRead, QueryEcTreeReadReq, EcTreeReadRsp);
   FORWARD_RPC_FUNC(releaseEcTreeRead, ReleaseEcTreeReadReq, EcTreeReadRsp);
   FORWARD_RPC_FUNC(advanceEcTreeReclaim, AdvanceEcTreeReclaimReq, AdvanceEcTreeReclaimRsp);

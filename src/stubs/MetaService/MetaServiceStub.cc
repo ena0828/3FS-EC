@@ -52,6 +52,7 @@ IMPL_META_STUB_METHOD(publishEcMutationV2, PublishEcMutationV2Req, EcV2MutationR
 IMPL_META_STUB_METHOD(getEcOperationV2, GetEcOperationV2Req, EcV2MutationRsp);
 IMPL_META_STUB_METHOD(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
 IMPL_META_STUB_METHOD(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+IMPL_META_STUB_METHOD(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
 IMPL_META_STUB_METHOD(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
 IMPL_META_STUB_METHOD(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
 IMPL_META_STUB_METHOD(collectEcFragmentV2, CollectEcFragmentV2Req, EcGcAdminRsp);
@@ -71,6 +72,7 @@ IMPL_META_STUB_METHOD(queryEcFilePwrite, QueryEcFilePwriteReq, EcFilePwriteRsp);
 IMPL_META_STUB_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
 IMPL_META_STUB_METHOD(closeEcFileSession, CloseEcFileSessionReq, CloseEcFileSessionRsp);
 IMPL_META_STUB_METHOD(acquireEcTreeRead, AcquireEcTreeReadReq, EcTreeReadRsp);
+IMPL_META_STUB_METHOD(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
 IMPL_META_STUB_METHOD(queryEcTreeRead, QueryEcTreeReadReq, EcTreeReadRsp);
 IMPL_META_STUB_METHOD(releaseEcTreeRead, ReleaseEcTreeReadReq, EcTreeReadRsp);
 IMPL_META_STUB_METHOD(advanceEcTreeReclaim, AdvanceEcTreeReclaimReq, AdvanceEcTreeReclaimRsp);

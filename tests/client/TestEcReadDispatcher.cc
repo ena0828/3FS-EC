@@ -196,7 +196,11 @@ class TestEcReadDispatcher : public ::testing::Test {
     ASSERT_OK(connected);
     dispatcher_ = std::move(*connected);
   }
-  static EcStripeControl control() { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
+  static EcStripeControl control() {
+    EcStripeControl value{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+    value.receiverRead = false;  // This fixture's original methods exercise timed-grant compatibility.
+    return value;
+  }
   std::filesystem::path path(std::string name) const { return std::filesystem::path(temp_.path().string()) / name; }
   Result<EcReadHandle> open() { return blockingWait(dispatcher_->openRead(calls_->file.object, user_, control())); }
   folly::test::TemporaryDirectory temp_;

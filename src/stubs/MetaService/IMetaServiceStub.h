@@ -55,6 +55,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(getEcOperationV2, GetEcOperationV2Req, EcV2MutationRsp);
   IMETA_STUB_METHOD(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
   IMETA_STUB_METHOD(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+  IMETA_STUB_METHOD(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
   IMETA_STUB_METHOD(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
   IMETA_STUB_METHOD(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
   IMETA_STUB_METHOD(collectEcFragmentV2, CollectEcFragmentV2Req, EcGcAdminRsp);
@@ -74,6 +75,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(advanceEcFilePwrite, AdvanceEcFilePwriteReq, EcFilePwriteRsp);
   IMETA_STUB_METHOD(closeEcFileSession, CloseEcFileSessionReq, CloseEcFileSessionRsp);
   IMETA_STUB_METHOD(acquireEcTreeRead, AcquireEcTreeReadReq, EcTreeReadRsp);
+  IMETA_STUB_METHOD(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
   IMETA_STUB_METHOD(queryEcTreeRead, QueryEcTreeReadReq, EcTreeReadRsp);
   IMETA_STUB_METHOD(releaseEcTreeRead, ReleaseEcTreeReadReq, EcTreeReadRsp);
   IMETA_STUB_METHOD(advanceEcTreeReclaim, AdvanceEcTreeReclaimReq, AdvanceEcTreeReclaimRsp);

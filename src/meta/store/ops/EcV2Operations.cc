@@ -340,9 +340,17 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
  private:
   CoTryTask<EcV2PhaseRsp> readPhase(IReadWriteTransaction &txn, const EcOwner &owner) {
     EcV2PhaseRsp rsp;
-    if (req_.phase == EcV2Phase::AcquireRead) {
+    if (req_.phase == EcV2Phase::AcquireRead || req_.phase == EcV2Phase::AuthorizeRead) {
       auto file = co_await loadV2File(txn, req_.user, req_.object, AccessType::READ);
       CO_RETURN_ON_ERROR(file);
+      if (req_.phase == EcV2Phase::AuthorizeRead) {
+        // An approval must not create a new pin or silently bind to the latest
+        // head after the client's original pin disappeared.
+        auto existing = co_await EcV2BindingCatalog::getPinSnapshot(txn, req_.object, req_.operation, owner);
+        CO_RETURN_ON_ERROR(existing);
+        if (existing->stripe != req_.stripe || !req_.receiverChallenges)
+          co_return makeError(StatusCode::kTokenMismatch, "receiver approval requires its original read pin");
+      }
       auto pinned = co_await EcV2BindingCatalog::acquireRead(txn, req_.object, req_.stripe, req_.operation, owner);
       CO_RETURN_ON_ERROR(pinned);
       auto content =
@@ -357,6 +365,14 @@ class EcV2PhaseOp : public Operation<EcV2PhaseRsp> {
       read.manifest = std::move(pinned->manifest);
       read.snapshot = std::move(pinned->snapshot);
       read.contentSha256 = content->contentSha256;
+      if (req_.phase == EcV2Phase::AuthorizeRead) {
+        EcReceiverReadDescriptor descriptor;
+        descriptor.manifest = read.manifest;
+        descriptor.snapshot = read.snapshot;
+        descriptor.contentSha256 = read.contentSha256;
+        CO_RETURN_ON_ERROR(req_.coordinator->checkReadChallenges(
+            descriptor, req_.receiverDescriptorDigest, *req_.receiverChallenges));
+      }
       rsp.read = std::move(read);
     } else if (req_.phase == EcV2Phase::StartRelease) {
       auto original = co_await EcCatalog::getPin(txn, req_.object, req_.operation);

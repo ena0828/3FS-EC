@@ -6,6 +6,7 @@
 
 #include "client/ec/EcFilePayload.h"
 #include "fbs/meta/EcFileRange.h"
+#include "fbs/meta/EcFileTreeRead.h"
 
 namespace hf3fs::client::ec::detail {
 // The file manager observes these counters only after the stripe session joins,
@@ -23,6 +24,8 @@ struct EcPinnedReadRange {
   // Only a flat range needs to match a later Meta35 result against Meta43/44.
   std::unique_ptr<const meta::EcRangeStripe> flat;
   uint32_t flatShardBytes = 0;
+  std::optional<meta::EcTreeReadRecord> receiverTree;
+  size_t receiverStripe = 0;
 };
 
 }  // namespace hf3fs::client::ec::detail

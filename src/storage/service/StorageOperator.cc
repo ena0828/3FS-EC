@@ -60,6 +60,12 @@ monitor::OperationRecorder storageRemoveRangeRecorder{"storage.remove_range"};
 
 Result<Void> StorageOperator::init(uint32_t numberOfDisks) {
   RETURN_ON_ERROR(components_.loadEcCapabilityKey());
+  if (auto key = components_.sharedEcCapabilityKey()) {
+    CHECK_RESULT(runtime, EcReadAuthorizationRuntime::create(
+                              std::move(key), components_.appInfo.nodeId,
+                              config_.ec_receiver_read_max_ttl_seconds() * 1000000));
+    ecReadAuthorization_ = std::move(runtime);
+  }
   RETURN_ON_ERROR(initEcScopeControl());
   RETURN_ON_ERROR(initEcHelpers());
   RETURN_ON_ERROR(initEcGc());
@@ -81,6 +87,9 @@ Result<Void> StorageOperator::init(uint32_t numberOfDisks) {
 }
 
 Result<Void> StorageOperator::stopAndJoin() {
+  // Stop new authority and successful late delivery first. Submitted jobs
+  // retain their runtime, target, session and ticket until the worker joins.
+  if (ecReadAuthorization_) ecReadAuthorization_->stop();
   // Join real RMW jobs/tickets before any client, target or disk worker goes.
   if (ecRmw_) RETURN_ON_ERROR(ecRmw_->stopAndJoin());
   if (ecRmwResources_) ecRmwResources_->closeAndWait();

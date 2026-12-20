@@ -11,6 +11,7 @@
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <folly/experimental/coro/Timeout.h>
+#include <folly/experimental/coro/WithCancellation.h>
 #include <future>
 #include <linux/magic.h>
 #include <mutex>
@@ -3798,6 +3799,7 @@ TEST_F(TestEcStageService, BlockQuorumReadyPrecedesRealTcpLateCleanup) {
 
 #include "EcResumeInteractionTests.inc"
 #include "EcStageClockNativeTests.inc"
+#include "EcReceiverReadNativeTests.inc"
 #include "EcRetiredWriteNativeTests.inc"
 #include "EcRmwNativeTests.inc"
 

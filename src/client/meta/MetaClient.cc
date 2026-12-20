@@ -13,6 +13,7 @@
 #include <folly/experimental/coro/CurrentExecutor.h>
 #include <folly/experimental/coro/Invoke.h>
 #include <folly/experimental/coro/Sleep.h>
+#include <folly/experimental/coro/Timeout.h>
 #include <folly/functional/Partial.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/Request.h>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "MetadataRoutingInfoChecker.h"
+#include "client/storage/EcQueuedSend.h"
 #include "ServerSelectionStrategy.h"
 #include "common/monitor/Recorder.h"
 #include "common/monitor/Sample.h"
@@ -349,7 +351,8 @@ CoTryTask<Void> MetaClient::waitRoutingInfo(const Rsp &rsp, const RetryConfig &r
 }
 
 template <typename Func, typename Req>
-auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::function<void(const Status &)> onError)
+auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::function<void(const Status &)> onError,
+                       const storage::client::EcRequestControl *controlled)
     -> std::invoke_result_t<Func, Stub::IStub, Req &&, const net::UserRequestOptions &, serde::Timestamp *> {
   req.client = clientId_;
   CHECK_REQUEST(req);
@@ -361,6 +364,21 @@ auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::fun
                                   retryConfig.retry_total_time().asMs());
   auto options = net::UserRequestOptions();
   options.timeout = retryConfig.rpc_timeout();
+  const auto checkControl = [&]() -> Result<Void> {
+    if (!controlled) return Void{};
+    if (std::chrono::steady_clock::now() >= controlled->deadline) return makeError(StorageClientCode::kTimeout);
+    if (controlled->cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    return Void{};
+  };
+  CO_RETURN_ON_ERROR(checkControl());
+  if (controlled) {
+    // The network owns only these two values. No callback or pointer into this
+    // coroutine survives the request; no helper or wall-clock policy applies.
+    storage::client::EcRequestControl snapshot;
+    snapshot.deadline = controlled->deadline;
+    snapshot.cancellation = controlled->cancellation;
+    options.firstWrite = std::make_shared<storage::client::EcQueuedSend>(snapshot);
+  }
   if constexpr (std::is_same_v<std::remove_cvref_t<Req>, ResolveEcFileOpenReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, PrepareEcTargetRetirementReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, QueryEcTargetRetirementReq> ||
@@ -373,7 +391,9 @@ auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::fun
                 std::is_same_v<std::remove_cvref_t<Req>, QueryEcUnreservedRepairReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, ConfirmEcFragmentAbsentReq> ||
                 std::is_same_v<std::remove_cvref_t<Req>, QueryEcFragmentAbsentReq> ||
-                std::is_same_v<std::remove_cvref_t<Req>, ResolveEcFragmentRetiredReq>) {
+                std::is_same_v<std::remove_cvref_t<Req>, ResolveEcFragmentRetiredReq> ||
+                std::is_same_v<std::remove_cvref_t<Req>, AcquireEcReadBoundV2Req> ||
+                std::is_same_v<std::remove_cvref_t<Req>, AcquireEcTreeReadBoundReq>) {
     // Disable the network sender's own retransmission as well as the explicit
     // caller's zero-backoff policy. Recovery belongs to the original request ID.
     options.sendRetryTimes = 0;
@@ -408,7 +428,9 @@ auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::fun
   };
 
   while (true) {
+    CO_RETURN_ON_ERROR(checkControl());
     CO_RETURN_ON_ERROR(co_await getServer());
+    CO_RETURN_ON_ERROR(checkControl());
     if (!server.has_value()) {
       continue;
     }
@@ -417,6 +439,12 @@ auto MetaClient::retry(Func &&func, Req &&req, RetryConfig retryConfig, std::fun
     {
       SemaphoreGuard concurrentReq(concurrentReqSemaphore_);
       co_await concurrentReq.coWait();
+      CO_RETURN_ON_ERROR(checkControl());
+      if (controlled) {
+        const auto left = controlled->deadline - std::chrono::steady_clock::now();
+        if (left <= left.zero()) co_return makeError(StorageClientCode::kTimeout);
+        options.timeout = std::min(retryConfig.rpc_timeout(), Duration(left));
+      }
 
       // if (reqInfo && reqInfo->canceled()) {
       //   XLOGF(WARN, "Op {}{} canceled by client {}", opName, req, reqInfo->describe());
@@ -558,6 +586,54 @@ CoTryTask<EcV2MutationRsp> MetaClient::cancelEcMutationV2(CancelEcMutationV2Req 
 CoTryTask<AcquireEcReadV2Rsp> MetaClient::acquireEcReadV2(AcquireEcReadV2Req req) {
   if (req.uuid.is_nil()) req.uuid = Uuid::random();
   co_return co_await retry(&IMetaServiceStub::acquireEcReadV2, req);
+}
+CoTryTask<AcquireEcReadBoundV2Rsp> MetaClient::acquireEcReadBoundV2(AcquireEcReadBoundV2Req req,
+                                                                storage::client::EcRequestControl control) {
+  if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "persist the original read request UUID first");
+  const auto remaining = control.deadline - std::chrono::steady_clock::now();
+  if (remaining <= remaining.zero()) co_return makeError(StorageClientCode::kTimeout);
+  if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  auto once = config_.retry_default();
+  once.set_retry_init_wait(0_ms);
+  once.set_rpc_timeout(std::min(once.rpc_timeout(), Duration(remaining)));
+  try {
+    auto result = co_await folly::coro::co_withCancellation(control.cancellation,
+        folly::coro::timeout(retry(&IMetaServiceStub::acquireEcReadBoundV2, req, std::move(once), {}, &control),
+                            std::chrono::ceil<std::chrono::microseconds>(remaining)));
+    if (!result) co_return makeError(result.error());
+    if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    co_return result;
+  } catch (const folly::FutureTimeout &) {
+    co_return makeError(StorageClientCode::kTimeout);
+  } catch (const OperationCancelled &) {
+    co_return makeError(std::chrono::steady_clock::now() >= control.deadline ? StorageClientCode::kTimeout
+                                                                          : StorageClientCode::kRequestCanceled);
+  }
+}
+CoTryTask<EcTreeReadBoundRsp> MetaClient::acquireEcTreeReadBound(AcquireEcTreeReadBoundReq req,
+                                                             storage::client::EcRequestControl control) {
+  if (req.uuid.is_nil()) co_return makeError(StatusCode::kInvalidArg, "persist the original tree read request UUID first");
+  const auto remaining = control.deadline - std::chrono::steady_clock::now();
+  if (remaining <= remaining.zero()) co_return makeError(StorageClientCode::kTimeout);
+  if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+  auto once = config_.retry_default();
+  once.set_retry_init_wait(0_ms);
+  once.set_rpc_timeout(std::min(once.rpc_timeout(), Duration(remaining)));
+  try {
+    auto result = co_await folly::coro::co_withCancellation(control.cancellation,
+        folly::coro::timeout(retry(&IMetaServiceStub::acquireEcTreeReadBound, req, std::move(once), {}, &control),
+                            std::chrono::ceil<std::chrono::microseconds>(remaining)));
+    if (!result) co_return makeError(result.error());
+    if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    co_return result;
+  } catch (const folly::FutureTimeout &) {
+    co_return makeError(StorageClientCode::kTimeout);
+  } catch (const OperationCancelled &) {
+    co_return makeError(std::chrono::steady_clock::now() >= control.deadline ? StorageClientCode::kTimeout
+                                                                          : StorageClientCode::kRequestCanceled);
+  }
 }
 CoTryTask<PrepareEcRepairV2Rsp> MetaClient::prepareEcRepairV2(PrepareEcRepairV2Req req) {
   if (req.uuid.is_nil()) req.uuid = Uuid::random();

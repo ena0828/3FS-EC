@@ -153,6 +153,8 @@ TEST(TestEcTransportPolicy, RejectsImplicitAndInvalidPoliciesBeforeControlledDat
     };
     rejected(blockingWait(client->authorizedReadEcFragmentControlled({}, control)));
     rejected(blockingWait(client->readEcBlockV2Controlled({}, control)));
+    rejected(blockingWait(client->readEcBlockBoundV2Controlled({}, control)));
+    rejected(blockingWait(client->challengeEcReadPinControlled({}, control)));
     rejected(blockingWait(client->beginEcStageV2Controlled({}, control)));
     rejected(blockingWait(client->appendEcStageV2Controlled({}, control)));
     rejected(blockingWait(client->queryEcStageV2Controlled({}, control)));
@@ -169,6 +171,12 @@ TEST(TestEcTransportPolicy, ExplicitTcpPolicyOnUnstartedClientReturnsNotInitiali
   auto acceptedPolicy = blockingWait(client->readEcBlockV2Controlled({}, control));
   ASSERT_FALSE(acceptedPolicy);
   EXPECT_EQ(acceptedPolicy.error().code(), StorageClientCode::kNotInitialized);
+  auto receiver = blockingWait(client->readEcBlockBoundV2Controlled({}, control));
+  ASSERT_FALSE(receiver);
+  EXPECT_EQ(receiver.error().code(), StorageClientCode::kNotInitialized);
+  auto challenge = blockingWait(client->challengeEcReadPinControlled({}, control));
+  ASSERT_FALSE(challenge);
+  EXPECT_EQ(challenge.error().code(), StorageClientCode::kNotInitialized);
 }
 
 TEST(TestEcTransportPolicy, ExplicitRdmaPolicyOnUnstartedClientReturnsNotInitialized) {
@@ -179,6 +187,12 @@ TEST(TestEcTransportPolicy, ExplicitRdmaPolicyOnUnstartedClientReturnsNotInitial
   auto acceptedPolicy = blockingWait(client->readEcBlockV2Controlled({}, control));
   ASSERT_FALSE(acceptedPolicy);
   EXPECT_EQ(acceptedPolicy.error().code(), StorageClientCode::kNotInitialized);
+  auto receiver = blockingWait(client->readEcBlockBoundV2Controlled({}, control));
+  ASSERT_FALSE(receiver);
+  EXPECT_EQ(receiver.error().code(), StorageClientCode::kNotInitialized);
+  auto challenge = blockingWait(client->challengeEcReadPinControlled({}, control));
+  ASSERT_FALSE(challenge);
+  EXPECT_EQ(challenge.error().code(), StorageClientCode::kNotInitialized);
 }
 
 TEST(TestEcTransportPolicy, ExplicitRoutesFilterServiceAndNeverFallBack) {

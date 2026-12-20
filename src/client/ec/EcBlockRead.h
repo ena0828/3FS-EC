@@ -2,6 +2,7 @@
 
 #include "client/ec/EcStripeRead.h"
 #include "fbs/meta/EcV2.h"
+#include "fbs/meta/EcReceiverRead.h"
 #include "fbs/storage/EcStageResultV2.h"
 
 namespace hf3fs::client::ec {
@@ -27,6 +28,9 @@ class EcBlockReadTransport {
  public:
   virtual ~EcBlockReadTransport() = default;
   virtual CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req owned, EcReadControl control) = 0;
+  virtual CoTryTask<storage::EcReadBlockResultV2> readReceiver(storage::EcFragmentAccessV2, uint32_t, EcReadControl) {
+    co_return makeError(StatusCode::kNotImplemented);
+  }
 };
 
 struct EcBlockReadInput {
@@ -34,11 +38,18 @@ struct EcBlockReadInput {
   uint32_t blockIndex = 0;
   std::array<storage::EcReadBlockV2Req, 12> requests;
   bool verifiedPadding = false;
+  // Receiver mode has no legacy grant. These are description-only requests;
+  // the routed transport obtains one actual capability when a candidate runs.
+  std::optional<meta::EcReceiverReadDescriptor> receiverDescriptor;
+  std::array<storage::EcFragmentAccessV2, 12> receiverRequests;
+  std::array<storage::EcReadPinBinding, 12> receiverBindings;
 };
 Result<EcBlockReadInput> makeEcBlockReadInput(meta::EcV2PinnedRead pinned,
                                               const std::array<storage::EcCapabilityV2, 12> &grants,
                                               const std::array<storage::VersionedChainId, 12> &currentRoutes,
                                               uint32_t blockIndex);
+Result<EcBlockReadInput> makeEcReceiverBlockReadInput(meta::EcReceiverReadDescriptor,
+    const std::array<storage::VersionedChainId, 12> &currentRoutes, uint32_t blockIndex);
 
 namespace detail {
 struct EcBlockReadState;

@@ -46,6 +46,14 @@ class EcV2Coordinator {
   // cannot reopen the corresponding irreversible Storage deny.
   Result<Void> addMutationGrants(EcV2MutationRsp &) const;
   Result<Void> addReadGrants(AcquireEcReadV2Rsp &) const;
+  Result<uint64_t> receiverReadLifetimeMicros() const;
+  Result<Void> checkReadChallenges(const EcReceiverReadDescriptor &,
+                                   const storage::EcSha256 &expectedDigest,
+                                   const EcReadReceiverChallenges &) const;
+  // Only after the family-specific issuance transaction explicitly commits.
+  Result<EcReceiverReadGrants> approveReadChallenges(const EcReceiverReadDescriptor &,
+                                                   const storage::EcSha256 &expectedDigest,
+                                                   const EcReadReceiverChallenges &) const;
   Result<std::optional<std::array<storage::EcHelperCapability, 10>>> issueRepairHelpers(
       const EcV2RepairPlanRecord &) const;
   // Flat ECRP2, only after its authenticating issuance transaction commits.

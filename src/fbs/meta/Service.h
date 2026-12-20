@@ -31,6 +31,7 @@
 #include "fbs/meta/EcFileTreeRead.h"
 #include "fbs/meta/EcFileTruncateRpc.h"
 #include "fbs/meta/EcRmw.h"
+#include "fbs/meta/EcReceiverRead.h"
 #include "fbs/meta/EcTreeGc.h"
 #include "fbs/meta/EcTargetRetirement.h"
 #include "fbs/meta/EcV2Grants.h"
@@ -824,6 +825,22 @@ struct AcquireEcReadV2Rsp : RspBase {
   SERDE_STRUCT_FIELD(snapshot, EcV2PinSnapshot{});
   SERDE_STRUCT_FIELD(readGrants, EcV2Grants{});
 };
+struct AcquireEcReadBoundV2Req : AcquireEcReadReq {
+  SERDE_STRUCT_FIELD(phase, EcReceiverReadPhase::Describe);
+  SERDE_STRUCT_FIELD(descriptorDigest, storage::EcSha256{});
+  SERDE_STRUCT_FIELD(challenges, EcReadReceiverChallenges{});
+
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(AcquireEcReadReq::valid());
+    return validateEcReceiverReadSelection(phase, descriptorDigest, challenges);
+  }
+};
+struct AcquireEcReadBoundV2Rsp : RspBase {
+  SERDE_STRUCT_FIELD(descriptor, EcReceiverReadDescriptor{});
+  SERDE_STRUCT_FIELD(maxLifetimeMicros, uint64_t{});
+  SERDE_STRUCT_FIELD(grants, EcReceiverReadGrants{});
+};
 struct ReleaseEcReadV2Rsp : RspBase {
   SERDE_STRUCT_FIELD(pin, Uuid::zero());
   SERDE_STRUCT_FIELD(drain, EcV2DrainProgress{});
@@ -1317,6 +1334,24 @@ struct EcTreeReadRsp : RspBase {
   SERDE_STRUCT_FIELD(record, EcTreeReadRecord{});
   SERDE_STRUCT_FIELD(read, (std::optional<AcquireEcReadV2Rsp>{}));
 };
+struct AcquireEcTreeReadBoundReq : AcquireEcTreeReadReq {
+  SERDE_STRUCT_FIELD(phase, EcReceiverReadPhase::Describe);
+  SERDE_STRUCT_FIELD(descriptorDigest, storage::EcSha256{});
+  SERDE_STRUCT_FIELD(challenges, EcReadReceiverChallenges{});
+
+ public:
+  Result<Void> valid() const {
+    RETURN_ON_ERROR(AcquireEcTreeReadReq::valid());
+    RETURN_ON_ERROR(validateEcReceiverReadSelection(phase, descriptorDigest, challenges));
+    if (phase == EcReceiverReadPhase::Authorize && !stripeIndex)
+      return INVALID("tree approval requires one fixed Data stripe");
+    return VALID;
+  }
+};
+struct EcTreeReadBoundRsp : RspBase {
+  SERDE_STRUCT_FIELD(record, EcTreeReadRecord{});
+  SERDE_STRUCT_FIELD(read, (std::optional<AcquireEcReadBoundV2Rsp>{}));
+};
 
 // Include fbs/meta/EcFileTruncateRpc.h in Service.h. Numbers 56..59 are reserved
 // for this layer; do not replace W1/W2/tree-read/W4 method registrations.
@@ -1609,6 +1644,8 @@ SERDE_SERVICE(MetaSerde, 4) {
   META_SERVICE_METHOD(queryEcSharedRepairOutputs, 81, QueryEcSharedRepairOutputsReq, QueryEcSharedRepairOutputsRsp);
   META_SERVICE_METHOD(prepareEcSharedHelperRepair, 82, PrepareEcSharedHelperRepairReq, PrepareEcSharedHelperRepairRsp);
   META_SERVICE_METHOD(resolveEcFileOpen, 83, ResolveEcFileOpenReq, ResolveEcFileOpenRsp);
+  META_SERVICE_METHOD(acquireEcReadBoundV2, 84, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
+  META_SERVICE_METHOD(acquireEcTreeReadBound, 85, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
 #undef META_SERVICE_METHOD
 
  private:

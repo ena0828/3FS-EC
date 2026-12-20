@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <climits>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
@@ -304,6 +306,18 @@ struct TreeCalls {
   std::vector<meta::QueryEcTreeReadReq> queries;
   std::vector<meta::ReleaseEcTreeReadReq> releases;
   std::unique_ptr<FlatRange> flat;
+  std::shared_ptr<storage::EcCapabilityKey> receiverKey = [] {
+    std::array<uint8_t, 32> bytes{};
+    bytes.fill(41);
+    return std::make_shared<storage::EcCapabilityKey>(bytes);
+  }();
+  std::atomic<size_t> receiverDescriptions{0}, receiverApprovals{0};
+  std::array<std::atomic<unsigned>, 12> approvalsByShard{};
+  std::shared_ptr<folly::coro::Baton> approvalHold;
+  std::atomic<size_t> approvalEntered{0};
+  status_code_t approvalFailure = 0;
+  uint16_t approvalHoldMask = 0xfff, approvalFailureMask = 0xfff;
+  bool changedDescriptor = false;
 };
 class TreeService final : public meta::MockMetaService {
  public:
@@ -379,6 +393,51 @@ class TreeService final : public meta::MockMetaService {
     }
     co_return makeError(StatusCode::kTokenMismatch);
   }
+  CoTryTask<meta::AcquireEcReadBoundV2Rsp> acquireEcReadBoundV2(serde::CallContext &,
+      const meta::AcquireEcReadBoundV2Req &req) override {
+    if (!calls_->flat) co_return makeError(StatusCode::kFoundBug);
+    for (const auto &read : calls_->flat->reads) {
+      if (req.object != read.snapshot.object || req.stripe != read.snapshot.stripe || req.pin != read.snapshot.pin)
+        continue;
+      meta::EcReceiverReadDescriptor descriptor;
+      descriptor.manifest = read.manifest;
+      descriptor.snapshot = read.snapshot;
+      descriptor.contentSha256 = read.contentSha256;
+      if (req.phase == meta::EcReceiverReadPhase::Authorize && holdApproval(req.challenges))
+        { ++calls_->approvalEntered; co_await *calls_->approvalHold; }
+      co_return approve(descriptor, req.phase, req.descriptorDigest, req.challenges);
+    }
+    co_return makeError(StatusCode::kTokenMismatch);
+  }
+  CoTryTask<meta::EcTreeReadBoundRsp> acquireEcTreeReadBound(serde::CallContext &,
+      const meta::AcquireEcTreeReadBoundReq &req) override {
+    if (!sameBytes(req.intent, calls_->record.intent) || req.client.uuid != calls_->record.intent.owner.client)
+      co_return makeError(StatusCode::kTokenMismatch);
+    meta::EcTreeReadBoundRsp result;
+    result.record = calls_->record;
+    if (!req.stripeIndex) {
+      ++calls_->receiverDescriptions;
+      if (req.phase != meta::EcReceiverReadPhase::Describe) co_return makeError(StatusCode::kInvalidArg);
+      co_return result;
+    }
+    const auto index = *req.stripeIndex;
+    const auto &read = index == 0 && calls_->firstData ? calls_->firstData : calls_->data;
+    if (index >= result.record.stripeCount || !read) co_return makeError(StatusCode::kInvalidArg);
+    meta::EcReceiverReadDescriptor descriptor;
+    descriptor.origin = storage::EcReadOrigin::TreeRange;
+    descriptor.manifest = read->manifest;
+    descriptor.snapshot = read->snapshot;
+    descriptor.contentSha256 = read->contentSha256;
+    auto context = meta::ecTreeReadContextDigest(result.record, index);
+    CO_RETURN_ON_ERROR(context);
+    descriptor.contextDigest = *context;
+    if (req.phase == meta::EcReceiverReadPhase::Authorize && holdApproval(req.challenges))
+      { ++calls_->approvalEntered; co_await *calls_->approvalHold; }
+    auto approved = approve(descriptor, req.phase, req.descriptorDigest, req.challenges);
+    CO_RETURN_ON_ERROR(approved);
+    result.read = std::move(*approved);
+    co_return result;
+  }
   CoTryTask<meta::ReleaseEcReadV2Rsp> releaseEcReadV2(serde::CallContext &,
                                                       const meta::ReleaseEcReadV2Req &req) override {
     ++calls_->oldRelease;
@@ -401,6 +460,39 @@ class TreeService final : public meta::MockMetaService {
   }
 
  private:
+  bool holdApproval(const meta::EcReadReceiverChallenges &challenges) const {
+    if (!calls_->approvalHold) return false;
+    for (size_t i = 0; i < challenges.size(); ++i)
+      if (challenges[i] && (calls_->approvalHoldMask & (1u << i))) return true;
+    return false;
+  }
+  Result<meta::AcquireEcReadBoundV2Rsp> approve(const meta::EcReceiverReadDescriptor &descriptor,
+      meta::EcReceiverReadPhase phase, const storage::EcSha256 &digest,
+      const meta::EcReadReceiverChallenges &challenges) {
+    meta::AcquireEcReadBoundV2Rsp result;
+    result.descriptor = descriptor;
+    result.maxLifetimeMicros = storage::kEcReceiverReadDefaultLifetimeMicros;
+    if (phase == meta::EcReceiverReadPhase::Describe) {
+      ++calls_->receiverDescriptions;
+      return result;
+    }
+    ++calls_->receiverApprovals;
+    for (size_t i = 0; i < challenges.size(); ++i)
+      if (challenges[i] && calls_->approvalFailure && (calls_->approvalFailureMask & (1u << i)))
+        return makeError(calls_->approvalFailure, "scripted Meta approval rejection");
+    CHECK_RESULT(actual, meta::digestEcReceiverReadDescriptor(descriptor));
+    if (actual != digest) return makeError(StatusCode::kTokenMismatch);
+    CHECK_RESULT(bindings, meta::ecReadPinBindings(descriptor));
+    for (size_t i = 0; i < challenges.size(); ++i) {
+      if (!challenges[i]) continue;
+      ++calls_->approvalsByShard[i];
+      CHECK_RESULT(verified, storage::verifyEcReadReceiverChallenge(*calls_->receiverKey, *challenges[i], bindings[i]));
+      CHECK_RESULT(grant, storage::signEcReceiverReadCapability(*calls_->receiverKey, verified));
+      result.grants[i] = std::move(grant);
+    }
+    if (calls_->changedDescriptor) result.descriptor.contentSha256[0] ^= 1;
+    return result;
+  }
   Result<meta::EcRangeRsp> flatRange(const meta::EcRangeReq &req) const {
     if (!calls_->flat) return makeError(StatusCode::kFoundBug, "tree read must never use flat ranges");
     const auto &fixed = calls_->flat->fixed;
@@ -436,6 +528,90 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   uint16_t missingMask = 3, corruptMask = 0, staleMask = 0;
   status_code_t missingCode = StorageClientCode::kChunkNotFound;
   std::optional<std::chrono::steady_clock::time_point> requireFullDeadline;
+  std::shared_ptr<TreeCalls> receiver;
+  std::array<std::atomic<unsigned>, 12> challengeCounts{}, receiverReads{};
+  std::atomic<unsigned> challengeCalls{0}, boundCalls{0};
+  std::atomic<unsigned> activeChallenges{0}, finishedStalledChallenges{0};
+  std::array<std::atomic<int64_t>, 12> challengeBudgetMicros{}, requestedLifetimes{};
+  uint16_t stalledChallengeMask = 0;
+  std::atomic<unsigned> enteredStalledChallenges{0};
+  bool waitForStalledChallengesBeforeData = false;
+  const Uuid receiverRuntime = Uuid::random();
+  unsigned expireReads = 0;
+  status_code_t receiverFailure = StorageCode::kEcReadReceiverExpired;
+  uint16_t receiverFailureMask = 0;
+  std::shared_ptr<folly::coro::Baton> boundHold;
+  bool waitForHeldApprovalBeforeData = false;
+  CoTryTask<storage::EcReadReceiverChallenge> challengeEcReadPinControlled(storage::EcReadPinChallengeReq req,
+      storage::client::EcRequestControl control) override {
+    ++activeChallenges;
+    SCOPE_EXIT { --activeChallenges; };
+    ++challengeCalls;
+    const auto index = req.binding.identity.shard;
+    if (index >= challengeCounts.size()) co_return makeError(StatusCode::kInvalidArg);
+    ++challengeCounts[index];
+    challengeBudgetMicros[index] = std::chrono::duration_cast<std::chrono::microseconds>(
+        control.deadline - std::chrono::steady_clock::now()).count();
+    requestedLifetimes[index] = req.requestedLifetimeMicros;
+    if (missingMask & (1u << index)) co_return makeError(RPCCode::kConnectFailed);
+    if (stalledChallengeMask & (1u << index)) {
+      // This stand-in never supplies a reply and retains its frame until the
+      // challenge sub-budget expires. It exercises client ownership, not TCP.
+      enteredStalledChallenges.fetch_or(1u << index);
+      while (std::chrono::steady_clock::now() < control.deadline)
+        co_await folly::coro::sleep(std::chrono::milliseconds(1));
+      ++finishedStalledChallenges;
+      co_return makeError(StorageClientCode::kTimeout);
+    }
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    if (control.deadline <= std::chrono::steady_clock::now()) co_return makeError(StorageClientCode::kTimeout);
+    storage::EcReadReceiverClaims claims;
+    static_cast<storage::EcReadPinBinding &>(claims) = req.binding;
+    claims.runtime = receiverRuntime;
+    claims.nonce = Uuid::random();
+    claims.issuedBootMicros = 1000;
+    claims.expiresBootMicros = 1000 + req.requestedLifetimeMicros;
+    co_return storage::signEcReadReceiverChallenge(*receiver->receiverKey, claims);
+  }
+  CoTryTask<storage::EcReadBlockResultV2> readEcBlockBoundV2Controlled(storage::EcReadBlockBoundV2Req wire,
+      storage::client::EcRequestControl control) override {
+    ++active;
+    SCOPE_EXIT { --active; };
+    ++boundCalls;
+    const auto &request = wire.request;
+    const auto index = request.identity.shard;
+    const auto count = ++receiverReads[index];
+    while (waitForHeldApprovalBeforeData && !receiver->approvalEntered.load() &&
+           !control.cancellation.isCancellationRequested() && std::chrono::steady_clock::now() < control.deadline)
+      co_await folly::coro::sleep(std::chrono::milliseconds(1));
+    while (waitForStalledChallengesBeforeData && enteredStalledChallenges.load() != stalledChallengeMask &&
+           !control.cancellation.isCancellationRequested() && std::chrono::steady_clock::now() < control.deadline)
+      co_await folly::coro::sleep(std::chrono::milliseconds(1));
+    if (boundHold) co_await *boundHold;
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    if (control.deadline <= std::chrono::steady_clock::now()) co_return makeError(StorageClientCode::kTimeout);
+    if ((receiverFailureMask & (1u << index)) || count <= expireReads) co_return makeError(receiverFailure);
+    auto verified = storage::verifyEcReceiverReadCapability(*receiver->receiverKey, wire.grant,
+        wire.grant.challenge.claims, receiverRuntime, 1001);
+    CO_RETURN_ON_ERROR(verified);
+    CO_RETURN_ON_ERROR(storage::validateEcReadPinRequest(verified->binding(), request, wire.blockIndex));
+    storage::EcReadBlockResultV2 result;
+    auto &receipt = result.receipt;
+    receipt.identity = request.identity;
+    receipt.operationId = request.operationId;
+    receipt.engineUuid = verified->binding().engineUuid;
+    receipt.targetIncarnation = verified->binding().targetIncarnation;
+    receipt.vChainId = request.vChainId;
+    receipt.targetId = request.targetId;
+    receipt.length = request.integrity.wholeLength;
+    receipt.crc32c = request.integrity.wholeCrc32c;
+    receipt.integrityRoot = request.integrity.root;
+    result.blockIndex = wire.blockIndex;
+    const auto &rows = flatShards.empty() ? shards : std::as_const(flatShards).at(request.identity.stripe);
+    result.payload.data = rows[index].substr(size_t(wire.blockIndex) * storage::kEcIntegrityBlockBytes,
+                                            request.integrity.blocks[wire.blockIndex].validLength);
+    co_return result;
+  }
   CoTryTask<storage::EcReadBlockResultV2> readEcBlockV2Controlled(storage::EcReadBlockV2Req wire,
                                                                   storage::client::EcRequestControl control) override {
     transportMask.fetch_or(control.transport == EcStorageTransportPolicy::TcpOnly ? 1u :
@@ -505,6 +681,7 @@ class TestEcTreeReadClient : public ::testing::Test {
     metaConfig_.retry_default().set_retry_init_wait(0_ms);
     mgmtd_ = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
     storage_ = std::make_shared<TreeStorage>(ClientId::random(), storageConfig_, *mgmtd_);
+    storage_->receiver = calls_;
     session_ = readSession();
     open();
   }
@@ -535,7 +712,11 @@ class TestEcTreeReadClient : public ::testing::Test {
     ASSERT_OK(connected);
     client_ = std::move(*connected);
   }
-  EcStripeControl control() { return {std::chrono::steady_clock::now() + std::chrono::seconds(30), {}}; }
+  EcStripeControl control() {
+    EcStripeControl value{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
+    value.receiverRead = false;  // This fixture's original methods exercise timed-grant compatibility.
+    return value;
+  }
   void create(uint64_t offset, uint64_t length, uint64_t eof, uint32_t width = 8) {
     auto run = prepareEcTreeRead(session_, "tree-client-test", width, offset, length);
     ASSERT_OK(run);
@@ -2483,6 +2664,280 @@ TEST_F(TestEcTreeReadClient, InvalidStoragePolicyHasNoRangeOrStorageSideEffect) 
     EXPECT_EQ(storage_->calls.load(), 0u);
     EXPECT_FALSE(journal_->latest());
   }
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverPartialReadOnlyChallengesItsCandidate) {
+  const std::string contents(800, 'r');
+  prepare(contents, 80, 17, 5);
+  auto selected = direct();
+  selected.receiverRead = true;
+  auto output = blockingWait(client_->read(run_, selected));
+  ASSERT_OK(output);
+  EXPECT_EQ(bytes(*output), contents.substr(17, 5));
+  EXPECT_EQ(calls_->oldAcquire.load(), 0u);
+  EXPECT_EQ(calls_->receiverDescriptions.load(), 1u);
+  EXPECT_EQ(storage_->challengeCalls.load(), 1u);
+  EXPECT_EQ(calls_->receiverApprovals.load(), 1u);
+  EXPECT_EQ(storage_->boundCalls.load(), 1u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverWholeReadSurvivesTwoUnreachableChallenges) {
+  const std::string contents(800, 'd');
+  prepare(contents, 80, 0, contents.size());
+  storage_->missingMask = 3;
+  auto selected = control();
+  selected.receiverRead = true;
+  auto output = blockingWait(client_->read(run_, selected));
+  ASSERT_OK(output);
+  EXPECT_EQ(bytes(*output), contents);
+  EXPECT_EQ(output->wholeStripesVerified, 1u);
+  EXPECT_EQ(calls_->oldAcquire.load(), 0u);
+  EXPECT_EQ(calls_->approvalsByShard[0].load(), 0u);
+  EXPECT_EQ(calls_->approvalsByShard[1].load(), 0u);
+  EXPECT_EQ(calls_->receiverApprovals.load(), 10u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverDirectChallengeTimeoutRetainsRecoveryBudgetAndJoins) {
+  const std::string contents(800, 'b');
+  prepare(contents, 80, 17, 5);
+  storage_->stalledChallengeMask = 1;
+  auto selected = direct();
+  selected.receiverRead = true;
+  selected.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  auto output = blockingWait(client_->read(run_, selected));
+  ASSERT_OK(output);
+  EXPECT_EQ(bytes(*output), "bbbbb");
+  EXPECT_EQ(output->wholeReadFallbacks, 1u);
+  EXPECT_EQ(storage_->challengeCounts[0].load(), 1u);
+  EXPECT_EQ(storage_->finishedStalledChallenges.load(), 1u);
+  EXPECT_EQ(storage_->activeChallenges.load(), 0u);
+  EXPECT_EQ(storage_->active.load(), 0u);
+  EXPECT_EQ(calls_->approvalsByShard[0].load(), 0u);
+  EXPECT_GT(storage_->requestedLifetimes[0].load(), storage_->challengeBudgetMicros[0].load());
+  EXPECT_LT(std::chrono::steady_clock::now(), selected.deadline);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverWholeReadJoinsOneAndTwoUnansweredChallengesBeforeItsDeadline) {
+  const std::string contents(800, 'q');
+  for (const unsigned stalled : {1u, 3u}) {
+    SCOPED_TRACE(stalled);
+    prepare(contents, 80, 0, contents.size());
+    storage_->stalledChallengeMask = stalled;
+    storage_->enteredStalledChallenges = 0;
+    // Healthy data cannot finish before the selected silent challenges have
+    // actually entered their controlled transport calls. Their frames ignore
+    // candidate cancellation and remain owned until their own finite cutoff.
+    storage_->waitForStalledChallengesBeforeData = true;
+    const auto finished = storage_->finishedStalledChallenges.load();
+    std::array<unsigned, 2> challenged{}, approved{};
+    for (size_t i = 0; i < challenged.size(); ++i) {
+      challenged[i] = storage_->challengeCounts[i].load();
+      approved[i] = calls_->approvalsByShard[i].load();
+    }
+    auto selected = control();
+    selected.receiverRead = true;
+    selected.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto output = blockingWait(client_->read(run_, selected));
+    ASSERT_OK(output);
+    EXPECT_EQ(bytes(*output), contents);
+    EXPECT_EQ(output->wholeStripesVerified, 1u);
+    EXPECT_EQ(storage_->enteredStalledChallenges.load(), stalled);
+    EXPECT_EQ(storage_->finishedStalledChallenges.load() - finished, stalled == 1 ? 1u : 2u);
+    for (size_t i = 0; i < challenged.size(); ++i) {
+      if (!(stalled & (1u << i))) continue;
+      EXPECT_EQ(storage_->challengeCounts[i].load() - challenged[i], 1u);
+      EXPECT_EQ(calls_->approvalsByShard[i].load(), approved[i]);
+      EXPECT_GT(storage_->requestedLifetimes[i].load(), storage_->challengeBudgetMicros[i].load());
+    }
+    EXPECT_EQ(storage_->activeChallenges.load(), 0u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+    EXPECT_LT(std::chrono::steady_clock::now(), selected.deadline);
+  }
+}
+
+TEST_F(TestEcTreeReadClient, ReceiverTreeDataUsesOriginalRangeAndOnlyNewReadMethods) {
+  create(0, 80, 80);
+  installData();
+  auto selected = control();
+  selected.receiverRead = true;
+  auto output = blockingWait(client_->readTree(journal_, selected));
+  ASSERT_OK(output);
+  std::string expected = "0123456789abcdefXYZ";
+  expected.resize(80, '\0');
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(output->data.bytes().data()), output->data.size()), expected);
+  EXPECT_EQ(calls_->acquire.load(), 0u);
+  EXPECT_EQ(calls_->refresh.load(), 0u);
+  EXPECT_EQ(calls_->oldAcquire.load(), 0u);
+  EXPECT_EQ(calls_->receiverDescriptions.load(), 2u);
+  EXPECT_EQ(calls_->receiverApprovals.load(), 10u);
+  EXPECT_EQ(storage_->calls.load(), 0u);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, selected)));
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverMetaFailuresKeepTheirSourceAndNeverBecomeQuorumFailure) {
+  prepare(std::string(800, 'p'), 80, 3, 5);
+  auto selected = direct();
+  selected.receiverRead = true;
+  for (const auto code : {MetaCode::kNoPermission, StatusCode::kTokenStale, RPCCode::kConnectFailed}) {
+    SCOPED_TRACE(code);
+    calls_->approvalFailure = code;
+    ASSERT_ERROR(blockingWait(client_->read(run_, selected)), code);
+    EXPECT_EQ(storage_->boundCalls.load(), 0u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+  }
+  calls_->approvalFailure = 0;
+  calls_->changedDescriptor = true;
+  ASSERT_ERROR(blockingWait(client_->read(run_, selected)), StatusCode::kTokenMismatch);
+  EXPECT_EQ(storage_->boundCalls.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverConcurrentBlocksShareTheSamePendingApproval) {
+  const uint32_t width = 2 * storage::kEcIntegrityBlockBytes + 17;
+  const std::string contents(10 * width, 's');
+  prepare(contents, width, 0, contents.size());
+  auto selected = control();
+  selected.receiverRead = true;
+  calls_->approvalHold = std::make_shared<folly::coro::Baton>();
+  auto future = std::async(std::launch::async, [&] { return blockingWait(client_->read(run_, selected)); });
+  SCOPE_EXIT { calls_->approvalHold->post(); if (future.valid()) future.wait(); };
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (calls_->approvalEntered.load() < 10 && std::chrono::steady_clock::now() < limit)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_GE(calls_->approvalEntered.load(), 10u);
+  EXPECT_EQ(storage_->boundCalls.load(), 0u);
+  for (const auto &count : storage_->challengeCounts) EXPECT_LE(count.load(), 1u);
+  calls_->approvalHold->post();
+  auto output = future.get();
+  ASSERT_OK(output);
+  EXPECT_EQ(bytes(*output), contents);
+  for (size_t i = 0; i < 12; ++i) {
+    EXPECT_LE(storage_->challengeCounts[i].load(), 1u);
+    EXPECT_EQ(storage_->challengeCounts[i].load(), calls_->approvalsByShard[i].load());
+  }
+  EXPECT_EQ(storage_->active.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverExpiryAndRestartRefreshAtMostOnceWithinOriginalDeadline) {
+  prepare(std::string(800, 'e'), 80, 7, 3);
+  auto selected = direct();
+  selected.receiverRead = true;
+  for (const auto code : {StorageCode::kEcReadReceiverExpired, StorageCode::kEcReadRuntimeChanged}) {
+    SCOPED_TRACE(code);
+    storage_->receiverFailure = code;
+    storage_->expireReads = 1;
+    storage_->receiverReads[0] = 0;
+    const auto before = storage_->challengeCounts[0].load();
+    auto output = blockingWait(client_->read(run_, selected));
+    ASSERT_OK(output);
+    EXPECT_EQ(bytes(*output), "eee");
+    EXPECT_EQ(storage_->challengeCounts[0].load() - before, 2u);
+    EXPECT_EQ(storage_->receiverReads[0].load(), 2u);
+  }
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverRepeatedExpiryDoesNotKeepRenewing) {
+  prepare(std::string(800, 'x'), 80, 0, 800);
+  storage_->expireReads = UINT_MAX;
+  auto selected = control();
+  selected.receiverRead = true;
+  ASSERT_ERROR(blockingWait(client_->read(run_, selected)), StorageClientCode::kChecksumMismatch);
+  for (const auto &count : storage_->challengeCounts) EXPECT_LE(count.load(), 2u);
+  EXPECT_GT(storage_->challengeCalls.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverClockFailureRejectsOnlyThatCandidateWithoutRefresh) {
+  const std::string contents(800, 'c');
+  prepare(contents, 80, 0, contents.size());
+  storage_->receiverFailure = StorageCode::kEcReadClockInvalid;
+  storage_->receiverFailureMask = 3;
+  auto selected = control();
+  selected.receiverRead = true;
+  auto output = blockingWait(client_->read(run_, selected));
+  ASSERT_OK(output);
+  EXPECT_EQ(bytes(*output), contents);
+  EXPECT_EQ(storage_->challengeCounts[0].load(), 1u);
+  EXPECT_EQ(storage_->challengeCounts[1].load(), 1u);
+  EXPECT_EQ(storage_->receiverReads[0].load(), 1u);
+  EXPECT_EQ(storage_->receiverReads[1].load(), 1u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverCancellationJoinsAnAlreadyStartedBlock) {
+  prepare(std::string(800, 'j'), 80, 4, 3);
+  auto selected = direct();
+  selected.receiverRead = true;
+  CancellationSource cancel;
+  selected.cancellation = cancel.getToken();
+  storage_->boundHold = std::make_shared<folly::coro::Baton>();
+  auto future = std::async(std::launch::async, [&] { return blockingWait(client_->read(run_, selected)); });
+  SCOPE_EXIT { storage_->boundHold->post(); if (future.valid()) future.wait(); };
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!storage_->boundCalls.load() && std::chrono::steady_clock::now() < limit)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_GT(storage_->boundCalls.load(), 0u);
+  cancel.requestCancellation();
+  EXPECT_EQ(future.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+  EXPECT_EQ(storage_->active.load(), 1u);
+  storage_->boundHold->post();
+  ASSERT_ERROR(future.get(), StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(storage_->active.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverDeadlineNeverPublishesAResponseAfterItsOriginalBudget) {
+  prepare(std::string(800, 't'), 80, 4, 3);
+  auto selected = direct();
+  selected.receiverRead = true;
+  selected.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  storage_->boundHold = std::make_shared<folly::coro::Baton>();
+  auto future = std::async(std::launch::async, [&] { return blockingWait(client_->read(run_, selected)); });
+  SCOPE_EXIT { storage_->boundHold->post(); if (future.valid()) future.wait(); };
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!storage_->boundCalls.load() && std::chrono::steady_clock::now() < limit)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_GT(storage_->boundCalls.load(), 0u);
+  std::this_thread::sleep_until(selected.deadline);
+  storage_->boundHold->post();
+  ASSERT_ERROR(future.get(), StorageClientCode::kTimeout);
+  EXPECT_EQ(storage_->active.load(), 0u);
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverUnselectedLateMetaRejectionIsCleanupDiagnostic) {
+  const std::string contents(800, 'l');
+  prepare(contents, 80, 0, contents.size());
+  calls_->approvalHold = std::make_shared<folly::coro::Baton>();
+  calls_->approvalHoldMask = calls_->approvalFailureMask = 1u << 10;
+  calls_->approvalFailure = MetaCode::kNoPermission;
+  storage_->waitForHeldApprovalBeforeData = true;
+  auto connected = blockingWait(EcStripeClient::connect(meta_, storage_, mgmtd_,
+      flat::UserInfo{session_.intent.owner.uid, flat::Gid(123), "test-token"},
+      session_.intent.owner.client, pool_, EcStripeClient::Limits{}));
+  ASSERT_OK(connected);
+  auto stripe = *connected;
+  SCOPE_EXIT { calls_->approvalHold->post(); blockingWait(stripe->close()); };
+  const auto &slot = run_->record().slots[0];
+  EcStripePinIds pin{run_->record().object, slot.stripe, slot.pin, slot.acquireRequest, slot.releaseRequest};
+  auto selected = control();
+  selected.receiverRead = true;
+  auto read = stripe->startRead(pin, selected);
+  ASSERT_OK(read);
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!read->ready() && std::chrono::steady_clock::now() < limit)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_TRUE(read->ready());
+  ASSERT_EQ(calls_->approvalEntered.load(), 1u);
+  EXPECT_FALSE(read->localCleanupComplete());
+  auto output = blockingWait(read->takeReady());
+  ASSERT_OK(output);
+  EXPECT_EQ(output->logicalData, contents);
+  EXPECT_FALSE(read->lateAuthorizationFailure());
+  calls_->approvalHold->post();
+  blockingWait(read->waitLocalCleanup());
+  auto late = read->lateAuthorizationFailure();
+  ASSERT_TRUE(late);
+  EXPECT_EQ(late->code(), MetaCode::kNoPermission);
+  EXPECT_EQ(output->logicalData, contents);
+  EXPECT_EQ(storage_->active.load(), 0u);
 }
 }  // namespace
 }  // namespace hf3fs::client::ec

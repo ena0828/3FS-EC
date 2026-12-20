@@ -15,6 +15,12 @@ class StorageEcStageAuthorizationTestAccess {
     };
   }
   static Semaphore &fragmentBudget(StorageOperator &op) { return op.ecFragmentSemaphore_; }
+  // Test setup only: callers must have joined every request before replacing
+  // the runtime. Production owns one runtime through stopAndJoin.
+  static void receiverRuntime(StorageOperator &op, std::shared_ptr<EcReadAuthorizationRuntime> runtime) {
+    if (op.ecReadAuthorization_) op.ecReadAuthorization_->stop();
+    op.ecReadAuthorization_ = std::move(runtime);
+  }
   static UpdateWorker &worker(StorageOperator &op) { return op.updateWorker_; }
   static bool onUpdateWorker(StorageOperator &op) { return op.updateWorker_.isCurrentWorkerThread(); }
   static size_t queued(StorageOperator &op, size_t disk) {

@@ -63,6 +63,8 @@ class ExportService : public meta::MockMetaService {
   REJECT_MUTATION(publishEcMutationV2, PublishEcMutationV2Req, EcV2MutationRsp);
   REJECT_MUTATION(cancelEcMutationV2, CancelEcMutationV2Req, EcV2MutationRsp);
   REJECT_MUTATION(acquireEcReadV2, AcquireEcReadV2Req, AcquireEcReadV2Rsp);
+  REJECT_MUTATION(acquireEcReadBoundV2, AcquireEcReadBoundV2Req, AcquireEcReadBoundV2Rsp);
+  REJECT_MUTATION(acquireEcTreeReadBound, AcquireEcTreeReadBoundReq, EcTreeReadBoundRsp);
   REJECT_MUTATION(releaseEcReadV2, ReleaseEcReadV2Req, ReleaseEcReadV2Rsp);
   REJECT_MUTATION(prepareEcRepairV2, PrepareEcRepairV2Req, PrepareEcRepairV2Rsp);
 #undef REJECT_MUTATION

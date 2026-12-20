@@ -11,6 +11,7 @@
 #include "fbs/storage/EcHelperClock.h"
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcRmwRpc.h"
+#include "fbs/storage/EcReceiverReadRpc.h"
 #include "fbs/storage/EcScopeControl.h"
 #include "fbs/storage/EcStageResultV2.h"
 #include "fbs/storage/EcTargetDiscovery.h"
@@ -64,6 +65,8 @@ SERDE_SERVICE(StorageSerde, 3) {
   SERDE_SERVICE_METHOD(executeClockedEcHelper, 54, EcClockedHelperReq, EcHelperHopRsp);
   SERDE_SERVICE_METHOD(executeClockedEcHelperDirect, 55, EcClockedHelperDirectReq, EcHelperDirectHopRsp);
   SERDE_SERVICE_METHOD(readbackEcReplacementV2, 56, EcReadbackV2Req, EcReadbackV2Rsp);
+  SERDE_SERVICE_METHOD(challengeEcReadPin, 57, EcReadPinChallengeReq, EcReadPinChallengeRsp);
+  SERDE_SERVICE_METHOD(readEcBlockBoundV2, 58, EcReadBlockBoundV2Req, EcReadBlockV2Rsp);
 };
 
 }  // namespace hf3fs::storage

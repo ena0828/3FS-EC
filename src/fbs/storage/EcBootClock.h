@@ -7,7 +7,10 @@
 
 namespace hf3fs::storage {
 
-// Only differences within one boot are meaningful. Never send this value to a peer.
+// Only the originating runtime may compare this boot-relative absolute value.
+// A peer may authenticate and return an unchanged challenge containing it;
+// it must never subtract its own clock from that remote value. Helper RPCs
+// continue to exchange remaining durations rather than absolute boot times.
 inline std::optional<uint64_t> ecHelperBootMicros() {
   timespec value{};
   if (::clock_gettime(CLOCK_BOOTTIME, &value) != 0 || value.tv_sec < 0 ||

@@ -7,6 +7,7 @@
 #include "NativeEcBlockTransport.h"
 #include "detail/EcStripeClientCore.h"
 #include "detail/EcStripeReadAssembly.h"
+#include "detail/EcReceiverReadTransport.h"
 #include "detail/EcVerifiedPadding.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcStageValidationV2.h"
@@ -108,13 +109,21 @@ class RoutedReadTransport final : public EcBlockReadTransport {
   RoutedReadTransport(std::shared_ptr<storage::client::StorageClient> client,
                       std::array<std::optional<Status>, 12> failures,
                       EcStorageTransportPolicy transport,
-                      std::shared_ptr<EcPinnedReadRange> range)
+                      std::shared_ptr<EcPinnedReadRange> range,
+                      std::shared_ptr<EcReceiverReadTransport> receiver = {})
       : native_(std::move(client), nullptr, transport),
-        failures_(std::move(failures)), range_(std::move(range)) {}
+        failures_(std::move(failures)), range_(std::move(range)), receiver_(std::move(receiver)) {}
   const std::optional<Status> &routeFailure(size_t shard) const { return failures_[shard]; }
   CoTryTask<storage::EcReadBlockResultV2> readSlice(storage::EcReadBlockV2Req request, EcReadControl control) {
-    CO_RETURN_ON_ERROR(admit(request));
+    CO_RETURN_ON_ERROR(admit(request.request.identity.shard));
     auto value = co_await native_.read(std::move(request), control);
+    if (range_ && value)
+      range_->verifiedPayloadBytes.fetch_add(value->payload.data.size(), std::memory_order_relaxed);
+    co_return value;
+  }
+  CoTryTask<storage::EcReadBlockResultV2> readReceiverSlice(storage::EcFragmentAccessV2 request, uint32_t block,
+                                                          EcReadControl control) {
+    auto value = co_await readReceiver(std::move(request), block, control);
     if (range_ && value)
       range_->verifiedPayloadBytes.fetch_add(value->payload.data.size(), std::memory_order_relaxed);
     co_return value;
@@ -124,11 +133,16 @@ class RoutedReadTransport final : public EcBlockReadTransport {
   // Only the quorum selector calls this transport entry. It validates each
   // response against its immutable request before accounting or selection.
   CoTryTask<storage::EcReadBlockResultV2> read(storage::EcReadBlockV2Req request, EcReadControl control) override {
-    CO_RETURN_ON_ERROR(admit(request));
+    CO_RETURN_ON_ERROR(admit(request.request.identity.shard));
     co_return co_await native_.readOwned(std::move(request), control, NativeEcBlockTransport::VerifyAt::Quorum);
   }
-  Result<Void> admit(const storage::EcReadBlockV2Req &request) const {
-    const auto index = request.request.identity.shard;
+  CoTryTask<storage::EcReadBlockResultV2> readReceiver(storage::EcFragmentAccessV2 request, uint32_t block,
+                                                     EcReadControl control) override {
+    if (!receiver_) co_return makeError(StatusCode::kNotImplemented);
+    CO_RETURN_ON_ERROR(admit(request.identity.shard));
+    co_return co_await receiver_->read(std::move(request), block, control);
+  }
+  Result<Void> admit(size_t index) const {
     if (index >= failures_.size()) return makeError(StatusCode::kInvalidArg);
     if (failures_[index]) return makeError(*failures_[index]);
     if (range_) range_->storageCalls.fetch_add(1, std::memory_order_relaxed);
@@ -138,6 +152,7 @@ class RoutedReadTransport final : public EcBlockReadTransport {
   NativeEcBlockTransport native_;
   std::array<std::optional<Status>, 12> failures_;
   std::shared_ptr<EcPinnedReadRange> range_;
+  std::shared_ptr<EcReceiverReadTransport> receiver_;
 };
 
 namespace {
@@ -172,6 +187,7 @@ struct BlockWork {
       wire.blockIndex = block;
       wire.request.tag = storage::MessageTag{};
     }
+    for (auto &request : input.receiverRequests) request.tag = storage::MessageTag{};
     return reader.start(std::move(input), options);
   }
   bool failed() {
@@ -227,7 +243,8 @@ CoTask<void> blockOwned(std::shared_ptr<BlockWork> work, uint32_t block) {
 // Each job owns a disjoint output span and reads a whole integrity block. The
 // transport verifies the receipt and the block CRC/SHA before exposing bytes.
 CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
-                               const storage::EcReadBlockV2Req &validated,
+                               const EcBlockReadInput &input,
+                               uint16_t shard,
                                uint32_t block,
                                uint32_t logicalBytes,
                                uint32_t skip,
@@ -235,12 +252,19 @@ CoTryTask<Void> readSliceBlock(RoutedReadTransport &transport,
                                EcReadControl control) {
   if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
-  auto request = validated;
+  auto request = input.requests[shard];
   // A direct range visits each (shard, block) at most once. Only column
   // zero can use the tag created for the original request.
   if (block != request.blockIndex) request.request.tag = storage::MessageTag{};
   request.blockIndex = block;
-  auto data = co_await transport.readSlice(std::move(request), control);
+  Result<storage::EcReadBlockResultV2> data = makeError(StatusCode::kUnknown);
+  if (input.receiverDescriptor) {
+    auto access = input.receiverRequests[shard];
+    if (block != input.blockIndex) access.tag = storage::MessageTag{};
+    data = co_await transport.readReceiverSlice(std::move(access), block, control);
+  } else {
+    data = co_await transport.readSlice(std::move(request), control);
+  }
   CO_RETURN_ON_ERROR(data);
   const auto &bytes = data->payload.data;
   if (logicalBytes > bytes.size() || skip > logicalBytes || destination.size() > logicalBytes - skip)
@@ -303,7 +327,7 @@ CoTryTask<ReadColumns> readSystematicRange(const EcBlockReadInput &initial,
       if (tasks.size() >= columns.size()) co_return makeError(StatusCode::kDataCorruption);
       columns[tasks.size()] = block;
       const uint32_t logicalBytes = std::min<uint64_t>(bytes, manifest.logicalLength - (cursor - skip));
-      tasks.push_back(readSliceBlock(transport, initial.requests[shard], block, logicalBytes, skip,
+      tasks.push_back(readSliceBlock(transport, initial, shard, block, logicalBytes, skip,
                                      output.subspan(copied, length),
                                      {directDeadline, state.stop.getToken()}));
     }
@@ -332,32 +356,65 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   const auto started = std::chrono::steady_clock::now();
   CO_RETURN_ON_ERROR(core->active(state->control));
   if (state->stop.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-  Result<meta::AcquireEcReadV2Rsp> acquired = makeError(StatusCode::kInvalidArg);
-  if (state->externalRange) {
-    if (!state->suppliedRead || !state->range)
-      co_return makeError(StatusCode::kDataCorruption, "tree pin lost its supplied read or range");
-    acquired = std::move(*state->suppliedRead);
-    state->suppliedRead.reset();
+  std::optional<meta::AcquireEcReadV2Rsp> legacy;
+  std::optional<meta::AcquireEcReadBoundV2Rsp> receiver;
+  meta::EcReceiverReadDescriptor fixed;
+  if (state->control.receiverRead) {
+    if (state->externalRange) {
+      if (!state->suppliedReceiverRead || !state->range || !state->range->receiverTree)
+        co_return makeError(StatusCode::kDataCorruption, "tree pin lost its receiver description");
+      receiver = std::move(state->suppliedReceiverRead);
+    } else {
+      meta::AcquireEcReadBoundV2Req request;
+      core->request(request, state->pin.acquireRequest);
+      request.object = state->pin.object;
+      request.stripe = state->pin.stripe;
+      request.pin = state->pin.pin;
+      request.phase = meta::EcReceiverReadPhase::Describe;
+      storage::client::EcRequestControl options;
+      options.deadline = state->control.deadline;
+      options.cancellation = state->stop.getToken();
+      auto result = co_await core->meta->acquireEcReadBoundV2(std::move(request), options);
+      CO_RETURN_ON_ERROR(result);
+      receiver = std::move(*result);
+    }
+    CO_RETURN_ON_ERROR(meta::validateEcReceiverReadDescriptor(receiver->descriptor));
+    if (!receiver->maxLifetimeMicros || receiver->maxLifetimeMicros > storage::kEcReceiverReadMaxLifetimeMicros ||
+        receiver->descriptor.origin != (state->externalRange ? storage::EcReadOrigin::TreeRange
+                                                            : storage::EcReadOrigin::FlatPin) ||
+        std::any_of(receiver->grants.begin(), receiver->grants.end(), [](const auto &grant) { return grant.has_value(); }))
+      co_return makeError(StatusCode::kDataCorruption, "Describe returned authority or an invalid receiver policy");
+    fixed = receiver->descriptor;
   } else {
-    meta::AcquireEcReadV2Req request;
-    core->request(request, state->pin.acquireRequest);
-    request.object = state->pin.object;
-    request.stripe = state->pin.stripe;
-    request.pin = state->pin.pin;
-    acquired = co_await core->meta->acquireEcReadV2(std::move(request));
+    if (state->externalRange) {
+      if (!state->suppliedRead || !state->range)
+        co_return makeError(StatusCode::kDataCorruption, "tree pin lost its supplied read or range");
+      legacy = std::move(state->suppliedRead);
+    } else {
+      meta::AcquireEcReadV2Req request;
+      core->request(request, state->pin.acquireRequest);
+      request.object = state->pin.object;
+      request.stripe = state->pin.stripe;
+      request.pin = state->pin.pin;
+      auto result = co_await core->meta->acquireEcReadV2(std::move(request));
+      CO_RETURN_ON_ERROR(result);
+      legacy = std::move(*result);
+    }
+    fixed.manifest = legacy->manifest;
+    fixed.snapshot = legacy->snapshot;
+    fixed.contentSha256 = legacy->contentSha256;
   }
-  CO_RETURN_ON_ERROR(acquired);
-  CO_RETURN_ON_ERROR(core->validOwner(acquired->snapshot.owner));
-  if (acquired->manifest.object != state->pin.object || acquired->manifest.stripe != state->pin.stripe ||
-      acquired->snapshot.pin != state->pin.pin || !acquired->manifest.logicalLength ||
-      acquired->manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10) {
+  CO_RETURN_ON_ERROR(core->validOwner(fixed.snapshot.owner));
+  if (fixed.manifest.object != state->pin.object || fixed.manifest.stripe != state->pin.stripe ||
+      fixed.snapshot.pin != state->pin.pin || !fixed.manifest.logicalLength ||
+      fixed.manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10) {
     co_return makeError(StatusCode::kDataCorruption, "Acquire differs from fixed read pin or bounded stripe shape");
   }
   if (state->range && !state->externalRange) {
-    const auto &fixed = state->range->flat;
-    if (!fixed || !serde::equals(fixed->snapshot, acquired->snapshot) ||
-        fixed->logicalLength != acquired->manifest.logicalLength || fixed->contentSha256 != acquired->contentSha256 ||
-        state->range->flatShardBytes != acquired->manifest.fragments[0].integrity.wholeLength)
+    const auto &rangeFixed = state->range->flat;
+    if (!rangeFixed || !serde::equals(rangeFixed->snapshot, fixed.snapshot) ||
+        rangeFixed->logicalLength != fixed.manifest.logicalLength || rangeFixed->contentSha256 != fixed.contentSha256 ||
+        state->range->flatShardBytes != fixed.manifest.fragments[0].integrity.wholeLength)
       co_return makeError(StatusCode::kDataCorruption, "flat read grant differs from the fixed range");
   }
   std::array<storage::EcCapabilityV2, 12> grants;
@@ -370,9 +427,11 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
     if (!routing || !routing->raw() || routing->raw()->routingInfoVersion == 0)
       co_return makeError(StorageClientCode::kNotInitialized, "EC read routing snapshot unavailable");
     for (size_t index = 0; index != 12; ++index) {
-      if (!acquired->readGrants[index]) co_return makeError(StatusCode::kDataCorruption, "Acquire omitted a fixed grant");
-      grants[index] = *acquired->readGrants[index];
-      const auto endpoint = acquired->snapshot.endpoints[index].endpoint.controlEndpoint();
+      if (legacy) {
+        if (!legacy->readGrants[index]) co_return makeError(StatusCode::kDataCorruption, "Acquire omitted a fixed grant");
+        grants[index] = *legacy->readGrants[index];
+      }
+      const auto endpoint = fixed.snapshot.endpoints[index].endpoint.controlEndpoint();
       auto current = EcStripeClientCore::route(*routing->raw(), endpoint, EcStripeClientCore::RouteUse::ReadCandidate);
       if (current)
         routes[index] = *current;
@@ -384,7 +443,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   }
   // Validate the complete manifest and all grant bindings before allocating
   // logical output. Individual route failures are delivered only at attempts.
-  auto initial = makeEcBlockReadInput({std::move(acquired->manifest), std::move(acquired->snapshot)}, grants, routes, 0);
+  auto initial = receiver ? makeEcReceiverBlockReadInput(fixed, routes, 0)
+                          : makeEcBlockReadInput({fixed.manifest, fixed.snapshot}, grants, routes, 0);
   CO_RETURN_ON_ERROR(initial);
   const auto &pinned = initial->pinned;
   // A root can commit to inconsistent per-block and whole CRCs. Check the
@@ -400,11 +460,17 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   auto options = foregroundEcReadOptions(failures, state->control.deadline, state->control.readQuorumFirst);
   // Only the tree reader consumes per-RPC counters.
   auto counters = state->externalRange ? state->range : nullptr;
-  auto transport =
-      std::make_shared<RoutedReadTransport>(core->storage, std::move(failures), state->control.transport, counters);
+  std::shared_ptr<EcReceiverReadTransport> receiverTransport;
+  if (receiver) {
+    auto bindings = meta::ecReadPinBindings(fixed);
+    CO_RETURN_ON_ERROR(bindings);
+    receiverTransport = std::make_shared<EcReceiverReadTransport>(core, state, std::move(*receiver), *bindings);
+  }
+  auto transport = std::make_shared<RoutedReadTransport>(core->storage, std::move(failures),
+                                                        state->control.transport, counters, receiverTransport);
   EcStripeReadOutput output;
   output.pinned = pinned;
-  output.contentSha256 = acquired->contentSha256;
+  output.contentSha256 = fixed.contentSha256;
   if (state->range && state->range->length &&
       (state->range->offset >= pinned.manifest.logicalLength ||
        state->range->length > pinned.manifest.logicalLength - state->range->offset))
@@ -477,7 +543,7 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
   data[0] = std::string_view(logical.data(), logical.size());
   auto actual = meta::computeEcLogicalSha256(data, logical.size());
   CO_RETURN_ON_ERROR(actual);
-  if (*actual != acquired->contentSha256)
+  if (*actual != fixed.contentSha256)
     co_return makeError(StatusCode::kDataCorruption, "logical content SHA mismatch");
   output.verifiedWholeStripe = true;
   CO_RETURN_ON_ERROR(core->active(state->control));
@@ -496,7 +562,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
 Result<EcStripeReadSession> EcStripeClientCore::startRead(EcStripePinIds pin,
                                                           EcStripeControl control,
                                                           std::optional<meta::AcquireEcReadV2Rsp> supplied,
-                                                          std::shared_ptr<EcPinnedReadRange> range) {
+                                                          std::shared_ptr<EcPinnedReadRange> range,
+                                                          std::optional<meta::AcquireEcReadBoundV2Rsp> suppliedReceiver) {
   RETURN_ON_ERROR(validControl(control));
   RETURN_ON_ERROR(validPin(pin));
   // Preserve the established admission bound, including selector responses,
@@ -511,9 +578,10 @@ Result<EcStripeReadSession> EcStripeClientCore::startRead(EcStripePinIds pin,
       return makeError(StorageClientCode::kResourceBusy);
     auto state = std::make_shared<EcStripeClientReadState>();
     state->pin = std::move(pin);
-    state->externalRange = supplied.has_value();
+    state->externalRange = supplied.has_value() || suppliedReceiver.has_value();
     state->range = std::move(range);
     state->suppliedRead = std::move(supplied);
+    state->suppliedReceiverRead = std::move(suppliedReceiver);
     state->control = control;
     state->reservation = std::make_shared<EcReadReservation>(budget, bytes);
     ++activeOperations;
@@ -552,11 +620,23 @@ CoTask<void> EcStripeClientCore::readOwned(std::shared_ptr<EcStripeClientCore> c
   }
   {
     std::lock_guard lock(state->mutex);
+    if (state->authorizationFailure) ready.emplace(makeError(*state->authorizationFailure));
     state->result.emplace(std::move(*ready));
   }
   state->ready.post();
   if (closeReader) co_await folly::coro::co_withCancellation(CancellationToken{}, std::move(*closeReader));
   reader.reset();
+  status_code_t lateAuthorizationCode = 0;
+  {
+    std::lock_guard lock(state->mutex);
+    if (state->lateAuthorizationFailure) lateAuthorizationCode = state->lateAuthorizationFailure->code();
+  }
+  try {
+    if (lateAuthorizationCode)
+      XLOGF(WARN, "EC receiver read unselected authorization failed after ready: code={}", lateAuthorizationCode);
+  } catch (...) {
+    // Diagnostics never interrupt the final payload/reservation cleanup.
+  }
   // Decoders are joined and every late request has released its payload before
   // the remaining reservation is released. Ready output retains its own lease.
   state->reservation.reset();

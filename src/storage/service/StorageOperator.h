@@ -26,12 +26,14 @@
 #include "fbs/storage/EcHelperDeadline.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcReceiverReadRpc.h"
 #include "storage/aio/AioReadWorker.h"
 #include "storage/ec_gc/EcGcExecutor.h"
 #include "storage/ec_gc/EcGcAbsentExecutor.h"
 #include "storage/ec_helper/EcHelperRuntime.h"
 #include "storage/ec_rmw/EcRmwRuntime.h"
 #include "storage/ec_scope/EcScopeControlExecutor.h"
+#include "storage/ec_scope/EcReadAuthorizationRuntime.h"
 #include "storage/ec_scope/EcTargetDiscoveryExecutor.h"
 #include "storage/ec_scope/EcTargetRetirementExecutor.h"
 #include "storage/service/BufferPool.h"
@@ -62,6 +64,8 @@ class StorageOperator {
     CONFIG_ITEM(enable_ec_fragments, false);
     CONFIG_ITEM(allow_unsafe_ec_fragment_rpc_for_testing, false);
     CONFIG_ITEM(ec_capability_key_file, Path{});
+    CONFIG_ITEM(ec_receiver_read_max_ttl_seconds, uint64_t{kEcGrantDefaultTtlSeconds},
+                [](auto value) { return value > 0 && value <= kEcGrantMaxTtlSeconds; });
     CONFIG_ITEM(enable_ec_rmw, false);
     CONFIG_ITEM(ec_rmw_key_file, Path{});
     CONFIG_ITEM(ec_rmw_authority, std::string{});
@@ -169,6 +173,8 @@ class StorageOperator {
   CoTryTask<EcGcDiscoveryRsp> getEcGcCapability(const EcGcDiscoveryRequest &request);
 
   CoTryTask<EcReadBlockV2Rsp> readEcBlockV2(const EcReadBlockV2Req &request);
+  CoTryTask<EcReadPinChallengeRsp> challengeEcReadPin(const EcReadPinChallengeReq &request);
+  CoTryTask<EcReadBlockV2Rsp> readEcBlockBoundV2(const EcReadBlockBoundV2Req &request);
   CoTryTask<EcReadbackV2Rsp> readbackEcReplacementV2(const EcReadbackV2Req &request);
   CoTryTask<EcStageV2Rsp> beginEcStageV2(const EcBeginStageV2Req &request);
   CoTryTask<EcStageV2Rsp> appendEcStageV2(const EcAppendStageV2Req &request);
@@ -284,6 +290,8 @@ class StorageOperator {
   };
   template <typename Request>
   CoTryTask<EcStageExecution> executeEcStageV2(const Request &, EcStageOperation);
+  CoTryTask<EcReadBlockResultV2> executeEcReceiverRead(const EcReadBlockBoundV2Req &);
+  std::shared_ptr<EcReadAuthorizationRuntime> ecReadAuthorization_;
   template <typename Request>
   CoTryTask<EcStageV2Rsp> stageStateV2(const Request &, EcStageOperation);
 

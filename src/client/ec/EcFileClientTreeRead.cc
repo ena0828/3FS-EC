@@ -56,7 +56,8 @@ Result<meta::EcTreeReadRecord> rememberTree(EcTreeReadJournal &j,
   RETURN_ON_ERROR(j.append(std::move(p)));
   return record;
 }
-Result<Void> validateRead(const meta::EcTreeReadRecord &record, size_t index, const meta::AcquireEcReadV2Rsp &read) {
+template <typename Read>
+Result<Void> validateRead(const meta::EcTreeReadRecord &record, size_t index, const Read &read) {
   if (index >= record.stripeCount) return makeError(StatusCode::kInvalidArg);
   const auto &s = record.stripes[index];
   if (s.slot.kind != meta::EcTreeSlotKind::Data || !s.snapshot || !serde::equals(read.snapshot, *s.snapshot) ||
@@ -65,6 +66,13 @@ Result<Void> validateRead(const meta::EcTreeReadRecord &record, size_t index, co
       read.manifest.logicalLength != s.slot.logicalLength || read.contentSha256 != s.slot.contentSha256)
     return makeError(StatusCode::kDataCorruption, "refreshed Data grant changed fixed tree snapshot");
   return Void{};
+}
+storage::client::EcRequestControl receiverOptions(EcStripeControl control) {
+  storage::client::EcRequestControl out;
+  out.deadline = control.deadline;
+  out.cancellation = control.cancellation;
+  out.transport = control.transport;
+  return out;
 }
 }  // namespace
 
@@ -88,6 +96,16 @@ CoTryTask<meta::EcTreeReadRecord> EcFileClientCore::treeRange(std::shared_ptr<Ec
   auto p = j->latest().value_or(EcTreeReadProgress{});
   p.acquisitionIssued = true;
   CO_RETURN_ON_ERROR(j->append(std::move(p)));
+  if (control.receiverRead) {
+    meta::AcquireEcTreeReadBoundReq request;
+    this->request(request, run.intent.request);
+    request.intent = run.intent;
+    request.phase = meta::EcReceiverReadPhase::Describe;
+    auto result = co_await meta->acquireEcTreeReadBound(std::move(request), receiverOptions(control));
+    CO_RETURN_ON_ERROR(result);
+    if (result->read) co_return makeError(StatusCode::kDataCorruption, "range creation returned a stripe description");
+    co_return rememberTree(*j, std::move(result->record));
+  }
   meta::AcquireEcTreeReadReq request;
   this->request(request, run.intent.request);
   request.intent = run.intent;
@@ -153,30 +171,55 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
       copied += slice.length;
       continue;
     }
-    meta::AcquireEcTreeReadReq req;
-    request(req, j->record().refreshRequests[i]);
-    req.intent = j->record().intent;
-    req.stripeIndex = i;
-    auto refresh = co_await meta->acquireEcTreeRead(std::move(req));
-    if (!refresh) {
-      error = std::move(refresh.error());
-      break;
+    meta::EcTreeReadRecord refreshedRecord;
+    std::optional<meta::AcquireEcReadV2Rsp> legacyRead;
+    std::optional<meta::AcquireEcReadBoundV2Rsp> receiverRead;
+    if (control.receiverRead) {
+      meta::AcquireEcTreeReadBoundReq req;
+      request(req, j->record().refreshRequests[i]);
+      req.intent = j->record().intent;
+      req.stripeIndex = i;
+      req.phase = meta::EcReceiverReadPhase::Describe;
+      auto refresh = co_await meta->acquireEcTreeReadBound(std::move(req), receiverOptions(control));
+      if (!refresh) { error = std::move(refresh.error()); break; }
+      refreshedRecord = std::move(refresh->record);
+      receiverRead = std::move(refresh->read);
+    } else {
+      meta::AcquireEcTreeReadReq req;
+      request(req, j->record().refreshRequests[i]);
+      req.intent = j->record().intent;
+      req.stripeIndex = i;
+      auto refresh = co_await meta->acquireEcTreeRead(std::move(req));
+      if (!refresh) { error = std::move(refresh.error()); break; }
+      refreshedRecord = std::move(refresh->record);
+      legacyRead = std::move(refresh->read);
     }
-    check = validateEcTreeReadSnapshot(j->record(), refresh->record);
-    if (check) check = sameEcTreeReadSnapshot(*fixed, refresh->record);
-    if (check && refresh->record.state != meta::EcTreeReadState::Active) check = makeError(StatusCode::kTokenStale);
-    if (check && !refresh->read) check = makeError(StatusCode::kDataCorruption, "Data refresh omitted its bearer");
-    if (check) check = validateRead(*fixed, i, *refresh->read);
+    check = validateEcTreeReadSnapshot(j->record(), refreshedRecord);
+    if (check) check = sameEcTreeReadSnapshot(*fixed, refreshedRecord);
+    if (check && refreshedRecord.state != meta::EcTreeReadState::Active) check = makeError(StatusCode::kTokenStale);
+    if (check && !legacyRead && !receiverRead) check = makeError(StatusCode::kDataCorruption, "Data description missing");
+    if (check && receiverRead) {
+      check = validateRead(*fixed, i, receiverRead->descriptor);
+      auto context = meta::ecTreeReadContextDigest(*fixed, i);
+      if (check && (!context || *context != receiverRead->descriptor.contextDigest))
+        check = makeError(StatusCode::kTokenMismatch, "receiver description changed fixed tree context");
+    }
+    if (check && legacyRead) check = validateRead(*fixed, i, *legacyRead);
     if (!check) {
       error = std::move(check.error());
       break;
     }
     const auto &pin = j->record().intent.selection.pins[i];
-    if (refresh->read->manifest.fragments[0].integrity.wholeLength != j->record().shardBytes) {
+    const auto &manifest = receiverRead ? receiverRead->descriptor.manifest : legacyRead->manifest;
+    if (manifest.fragments[0].integrity.wholeLength != j->record().shardBytes) {
       error.emplace(StatusCode::kDataCorruption, "pinned fragment width differs from tree stripe geometry");
       break;
     }
     auto range = std::make_shared<EcPinnedReadRange>();
+    if (receiverRead) {
+      range->receiverTree = *fixed;
+      range->receiverStripe = i;
+    }
     range->offset = slice.offsetInStripe;
     const auto logicalLength = entry.slot.logicalLength;
     range->length = slice.offsetInStripe >= logicalLength
@@ -184,10 +227,10 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
     // A dropped waiter must not release bytes still held by the stripe.
     range->stagingOffset = copied;
     range->staging = std::move(output.data);
-    auto session = stripe->startPinnedRead(
-        {j->record().session.object, pin.stripe, pin.pin, j->record().refreshRequests[i], j->record().releaseRequest},
-        std::move(*refresh->read),
-        control, range);
+    EcStripePinIds ids{j->record().session.object, pin.stripe, pin.pin,
+                       j->record().refreshRequests[i], j->record().releaseRequest};
+    auto session = receiverRead ? stripe->startPinnedReceiverRead(ids, std::move(*receiverRead), control, range)
+                                : stripe->startPinnedRead(ids, std::move(*legacyRead), control, range);
     if (!session) {
       error = std::move(session.error());
       break;

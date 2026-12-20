@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -117,7 +118,16 @@ void smallClient(net::Client::Config &config) {
   config.set_default_timeout(20_s);
 }
 
+struct PublicationReadGate;
+struct ReceiverReadTrace {
+  std::mutex mutex;
+  std::array<size_t, 12> challenges{}, approvals{}, returns{};
+  size_t heldShard = 0;
+  std::shared_ptr<PublicationReadGate> gate;
+};
+
 struct PublishReplyDrop {
+  std::shared_ptr<ReceiverReadTrace> receiverRead;
   std::shared_ptr<detail::EcRmwClockFault> rmwClock;
   std::shared_ptr<detail::EcMountedTruncateFault> mountedTruncate;
   std::shared_ptr<detail::EcRmwBindConflictFault> bindConflict;
@@ -385,29 +395,61 @@ class DropPublishMetaService : public MetaSerdeService {
     co_return response;
   }
 
-  CoTryTask<EcTreeReadRsp> acquireEcTreeRead(serde::CallContext &ctx, const AcquireEcTreeReadReq &req) {
-    if (fault_.mountedTruncate && !req.stripeIndex) {
-      std::lock_guard lock(fault_.mutex);
-      if (std::exchange(fault_.rejectNextAcquire, false)) {
-        fault_.interruptedAcquire = req;
-        co_return makeError(StatusCode::kIOError, "Acquire not dispatched");
-      }
-    }
-    auto response = co_await MetaSerdeService::acquireEcTreeRead(ctx, req);
+  // Both protocols must observe the same pre-dispatch and committed-reply
+  // faults. The bound protocol's Authorize phase is not a new range acquire.
+  bool rejectTreeRead(const AcquireEcTreeReadReq &req) {
+    if (!fault_.mountedTruncate || req.stripeIndex) return false;
+    std::lock_guard lock(fault_.mutex);
+    if (!std::exchange(fault_.rejectNextAcquire, false)) return false;
+    fault_.interruptedAcquire = req;
+    return true;
+  }
+  void observeTreeRead(serde::CallContext &ctx, const AcquireEcTreeReadReq &req,
+                       const EcTreeReadRecord &record) {
     bool drop = false;
-    if (fault_.mountedTruncate && response && !req.stripeIndex) {
+    if (fault_.mountedTruncate && !req.stripeIndex) {
       std::lock_guard lock(fault_.mutex);
       auto &loss = fault_.mountedLoss;
       if (req.intent.session == loss.session) {
         ++loss.acquires;
-        if (loss.withholding && !loss.acquired && response->record.state == EcTreeReadState::Active) {
-          loss.acquired = response->record.intent;
+        if (loss.withholding && !loss.acquired && record.state == EcTreeReadState::Active) {
+          loss.acquired = record.intent;
           drop = true;
         }
       }
     }
     if (drop) loseMountedReply(ctx);
+  }
+  CoTryTask<EcTreeReadRsp> acquireEcTreeRead(serde::CallContext &ctx, const AcquireEcTreeReadReq &req) {
+    if (rejectTreeRead(req)) co_return makeError(StatusCode::kIOError, "Acquire not dispatched");
+    auto response = co_await MetaSerdeService::acquireEcTreeRead(ctx, req);
+    if (response) observeTreeRead(ctx, req, response->record);
     co_return response;
+  }
+  CoTryTask<EcTreeReadBoundRsp> acquireEcTreeReadBound(serde::CallContext &ctx,
+                                                     const AcquireEcTreeReadBoundReq &req) {
+    if (req.phase == EcReceiverReadPhase::Describe && rejectTreeRead(req))
+      co_return makeError(StatusCode::kIOError, "Acquire not dispatched");
+    if (req.phase == EcReceiverReadPhase::Authorize) observeReceiverApproval(req.challenges);
+    auto response = co_await MetaSerdeService::acquireEcTreeReadBound(ctx, req);
+    if (response && req.phase == EcReceiverReadPhase::Describe) observeTreeRead(ctx, req, response->record);
+    co_return response;
+  }
+  CoTryTask<AcquireEcReadBoundV2Rsp> acquireEcReadBoundV2(serde::CallContext &ctx,
+                                                        const AcquireEcReadBoundV2Req &req) {
+    if (req.phase == EcReceiverReadPhase::Authorize) observeReceiverApproval(req.challenges);
+    co_return co_await MetaSerdeService::acquireEcReadBoundV2(ctx, req);
+  }
+  void observeReceiverApproval(const EcReadReceiverChallenges &challenges) {
+    std::shared_ptr<ReceiverReadTrace> trace;
+    {
+      std::lock_guard lock(fault_.mutex);
+      trace = fault_.receiverRead;
+    }
+    if (trace) {
+      std::lock_guard lock(trace->mutex);
+      for (size_t i = 0; i != challenges.size(); ++i) trace->approvals[i] += challenges[i].has_value();
+    }
   }
   CoTryTask<EcTreeReadRsp> queryEcTreeRead(serde::CallContext &ctx, const QueryEcTreeReadReq &req) {
     auto response = co_await MetaSerdeService::queryEcTreeRead(ctx, req);
@@ -725,6 +767,7 @@ struct FirstAppendGate {
   folly::coro::Baton release;
 };
 struct ControlFailure {
+  std::shared_ptr<ReceiverReadTrace> receiverRead;
   std::shared_ptr<FirstAppendGate> firstAppends;
   std::optional<RmwActionTrace> rmwActions;
   std::shared_ptr<ReplacementReadbackTrace> readback;
@@ -848,13 +891,65 @@ class ControlFailureStorageService : public storage::StorageService {
     co_return response;
   }
   CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockV2(serde::CallContext &ctx, const storage::EcReadBlockV2Req &req) {
+    return observeReadBlock(ctx, req, req.grant.claims.scopeKind, req.grant.claims.grantId);
+  }
+  CoTryTask<storage::EcReadPinChallengeRsp> challengeEcReadPin(serde::CallContext &ctx,
+                                                             const storage::EcReadPinChallengeReq &req) {
+    auto response = co_await StorageService::challengeEcReadPin(ctx, req);
+    std::shared_ptr<ReceiverReadTrace> trace;
+    {
+      std::lock_guard lock(fault_.mutex);
+      trace = fault_.receiverRead;
+    }
+    if (!trace || !response || !response->result) co_return response;
+    const auto index = req.binding.identity.shard;
+    std::shared_ptr<PublicationReadGate> gate;
+    {
+      std::lock_guard lock(trace->mutex);
+      if (index >= trace->challenges.size()) co_return makeError(StatusCode::kDataCorruption);
+      ++trace->challenges[index];
+      if (index == trace->heldShard) gate = trace->gate;
+    }
+    if (gate) {
+      {
+        std::lock_guard lock(gate->mutex);
+        gate->entered = true;
+      }
+      gate->changed.notify_all();
+      // Withhold a real challenge over TCP beyond the client's own timer.
+      // The test releases this server coroutine after verifying client join.
+      co_await gate->release;
+    }
+    {
+      std::lock_guard lock(trace->mutex);
+      ++trace->returns[index];
+    }
+    co_return response;
+  }
+  CoTryTask<storage::EcReadBlockV2Rsp> readEcBlockBoundV2(serde::CallContext &ctx,
+                                                        const storage::EcReadBlockBoundV2Req &req) {
+    // The receiver nonce identifies one fixed approval, just as grantId does
+    // for the legacy path. No legacy token is synthesized for this observer.
+    return observeReadBlock(ctx, req, req.grant.challenge.claims.scopeKind, req.grant.challenge.claims.nonce);
+  }
+  template <typename Request>
+  CoTryTask<storage::EcReadBlockV2Rsp> dispatchObservedRead(serde::CallContext &ctx, const Request &req) {
+    if constexpr (std::is_same_v<Request, storage::EcReadBlockBoundV2Req>) {
+      co_return co_await StorageService::readEcBlockBoundV2(ctx, req);
+    } else {
+      co_return co_await StorageService::readEcBlockV2(ctx, req);
+    }
+  }
+  template <typename Request>
+  CoTryTask<storage::EcReadBlockV2Rsp> observeReadBlock(serde::CallContext &ctx, const Request &req,
+                                                      storage::EcGrantScope scopeKind, Uuid grantId) {
     std::shared_ptr<SharedReadTrace> trace;
     {
       std::lock_guard lock(fault_.mutex);
       // A pipeline read of the same source has a WriteOperation grant. Let the
       // control run finish reconstruction and fail only on its healthy copy.
       if (auto &error = fault_.copyReadError; error && req.request.identity.allocation == error->source &&
-          req.grant.claims.scopeKind == storage::EcGrantScope::ReadPin) {
+          scopeKind == storage::EcGrantScope::ReadPin) {
         error->attempts.push_back(req.blockIndex);
         if (req.blockIndex == error->blocked) {
           storage::EcReadBlockV2Rsp denied;
@@ -865,7 +960,7 @@ class ControlFailureStorageService : public storage::StorageService {
       }
       if (auto &loss = fault_.healthySealLoss; loss && loss->denyRead &&
           req.request.identity.allocation == loss->source &&
-          req.grant.claims.scopeKind == storage::EcGrantScope::ReadPin) {
+          scopeKind == storage::EcGrantScope::ReadPin) {
         ++loss->denied;
         storage::EcReadBlockV2Rsp denied;
         denied.tag = req.request.tag;
@@ -883,21 +978,21 @@ class ControlFailureStorageService : public storage::StorageService {
           trace->returnedAtRead.push_back(returned);
           if (shard < trace->grants.size()) {
             auto &first = trace->grants[shard];
-            if (first.is_nil()) first = req.grant.claims.grantId;
-            if (first != req.grant.claims.grantId) trace->changedGrant = true;
+            if (first.is_nil()) first = grantId;
+            if (first != grantId) trace->changedGrant = true;
           }
         }
         if (shard < 12 && req.blockIndex < trace->blocks.size())
           trace->blocks[req.blockIndex] |= uint16_t(1u << shard);
       }
     }
-    auto response = co_await StorageService::readEcBlockV2(ctx, req);
+    auto response = co_await dispatchObservedRead(ctx, req);
     std::shared_ptr<PublicationReadGate> gate;
     if (response && response->result) {
       std::lock_guard lock(fault_.mutex);
       const auto shard = req.request.identity.shard;
       if (fault_.readback && fault_.readback->child == req.request.operationId &&
-          req.grant.claims.scopeKind == storage::EcGrantScope::WriteOperation) {
+          scopeKind == storage::EcGrantScope::WriteOperation) {
         ++fault_.readback->payloadReads;
         fault_.readback->payloadBytes += response->result->payload.data.size();
       }
@@ -6347,6 +6442,8 @@ TEST_F(TestEcV2NativeHelperPlan, RefusedRepairBeginPreservesTheBaseAndReplaysThe
   EXPECT_EQ(saved->nextRevision, file->nextRevision);
   ASSERT_ERROR(op, StatusCode::kKVStoreNotFound);
 }
+
+#include "EcReceiverReadNativeTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::meta::server

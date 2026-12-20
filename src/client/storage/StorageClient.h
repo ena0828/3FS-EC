@@ -23,6 +23,7 @@
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcScopeControl.h"
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcReceiverReadRpc.h"
 #include "fbs/storage/EcTargetDiscovery.h"
 #include "fbs/storage/EcTargetRetirementControl.h"
 
@@ -396,6 +397,8 @@ class StorageClient : public folly::MoveOnly {
     executeClockedEcHelper,
     executeClockedEcHelperDirect,
     readbackEcReplacementV2,
+    challengeEcReadPin,
+    readEcBlockBoundV2,
   };
 
   class RetryConfig : public hf3fs::ConfigBase<RetryConfig> {
@@ -685,6 +688,12 @@ class StorageClient : public folly::MoveOnly {
   }
   virtual CoTryTask<EcReadBlockResultV2> readEcBlockV2Controlled(EcReadBlockV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "controlled V2 read is unavailable in this client implementation");
+  }
+  virtual CoTryTask<EcReadReceiverChallenge> challengeEcReadPinControlled(EcReadPinChallengeReq, EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented);
+  }
+  virtual CoTryTask<EcReadBlockResultV2> readEcBlockBoundV2Controlled(EcReadBlockBoundV2Req, EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented);
   }
   virtual CoTryTask<EcReadbackResultV2> readbackEcReplacementV2Controlled(EcReadbackV2Req, EcRequestControl) {
     co_return makeError(StatusCode::kNotImplemented, "storage-side EC readback is unavailable");

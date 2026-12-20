@@ -191,8 +191,11 @@ STORAGE_STATUS(ChunkAlreadyExists, 4084)
 STORAGE_STATUS(EcSealOutcomeUnknown, 4085)
 STORAGE_STATUS(EcFragmentNotSealed, 4086)
 STORAGE_STATUS(EcGrantAwaitingActivation, 4087)
+STORAGE_STATUS(EcReadReceiverExpired, 4088)
+STORAGE_STATUS(EcReadRuntimeChanged, 4089)
 STORAGE_STATUS(ChannelIsLocked, 4090)
 STORAGE_STATUS(ChunkIsLocked, 4091)
+STORAGE_STATUS(EcReadClockInvalid, 4092)
 
 /* 5xxx: mgmtd errors. */
 MGMTD_STATUS(NotPrimary, 5000)

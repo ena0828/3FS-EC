@@ -20,6 +20,7 @@
 #include "fbs/storage/EcHelperDirect.h"
 #include "fbs/storage/EcScopeControl.h"
 #include "fbs/storage/EcStageResultV2.h"
+#include "fbs/storage/EcReceiverReadRpc.h"
 #include "fbs/storage/EcTargetDiscovery.h"
 #include "fbs/storage/EcTargetRetirementControl.h"
 
@@ -185,6 +186,10 @@ class StorageMessenger {
                                             const net::UserRequestOptions *options = nullptr,
                                             serde::Timestamp *timestamp = nullptr,
                                             serde::RpcCallSizes *sizes = nullptr);
+  CoTryTask<EcReadPinChallengeRsp> challengeEcReadPin(const net::Address &, const EcReadPinChallengeReq &,
+      const net::UserRequestOptions * = nullptr, serde::Timestamp * = nullptr, serde::RpcCallSizes * = nullptr);
+  CoTryTask<EcReadBlockV2Rsp> readEcBlockBoundV2(const net::Address &, const EcReadBlockBoundV2Req &,
+      const net::UserRequestOptions * = nullptr, serde::Timestamp * = nullptr, serde::RpcCallSizes * = nullptr);
   CoTryTask<EcHelperDirectHopRsp> executeEcHelperDirect(const net::Address &address,
                                                       const EcHelperDirectHopReq &request,
                                                       const net::UserRequestOptions *options = nullptr,

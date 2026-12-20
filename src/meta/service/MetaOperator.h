@@ -94,6 +94,8 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<EcV2MutationRsp> getEcOperationV2(GetEcOperationV2Req req);
   CoTryTask<EcV2MutationRsp> cancelEcMutationV2(CancelEcMutationV2Req req);
   CoTryTask<AcquireEcReadV2Rsp> acquireEcReadV2(AcquireEcReadV2Req req);
+  CoTryTask<AcquireEcReadBoundV2Rsp> acquireEcReadBoundV2(AcquireEcReadBoundV2Req req);
+  CoTryTask<EcTreeReadBoundRsp> acquireEcTreeReadBound(AcquireEcTreeReadBoundReq req);
   CoTryTask<ReleaseEcReadV2Rsp> releaseEcReadV2(ReleaseEcReadV2Req req);
   CoTryTask<PrepareEcRepairV2Rsp> prepareEcRepairV2(PrepareEcRepairV2Req req);
   CoTryTask<EcGcAdminRsp> collectEcFragmentV2(CollectEcFragmentV2Req req);

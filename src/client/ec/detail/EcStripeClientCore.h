@@ -20,6 +20,11 @@ struct EcManagedCall {
 struct EcStripeClientReadState : EcManagedCall<Result<EcStripeReadOutput>> {
   EcStripePinIds pin;
   std::optional<meta::AcquireEcReadV2Rsp> suppliedRead;
+  std::optional<meta::AcquireEcReadBoundV2Rsp> suppliedReceiverRead;
+  // The ready publication and first observed authorization failure share the
+  // same mutex. A late rejection is retained for cleanup diagnostics only.
+  std::optional<Status> authorizationFailure;
+  std::optional<Status> lateAuthorizationFailure;
   bool externalRange = false;
   std::shared_ptr<EcPinnedReadRange> range;
   EcStripeControl control;
@@ -153,7 +158,8 @@ struct EcStripeClientCore : std::enable_shared_from_this<EcStripeClientCore> {
   Result<EcStripeReadSession> startRead(EcStripePinIds,
                                         EcStripeControl,
                                         std::optional<meta::AcquireEcReadV2Rsp> = std::nullopt,
-                                        std::shared_ptr<EcPinnedReadRange> = {});
+                                        std::shared_ptr<EcPinnedReadRange> = {},
+                                        std::optional<meta::AcquireEcReadBoundV2Rsp> = std::nullopt);
   static CoTask<void> readOwned(std::shared_ptr<EcStripeClientCore>, std::shared_ptr<EcStripeClientReadState>);
 
   Result<Void> validateObservation(const meta::EcV2MutationRsp &, const meta::BeginEcMutationV2Req &) const;
