@@ -1,6 +1,7 @@
 #include "meta/components/EcDrainExchange.h"
 #include "meta/store/EcTerminalEvidence.h"
 #include <chrono>
+#include <set>
 #include <type_traits>
 
 #include "MetaOperator.h"
@@ -59,6 +60,64 @@ CoTryTask<std::optional<EcFileRepairRecord>> retained(Tx &tx, const EcFileRepair
   if (*r && !same((**r).intent, req.intent)) co_return makeError(StatusCode::kTokenMismatch);
   co_return r;
 }
+// Capture only the inputs needed across the sampling RPC. A first
+// reservation has no allocation IDs yet. Renewals must reuse their plan
+// even if the administrator has changed the pool since the first issue.
+struct FullRepairProjection {
+  std::optional<storage::EcSha256> previous;
+  EcFileExecutionCatalog::TrustedPool targets{};
+  EcV2AllocationBindings sources{};
+  std::set<storage::NodeId> nodes;
+
+  CoTryTask<Void> inspect(Tx &tx, const EcFileRepairRecord &repair, const EcV2Coordinator &coordinator) {
+    const auto &i = repair.intent;
+    auto raw = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
+    CO_RETURN_ON_ERROR(raw);
+    if (*raw) {
+      auto old = co_await EcFileExecutionCatalog::get(tx, i.owner, i.object, i.child);
+      CO_RETURN_ON_ERROR(old);
+      if (old->record.ownerKind != EcFileExecutionOwner::Repair || !old->plan)
+        co_return makeError(StatusCode::kTokenMismatch);
+      if (old->record.drain || (old->record.state != EcFileExecutionState::Reserved &&
+                                old->record.state != EcFileExecutionState::Bound))
+        co_return makeError(StatusCode::kTokenStale);
+      previous = old->plan->digest();
+      for (size_t n = 0; n < targets.size(); ++n) {
+        nodes.insert(old->record.candidates[n].endpoint.placement.node);
+        if (!(i.replacementMask & (uint16_t{1} << n))) nodes.insert(old->plan->input().sources[n].endpoint.nodeId);
+      }
+    } else {
+      auto pool = coordinator.pool();
+      CO_RETURN_ON_ERROR(pool);
+      auto pin = co_await EcTreeSourcePinCatalog::query(tx, EcFileRepairCatalog::sourceIntent(repair));
+      CO_RETURN_ON_ERROR(pin);
+      if (pin->issuanceSequence) co_return makeError(StatusCode::kDataCorruption);
+      targets = std::move(*pool);
+      sources = std::move(pin->allocations);
+      for (size_t n = 0; n < targets.size(); ++n) {
+        nodes.insert(targets[n].placement.node);
+        if (!(i.replacementMask & (uint16_t{1} << n))) nodes.insert(sources[n].fragment.placement.node);
+      }
+    }
+    co_return Void{};
+  }
+
+  bool matches(const EcFileExecutionObservation &bound) const {
+    if (!bound.plan || !bound.record.allocations || bound.record.state != EcFileExecutionState::Bound ||
+        bound.record.ownerKind != EcFileExecutionOwner::Repair || bound.record.drain) return false;
+    if (previous) return *previous == bound.plan->digest();
+    for (size_t n = 0; n < sources.size(); ++n) {
+      const auto &a = sources[n];
+      const auto &s = bound.plan->input().sources[n];
+      if (targets[n] != bound.record.candidates[n].endpoint ||
+          !storage::ec_rmw_detail::sameEndpoint(s.endpoint, a.endpoint().controlEndpoint()) ||
+          s.operationId != a.fragment.operation || s.writerNamespace != a.writer.client ||
+          !same(s.identity, a.fragment.identity) || !same(s.integrity, a.fragment.integrity))
+        return false;
+    }
+    return true;
+  }
+};
 CoTryTask<EcFileRepairRsp> observe(Tx &tx, const EcFileRepairReq &req, const storage::EcScopeControlKey &control) {
   auto r = co_await retained(tx, req);
   CO_RETURN_ON_ERROR(r);
@@ -333,10 +392,16 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
   // validated mode/action. Both Prepare protocols share one issuance sequence.
   const auto &i = req.intent;
   const auto owner = ownerOf(req);
+  const bool receiver = !config_.ec_v2_stage_legacy_timing();
+  auto control = controlFor(config_);
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
+  FullRepairProjection projection;
   auto before = co_await transaction<EcFileRepairRecord>(*kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileRepairRecord> {
     auto r = co_await retained(tx, req);
     CO_RETURN_ON_ERROR(r);
     if (!*r) co_return makeError(MetaCode::kNotFound);
+    if (receiver && (**r).state == EcFileRepairState::Planned)
+      CO_RETURN_ON_ERROR(co_await projection.inspect(tx, **r, *ecV2Coordinator_));
     co_return std::move(**r);
   });
   CO_RETURN_ON_ERROR(before);
@@ -346,31 +411,49 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
       tx.reuseProgressReads();
       return observeDirect(tx, req, ecV2Coordinator_->controlKey());
     });
-  CO_RETURN_ON_ERROR(co_await transaction<Void>(*kvEngine_, [&](Tx &tx) -> CoTryTask<Void> {
+  std::optional<EcReceiverClocks> clocks;
+  if (receiver) {
+    auto samples = co_await EcReceiverClocks::collect(*ecRmwStorage_, *ecV2Coordinator_->sharedDataKey(),
+                                                      std::move(projection.nodes), config_.ec_rmw_grant_ttl_seconds(),
+                                                      std::move(control));
+    CO_RETURN_ON_ERROR(samples);
+    clocks.emplace(std::move(*samples));
+  }
+  auto bound = co_await transaction<EcFileExecutionObservation>(
+      *kvEngine_, [&](Tx &tx) -> CoTryTask<EcFileExecutionObservation> {
     auto r = co_await retained(tx, req);
     CO_RETURN_ON_ERROR(r);
     if (!*r || (**r).state != EcFileRepairState::Planned) co_return makeError(StatusCode::kTokenStale);
     auto old = co_await tx.get(idKey(kv::KeyPrefix::EcFileExecution, i.object, i.child));
     CO_RETURN_ON_ERROR(old);
+    if (receiver && old->has_value() != projection.previous.has_value())
+      co_return makeError(StatusCode::kTokenMismatch, "repair changed during receiver sampling");
     if (!*old) {
-      auto pool = ecV2Coordinator_->pool();
-      CO_RETURN_ON_ERROR(pool);
-      auto reserved = co_await EcFileExecutionCatalog::reserveExecution(tx,
-                                                                        owner,
-                                                                        i.object,
-                                                                        i.child,
-                                                                        *pool,
-                                                                        0,
-                                                                        EcFileExecutionOwner::Repair);
+      if (!receiver) {
+        auto pool = ecV2Coordinator_->pool();
+        CO_RETURN_ON_ERROR(pool);
+        projection.targets = std::move(*pool);
+      }
+      auto reserved = co_await EcFileExecutionCatalog::reserveExecution(
+          tx, owner, i.object, i.child, projection.targets, 0, EcFileExecutionOwner::Repair);
       CO_RETURN_ON_ERROR(reserved);
     }
-    auto bound = co_await EcFileExecutionCatalog::bindRepairOutput(tx, owner, i.object, i.child);
-    CO_RETURN_ON_ERROR(bound);
-    co_return Void{};
-  }));
-  // This issuer commits ECFE and ECSP issuance before any signature. Neither
-  // its internal RMW Execute MAC nor install MAC is returned to this client.
-  auto issued = co_await ecRmwIssuer_->issue(i.object, owner, i.child);
+    auto result = co_await EcFileExecutionCatalog::bindRepairOutput(tx, owner, i.object, i.child);
+    CO_RETURN_ON_ERROR(result);
+    if (clocks) {
+      if (!projection.matches(*result)) co_return makeError(StatusCode::kTokenMismatch);
+      CO_RETURN_ON_ERROR(clocks->check());
+    }
+    co_return std::move(*result);
+  });
+  CO_RETURN_ON_ERROR(bound);
+  // Binding already advances both issuance sequences. Sign only the
+  // committed observation. Legacy deployments retain their original flow.
+  auto authorize = [&]() -> CoTryTask<EcRmwIssuedExecution> {
+    if (clocks) co_return ecRmwIssuer_->signFullRepair(std::move(*bound), i, *clocks);
+    co_return co_await ecRmwIssuer_->issue(i.object, owner, i.child);
+  };
+  auto issued = co_await authorize();
   CO_RETURN_ON_ERROR(issued);
   if (issued->observed.record.ownerKind != EcFileExecutionOwner::Repair || !issued->reads || !issued->repairReads ||
       !issued->writes || !issued->observed.record.allocations)
@@ -379,7 +462,8 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
     tx.reuseProgressReads();
     auto out = co_await observeDirect(tx, req, ecV2Coordinator_->controlKey());
     CO_RETURN_ON_ERROR(out);
-    if (!out->progress.record || out->progress.record->state != EcFileRepairState::Planned)
+    if (!out->progress.record || out->progress.record->state != EcFileRepairState::Planned ||
+        out->progress.outputClosing || out->progress.sourceReleased)
       co_return makeError(StatusCode::kTokenStale);
     auto plan = co_await EcFileRepairCatalog::repairPlan(tx, owner, i.object, i.child);
     CO_RETURN_ON_ERROR(plan);
@@ -397,6 +481,7 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
     co_return std::move(*out);
   });
   CO_RETURN_ON_ERROR(output);
+  if (clocks) CO_RETURN_ON_ERROR(clocks->check());
   if (i.mode == EcFileRepairMode::HelperChain || i.mode == EcFileRepairMode::HelperChainDirect) {
     EcV2RepairPlanRecord helper;
     helper.object = i.object;
@@ -406,6 +491,22 @@ CoTryTask<EcFileRepairDirectRsp> MetaOperator::prepareEcFileRepair(const EcFileR
     helper.plan = output->access->base.plan;
     auto compiled = storage::EcRepairPlan::create(helper.plan);
     CO_RETURN_ON_ERROR(compiled);
+    if (clocks) {
+      const bool direct = i.mode == EcFileRepairMode::HelperChainDirect;
+      if (direct) {
+        if (!issued->repairAppends || !issued->repairQueries) co_return makeError(StatusCode::kDataCorruption);
+        auto delegation = ecV2Coordinator_->issueReceiverDirect(
+            **compiled, std::move(*issued->repairAppends), std::move(*issued->repairQueries), *clocks);
+        CO_RETURN_ON_ERROR(delegation);
+        output->access->delegation = std::move(*delegation);
+      }
+      auto grants = ecV2Coordinator_->issueReceiverHelpers(
+          **compiled, output->access->base.pipelineReads, *clocks, direct ? &output->access->delegation : nullptr);
+      CO_RETURN_ON_ERROR(grants);
+      output->access->base.helpers = std::move(*grants);
+      CO_RETURN_ON_ERROR(clocks->check());
+      co_return std::move(*output);
+    }
     helper.digest = (*compiled)->digest();
     // Clock preparation checks only the helper grant. Issue it last so a
     // second boundary cannot make the delegation start after preparation.

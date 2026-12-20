@@ -3,6 +3,73 @@
 class TestEcFileNativeRepair : public TestEcFileNativeWrite {
  protected:
   bool enableHelperIssuance() const override { return true; }
+  void checkFullAccess(const EcFileRepairAccess &a, const EcFileRepairIntent &intent) {
+    const bool legacy = metaConfig_.ec_v2_stage_legacy_timing();
+    const auto expected = legacy ? kEcAllShards : uint16_t(kEcAllShards & ~intent.replacementMask);
+    auto present = a.reads.presentMask();
+    ASSERT_OK(present);
+    ASSERT_EQ(*present, expected);
+    const auto check = [&](const storage::EcCapabilityV2 &grant, const EcV2AllocationBinding &allocation,
+                           storage::EcGrantScope scope, const Uuid &id, uint16_t rights) {
+      const auto &c = grant.claims;
+      EXPECT_EQ(c.version, legacy ? storage::kEcGrantVersionV2 : storage::kEcReceiverGrantVersion);
+      EXPECT_EQ(c.scopeKind, scope);
+      EXPECT_EQ(c.scopeId, id);
+      EXPECT_EQ(c.scopeObject, intent.object.incarnation);
+      EXPECT_EQ(c.ownerUid, intent.owner.uid);
+      EXPECT_EQ(c.clientNamespace, intent.owner.client);
+      EXPECT_EQ(c.rights, rights);
+      EXPECT_TRUE(serde::equals(c.identity, allocation.fragment.identity));
+      EXPECT_EQ(c.fragmentOperationId, allocation.fragment.operation);
+      EXPECT_EQ(c.nodeId, allocation.fragment.placement.node);
+      EXPECT_EQ(c.chainId, allocation.fragment.placement.chain);
+      EXPECT_EQ(c.targetId, allocation.fragment.placement.target);
+      EXPECT_EQ(c.engineUuid, allocation.engineUuid);
+      EXPECT_EQ(c.targetIncarnation, allocation.targetIncarnation);
+      auto digest = storage::digestEcIntegrityV2(allocation.fragment.identity, allocation.fragment.integrity);
+      ASSERT_OK(digest);
+      EXPECT_EQ(c.integrityDigest, *digest);
+      EXPECT_EQ(c.expectedLength, allocation.fragment.integrity.wholeLength);
+      EXPECT_EQ(c.expectedCrc32c, allocation.fragment.integrity.wholeCrc32c);
+      if (legacy) {
+        EXPECT_EQ(c.receiver, storage::EcDataWindow{});
+        EXPECT_GT(c.expiresAtSeconds, c.issuedAtSeconds);
+      } else {
+        EXPECT_EQ(c.issuedAtSeconds, 0u);
+        EXPECT_EQ(c.expiresAtSeconds, 0u);
+        EXPECT_FALSE(c.receiver.runtime.is_nil());
+        EXPECT_GT(c.receiver.expiresBootMicros, c.receiver.issuedBootMicros);
+      }
+    };
+    for (size_t n = 0; n != 12; ++n) {
+      if (expected & (1u << n)) {
+        ASSERT_NO_FATAL_FAILURE(check(a.reads[n], a.sources[n], storage::EcGrantScope::ReadPin,
+                                      intent.sourcePin, uint16_t(storage::EcGrantRightV2::ReadBlock)));
+      } else {
+        EXPECT_EQ(serde::serialize(a.reads[n]), serde::serialize(storage::EcCapabilityV2{}));
+      }
+      ASSERT_NO_FATAL_FAILURE(check(a.writes[n], a.targets[n], storage::EcGrantScope::WriteOperation,
+                                    intent.child, storage::kEcGrantAllRightsV2));
+    }
+    for (size_t n = 0; n != 10; ++n)
+      ASSERT_NO_FATAL_FAILURE(check(a.pipelineReads[n], a.sources[intent.selection.sourceOrder[n]],
+          storage::EcGrantScope::WriteOperation, intent.child, uint16_t(storage::EcGrantRightV2::ReadBlock)));
+    const bool helper = intent.mode == EcFileRepairMode::HelperChain || intent.mode == EcFileRepairMode::HelperChainDirect;
+    ASSERT_EQ(a.helpers.has_value(), helper);
+    if (helper) {
+      auto plan = storage::EcRepairPlan::create(a.plan);
+      auto key = storage::EcHelperKey::loadFile(helperKeyPath_.string());
+      ASSERT_OK(plan);
+      ASSERT_OK(key);
+      for (uint8_t n = 0; n != 10; ++n) {
+        const auto &h = (*a.helpers)[n];
+        EXPECT_EQ(h.claims.version, legacy ? storage::kEcHelperVersion : storage::kEcReceiverHelperVersion);
+        const auto at = legacy ? storage::EcGrantTime(h.claims.issuedAtSeconds)
+            : storage::EcGrantTime::receiver(h.claims.receiver.runtime, h.claims.receiver.issuedBootMicros);
+        ASSERT_OK(storage::verifyEcHelperGrant(**key, h, **plan, a.plan.sources[n].endpoint, n, 0, at));
+      }
+    }
+  }
   void checkRepairReceipt(const EcFileRepairIntent &i, const EcV2DrainRecord &drain) {
     auto owner = request<QueryEcFileRepairReq>();
     owner.intent = i;
@@ -41,10 +108,15 @@ class TestEcFileNativeRepair : public TestEcFileNativeWrite {
 class TestEcMutationSourceBatch : public TestEcFileNativeRepair {
  protected:
   uint32_t mutationSourceBatch() const override { return 4; }
+  void exerciseSourcePrefixes(bool legacy);
 };
 
-TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSource) {
+void TestEcMutationSourceBatch::exerciseSourcePrefixes(bool legacy) {
   using namespace hf3fs::client::ec;
+  if (legacy) {
+    metaConfig_.set_ec_v2_stage_legacy_timing(true);
+    ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+  }
   ASSERT_EQ(metaConfig_.ec_mutation_source_ack_batch(), 4u);
   ASSERT_EQ(metaConfig_.ec_publication_ack_batch(), 1u);
   ASSERT_EQ(metaConfig_.ec_tree_read_ack_batch(), 1u);
@@ -203,6 +275,16 @@ TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSou
   EXPECT_EQ(unchanged.progress.record->state, EcFileRepairState::Published);
   EXPECT_TRUE(unchanged.progress.outputDrained);
   EXPECT_FALSE(unchanged.progress.sourceReleased);
+  if (!legacy) {
+    // Endpoint five has a persisted T0 while this receiver runtime is still
+    // live. Its rejection therefore proves scope closure, not a stale boot.
+    ASSERT_EQ(held->claims.version, storage::kEcReceiverGrantVersion);
+    const auto now = storage::ecHelperBootMicros();
+    ASSERT_TRUE(now);
+    ASSERT_GE(*now, held->claims.receiver.issuedBootMicros);
+    ASSERT_LT(*now, held->claims.receiver.expiresBootMicros);
+    ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())), StatusCode::kTokenStale);
+  }
   ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
   auto done = (*client)->closeDebt(**journal, ctl());
   ASSERT_FALSE(done.failure);
@@ -212,16 +294,30 @@ TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSou
   ASSERT_OK(replayed);
   ASSERT_TRUE(replayed->progress.sourceReleased);
   ASSERT_NO_FATAL_FAILURE(checkpoint(12, 12, true));
-  const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  ASSERT_GE(now, held->claims.issuedAtSeconds);
-  ASSERT_LT(now, held->claims.expiresAtSeconds);
-  ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())), StatusCode::kTokenStale);
+  if (legacy) {
+    // The unchanged legacy bearer reaches the restored twelve-endpoint T0;
+    // unlike D3 it is not rejected first by a changed receiver runtime.
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    ASSERT_GE(now, held->claims.issuedAtSeconds);
+    ASSERT_LT(now, held->claims.expiresAtSeconds);
+    ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())), StatusCode::kTokenStale);
+  } else {
+    ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(oldRead, control())), StatusCode::kAuthenticationFail);
+  }
   auto end = request<CloseEcFileSessionReq>();
   end.object = run->intent.object;
   end.session = open.session;
   ASSERT_OK(blockingWait(metaClient_->closeEcFileSession(end)));
   RecordProperty("source_receipt_prefixes", "batch 4: pending at 5, lost ACK at 10, reopened to 12, replay 12");
+}
+
+TEST_F(TestEcMutationSourceBatch, CommitsOnlyDrainedPrefixesAndReplaysTheSameSource) {
+  ASSERT_NO_FATAL_FAILURE(exerciseSourcePrefixes(false));
+}
+
+TEST_F(TestEcMutationSourceBatch, LegacyBearerReachesPersistedSourcePrefixesAfterReopen) {
+  ASSERT_NO_FATAL_FAILURE(exerciseSourcePrefixes(true));
 }
 
 // Hold the reply for endpoint 0. A peer records the first endpoint of
@@ -727,6 +823,7 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
     auto access = blockingWait(metaClient_->advanceEcFileRepair(prepared));
     ASSERT_OK(access);
     ASSERT_TRUE(access->access);
+    ASSERT_NO_FATAL_FAILURE(checkFullAccess(*access->access, run->intent));
     std::set<Uuid> oldIds;
     for (const auto &a : access->access->sources) oldIds.insert(a.fragment.identity.allocation);
     ASSERT_EQ(oldIds.size(), 12);
@@ -735,10 +832,8 @@ TEST_F(TestEcFileNativeRepair, ThreeStrategiesPublishFreshTwelveAndKeepSourceDeb
       EXPECT_FALSE(oldIds.contains(a.fragment.identity.allocation));
       EXPECT_EQ(a.fragment.identity.generation, access->access->sources[n].fragment.identity.generation);
     }
-    for (const auto &g : access->access->reads) {
-      EXPECT_EQ(g.claims.scopeKind, storage::EcGrantScope::ReadPin);
-      EXPECT_EQ(g.claims.scopeId, run->intent.sourcePin);
-    }
+    // checkFullAccess verifies exactly the healthy source slots and strict
+    // emptiness at erasures; no bearer is fabricated for a missing source.
     for (const auto &g : access->access->pipelineReads) {
       EXPECT_EQ(g.claims.scopeKind, storage::EcGrantScope::WriteOperation);
       EXPECT_EQ(g.claims.scopeId, run->intent.child);

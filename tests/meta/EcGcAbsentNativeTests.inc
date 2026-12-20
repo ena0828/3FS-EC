@@ -50,14 +50,42 @@ class TestEcFileNativeAbsent : public TestEcFileNativeRepair {
     ASSERT_OK(issued);
     ASSERT_TRUE(issued->access);
     out.access = *issued->access;
+    ASSERT_NO_FATAL_FAILURE(checkFullAccess(out.access, run->intent));
+    std::optional<storage::EcCodec::Shards> recovered;
+    if (materialized && !metaConfig_.ec_v2_stage_legacy_timing()) {
+      // The two erased source slots have no authority. Materialize the exact
+      // candidates from ten authenticated, actually read healthy fragments.
+      std::array<std::string, 10> sourceBytes;
+      std::array<storage::EcCodecShardView, 10> views;
+      for (size_t n = 0; n != selected.size(); ++n) {
+        const auto index = selected[n];
+        storage::EcReadBlockV2Req read;
+        read.request = access(out.access.sources[index]);
+        read.grant = out.access.reads[index];
+        auto payload = blockingWait(storageClient_->readEcBlockV2Controlled(read, control()));
+        ASSERT_OK(payload);
+        ASSERT_OK(storage::validateEcReadBlockV2(*payload, read));
+        sourceBytes[n] = std::move(payload->payload.data);
+        views[n] = {index, sourceBytes[n]};
+      }
+      auto decoded = storage::EcCodec::recover(views, out.access.plan.logicalLength, kShardBytes);
+      ASSERT_OK(decoded);
+      recovered.emplace(std::move(*decoded));
+    }
     for (size_t n = 0; n < 12; ++n) {
       if (!(materialized & (uint16_t{1} << n))) continue;
-      storage::EcReadBlockV2Req read;
-      read.request = access(out.access.sources[n]);
-      read.grant = out.access.reads[n];
-      auto payload = blockingWait(storageClient_->readEcBlockV2Controlled(read, control()));
-      ASSERT_OK(payload);
-      ASSERT_OK(storage::validateEcReadBlockV2(*payload, read));
+      std::string bytes;
+      if (recovered) {
+        bytes = (*recovered)[n];
+      } else {
+        storage::EcReadBlockV2Req read;
+        read.request = access(out.access.sources[n]);
+        read.grant = out.access.reads[n];
+        auto payload = blockingWait(storageClient_->readEcBlockV2Controlled(read, control()));
+        ASSERT_OK(payload);
+        ASSERT_OK(storage::validateEcReadBlockV2(*payload, read));
+        bytes = std::move(payload->payload.data);
+      }
       storage::EcBeginStageV2Req target;
       target.request = access(out.access.targets[n]);
       target.grant = out.access.writes[n];
@@ -65,7 +93,8 @@ class TestEcFileNativeAbsent : public TestEcFileNativeRepair {
       storage::EcAppendStageV2Req append;
       append.request = target.request;
       append.grant = target.grant;
-      append.payload = payload->payload;
+      append.payload.data = std::move(bytes);
+      ASSERT_OK(storage::verifyEcIntegrityBlock(target.request.identity, target.request.integrity, 0, append.payload.data));
       ASSERT_OK(blockingWait(storageClient_->appendEcStageV2Controlled(append, control())));
       auto sealed = blockingWait(storageClient_->sealEcStageV2Controlled({target.request, target.grant}, control()));
       ASSERT_OK(sealed);
@@ -106,10 +135,17 @@ class TestEcFileNativeAbsent : public TestEcFileNativeRepair {
     storage::EcBeginStageV2Req late;
     late.request = access(run.access.targets[shard]);
     late.grant = run.access.writes[shard];
-    const auto now = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
     // A failure caused only by expiry would not exercise the permanent fence.
-    ASSERT_GT(late.grant.claims.expiresAtSeconds, now);
+    if (late.grant.claims.version == storage::kEcReceiverGrantVersion) {
+      const auto now = storage::ecHelperBootMicros();
+      ASSERT_TRUE(now);
+      ASSERT_GE(*now, late.grant.claims.receiver.issuedBootMicros);
+      ASSERT_LT(*now, late.grant.claims.receiver.expiresBootMicros);
+    } else {
+      const auto now = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count());
+      ASSERT_GT(late.grant.claims.expiresAtSeconds, now);
+    }
     ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(late, control())), StatusCode::kTokenStale);
   }
   void queryRejectsWrongAuthority(const QueryEcFragmentAbsentReq &query) {
@@ -460,6 +496,10 @@ TEST_F(TestEcFileNativeAbsent, MixedBoundCandidatesRequireDistinctCollectedOrAbs
 }
 
 TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalFact) {
+  // Keep the original durable-close proof after Engine reopen. A v3 runtime
+  // mismatch would reject earlier and would not test that persisted fence.
+  metaConfig_.set_ec_v2_stage_legacy_timing(true);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
   CandidateRun run;
   ASSERT_NO_FATAL_FAILURE(prepareCandidates(run, 0, "lost-absence-reply"));
   ASSERT_NO_FATAL_FAILURE(closeCandidates(run));

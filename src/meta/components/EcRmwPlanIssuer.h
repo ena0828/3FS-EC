@@ -42,7 +42,7 @@ class EcRmwPlanIssuer final {
     Uuid authority = Uuid::zero();
     uint64_t ttlSeconds = 60;
     std::function<uint64_t()> now;
-    // Set by Meta for shared repair only. A failed RPC never falls back to
+    // Set by Meta for file repairs. A failed RPC never falls back to
     // wall-clock issuance. Other operations retain their own worker policy.
     std::shared_ptr<storage::client::StorageClient> sharedClockClient{};
   };
@@ -65,7 +65,15 @@ class EcRmwPlanIssuer final {
                                        storage::EcRmwComputedCommitment) const;
 
  private:
+  friend class MetaOperator;
+  friend class EcRmwPublicationVerifier;
   friend class EcSharedRepairPublicationVerifier;
+  // bindRepairOutput atomically advances ECFE and ECSP. Only its caller
+  // may invoke this signer, after a definite commit. No RMW worker is issued.
+  Result<EcRmwIssuedExecution> signFullRepair(EcFileExecutionObservation, const EcFileRepairIntent &,
+                                             const EcReceiverClocks &) const;
+  CoTryTask<EcRmwIssuedExecution> issuePublication(const EcFileExecutionObservation &, EcObjectRef, EcOwner,
+                                                  Uuid child, storage::client::EcRequestControl) const;
   CoTryTask<EcSharedRepairVerificationAccess> issueSharedRepairVerification(
       const EcSharedRepairObservation &, storage::client::EcRequestControl) const;
   CoTryTask<EcSharedRepairObservation> reserveShared(EcObjectRef, EcOwner, Uuid child,
@@ -85,12 +93,14 @@ class EcRmwPlanIssuer final {
         rmw_(std::move(rmw)),
         data_(std::move(data)) {}
   Result<EcRmwIssuedExecution> sign(EcFileExecutionObservation, uint16_t directMask = 0) const;
+  Result<Void> signTargets(EcRmwIssuedExecution &, const EcFileExecutionObservation &, uint16_t directMask,
+                           uint16_t rights, uint64_t now, const EcReceiverClocks *) const;
   Result<storage::EcCapabilityV2> dataGrant(const storage::EcRepairFragment &,
                                             const storage::EcRmwPlan &,
                                             storage::EcGrantScope,
                                             const Uuid &,
                                             uint16_t,
-                                            uint64_t) const;
+                                            uint64_t, const EcReceiverClocks * = nullptr) const;
   Config config_;
   std::shared_ptr<kv::IKVEngine> db_;
   std::shared_ptr<const storage::EcRmwKey> rmw_;

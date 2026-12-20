@@ -179,6 +179,7 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     ASSERT_OK(issued);
     ASSERT_TRUE(issued->access);
     const auto &a = *issued->access;
+    ASSERT_NO_FATAL_FAILURE(checkFullAccess(a.base, run->intent));
     EXPECT_EQ(serde::serialize(a.base.plan), serde::serialize(committed.access->base.plan));
     EXPECT_EQ(serde::serialize(a.base.targets), serde::serialize(committed.access->base.targets));
     auto plan = storage::EcRepairPlan::create(a.base.plan);
@@ -219,8 +220,9 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
     }
     for (uint32_t b = 0; b < (*plan)->blockCount(); ++b) {
       ASSERT_OK(storage::validateEcHelperDirectDelegation(**plan, a.delegation, b));
-      const auto now = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count());
+      const auto sampled = storage::ecHelperBootMicros();
+      ASSERT_TRUE(sampled);
+      const auto now = storage::EcGrantTime::receiver(a.delegation.directGrant.claims.receiver.runtime, *sampled);
       ASSERT_OK(storage::verifyEcHelperDirectDelegation(**helperKey, **plan, a.delegation, b, now));
     }
     for (size_t n = 0; n < 2; ++n) {
@@ -280,7 +282,18 @@ TEST_F(TestEcFileNativeRepair, HelperDirectCommittedIssuanceLostReplyAndFreshTwe
       ASSERT_OK(again);
       journal = std::move(*again);
       ASSERT_EQ(serde::serialize(journal->record()), serde::serialize(*run));
-      auto pendingState = blockingWait(storageClient_->queryEcStageV2Controlled({target, grant}, control()));
+      ASSERT_ERROR(blockingWait(storageClient_->queryEcStageV2Controlled({target, grant}, control())),
+                   StatusCode::kAuthenticationFail);
+      auto refreshed = blockingWait(metaClient_->prepareEcFileRepairDirect(prepare));
+      ASSERT_OK(refreshed);
+      ASSERT_TRUE(refreshed->access);
+      ASSERT_NO_FATAL_FAILURE(checkFullAccess(refreshed->access->base, run->intent));
+      EXPECT_EQ(serde::serialize(refreshed->access->base.targets), serde::serialize(a.base.targets));
+      EXPECT_EQ(serde::serialize(refreshed->access->base.sources), serde::serialize(a.base.sources));
+      EXPECT_EQ(serde::serialize(refreshed->access->base.plan), serde::serialize(a.base.plan));
+      EXPECT_NE(refreshed->access->base.writes[1].claims.receiver.runtime, grant.claims.receiver.runtime);
+      auto pendingState = blockingWait(storageClient_->queryEcStageV2Controlled(
+          {target, refreshed->access->base.writes[1]}, control()));
       ASSERT_OK(pendingState);
       ASSERT_TRUE(pendingState->needsReconcile);
       ASSERT_TRUE(pendingState->pendingBlock);

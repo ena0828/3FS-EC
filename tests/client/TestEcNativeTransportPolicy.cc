@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include "client/ec/EcBlockRead.h"
+#include "client/ec/EcFileRepairClient.h"
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/NativeEcReadTransport.h"
 #include "client/ec/NativeEcRepairTransport.h"
@@ -163,6 +164,16 @@ struct ReceiverRepairAuthority {
   std::array<EcHelperCapability, 10> helpers;
   std::optional<EcHelperDirectDelegation> direct;
 };
+Result<VerifiedEcStageClock> receiverSample(const EcCapabilityKey &key, NodeId node) {
+  EcStageClockReq request;
+  request.nodeId = node;
+  request.nonce = Uuid::random();
+  request.lifetimeMicros = 30'000'000;
+  const auto start = (uint64_t(node.toUnderType()) + 1) * 100'000'000;
+  EcDataWindow window{Uuid::from(156, node.toUnderType()), start, start + request.lifetimeMicros};
+  CHECK_RESULT(signedSample, signEcStageClockSample(key, request, window));
+  return verifyEcStageClockSample(key, signedSample, request);
+}
 Result<ReceiverRepairAuthority> receiverAuthority(const EcRepairPlan &plan, const EcHelperKey &helper,
                                                   bool direct, uint16_t targetRights = kEcGrantAllRightsV2,
                                                   std::optional<Uuid> sourcePin = std::nullopt) {
@@ -170,16 +181,7 @@ Result<ReceiverRepairAuthority> receiverAuthority(const EcRepairPlan &plan, cons
   std::array<uint8_t, 32> secret;
   secret.fill(71);
   EcCapabilityKey dataKey(secret);
-  const auto sample = [&](NodeId node) -> Result<VerifiedEcStageClock> {
-    EcStageClockReq request;
-    request.nodeId = node;
-    request.nonce = Uuid::random();
-    request.lifetimeMicros = 30'000'000;
-    const auto start = (uint64_t(node.toUnderType()) + 1) * 100'000'000;
-    EcDataWindow window{Uuid::from(156, node.toUnderType()), start, start + request.lifetimeMicros};
-    CHECK_RESULT(signedSample, signEcStageClockSample(dataKey, request, window));
-    return verifyEcStageClockSample(dataKey, signedSample, request);
-  };
+  const auto sample = [&](NodeId node) { return receiverSample(dataKey, node); };
   const auto data = [&](const EcRepairFragment &f, uint16_t rights,
                         std::optional<Uuid> pin = std::nullopt) -> Result<EcCapabilityV2> {
     CHECK_RESULT(old, grant(plan.input(), f, rights, dataKey));
@@ -236,6 +238,154 @@ Result<std::unique_ptr<EcHelperKey>> receiverHelperKey(const Path &directory) {
   out.close();
   if (!out.good() || ::chmod(path.c_str(), 0600)) return makeError(StatusCode::kIOError);
   return EcHelperKey::loadFile(path);
+}
+
+struct FullRepairAuthority {
+  meta::EcFileRepairAccess access;
+  EcTreeRepairRun run;
+  meta::EcFileRepairRecord record;
+  std::optional<EcHelperDirectDelegation> direct;
+};
+// A full replacement envelope retains all twelve old and new allocations.
+// Real public signers create its temporary credentials; no Meta commit or
+// successful Storage I/O is simulated by this shape/adapter fixture.
+Result<FullRepairAuthority> fullRepairAuthority(bool receiver, meta::EcFileRepairMode mode,
+                                               bool pair, const EcHelperKey &helper) {
+  const auto data = repair_test::makeData(17, pair ? std::vector<uint16_t>{0, 11} : std::vector<uint16_t>{0});
+  FullRepairAuthority out;
+  auto &a = out.access;
+  auto &p = a.plan;
+  p = data.input;
+  auto &i = out.run.intent;
+  i.object = {meta::InodeId(15801), p.sources[0].identity.object};
+  i.owner = {p.ownerUid, p.clientNamespace};
+  i.child = p.operationId;
+  i.sourcePin = Uuid::random();
+  i.expectedEpoch = p.baseEpoch;
+  i.stripe = p.sources[0].identity.stripe;
+  i.replacementMask = pair ? 0x801 : 1;
+  i.mode = mode;
+  i.selection.planId = p.planId;
+  i.selection.maxBlocksInFlight = p.maxBlocksInFlight;
+  for (size_t n = 0; n != p.sources.size(); ++n) i.selection.sourceOrder[n] = p.sources[n].identity.shard;
+  out.record.intent = i;
+  auto &old = out.record.child.source;
+  old.kind = meta::EcTreeSlotKind::Data;
+  old.stripe = i.stripe;
+  old.revision = p.baseRevision;
+  old.generation = p.sources[0].identity.generation;
+  old.logicalLength = p.logicalLength;
+  old.contentSha256 = p.logicalSha256;
+  std::array<EcRepairFragment, 12> sources{}, targets{};
+  p.operationEndpoints = {};
+  p.operationEndpointCount = 0;
+  const auto bind = [&](const EcRepairFragment &f, meta::EcV2AllocationBinding &b) {
+    b.object = i.object;
+    b.fragment.identity = f.identity;
+    b.fragment.operation = f.operationId;
+    b.fragment.integrity = f.integrity;
+    b.fragment.placement = {f.endpoint.chainId, f.endpoint.targetId, f.endpoint.nodeId};
+    b.engineUuid = f.endpoint.engineUuid;
+    b.targetIncarnation = f.endpoint.targetIncarnation;
+    b.writer = {i.owner.uid, f.writerNamespace};
+  };
+  const auto baseIdentity = data.input.sources[0].identity;
+  for (size_t n = 0; n != sources.size(); ++n) {
+    auto &s = sources[n];
+    s.identity = baseIdentity;
+    s.identity.shard = static_cast<uint16_t>(n);
+    s.identity.allocation = Uuid::random();
+    s.operationId = Uuid::random();
+    s.writerNamespace = Uuid::random();
+    s.endpoint = {NodeId(100 + n), ChainId(200 + n), TargetId(300 + n), Uuid::random(), Uuid::random()};
+    CHECK_RESULT(integrity, computeEcIntegrity(s.identity, data.shards[n]));
+    s.integrity = integrity;
+    bind(s, a.sources[n]);
+    p.operationEndpoints[p.operationEndpointCount++] = s.endpoint;
+    auto &t = targets[n];
+    t = s;
+    t.identity.allocation = Uuid::random();
+    t.operationId = i.child;
+    t.writerNamespace = i.owner.client;
+    t.endpoint = {NodeId(500 + n), ChainId(600 + n), TargetId(700 + n), Uuid::random(), Uuid::random()};
+    bind(t, a.targets[n]);
+    p.operationEndpoints[p.operationEndpointCount++] = t.endpoint;
+  }
+  for (size_t n = 0; n != p.sources.size(); ++n) p.sources[n] = sources[i.selection.sourceOrder[n]];
+  size_t target = 0;
+  for (size_t n = 0; n != targets.size(); ++n)
+    if (i.replacementMask & (uint16_t{1} << n)) p.targets[target++] = targets[n];
+  CHECK_RESULT(plan, EcRepairPlan::create(p));
+  std::array<uint8_t, 32> secret;
+  secret.fill(71);
+  EcCapabilityKey key(secret);
+  for (size_t n = 0; n != sources.size(); ++n) {
+    if (!receiver || !(i.replacementMask & (uint16_t{1} << n))) {
+      CHECK_RESULT(read, grant(p, sources[n], uint16_t(EcGrantRightV2::ReadBlock), key));
+      read.claims.scopeKind = EcGrantScope::ReadPin;
+      read.claims.scopeId = i.sourcePin;
+      if (receiver) {
+        CHECK_RESULT(sample, receiverSample(key, sources[n].endpoint.nodeId));
+        CHECK_RESULT(signedRead, signEcFileSourceReadGrant(key, sample, read.claims, i.sourcePin, 30));
+        a.reads[n] = std::move(signedRead);
+      } else {
+        CHECK_RESULT(signedRead, signEcGrantV2(key, read.claims, 1000));
+        a.reads[n] = std::move(signedRead);
+      }
+    }
+    CHECK_RESULT(write, grant(p, targets[n], kEcGrantAllRightsV2, key));
+    if (receiver) {
+      CHECK_RESULT(sample, receiverSample(key, targets[n].endpoint.nodeId));
+      CHECK_RESULT(signedWrite, signEcStageGrant(key, sample, write.claims, kEcGrantAllRightsV2, 30));
+      a.writes[n] = std::move(signedWrite);
+    } else {
+      a.writes[n] = std::move(write);
+    }
+  }
+  const bool helpers = mode == meta::EcFileRepairMode::HelperChain || mode == meta::EcFileRepairMode::HelperChainDirect;
+  const bool direct = mode == meta::EcFileRepairMode::HelperChainDirect;
+  if (receiver) {
+    CHECK_RESULT(selected, receiverAuthority(*plan, helper, direct));
+    for (size_t n = 0; n != a.pipelineReads.size(); ++n) a.pipelineReads[n] = selected.bindings.sources[n].grant;
+    if (helpers) a.helpers = std::move(selected.helpers);
+    out.direct = std::move(selected.direct);
+  } else {
+    if (helpers) a.helpers.emplace();
+    for (size_t n = 0; n != a.pipelineReads.size(); ++n) {
+      CHECK_RESULT(read, grant(p, p.sources[n], uint16_t(EcGrantRightV2::ReadBlock), key));
+      a.pipelineReads[n] = std::move(read);
+      if (helpers) {
+        CHECK_RESULT(claims, makeEcHelperClaims(*plan, static_cast<uint8_t>(n), 1, 1000, 30));
+        CHECK_RESULT(h, signEcHelperGrant(helper, claims, 1000));
+        (*a.helpers)[n] = std::move(h);
+      }
+    }
+    if (direct) {
+      std::array<EcCapabilityV2, 2> append{}, query{};
+      for (size_t n = 0; n != p.targetCount; ++n) {
+        CHECK_RESULT(appended, grant(p, p.targets[n], uint16_t(EcGrantRightV2::Append), key));
+        CHECK_RESULT(q, grant(p, p.targets[n], uint16_t(EcGrantRightV2::Query), key));
+        append[n] = std::move(appended);
+        query[n] = std::move(q);
+      }
+      CHECK_RESULT(delegation, issueEcHelperDirectDelegation(helper, *plan, append, query, 1, 1000, 30));
+      out.direct = std::move(delegation);
+    }
+  }
+  return out;
+}
+Result<std::shared_ptr<NativeEcRepairTransport>> fullNative(
+    const FullRepairAuthority &a, const std::shared_ptr<const EcRepairPlan> &plan,
+    std::shared_ptr<CapturingStorage> client) {
+  EcRepairNativeBindings bindings;
+  for (size_t n = 0; n != bindings.sources.size(); ++n)
+    bindings.sources[n] = {access(plan->input().sources[n]), 0, a.access.pipelineReads[n]};
+  for (size_t n = 0; n != plan->input().targetCount; ++n) {
+    const auto &t = plan->input().targets[n];
+    bindings.targets[n] = {access(t), a.access.writes[t.identity.shard]};
+  }
+  return NativeEcRepairTransport::create(plan, std::move(client), std::move(bindings), a.access.helpers,
+                                          nullptr, a.direct, Policy::TcpOnly);
 }
 
 TEST(TestEcNativeTransportPolicy, ParserAndPublicControlRejectImplicitSelection) {
@@ -1326,6 +1476,146 @@ TEST(TestEcNativeTransportPolicy, SharedReceiverHelpersForceClockedDeliveryAndRe
       }
     }
   }
+}
+
+TEST(TestEcNativeTransportPolicy, FullRepairKeepsEveryAllocationAndUsesOnlyTheRequiredSourceGrants) {
+  folly::test::TemporaryDirectory directory;
+  auto helper = receiverHelperKey(directory.path());
+  ASSERT_OK(helper);
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  storage::client::StorageClient::Config config;
+  config.set_ec_helper_clock_handshake(false);
+  for (bool receiver : {false, true}) {
+    for (bool pair : {false, true}) {
+      for (auto mode : {meta::EcFileRepairMode::CentralSerial, meta::EcFileRepairMode::ClientPipeline,
+                        meta::EcFileRepairMode::HelperChain, meta::EcFileRepairMode::HelperChainDirect}) {
+        SCOPED_TRACE(receiver);
+        SCOPED_TRACE(pair);
+        SCOPED_TRACE(static_cast<unsigned>(mode));
+        auto issued = fullRepairAuthority(receiver, mode, pair, **helper);
+        ASSERT_OK(issued);
+        auto plan = detail::checkedFileRepairPlan(issued->access, issued->run, issued->record);
+        ASSERT_OK(plan);
+        auto present = issued->access.reads.presentMask();
+        ASSERT_OK(present);
+        EXPECT_EQ(*present, receiver ? uint16_t(meta::kEcAllShards & ~issued->run.intent.replacementMask)
+                                    : meta::kEcAllShards);
+        EXPECT_EQ(std::popcount(*present), receiver ? (pair ? 10 : 11) : 12);
+        for (size_t n = 0; n != 12; ++n) {
+          EXPECT_EQ(issued->access.sources[n].fragment.identity.shard, n);
+          EXPECT_EQ(issued->access.targets[n].fragment.identity.shard, n);
+          EXPECT_NE(issued->access.sources[n].fragment.identity.allocation,
+                    issued->access.targets[n].fragment.identity.allocation);
+          EXPECT_EQ(issued->access.writes[n].claims.rights, kEcGrantAllRightsV2);
+          EXPECT_EQ(issued->access.writes[n].claims.version, receiver ? kEcReceiverGrantVersion : kEcGrantVersionV2);
+        }
+        // A decoded response goes through exactly the same fixed-layout
+        // validator. The persisted repair intent does not change grant modes.
+        meta::EcFileRepairAccess decoded;
+        ASSERT_OK(serde::deserialize(decoded, serde::serialize(issued->access)));
+        auto reopened = detail::checkedFileRepairPlan(decoded, issued->run, issued->record);
+        ASSERT_OK(reopened);
+        EXPECT_EQ((*reopened)->digest(), (*plan)->digest());
+        auto sdk = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+        auto native = fullNative(*issued, *plan, sdk);
+        ASSERT_OK(native);
+        const bool helpers = issued->access.helpers.has_value();
+        EXPECT_EQ((*native)->supportsHelperChain(), helpers);
+        EXPECT_EQ((*native)->supportsHelperDirect(), issued->direct.has_value());
+        EXPECT_EQ((*native)->usesHelperClockHandshake(), receiver && helpers);
+        if (receiver && helpers) {
+          EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10), {}};
+          control.helperBootDeadlineMicros = storage::client::ecHelperOriginBootDeadline(control.deadline);
+          if (issued->direct) {
+            ASSERT_ERROR(blockingWait((*native)->helperDirectBlock(*plan, 0, control)), StatusCode::kIOError);
+          } else {
+            ASSERT_ERROR(blockingWait((*native)->helperBlock(*plan, 0, control)), StatusCode::kNotImplemented);
+          }
+          ASSERT_EQ(sdk->calls.size(), 1u);
+          EXPECT_EQ(sdk->calls.front().method, issued->direct ? "clocked-direct" : "clocked-helper");
+          EXPECT_EQ(sdk->calls.front().wireMillis, 0u);
+          EXPECT_EQ(sdk->calls.front().deadline, control.deadline);
+          EXPECT_EQ(sdk->calls.front().helperBootDeadlineMicros, control.helperBootDeadlineMicros);
+        } else {
+          EXPECT_TRUE(sdk->calls.empty());
+        }
+      }
+    }
+  }
+}
+
+TEST(TestEcNativeTransportPolicy, FullReceiverRepairRejectsWrongOmissionsMixedDomainsAndBroaderRights) {
+  folly::test::TemporaryDirectory directory;
+  auto helper = receiverHelperKey(directory.path());
+  ASSERT_OK(helper);
+  std::array<uint8_t, 32> secret;
+  secret.fill(71);
+  EcCapabilityKey key(secret);
+  for (bool pair : {false, true}) {
+    auto issued = fullRepairAuthority(true, meta::EcFileRepairMode::ClientPipeline, pair, **helper);
+    ASSERT_OK(issued);
+    const auto check = [&](const meta::EcFileRepairAccess &a) {
+      return detail::checkedFileRepairPlan(a, issued->run, issued->record);
+    };
+    ASSERT_OK(check(issued->access));
+    for (int fault : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}) {
+      SCOPED_TRACE(fault);
+      auto a = issued->access;
+      switch (fault) {
+        case 0: a.reads[2] = EcCapabilityV2{}; break;
+        case 1: std::swap(a.reads[0], a.reads[2]); break;  // Same count, wrong omission.
+        case 2: a.reads[0] = a.reads[2]; break;
+        case 3: a.reads[2].claims.rights |= uint16_t(EcGrantRightV2::Query); break;
+        case 4: a.pipelineReads[2].claims.rights |= uint16_t(EcGrantRightV2::Query); break;
+        case 5: a.pipelineReads[2].claims.scopeKind = EcGrantScope::ReadPin; break;
+        case 6: a.writes[11].claims.rights &= ~uint16_t(EcGrantRightV2::Seal); break;
+        case 7: a.writes[11].claims.scopeId = issued->run.intent.sourcePin; break;
+        case 8: a.sources[0].fragment.identity.allocation = a.sources[2].fragment.identity.allocation; break;
+        case 9: ++a.sources[0].fragment.identity.generation; break;
+        case 10: a.targets[1].writer.client = Uuid::random(); break;
+        case 11: a.pipelineReads[3].claims.issuedAtSeconds = 1; break;
+        case 12: a.sources[0].engineUuid = Uuid::zero(); break;
+        case 13: a.sources[0].fragment.operation = Uuid::zero(); break;
+        case 14: a.sources[0].writer.client = Uuid::zero(); break;
+        case 15: a.sources[0].fragment.placement.node = NodeId{}; break;
+      }
+      EXPECT_FALSE(check(a));
+    }
+    // Re-sign the very same binding in the legacy domain. A valid individual
+    // credential still cannot switch one part of this receiver envelope.
+    for (int slot : {0, 1, 2}) {
+      auto a = issued->access;
+      auto &value = slot == 0 ? a.reads[2] : slot == 1 ? a.pipelineReads[2] : a.writes[11];
+      auto claims = value.claims;
+      claims.version = kEcGrantVersionV2;
+      claims.receiver = {};
+      claims.issuedAtSeconds = 1000;
+      claims.expiresAtSeconds = 1030;
+      auto legacy = signEcGrantV2(key, claims, 1000);
+      ASSERT_OK(legacy);
+      value = *legacy;
+      EXPECT_FALSE(check(a));
+    }
+    // Missing source credentials do not omit the source metadata check.
+    auto omitted = issued->access;
+    auto &source = omitted.sources[0].fragment;
+    auto &target = omitted.targets[0].fragment;
+    auto shortDescriptor = computeEcIntegrity(source.identity, std::string(16, 'x'));
+    ASSERT_OK(shortDescriptor);
+    source.integrity = target.integrity = *shortDescriptor;
+    EXPECT_FALSE(check(omitted));
+    if (!pair) {
+      // Shard 1 is the eleventh healthy copy, outside the chosen ten.
+      auto extra = issued->access;
+      extra.reads[1] = EcCapabilityV2{};
+      EXPECT_FALSE(check(extra));
+    }
+  }
+  auto issued = fullRepairAuthority(true, meta::EcFileRepairMode::HelperChain, false, **helper);
+  ASSERT_OK(issued);
+  auto changed = issued->access;
+  (*changed.helpers)[0].claims.version = kEcHelperVersion;
+  EXPECT_FALSE(detail::checkedFileRepairPlan(changed, issued->run, issued->record));
 }
 
 TEST(TestEcNativeTransportPolicy, ReceiverPrepareRefusalNeverWaitsForALegacyTickOnAnyHopOrMode) {

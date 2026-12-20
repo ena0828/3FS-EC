@@ -779,6 +779,8 @@ struct StageReceiverTrace {
   // Actual RPC entries in method order 40--45, not successful I/O counts.
   std::array<size_t, 6> receiver{}, legacy{}, unexpected{};
   std::array<uint16_t, 6> receiverShards{}, legacyShards{};
+  std::array<uint16_t, 6> receiverRights{};
+  std::array<std::set<Uuid>, 6> receiverAllocations{};
 };
 struct HelperReceiverTrace {
   enum class Fault { DropReply, HoldReply };
@@ -1516,6 +1518,10 @@ class ControlFailureStorageService : public storage::StorageService {
                       : grant.claims.version == storage::kEcGrantVersionV2 ? trace->legacy : trace->unexpected;
       const auto index = static_cast<size_t>(method) - static_cast<size_t>(storage::EcDataMethodV2::ReadBlock);
       ++counts[index];
+      if (grant.claims.version == storage::kEcReceiverGrantVersion) {
+        trace->receiverRights[index] |= grant.claims.rights;
+        trace->receiverAllocations[index].insert(request.identity.allocation);
+      }
       if (request.identity.shard < 12) {
         if (grant.claims.version == storage::kEcReceiverGrantVersion)
           trace->receiverShards[index] |= uint16_t{1} << request.identity.shard;
@@ -2506,6 +2512,7 @@ struct ExpectedRepairRpcs {
 #include "EcFileOutputResolutionNativeTests.inc"
 #include "EcFileRepairNativeTests.inc"
 #include "EcFileHelperDirectNativeTests.inc"
+#include "EcFullReceiverNativeTests.inc"
 #include "EcFileSharedRepairNativeTests.inc"
 #include "EcSharedReceiverNativeTests.inc"
 #include "EcCompetingPublicationNativeTests.inc"

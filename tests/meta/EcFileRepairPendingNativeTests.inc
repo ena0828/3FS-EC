@@ -133,6 +133,7 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
       ASSERT_TRUE(issued->access);
       result = std::move(*issued->access);
     }
+    ASSERT_NO_FATAL_FAILURE(checkFullAccess(result, run->intent));
   };
   EcFileRepairAccess fixed;
   ASSERT_NO_FATAL_FAILURE(prepare(fixed));
@@ -269,6 +270,9 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   client.reset();
   journal.reset();
   ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+  ASSERT_EQ(write.claims.version, storage::kEcReceiverGrantVersion);
+  ASSERT_ERROR(blockingWait(storageClient_->queryEcStageV2Controlled({target, write}, control())),
+               StatusCode::kAuthenticationFail);
   auto resumed = EcTreeRepairJournal::resume(journalPath);
   ASSERT_OK(resumed);
   journal = std::move(*resumed);
@@ -278,6 +282,9 @@ void TestEcFileNativeRepair::recoverInterruptedTransfer(EcFileRepairMode mode, u
   EcFileRepairAccess renewed;
   ASSERT_NO_FATAL_FAILURE(prepare(renewed));
   EXPECT_EQ(serde::serialize(renewed.targets), targetsBytes);
+  EXPECT_EQ(serde::serialize(renewed.sources), serde::serialize(fixed.sources));
+  EXPECT_EQ(serde::serialize(renewed.plan), serde::serialize(fixed.plan));
+  EXPECT_NE(renewed.writes[shard].claims.receiver.runtime, write.claims.receiver.runtime);
   const auto &recoveredWrite = renewed.writes[shard];
   auto reopened = blockingWait(storageClient_->queryEcStageV2Controlled({target, recoveredWrite}, control()));
   ASSERT_OK(reopened);

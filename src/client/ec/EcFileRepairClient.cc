@@ -70,15 +70,18 @@ Result<Void> grant(const EcCapabilityV2 &g,
                    const meta::EcOwner &owner,
                    EcGrantScope kind,
                    Uuid scope,
-                   uint16_t rights) {
+                   uint16_t rights,
+                   uint16_t version) {
   const auto &c = g.claims;
   const auto &f = a.fragment;
-  if (c.version != kEcGrantVersionV2 || !same(c.identity, f.identity) || c.fragmentOperationId != f.operation ||
+  if (c.version != version || !ecValidDataGrantTime(c) ||
+      !same(c.identity, f.identity) || c.fragmentOperationId != f.operation ||
       c.engineUuid != a.engineUuid || c.targetIncarnation != a.targetIncarnation || c.nodeId != f.placement.node ||
       c.chainId != f.placement.chain || c.targetId != f.placement.target || c.integrityDigest != hash ||
       c.expectedLength != f.integrity.wholeLength || c.expectedCrc32c != f.integrity.wholeCrc32c ||
       c.ownerUid != owner.uid || c.clientNamespace != owner.client || c.scopeObject != a.object.incarnation ||
-      c.scopeKind != kind || c.scopeId != scope || (c.rights & rights) != rights || c.grantId.is_nil())
+      c.scopeKind != kind || c.scopeId != scope || (c.rights & rights) != rights ||
+      (version == kEcReceiverGrantVersion && c.rights != rights) || c.grantId.is_nil())
     return makeError(StatusCode::kTokenMismatch);
   // Shape binding only; each real Storage instance authenticates MAC/expiry.
   return Void{};
@@ -95,6 +98,14 @@ Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
       p.logicalLength != old.logicalLength || p.logicalSha256 != old.contentSha256 ||
       p.maxBlocksInFlight != i.selection.maxBlocksInFlight || p.targetCount != std::popcount(i.replacementMask))
     return makeError(StatusCode::kTokenMismatch);
+  const auto version = a.writes.front().claims.version;
+  if (version != kEcGrantVersionV2 && version != kEcReceiverGrantVersion)
+    return makeError(StatusCode::kTokenMismatch, "unsupported full repair authority version");
+  const auto present = a.reads.presentMask();
+  const uint16_t required = version == kEcReceiverGrantVersion
+                                ? uint16_t(meta::kEcAllShards & ~i.replacementMask) : meta::kEcAllShards;
+  if (!present || *present != required)
+    return makeError(StatusCode::kTokenMismatch, "full repair source grants differ from the healthy shard set");
   std::set<Uuid> ids;
   std::array<EcSha256, 12> sourceDigests;
   for (size_t n = 0; n < 12; ++n) {
@@ -102,6 +113,14 @@ Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
     const auto &t = a.targets[n];
     const auto &si = s.fragment.identity;
     const auto &ti = t.fragment.identity;
+    // An omitted source credential never omits its allocation. Validate the
+    // original creator and physical instance even when that source is lost.
+    for (const auto *binding : {&s, &t})
+      if (binding->version != meta::kEcBindingCatalogVersion || binding->fragment.operation.is_nil() ||
+          binding->writer.client.is_nil() || binding->engineUuid.is_nil() || binding->targetIncarnation.is_nil() ||
+          binding->fragment.placement.node == NodeId{} || binding->fragment.placement.chain == ChainId{} ||
+          binding->fragment.placement.target == TargetId{})
+        return makeError(StatusCode::kTokenMismatch);
     if (s.object != i.object || t.object != i.object || si.object != i.object.incarnation || ti.object != si.object ||
         si.stripe != i.stripe || ti.stripe != i.stripe || si.shard != n || ti.shard != n ||
         si.generation != old.generation || ti.generation != si.generation || t.fragment.operation != i.child ||
@@ -113,16 +132,18 @@ Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
     CHECK_RESULT(sourceDigest, digestEcIntegrityV2(si, s.fragment.integrity));
     CHECK_RESULT(targetDigest, digestEcIntegrityV2(ti, t.fragment.integrity));
     sourceDigests[n] = sourceDigest;
-    RETURN_ON_ERROR(grant(a.reads[n], s, sourceDigest, i.owner, EcGrantScope::ReadPin, i.sourcePin,
-                          uint16_t(EcGrantRightV2::ReadBlock)));
+    if (*present & (uint16_t{1} << n))
+      RETURN_ON_ERROR(grant(a.reads[n], s, sourceDigest, i.owner, EcGrantScope::ReadPin, i.sourcePin,
+                            uint16_t(EcGrantRightV2::ReadBlock), version));
     RETURN_ON_ERROR(grant(a.writes[n], t, targetDigest, i.owner, EcGrantScope::WriteOperation, i.child,
-                          kEcGrantAllRightsV2));
+                          kEcGrantAllRightsV2, version));
   }
   for (const auto &t : a.targets)
     if (!ids.insert(t.fragment.identity.allocation).second) return makeError(StatusCode::kTokenMismatch);
   for (size_t n = 0; n < 10; ++n) {
     const auto index = i.selection.sourceOrder[n];
-    if (index >= a.sources.size()) return makeError(StatusCode::kTokenMismatch);
+    if (index >= a.sources.size() || !(required & (uint16_t{1} << index)))
+      return makeError(StatusCode::kTokenMismatch);
     const auto &s = a.sources[index];
     if (!same(p.sources[n], fragment(s))) return makeError(StatusCode::kTokenMismatch);
     RETURN_ON_ERROR(grant(a.pipelineReads[n],
@@ -131,7 +152,7 @@ Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
                           i.owner,
                           EcGrantScope::WriteOperation,
                           i.child,
-                          uint16_t(EcGrantRightV2::ReadBlock)));
+                          uint16_t(EcGrantRightV2::ReadBlock), version));
   }
   size_t target = 0;
   for (size_t n = 0; n < 12; ++n)
@@ -141,6 +162,11 @@ Result<std::shared_ptr<const EcRepairPlan>> detail::checkedFileRepairPlan(
                       i.mode == meta::EcFileRepairMode::HelperChainDirect;
   if (helper != a.helpers.has_value())
     return makeError(StatusCode::kTokenMismatch);
+  if (a.helpers) {
+    const auto expected = version == kEcReceiverGrantVersion ? kEcReceiverHelperVersion : kEcHelperVersion;
+    for (const auto &h : *a.helpers)
+      if (h.claims.version != expected) return makeError(StatusCode::kTokenMismatch, "full repair mixes helper time domains");
+  }
   return plan;
 }
 Result<std::unique_ptr<EcFileRepairClient>> EcFileRepairClient::connect(

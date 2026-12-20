@@ -37,6 +37,7 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issue(EcObjectRef object, EcOwn
   std::optional<std::array<uint8_t, 10>> selected;
   uint16_t directMask = 0;
   if (observed->record.ownerKind == EcFileExecutionOwner::Repair) {
+    if (config_.sharedClockClient) co_return makeError(StatusCode::kTokenMismatch, "use bound repair issuance");
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
     selected = repair->intent.selection.sourceOrder;
@@ -106,9 +107,9 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
                                                   EcGrantScope kind,
                                                   const Uuid &scope,
                                                   uint16_t rights,
-                                                  uint64_t now) const {
+                                                  uint64_t now, const EcReceiverClocks *clocks) const {
   const auto &p = plan.input();
-  return dataGrant(f, EcOwner{p.ownerUid, p.clientNamespace}, p.object, kind, scope, rights, now);
+  return dataGrant(f, EcOwner{p.ownerUid, p.clientNamespace}, p.object, kind, scope, rights, now, clocks);
 }
 Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f, const EcOwner &owner,
                                                   const Uuid &object, EcGrantScope kind, const Uuid &scope,
@@ -272,6 +273,86 @@ CoTryTask<EcSharedRepairVerificationAccess> EcRmwPlanIssuer::issueSharedRepairVe
   out.observed = std::move(*o);
   co_return out;
 }
+Result<EcRmwIssuedExecution> EcRmwPlanIssuer::signFullRepair(
+    EcFileExecutionObservation observation, const EcFileRepairIntent &intent, const EcReceiverClocks &clocks) const {
+  RETURN_ON_ERROR(validateEcFileRepairIntent(intent));
+  const auto &record = observation.record;
+  if (!config_.sharedClockClient || intent.version != 1 || !observation.plan ||
+      record.ownerKind != EcFileExecutionOwner::Repair || record.state != EcFileExecutionState::Bound ||
+      !record.issuanceSequence || !record.allocations || record.drain || record.planDigest != observation.plan->digest())
+    return makeError(StatusCode::kTokenStale);
+  const auto &plan = *observation.plan;
+  const auto &p = plan.input();
+  if (p.action != EcRmwAction::Repair || p.sourceKind != EcRmwSourceKind::Data ||
+      p.inode != intent.object.inode.u64() || p.object != intent.object.incarnation || p.ownerUid != intent.owner.uid ||
+      p.clientNamespace != intent.owner.client || p.operationId != intent.child || p.parentId != intent.operation ||
+      p.sessionId != intent.session || p.planId != intent.selection.planId || p.sourcePin != intent.sourcePin ||
+      p.stripe != intent.stripe || p.sourceRoot != intent.expectedRoot || p.sourceSequence != intent.expectedSequence ||
+      p.fenceEpoch != intent.expectedEpoch || p.sourceLogicalSha256 != record.contentSha256)
+    return makeError(StatusCode::kTokenMismatch);
+  RETURN_ON_ERROR(clocks.check());
+  EcRmwIssuedExecution issued;
+  auto &reads = issued.reads.emplace();
+  for (size_t i = 0; i < reads.size(); ++i) {
+    if (intent.replacementMask & (uint16_t{1} << i)) continue;
+    CHECK_RESULT(read, dataGrant(p.sources[i], plan, EcGrantScope::ReadPin, p.sourcePin,
+                                 uint16_t(EcGrantRightV2::ReadBlock), 0, &clocks));
+    reads[i] = std::move(read);
+  }
+  auto &pipeline = issued.repairReads.emplace();
+  uint16_t excluded = intent.replacementMask;
+  for (size_t i = 0; i < pipeline.size(); ++i) {
+    const auto index = intent.selection.sourceOrder[i];
+    if (index >= reads.size() || (excluded & (uint16_t{1} << index))) return makeError(StatusCode::kTokenMismatch);
+    excluded |= uint16_t{1} << index;
+    CHECK_RESULT(read, dataGrant(p.sources[index], plan, EcGrantScope::WriteOperation, intent.child,
+                                 uint16_t(EcGrantRightV2::ReadBlock), 0, &clocks));
+    pipeline[i] = std::move(read);
+  }
+  const uint16_t direct = intent.mode == EcFileRepairMode::HelperChainDirect ? intent.replacementMask : 0;
+  RETURN_ON_ERROR(signTargets(issued, observation, direct, kEcGrantAllRightsV2, 0, &clocks));
+  RETURN_ON_ERROR(clocks.check());
+  issued.observed = std::move(observation);
+  return issued;
+}
+
+CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issuePublication(
+    const EcFileExecutionObservation &prior, EcObjectRef object, EcOwner owner, Uuid child,
+    storage::client::EcRequestControl control) const {
+  if (!config_.sharedClockClient || prior.record.ownerKind != EcFileExecutionOwner::Repair)
+    co_return co_await issue(object, owner, child);
+  if (prior.record.state != EcFileExecutionState::Bound || !prior.record.allocations || !prior.plan ||
+      prior.record.drain || prior.record.child.intent.object != object || prior.record.child.intent.child != child ||
+      prior.record.child.owner.uid != owner.uid || prior.record.child.owner.client != owner.client)
+    co_return makeError(StatusCode::kTokenMismatch);
+  // Read back and seal the new generation even if the original sources
+  // are no longer reachable. No worker, patch or old-source authority.
+  std::set<storage::NodeId> nodes;
+  for (const auto &a : *prior.record.allocations) nodes.insert(a.fragment.placement.node);
+  auto clocks = co_await EcReceiverClocks::collect(
+      *config_.sharedClockClient, *data_, std::move(nodes), config_.ttlSeconds, std::move(control));
+  CO_RETURN_ON_ERROR(clocks);
+  auto raw = db_->createReadWriteTransaction();
+  if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+  EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+  auto result = co_await EcFileExecutionCatalog::reserveIssuance(txn, owner, object, child);
+  CO_RETURN_ON_ERROR(result);
+  if (!result->plan || result->plan->digest() != prior.plan->digest() ||
+      result->record.ownerKind != prior.record.ownerKind || result->record.state != EcFileExecutionState::Bound ||
+      result->record.allocations != prior.record.allocations || result->record.drain ||
+      result->record.contentSha256 != prior.record.contentSha256)
+    co_return makeError(StatusCode::kTokenMismatch);
+  CO_RETURN_ON_ERROR(clocks->check());
+  CO_RETURN_ON_ERROR(co_await txn.commit());
+  CO_RETURN_ON_ERROR(clocks->check());
+  EcRmwIssuedExecution issued;
+  constexpr uint16_t verifyRights = uint16_t(EcGrantRightV2::ReadBlock) | uint16_t(EcGrantRightV2::Seal);
+  CO_RETURN_ON_ERROR(signTargets(issued, *result, 0, verifyRights, 0, &*clocks));
+  CO_RETURN_ON_ERROR(clocks->check());
+  issued.observed = std::move(*result);
+  co_return issued;
+}
+
 Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation observation, uint16_t directMask) const {
   if (!observation.plan || observation.record.issuanceSequence == 0 ||
       (observation.record.state != EcFileExecutionState::Reserved &&
@@ -305,6 +386,16 @@ Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation ob
       (*issued.reads)[i] = std::move(grant);
     }
   }
+  RETURN_ON_ERROR(signTargets(issued, observation, directMask, kEcGrantAllRightsV2, now, nullptr));
+  issued.observed = std::move(observation);
+  return issued;
+}
+
+Result<Void> EcRmwPlanIssuer::signTargets(EcRmwIssuedExecution &issued,
+                                          const EcFileExecutionObservation &observation, uint16_t directMask,
+                                          uint16_t rights, uint64_t now, const EcReceiverClocks *clocks) const {
+  const auto &plan = *observation.plan;
+  const auto &p = plan.input();
   if (directMask) {
     if ((directMask & ~uint16_t{4095}) || std::popcount(directMask) > 2 ||
         observation.record.ownerKind != EcFileExecutionOwner::Repair || !observation.record.allocations)
@@ -323,20 +414,19 @@ Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation ob
       f.writerNamespace = a.writer.client;
       f.endpoint = a.endpoint().controlEndpoint();
       f.integrity = a.fragment.integrity;
-      CHECK_RESULT(grant, dataGrant(f, plan, EcGrantScope::WriteOperation, p.operationId, kEcGrantAllRightsV2, now));
+      CHECK_RESULT(grant, dataGrant(f, plan, EcGrantScope::WriteOperation, p.operationId, rights, now, clocks));
       (*issued.writes)[i] = std::move(grant);
       if (directMask & (uint16_t{1} << i)) {
         // Each is a new MAC over exact rights, never a changed full-rights grant.
         CHECK_RESULT(append, dataGrant(f, plan, EcGrantScope::WriteOperation, p.operationId,
-                                      uint16_t(EcGrantRightV2::Append), now));
+                                      uint16_t(EcGrantRightV2::Append), now, clocks));
         CHECK_RESULT(query, dataGrant(f, plan, EcGrantScope::WriteOperation, p.operationId,
-                                     uint16_t(EcGrantRightV2::Query), now));
+                                     uint16_t(EcGrantRightV2::Query), now, clocks));
         (*issued.repairAppends)[selectedTarget] = std::move(append);
         (*issued.repairQueries)[selectedTarget++] = std::move(query);
       }
     }
   }
-  issued.observed = std::move(observation);
-  return issued;
+  return Void{};
 }
 }  // namespace hf3fs::meta::server

@@ -184,15 +184,18 @@ CoTryTask<std::shared_ptr<const EcRmwPublicationProof>> EcRmwPublicationVerifier
   auto release = folly::makeGuard([&] { s->release(*slot); });
   std::atomic<bool> irreversible{false};
   try {
-    auto raw = s->db->createReadWriteTransaction();
-    if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
-    EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
-    auto initial = co_await EcFileExecutionCatalog::get(tx, owner, object, child);
-    RMW_TRY(initial);
-    RMW_TRY(co_await tx.commit());
-    auto observed = std::move(*initial);
+    EcFileExecutionObservation observed;
+    {
+      auto raw = s->db->createReadWriteTransaction();
+      if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+      EcFileTreeTxnBudget tx(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+      auto initial = co_await EcFileExecutionCatalog::get(tx, owner, object, child);
+      RMW_TRY(initial);
+      RMW_TRY(co_await tx.commit());
+      observed = std::move(*initial);
+    }
     if (observed.record.state == EcFileExecutionState::Bound) {
-      auto issued = co_await s->issuer->issue(object, owner, child);
+      auto issued = co_await s->issuer->issuePublication(observed, object, owner, child, control);
       RMW_TRY(issued);
       observed = std::move(issued->observed);
       if (!observed.record.allocations || !issued->writes) co_return makeError(StatusCode::kDataCorruption);
