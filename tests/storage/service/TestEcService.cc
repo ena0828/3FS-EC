@@ -18,10 +18,12 @@
 #include "common/net/Server.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageService.h"
+#include "storage/ec_scope/EcReadAuthorizationRuntime.h"
 #include "tests/GtestHelpers.h"
 #include "tests/storage/service/EcAdmissionDeadline.h"
 #include "tests/lib/UnitTestFabric.h"
 #include "tests/storage/service/EcAuthorizationTestAccess.h"
+#include "tests/storage/service/EcStageAuthorizationTestAccess.h"
 
 namespace hf3fs::storage {
 
@@ -996,6 +998,8 @@ TEST(TestEcServiceWithoutEngine, InMemExplicitlyUnsupported) {
   ASSERT_ERROR(blockingWait(storage->readEcFragment(EcReadReq{})), StatusCode::kNotImplemented);
   ASSERT_ERROR(blockingWait(storage->reconcileEcFragment(EcReconcileReq{})), StatusCode::kNotImplemented);
 }
+
+#include "EcFragmentReceiverNativeTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::storage

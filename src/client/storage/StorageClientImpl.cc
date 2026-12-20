@@ -2839,11 +2839,11 @@ Semaphore &fragmentActivationWaiters() {
 }
 
 template <class Output, class Submit>
-CoTryTask<Output> authorizedFragment(EcRequestControl control, Submit submit) {
+CoTryTask<Output> authorizedFragment(EcRequestControl control, uint16_t version, Submit submit) {
   EcFragmentAttempt attempt{control};
   try {
     auto first = co_await submit(attempt);
-    if (!attempt.delay) co_return first;
+    if (!attempt.delay || version != kEcGrantVersion) co_return first;
     {
       SemaphoreGuard waiting(fragmentActivationWaiters());
       if (!waiting.tryWait()) co_return first;
@@ -3137,13 +3137,13 @@ CoTryTask<EcFragmentReceipt> StorageClientImpl::reconcileEcFragment(const EcReco
 }
 CoTryTask<EcFragmentReceipt> StorageClientImpl::authorizedCreateEcFragment(const EcAuthorizedCreateReq &req) {
   const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
-  return authorizedFragment<EcFragmentReceipt>(control, [this, &req](EcFragmentAttempt &attempt) {
+  return authorizedFragment<EcFragmentReceipt>(control, req.grant.claims.version, [this, &req](EcFragmentAttempt &attempt) {
     return createEcFragmentImpl(req, &attempt);
   });
 }
 CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragment(const EcAuthorizedReadReq &req) {
   const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
-  return authorizedFragment<EcReadResult>(control, [this, &req](EcFragmentAttempt &attempt) {
+  return authorizedFragment<EcReadResult>(control, req.grant.claims.version, [this, &req](EcFragmentAttempt &attempt) {
     return readEcFragmentImpl(req, nullptr, &attempt);
   });
 }
@@ -3167,7 +3167,7 @@ CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragmentControlled(Ec
     // keeps its borrowed Waiter::Item alive until the native timeout/response.
     co_return co_await folly::coro::co_withCancellation(
         control.cancellation,
-        folly::coro::timeout(authorizedFragment<EcReadResult>(control, submit),
+        folly::coro::timeout(authorizedFragment<EcReadResult>(control, req.grant.claims.version, submit),
                              std::chrono::ceil<std::chrono::microseconds>(control.deadline - now)));
   } catch (const folly::FutureTimeout &) {
     co_return makeError(StorageClientCode::kTimeout);
@@ -3178,7 +3178,7 @@ CoTryTask<EcReadResult> StorageClientImpl::authorizedReadEcFragmentControlled(Ec
 }
 CoTryTask<EcFragmentReceipt> StorageClientImpl::authorizedReconcileEcFragment(const EcAuthorizedReconcileReq &req) {
   const EcRequestControl control{scopeControlDeadline(std::chrono::steady_clock::time_point::max()), {}};
-  return authorizedFragment<EcFragmentReceipt>(control, [this, &req](EcFragmentAttempt &attempt) {
+  return authorizedFragment<EcFragmentReceipt>(control, req.grant.claims.version, [this, &req](EcFragmentAttempt &attempt) {
     return reconcileEcFragmentImpl(req, &attempt);
   });
 }

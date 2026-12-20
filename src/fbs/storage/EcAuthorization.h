@@ -13,6 +13,32 @@ inline constexpr uint16_t kEcGrantVersion = 1;
 inline constexpr uint64_t kEcGrantDefaultTtlSeconds = 300;
 inline constexpr uint64_t kEcGrantMaxTtlSeconds = 3600;
 inline constexpr size_t kEcGrantCanonicalBytes = 188;
+// Whole-fragment methods retain their own rights and allocation binding.
+// A receiver window cannot turn these into block/staging capabilities.
+inline constexpr uint16_t kEcFragmentReceiverGrantVersion = 4;
+inline constexpr size_t kEcFragmentReceiverGrantBytes = kEcGrantCanonicalBytes + 16;
+
+struct EcDataWindow {
+  Uuid runtime = Uuid::zero();
+  uint64_t issuedBootMicros = 0;
+  uint64_t expiresBootMicros = 0;
+  bool operator==(const EcDataWindow &) const = default;
+};
+
+// A legacy integer always means wall seconds. Even an empty runtime in a
+// receiver sample cannot implicitly select the legacy verifier.
+struct EcGrantTime {
+  EcGrantTime(uint64_t wallSeconds) : now(wallSeconds) {}
+  static EcGrantTime receiver(const Uuid &runtime, uint64_t bootMicros) {
+    EcGrantTime t(bootMicros);
+    t.runtime = runtime;
+    t.isReceiver = true;
+    return t;
+  }
+  uint64_t now;
+  Uuid runtime = Uuid::zero();
+  bool isReceiver = false;
+};
 
 enum class EcGrantRight : uint8_t { Create = 1, Read = 2, Reconcile = 4 };
 enum class EcGrantScope : uint8_t { ReadPin = 1, WriteOperation = 2 };
@@ -44,11 +70,16 @@ struct EcGrantClaims : EcGrantBinding {
   Uuid grantId = Uuid::zero();
   uint64_t issuedAtSeconds = 0;
   uint64_t expiresAtSeconds = 0;
+  EcDataWindow receiver;
 };
+
+// Structural validation only. Authentication and time checks belong to Storage.
+Result<Void> validateEcFragmentClaims(const EcGrantClaims &);
 
 namespace ec_authorization_detail {
 struct Access;
 std::array<uint8_t, kEcGrantCanonicalBytes> encodeClaims(const EcGrantClaims &claims);
+std::array<uint8_t, kEcFragmentReceiverGrantBytes> encodeReceiverClaims(const EcGrantClaims &claims);
 Result<EcGrantClaims> decodeClaims(std::string_view bytes);
 }  // namespace ec_authorization_detail
 
@@ -113,7 +144,7 @@ Result<Void> verifyEcGrant(const EcCapabilityKey &key,
                            const EcCapability &grant,
                            const EcGrantBinding &expected,
                            EcGrantRight requiredRight,
-                           uint64_t nowSeconds,
+                           EcGrantTime time,
                            uint64_t maxTtlSeconds = kEcGrantDefaultTtlSeconds);
 
 }  // namespace hf3fs::storage
@@ -122,11 +153,19 @@ template <>
 struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcCapability> {
   static void serialize(const storage::EcCapability &grant, auto &out) {
     if constexpr (requires { typename std::decay_t<decltype(out)>::is_binary_out; }) {
-      const auto claims = storage::ec_authorization_detail::encodeClaims(grant.claims);
       out.arrayBegin();
       // Binary output grows downward, so write the two fixed fields in reverse.
       serde::serialize(grant.signature_, out);
-      serde::serialize(std::string_view(reinterpret_cast<const char *>(claims.data()), claims.size()), out);
+      const auto emit = [&](const auto &claims) {
+        serde::serialize(std::string_view(reinterpret_cast<const char *>(claims.data()), claims.size()), out);
+      };
+      const auto &c = grant.claims;
+      if (c.version == storage::kEcFragmentReceiverGrantVersion && !c.issuedAtSeconds && !c.expiresAtSeconds)
+        emit(storage::ec_authorization_detail::encodeReceiverClaims(c));
+      else if (c.version == storage::kEcGrantVersion && c.receiver == storage::EcDataWindow{})
+        emit(storage::ec_authorization_detail::encodeClaims(c));
+      else
+        serde::serialize(std::string_view{}, out);
       out.arrayEnd(2);
     } else {
       serde::serialize(grant.serdeToReadable(), out);

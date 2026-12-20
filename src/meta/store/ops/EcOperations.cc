@@ -268,11 +268,16 @@ class EcMutationOp : public Operation<EcOperationRsp> {
 template <typename Req, typename Rsp>
 class EcReadPinOp : public Operation<Rsp> {
  public:
-  EcReadPinOp(MetaStore &meta, const Req &req)
+  EcReadPinOp(MetaStore &meta, const Req &req, EcCatalog::PinAction action = EcCatalog::PinAction::Acquire,
+              const EcManifest *expected = nullptr)
       : Operation<Rsp>(meta),
-        req_(req) {}
+        req_(req),
+        action_(action),
+        expected_(expected) {}
   OPERATION_TAGS(req_);
-  bool isReadOnly() override { return std::is_same_v<Req, ReleaseEcReadReq>; }
+  bool isReadOnly() override {
+    return std::is_same_v<Req, ReleaseEcReadReq> || action_ == EcCatalog::PinAction::Inspect;
+  }
   CoTryTask<Rsp> run(IReadWriteTransaction &txn) override {
     CHECK_REQUEST(req_);
     CO_RETURN_ON_ERROR(checkConfiguration(this->config()));
@@ -292,8 +297,10 @@ class EcReadPinOp : public Operation<Rsp> {
     } else {
       auto file = co_await loadEcFile(txn, req_.user, req_.object, AccessType::READ);
       CO_RETURN_ON_ERROR(file);
-      auto manifest = co_await EcCatalog::acquireRead(txn, req_.object, req_.stripe, req_.pin, ownerOf(req_));
+      auto manifest = co_await EcCatalog::acquireRead(txn, req_.object, req_.stripe, req_.pin, ownerOf(req_), action_);
       CO_RETURN_ON_ERROR(manifest);
+      if (expected_ && *expected_ != *manifest)
+        co_return makeError(StatusCode::kTokenMismatch, "EC read revision changed during clock collection");
       Rsp rsp;
       rsp.manifest = std::move(*manifest);
       rsp.pin = req_.pin;
@@ -303,6 +310,8 @@ class EcReadPinOp : public Operation<Rsp> {
 
  private:
   const Req &req_;
+  EcCatalog::PinAction action_;
+  const EcManifest *expected_;
 };
 }  // namespace
 
@@ -324,8 +333,13 @@ MetaStore::OpPtr<EcOperationRsp> MetaStore::getEcOperation(const GetEcOperationR
 MetaStore::OpPtr<EcOperationRsp> MetaStore::cancelEcMutation(const CancelEcMutationReq &req) {
   return std::make_unique<EcMutationOp<CancelEcMutationReq>>(*this, req);
 }
-MetaStore::OpPtr<AcquireEcReadRsp> MetaStore::acquireEcRead(const AcquireEcReadReq &req) {
-  return std::make_unique<EcReadPinOp<AcquireEcReadReq, AcquireEcReadRsp>>(*this, req);
+MetaStore::OpPtr<AcquireEcReadRsp> MetaStore::inspectEcRead(const AcquireEcReadReq &req) {
+  return std::make_unique<EcReadPinOp<AcquireEcReadReq, AcquireEcReadRsp>>(
+      *this, req, EcCatalog::PinAction::Inspect);
+}
+MetaStore::OpPtr<AcquireEcReadRsp> MetaStore::acquireEcRead(const AcquireEcReadReq &req, const EcManifest *expected) {
+  return std::make_unique<EcReadPinOp<AcquireEcReadReq, AcquireEcReadRsp>>(
+      *this, req, EcCatalog::PinAction::Acquire, expected);
 }
 MetaStore::OpPtr<ReleaseEcReadRsp> MetaStore::releaseEcRead(const ReleaseEcReadReq &req) {
   return std::make_unique<EcReadPinOp<ReleaseEcReadReq, ReleaseEcReadRsp>>(*this, req);

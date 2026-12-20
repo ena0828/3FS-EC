@@ -69,6 +69,16 @@ StorageOperator::EcValidation StorageOperator::ecAuthorization(const EcCapabilit
     if (right != EcGrantRight::Read && expected.scopeKind != EcGrantScope::WriteOperation) {
       return makeError(StatusCode::kAuthenticationFail, "EC durable operations require a write-operation grant");
     }
+    if (grant.claims.version == kEcFragmentReceiverGrantVersion) {
+      const auto &runtime = ecReadAuthorization_;
+      if (!runtime || runtime->keyIdentity() != key) return makeError(StatusCode::kAuthenticationFail);
+      CHECK_RESULT(instant, runtime->sampleGrantTime());
+      RETURN_ON_ERROR(verifyEcGrant(*key, grant, expected, right, instant, kEcGrantMaxTtlSeconds));
+      CHECK_RESULT(fresh, runtime->sampleGrantTime());
+      if (fresh.runtime != instant.runtime || fresh.now < instant.now || fresh.now >= grant.claims.receiver.expiresBootMicros)
+        return makeError(StatusCode::kAuthenticationFail, "fragment window ended during verification");
+      return Void{};
+    }
     const auto now = ecAuthorizationNow_();
     const auto issued = grant.claims.issuedAtSeconds;
     // A check at the signed start can only produce a refusal before the

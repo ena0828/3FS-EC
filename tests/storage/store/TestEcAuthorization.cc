@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "fbs/storage/EcAuthorization.h"
+#include "fbs/storage/EcStageClock.h"
 #include "tests/GtestHelpers.h"
 
 namespace hf3fs::storage {
@@ -409,6 +410,8 @@ TEST(TestEcAuthorization, KeyFileRejectsAllGroupWorldPermissionsSymlinksAndFifo)
   // Rejected paths never replace or damage the original regular key file.
   ASSERT_OK(EcCapabilityKey::loadFile(path));
 }
+
+#include "EcFragmentReceiverAuthorizationTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::storage

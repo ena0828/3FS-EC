@@ -123,6 +123,7 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(ec_allow_unauthorized_storage_for_tests, false);
   CONFIG_ITEM(ec_capability_key_file, Path{});
   CONFIG_ITEM(ec_grant_ttl_seconds, uint64_t{300});
+  CONFIG_ITEM(ec_fragment_legacy_timing, false);
   // Flat writes and repairs, file repair, partial writes, truncate and
   // publication verification. Legacy wall timing is an explicit opt-in.
   CONFIG_ITEM(ec_v2_stage_legacy_timing, false);

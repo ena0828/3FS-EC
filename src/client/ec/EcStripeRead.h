@@ -4,6 +4,7 @@
 #include <chrono>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <memory>
+#include <optional>
 
 #include "common/utils/Coroutine.h"
 #include "fbs/meta/Ec.h"
@@ -30,6 +31,10 @@ class EcReadTransport {
 struct EcStripeReadInput {
   meta::EcManifest manifest;
   std::array<storage::EcAuthorizedReadReq, 12> requests;
+  uint16_t available = meta::kEcAllShards;
+
+  // Assign manifest first. Only the selected slots need a routed request.
+  Result<Void> setGrants(const std::array<std::optional<storage::EcCapability>, 12> &grants);
 };
 
 struct EcStripeReadOptions {

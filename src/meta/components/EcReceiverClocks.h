@@ -26,6 +26,8 @@ class EcReceiverClocks {
   static CoTryTask<EcReceiverClocks> collectWorker(storage::client::StorageClient &, const storage::EcCapabilityKey &,
                                                   storage::NodeId worker, SourceNodes, uint64_t ttlSeconds,
                                                   storage::client::EcRequestControl);
+  static CoTryTask<EcReceiverClocks> collectRead(storage::client::StorageClient &, const storage::EcCapabilityKey &,
+                                                SourceNodes, uint64_t ttlSeconds, storage::client::EcRequestControl);
   Result<storage::EcGrantTime> limitToWorker(storage::NodeId, const storage::EcDataWindow &);
   Result<Void> check() const;
   const storage::VerifiedEcStageClock *find(storage::NodeId) const;

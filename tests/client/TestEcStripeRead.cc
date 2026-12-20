@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
@@ -6,6 +8,7 @@
 #include <thread>
 
 #include "client/ec/EcStripeRead.h"
+#include "fbs/storage/EcStageClock.h"
 
 namespace hf3fs::client::ec::test {
 namespace {
@@ -22,6 +25,7 @@ class GatedTransport final : public EcReadTransport {
   std::atomic<uint16_t> corrupt{0};
   std::atomic<size_t> started{0};
   std::atomic<size_t> active{0};
+  std::atomic<uint16_t> attemptedMask{0};
   size_t releaseAfter = 11;
 
   static std::string bytes(uint16_t shard) { return std::string(128, char('a' + shard)); }
@@ -32,6 +36,7 @@ class GatedTransport final : public EcReadTransport {
     ++started;
     const auto &request = wire.request;
     const uint16_t bit = uint16_t(1u << request.identity.shard);
+    attemptedMask.fetch_or(bit);
     while (started.load() < releaseAfter || (blocked.load() & bit)) {
       if (Clock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
       co_await folly::coro::sleep(1ms);
@@ -96,6 +101,134 @@ bool waitStarted(const GatedTransport &transport, size_t count) {
   const auto deadline = Clock::now() + 1s;
   while (transport.started.load() < count && Clock::now() < deadline) std::this_thread::sleep_for(1ms);
   return transport.started.load() >= count;
+}
+
+using FragmentGrants = std::array<std::optional<storage::EcCapability>, 12>;
+void issueReadGrants(const meta::EcManifest &manifest, FragmentGrants &grants, bool legacy = false) {
+  std::array<uint8_t, 32> secret{42};
+  storage::EcCapabilityKey key(secret);
+  storage::EcGrantClaims c;
+  c.scopeObject = manifest.object.incarnation;
+  c.scopeId = Uuid::random();
+  c.clientUuid = Uuid::random();
+  c.rights = uint8_t(storage::EcGrantRight::Read);
+  for (size_t i = 0; i < grants.size(); ++i) {
+    const auto &f = manifest.fragments[i];
+    c.identity = f.identity;
+    c.fragmentOperationId = f.operation;
+    c.chainId = f.placement.chain;
+    c.targetId = f.placement.target;
+    c.nodeId = f.placement.node;
+    c.expectedLength = f.integrity.wholeLength;
+    c.expectedCrc32c = f.integrity.wholeCrc32c;
+    if (legacy) {
+      c.grantId = Uuid::random();
+      c.issuedAtSeconds = 10;
+      c.expiresAtSeconds = 20;
+      auto signedGrant = storage::signEcGrant(key, c, 10);
+      ASSERT_TRUE(signedGrant);
+      grants[i] = *signedGrant;
+      continue;
+    }
+    storage::EcStageClockReq request{c.nodeId, Uuid::random(), 1000};
+    auto sample = storage::signEcStageClockSample(key, request, {Uuid::random(), 4000, 5000});
+    ASSERT_TRUE(sample);
+    auto verified = storage::verifyEcStageClockSample(key, *sample, request);
+    ASSERT_TRUE(verified);
+    auto grant = storage::signEcReceiverFragmentGrant(key, *verified, c, c.rights, 1);
+    ASSERT_TRUE(grant);
+    grants[i] = *grant;
+  }
+}
+
+TEST(TestEcStripeRead, OmitsExactlyTheUnavailableCandidatesForEverySingleAndDoubleLoss) {
+  folly::CPUThreadPoolExecutor executor(2);
+  auto transport = std::make_shared<GatedTransport>();
+  EcStripeRead reader(transport, executor, {});
+  SCOPE_EXIT { folly::coro::blockingWait(reader.close()); };
+  const auto source = input();
+  FragmentGrants all;
+  ASSERT_NO_FATAL_FAILURE(issueReadGrants(source.manifest, all));
+  size_t rounds = 0;
+  for (uint16_t missing = 1; missing <= meta::kEcAllShards; ++missing) {
+    if (std::popcount(missing) > 2) continue;
+    SCOPED_TRACE(missing);
+    auto candidate = source;
+    auto partial = all;
+    for (size_t i = 0; i < partial.size(); ++i) {
+      if (!(missing & (1u << i))) continue;
+      partial[i].reset();
+      candidate.requests[i] = storage::EcAuthorizedReadReq{};
+    }
+    ASSERT_TRUE(candidate.setGrants(partial));
+    const uint16_t expected = meta::kEcAllShards ^ missing;
+    ASSERT_EQ(candidate.available, expected);
+    transport->releaseAfter = std::popcount(expected);
+    transport->started = 0;
+    transport->attemptedMask = 0;
+    auto opts = options();
+    std::reverse(opts.order.begin(), opts.order.end());
+    auto handle = reader.start(std::move(candidate), opts);
+    ASSERT_TRUE(handle);
+    auto result = folly::coro::blockingWait(handle->takeReady());
+    ASSERT_TRUE(result);
+    folly::coro::blockingWait(handle->waitLocalCleanup());
+    EXPECT_EQ(transport->attemptedMask.load(), expected);
+    EXPECT_EQ(transport->started.load(), transport->releaseAfter);
+    EXPECT_EQ(result->attempted, transport->releaseAfter);
+    EXPECT_EQ(result->rejected, 0u);
+    uint16_t selected = 0;
+    for (const auto &shard : result->shards) selected |= uint16_t{1} << shard.index;
+    EXPECT_EQ(std::popcount(selected), 10);
+    EXPECT_EQ(selected & missing, 0);
+    ++rounds;
+  }
+  EXPECT_EQ(rounds, 78u);
+}
+
+TEST(TestEcStripeRead, InvalidPartialCredentialsCannotChangeASelectionOrStartIo) {
+  auto source = input();
+  FragmentGrants all, legacy;
+  ASSERT_NO_FATAL_FAILURE(issueReadGrants(source.manifest, all));
+  ASSERT_NO_FATAL_FAILURE(issueReadGrants(source.manifest, legacy, true));
+  ASSERT_TRUE(source.setGrants(legacy));
+  legacy[0].reset();
+  EXPECT_FALSE(source.setGrants(legacy));
+  auto partial = all;
+  partial[1] = legacy[1];
+  EXPECT_FALSE(source.setGrants(partial));
+  partial = all;
+  partial[0].reset();
+  partial[2].reset();
+  ASSERT_TRUE(source.setGrants(partial));
+  auto reject = [&](auto mutate) {
+    auto wrong = partial;
+    mutate(wrong[11]->claims);
+    EXPECT_FALSE(source.setGrants(wrong));
+    EXPECT_EQ(source.available, meta::kEcAllShards ^ 5);
+    EXPECT_EQ(serde::serialize(source.requests[11].grant), serde::serialize(*all[11]));
+  };
+  reject([](auto &c) { c.scopeId = Uuid::random(); });
+  reject([](auto &c) { c.clientUuid = Uuid::random(); });
+  reject([](auto &c) { c.identity.allocation = Uuid::random(); });
+  reject([](auto &c) { c.nodeId = flat::NodeId(99); });
+  reject([](auto &c) { c.receiver.runtime = Uuid::zero(); });
+  reject([](auto &c) { c.rights |= uint8_t(storage::EcGrantRight::Create); });
+  partial[11].reset();
+  EXPECT_FALSE(source.setGrants(partial));
+  folly::CPUThreadPoolExecutor executor(2);
+  auto transport = std::make_shared<GatedTransport>();
+  EcStripeRead reader(transport, executor, {});
+  SCOPE_EXIT { folly::coro::blockingWait(reader.close()); };
+  auto extra = source;
+  extra.requests[2].grant = *all[2];
+  EXPECT_FALSE(reader.start(std::move(extra), options()));
+  auto forged = source;
+  forged.available |= 0x8000;
+  EXPECT_FALSE(reader.start(std::move(forged), options()));
+  ++source.manifest.fragments[0].identity.generation;
+  EXPECT_FALSE(reader.start(std::move(source), options()));
+  EXPECT_EQ(transport->started.load(), 0u);
 }
 
 TEST(TestEcStripeRead, TenValidReturnWhileEleventhOwnsItsBuffers) {

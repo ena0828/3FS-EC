@@ -125,7 +125,8 @@ class MetaStore {
   OpPtr<EcOperationRsp> publishEcMutation(const EcPublishCommit &req);
   OpPtr<EcOperationRsp> getEcOperation(const GetEcOperationReq &req);
   OpPtr<EcOperationRsp> cancelEcMutation(const CancelEcMutationReq &req);
-  OpPtr<AcquireEcReadRsp> acquireEcRead(const AcquireEcReadReq &req);
+  OpPtr<AcquireEcReadRsp> inspectEcRead(const AcquireEcReadReq &req);
+  OpPtr<AcquireEcReadRsp> acquireEcRead(const AcquireEcReadReq &req, const EcManifest *expected = nullptr);
   OpPtr<ReleaseEcReadRsp> releaseEcRead(const ReleaseEcReadReq &req);
 
   OpPtr<MkdirsRsp> mkdirs(const MkdirsReq &req);

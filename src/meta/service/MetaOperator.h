@@ -266,6 +266,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
 
   CoTryTask<void> authenticate(UserInfo &userInfo);
   CoTryTask<void> authenticateEc(ReqBase &req);
+  CoTryTask<EcOperationRsp> reloadEcMutation(PublishEcMutationReq &, SteadyTime deadline);
   CoTryTask<void> authenticateEcV2(ReqBase &req);
   CoTryTask<void> authenticateEcGcAdmin(ReqBase &req);
   CoTryTask<void> authenticateEcRevisionRetirement(EcRevisionRetirementReq &req);

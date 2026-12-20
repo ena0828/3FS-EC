@@ -1,12 +1,14 @@
 #pragma once
 
 #include <folly/fibers/Semaphore.h>
+#include <functional>
 #include <memory>
 
 #include "client/mgmtd/ICommonMgmtdClient.h"
 #include "client/storage/StorageClient.h"
 #include "fbs/meta/Service.h"
 #include "meta/base/Config.h"
+#include "meta/components/EcReceiverClocks.h"
 #include "meta/store/EcCatalog.h"
 
 namespace hf3fs::meta::server {
@@ -43,19 +45,17 @@ class EcCoordinator {
   Result<std::array<EcPlacement, 12>> placements() const;
   Result<storage::VersionedChainId> route(const EcPlacement &) const;
   Result<Void> validatePlacements(const EcOperationRecord &) const;
-  CoTryTask<std::shared_ptr<const EcPublishEvidence>> verifyForPublish(const PublishEcMutationReq &,
-                                                                       const EcOperationRsp &snapshot);
+  using ReloadMutation = std::function<CoTryTask<EcOperationRsp>(SteadyTime)>;
+  CoTryTask<std::shared_ptr<const EcPublishEvidence>> verifyForPublish(
+      const PublishEcMutationReq &, const EcOperationRsp &snapshot, ReloadMutation);
 
+  bool needsReceiver() const { return key_ && !config_.ec_fragment_legacy_timing(); }
+  enum class Purpose { Create, ReadPin, Publish };
+  CoTryTask<EcReceiverClocks> sample(const EcManifest &, Purpose, uint16_t mask, SteadyTime deadline) const;
+  Result<Void> addCreateGrants(EcOperationRsp &, const EcReceiverClocks *) const;
+  Result<Void> addReadGrants(AcquireEcReadRsp &, const EcOwner &, const EcReceiverClocks *) const;
   // Capability issuance does not prove storage read-session drain. A live pin
   // cannot be released through client booleans, UUID knowledge, or expiry.
-  Result<storage::EcCapability> issueCreateGrant(const EcFragment &,
-                                                 const EcOwner &,
-                                                 const Uuid &operation,
-                                                 uint32_t length,
-                                                 uint32_t crc) const;
-  Result<storage::EcCapability> issueReadGrant(const EcFragment &, const EcOwner &, const Uuid &pin) const;
-  Result<Void> addCreateGrants(EcOperationRsp &) const;
-  Result<Void> addReadGrants(AcquireEcReadRsp &, const EcOwner &) const;
   Result<Void> confirmReadDrained(const EcPinRecord &) const;
 
  private:
@@ -71,6 +71,7 @@ class EcCoordinator {
                                            const Uuid &scopeId,
                                            uint8_t rights,
                                            uint32_t length,
-                                           uint32_t crc) const;
+                                           uint32_t crc,
+                                           const EcReceiverClocks *) const;
 };
 }  // namespace hf3fs::meta::server

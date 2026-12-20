@@ -8,11 +8,14 @@
 #include <unistd.h>
 
 #include "fbs/storage/EcAuthorizationCrypto.h"
+#include "fbs/storage/EcStageClock.h"
 
 namespace hf3fs::storage {
 namespace {
 
 constexpr std::string_view kDomain("3FSECG\0\1", 8);
+constexpr std::string_view kReceiverDomain = "3FSFGW04";
+static_assert(kReceiverDomain.size() == kDomain.size());
 constexpr uint8_t kAllRights = 7;
 
 class KeyFileDescriptor {
@@ -49,22 +52,37 @@ Result<Void> validateBinding(const EcGrantBinding &binding) {
 
 Result<Void> validateClaims(const EcGrantClaims &claims, uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(validateBinding(claims));
-  if (claims.version != kEcGrantVersion || claims.grantId.is_nil() || claims.rights == 0 ||
+  if (claims.grantId.is_nil() || claims.rights == 0 ||
       (claims.rights & ~kAllRights) != 0 ||
       (claims.scopeKind == EcGrantScope::ReadPin && claims.rights != static_cast<uint8_t>(EcGrantRight::Read)) ||
-      maxTtlSeconds == 0 || maxTtlSeconds > kEcGrantMaxTtlSeconds ||
-      claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-      claims.expiresAtSeconds - claims.issuedAtSeconds > maxTtlSeconds) {
+      maxTtlSeconds == 0 || maxTtlSeconds > kEcGrantMaxTtlSeconds) {
     return makeError(StatusCode::kInvalidArg, "invalid EC grant version, rights or bounded lifetime");
+  }
+  const auto &w = claims.receiver;
+  if (claims.version == kEcFragmentReceiverGrantVersion) {
+    if (claims.issuedAtSeconds || claims.expiresAtSeconds || w.runtime.is_nil() ||
+        w.expiresBootMicros <= w.issuedBootMicros ||
+        w.expiresBootMicros - w.issuedBootMicros > maxTtlSeconds * 1000000)
+      return makeError(StatusCode::kInvalidArg, "invalid fragment receiver interval");
+  } else if (claims.version != kEcGrantVersion || w != EcDataWindow{} ||
+             claims.expiresAtSeconds <= claims.issuedAtSeconds ||
+             claims.expiresAtSeconds - claims.issuedAtSeconds > maxTtlSeconds) {
+    return makeError(StatusCode::kInvalidArg, "invalid legacy fragment interval");
   }
   return Void{};
 }
 
-Result<Void> checkTime(const EcGrantClaims &claims, uint64_t nowSeconds) {
-  if (nowSeconds < claims.issuedAtSeconds) {
+Result<Void> checkTime(const EcGrantClaims &claims, EcGrantTime time) {
+  if (claims.version == kEcFragmentReceiverGrantVersion) {
+    const auto &w = claims.receiver;
+    if (!time.isReceiver || time.runtime != w.runtime || time.now < w.issuedBootMicros || time.now >= w.expiresBootMicros)
+      return makeError(StatusCode::kAuthenticationFail, "fragment grant outside the receiver lifetime");
+    return Void{};
+  }
+  if (time.isReceiver || time.now < claims.issuedAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "EC grant is not yet valid at the sampled time");
   }
-  if (nowSeconds >= claims.expiresAtSeconds) {
+  if (time.now >= claims.expiresAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "EC grant has expired at the sampled time");
   }
   return Void{};
@@ -72,13 +90,19 @@ Result<Void> checkTime(const EcGrantClaims &claims, uint64_t nowSeconds) {
 
 }  // namespace
 
+Result<Void> validateEcFragmentClaims(const EcGrantClaims &claims) {
+  return validateClaims(claims, kEcGrantMaxTtlSeconds);
+}
+
 namespace ec_authorization_detail {
 
 // Canonical format 1 has no variable-width fields. Numeric values are unsigned
 // big endian; UUIDs are their 16 raw bytes. It is independent of native layout
 // and of Serde's framing. The MAC covers this complete 188-byte sequence.
-std::array<uint8_t, kEcGrantCanonicalBytes> encodeClaims(const EcGrantClaims &claims) {
-  std::array<uint8_t, kEcGrantCanonicalBytes> out{};
+template <size_t Size>
+std::array<uint8_t, Size> encode(const EcGrantClaims &claims) {
+  static_assert(Size == kEcGrantCanonicalBytes || Size == kEcFragmentReceiverGrantBytes);
+  std::array<uint8_t, Size> out{};
   size_t offset = 0;
   auto integer = [&](uint64_t value, size_t width) {
     for (size_t i = width; i != 0; --i) out[offset++] = static_cast<uint8_t>(value >> ((i - 1) * 8));
@@ -87,7 +111,8 @@ std::array<uint8_t, kEcGrantCanonicalBytes> encodeClaims(const EcGrantClaims &cl
     std::copy(std::begin(value.data), std::end(value.data), out.begin() + offset);
     offset += sizeof(value.data);
   };
-  for (char byte : kDomain) out[offset++] = static_cast<uint8_t>(byte);
+  for (char byte : Size == kEcGrantCanonicalBytes ? kDomain : kReceiverDomain)
+    out[offset++] = static_cast<uint8_t>(byte);
   integer(claims.version, 2);
   integer(claims.identity.version, 2);
   uuid(claims.identity.object);
@@ -108,13 +133,28 @@ std::array<uint8_t, kEcGrantCanonicalBytes> encodeClaims(const EcGrantClaims &cl
   uuid(claims.scopeObject);
   integer(static_cast<uint8_t>(claims.scopeKind), 1);
   uuid(claims.scopeId);
-  integer(claims.issuedAtSeconds, 8);
-  integer(claims.expiresAtSeconds, 8);
+  if constexpr (Size == kEcFragmentReceiverGrantBytes) {
+    uuid(claims.receiver.runtime);
+    integer(claims.receiver.issuedBootMicros, 8);
+    integer(claims.receiver.expiresBootMicros, 8);
+  } else {
+    integer(claims.issuedAtSeconds, 8);
+    integer(claims.expiresAtSeconds, 8);
+  }
   return out;
 }
 
+std::array<uint8_t, kEcGrantCanonicalBytes> encodeClaims(const EcGrantClaims &claims) {
+  return encode<kEcGrantCanonicalBytes>(claims);
+}
+std::array<uint8_t, kEcFragmentReceiverGrantBytes> encodeReceiverClaims(const EcGrantClaims &claims) {
+  return encode<kEcFragmentReceiverGrantBytes>(claims);
+}
+
 Result<EcGrantClaims> decodeClaims(std::string_view bytes) {
-  if (bytes.size() != kEcGrantCanonicalBytes || bytes.substr(0, kDomain.size()) != kDomain) {
+  const bool receiver = bytes.size() == kEcFragmentReceiverGrantBytes;
+  if ((!receiver && bytes.size() != kEcGrantCanonicalBytes) ||
+      bytes.substr(0, kDomain.size()) != (receiver ? kReceiverDomain : kDomain)) {
     return makeError(StatusCode::kInvalidFormat, "EC capability has an invalid fixed extent or domain");
   }
   size_t offset = kDomain.size();
@@ -131,6 +171,8 @@ Result<EcGrantClaims> decodeClaims(std::string_view bytes) {
   };
   EcGrantClaims claims;
   claims.version = integer(2);
+  if (claims.version != (receiver ? kEcFragmentReceiverGrantVersion : kEcGrantVersion))
+    return makeError(StatusCode::kInvalidFormat, "fragment grant version differs from domain");
   claims.identity.version = integer(2);
   claims.identity.object = uuid();
   claims.identity.stripe = integer(8);
@@ -150,8 +192,15 @@ Result<EcGrantClaims> decodeClaims(std::string_view bytes) {
   claims.scopeObject = uuid();
   claims.scopeKind = static_cast<EcGrantScope>(integer(1));
   claims.scopeId = uuid();
-  claims.issuedAtSeconds = integer(8);
-  claims.expiresAtSeconds = integer(8);
+  if (receiver) {
+    claims.receiver.runtime = uuid();
+    claims.receiver.issuedBootMicros = integer(8);
+    claims.receiver.expiresBootMicros = integer(8);
+  } else {
+    claims.issuedAtSeconds = integer(8);
+    claims.expiresAtSeconds = integer(8);
+  }
+  if (offset != bytes.size()) return makeError(StatusCode::kInvalidFormat);
   // Decoding checks schema but never authenticates a token or its current time.
   RETURN_ON_ERROR(validateClaims(claims, kEcGrantMaxTtlSeconds));
   return claims;
@@ -248,6 +297,7 @@ Result<EcCapability> signEcGrant(const EcCapabilityKey &key,
                                  const EcGrantClaims &claims,
                                  uint64_t nowSeconds,
                                  uint64_t maxTtlSeconds) {
+  if (claims.version != kEcGrantVersion) return makeError(StatusCode::kInvalidArg);
   RETURN_ON_ERROR(validateClaims(claims, maxTtlSeconds));
   RETURN_ON_ERROR(checkTime(claims, nowSeconds));
   CHECK_RESULT(signature,
@@ -258,11 +308,30 @@ Result<EcCapability> signEcGrant(const EcCapabilityKey &key,
   return grant;
 }
 
+Result<EcCapability> signEcReceiverFragmentGrant(const EcCapabilityKey &key, const VerifiedEcStageClock &sample,
+                                                 const EcGrantBinding &binding, uint8_t rights, uint64_t maxTtlSeconds) {
+  if (sample.keyIdentity() != &key || sample.node() != binding.nodeId)
+    return makeError(StatusCode::kAuthenticationFail, "different fragment key or node");
+  RETURN_ON_ERROR(verifyEcStageClockSample(key, sample.sample(), sample.sample().request));
+  EcCapability grant;
+  auto &claims = grant.claims;
+  static_cast<EcGrantBinding &>(claims) = binding;
+  claims.version = kEcFragmentReceiverGrantVersion;
+  claims.rights = rights;
+  claims.grantId = Uuid::random();
+  claims.receiver = sample.window();
+  RETURN_ON_ERROR(validateClaims(claims, maxTtlSeconds));
+  CHECK_RESULT(signature, ec_authorization_detail::Access::authenticate(
+                              key, ec_authorization_detail::encodeReceiverClaims(claims)));
+  ec_authorization_detail::Access::setSignature(grant, signature);
+  return grant;
+}
+
 Result<Void> verifyEcGrant(const EcCapabilityKey &key,
                            const EcCapability &grant,
                            const EcGrantBinding &expected,
                            EcGrantRight requiredRight,
-                           uint64_t nowSeconds,
+                           EcGrantTime time,
                            uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(validateClaims(grant.claims, maxTtlSeconds));
   RETURN_ON_ERROR(validateBinding(expected));
@@ -270,19 +339,20 @@ Result<Void> verifyEcGrant(const EcCapabilityKey &key,
       requiredRight != EcGrantRight::Reconcile) {
     return makeError(StatusCode::kInvalidArg, "EC verification requires one known access right");
   }
-  const auto canonical = ec_authorization_detail::encodeClaims(grant.claims);
-  CHECK_RESULT(signature, ec_authorization_detail::Access::authenticate(key, canonical));
-  if (!ec_authorization_detail::Access::matches(grant, signature)) {
-    return makeError(StatusCode::kAuthenticationFail, "EC capability authentication failed");
-  }
-  auto matchingClaims = grant.claims;
-  static_cast<EcGrantBinding &>(matchingClaims) = expected;
-  const auto binding = ec_authorization_detail::encodeClaims(matchingClaims);
-  if (binding != canonical || !(grant.claims.rights & static_cast<uint8_t>(requiredRight))) {
-    return makeError(StatusCode::kAuthenticationFail, "EC capability does not authorize this request");
-  }
-  RETURN_ON_ERROR(checkTime(grant.claims, nowSeconds));
-  return Void{};
+  const auto authenticate = [&](auto encode) -> Result<Void> {
+    const auto canonical = encode(grant.claims);
+    CHECK_RESULT(signature, ec_authorization_detail::Access::authenticate(key, canonical));
+    if (!ec_authorization_detail::Access::matches(grant, signature))
+      return makeError(StatusCode::kAuthenticationFail, "EC capability authentication failed");
+    auto matchingClaims = grant.claims;
+    static_cast<EcGrantBinding &>(matchingClaims) = expected;
+    if (encode(matchingClaims) != canonical || !(grant.claims.rights & static_cast<uint8_t>(requiredRight)))
+      return makeError(StatusCode::kAuthenticationFail, "EC capability does not authorize this request");
+    return checkTime(grant.claims, time);
+  };
+  if (grant.claims.version == kEcFragmentReceiverGrantVersion)
+    return authenticate(ec_authorization_detail::encodeReceiverClaims);
+  return authenticate(ec_authorization_detail::encodeClaims);
 }
 
 }  // namespace hf3fs::storage

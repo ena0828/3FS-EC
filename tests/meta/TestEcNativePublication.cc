@@ -10,6 +10,7 @@
 #include <folly/experimental/coro/Collect.h>
 #include <folly/experimental/coro/Sleep.h>
 #include <fstream>
+#include <functional>
 #include <linux/magic.h>
 #include <mutex>
 #include <optional>
@@ -168,14 +169,97 @@ struct ReadResponseGate {
   State state;
 };
 
+struct FragmentReceiverTrace {
+  using AfterSample = std::function<CoTryTask<void>()>;
+  enum Method : size_t { Create, Read, Reconcile };
+  struct State {
+    size_t samples = 0, acceptedSamples = 0;
+    size_t completedHooks = 0;
+    status_code_t hookError = 0;
+    std::optional<storage::EcDataWindow> sample;
+    std::array<size_t, 3> calls{};
+    std::array<uint16_t, 3> masks{}, versions{};
+    std::array<std::optional<storage::EcDataWindow>, 3> windows;
+    bool mixed = false;
+  };
+  void reset(std::optional<status_code_t> denied = {}) {
+    std::lock_guard lock(mutex);
+    state = {};
+    failure = denied;
+    afterSample = {};
+  }
+  void afterNextSample(AfterSample hook) { std::lock_guard lock(mutex); afterSample = std::move(hook); }
+  State snapshot() const { std::lock_guard lock(mutex); return state; }
+  void record(Method method, const storage::EcGrantClaims &claims) {
+    std::lock_guard lock(mutex);
+    ++state.calls[method];
+    if (claims.identity.shard < 12) state.masks[method] |= uint16_t(1u << claims.identity.shard);
+    if (!state.versions[method]) state.versions[method] = claims.version;
+    else state.mixed |= state.versions[method] != claims.version;
+    if (!state.windows[method]) state.windows[method] = claims.receiver;
+    else state.mixed |= *state.windows[method] != claims.receiver;
+  }
+  mutable std::mutex mutex;
+  State state;
+  std::optional<status_code_t> failure;
+  AfterSample afterSample;
+};
+
 class GatedReadStorageService : public storage::StorageService {
  public:
-  GatedReadStorageService(storage::StorageOperator &storage, ReadResponseGate &gate)
+  GatedReadStorageService(storage::StorageOperator &storage, ReadResponseGate &gate, FragmentReceiverTrace &trace)
       : storage::StorageService(storage),
-        gate_(gate) {}
+        gate_(gate), trace_(trace) {}
+
+  CoTryTask<storage::EcStageClockRsp> sampleEcStageClock(serde::CallContext &ctx,
+                                                       const storage::EcStageClockReq &req) {
+    {
+      std::lock_guard lock(trace_.mutex);
+      ++trace_.state.samples;
+      if (trace_.failure) {
+        storage::EcStageClockRsp denied;
+        denied.result = makeError(*trace_.failure);
+        co_return denied;
+      }
+    }
+    auto response = co_await storage::StorageService::sampleEcStageClock(ctx, req);
+    if (response && response->result) {
+      FragmentReceiverTrace::AfterSample hook;
+      {
+        std::lock_guard lock(trace_.mutex);
+        ++trace_.state.acceptedSamples;
+        trace_.state.sample = response->result->window;
+        hook = std::move(trace_.afterSample);
+        trace_.afterSample = {};
+      }
+      // Keep the callable in this joined service frame throughout its lazy
+      // task. No trace mutex is held while the real FDB transaction runs.
+      if (hook) {
+        auto changed = co_await hook();
+        {
+          std::lock_guard lock(trace_.mutex);
+          ++trace_.state.completedHooks;
+          trace_.state.hookError = changed ? 0 : changed.error().code();
+        }
+        if (!changed) response->result = makeError(changed.error());
+      }
+    }
+    co_return response;
+  }
+  CoTryTask<storage::EcCreateRsp> authorizedCreateEcFragment(serde::CallContext &ctx,
+                                                            const storage::EcAuthorizedCreateReq &req) {
+    trace_.record(FragmentReceiverTrace::Create, req.grant.claims);
+    co_return co_await storage::StorageService::authorizedCreateEcFragment(ctx, req);
+  }
+  CoTryTask<storage::EcReconcileRsp> authorizedReconcileEcFragment(serde::CallContext &ctx,
+                                                                  const storage::EcAuthorizedReconcileReq &req) {
+    trace_.record(FragmentReceiverTrace::Reconcile, req.grant.claims);
+    co_return co_await storage::StorageService::authorizedReconcileEcFragment(ctx, req);
+  }
 
   CoTryTask<storage::EcReadRsp> authorizedReadEcFragment(serde::CallContext &ctx,
                                                          const storage::EcAuthorizedReadReq &req) {
+    trace_.record(FragmentReceiverTrace::Read, req.grant.claims);
     auto response = co_await storage::StorageService::authorizedReadEcFragment(ctx, req);
     // Record the actual service result before the response barrier. Numeric
     // codes distinguish admission, authorization and disk errors without
@@ -194,6 +278,7 @@ class GatedReadStorageService : public storage::StorageService {
 
  private:
   ReadResponseGate &gate_;
+  FragmentReceiverTrace &trace_;
 };
 
 // Functional integration, not a durability/power-loss or throughput benchmark.
@@ -207,6 +292,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
   static constexpr uint32_t kShardBytes = 4096;
   virtual uint32_t ecAdmissionLimit() const { return 2; }
   virtual uint32_t ecUpdateQueueSize() const { return 8; }
+  virtual bool legacyFragmentTiming() const { return false; }
   struct Mutation {
     std::string logical;
     storage::EcCodec::Shards shards;
@@ -468,7 +554,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
     ASSERT_NO_FATAL_FAILURE(
         startServer(storageServerConfig_,
                     storageServer_,
-                    std::make_unique<GatedReadStorageService>(components_->storageOperator, readGate_),
+                    std::make_unique<GatedReadStorageService>(components_->storageOperator, readGate_, receiverTrace_),
                     storageNode_,
                     flat::NodeType::STORAGE,
                     "StorageSerde"));
@@ -526,6 +612,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
     metaConfig_.set_ec_allow_colocated_test_targets(true);
     metaConfig_.set_ec_allow_unauthorized_storage_for_tests(false);
     metaConfig_.set_ec_capability_key_file(keyPath_);
+    metaConfig_.set_ec_fragment_legacy_timing(legacyFragmentTiming());
     metaConfig_.set_ec_max_verifying_stripes(2);
     metaConfig_.set_ec_targets_length(12);
     metaConfig_.gc().set_enable(false);
@@ -599,6 +686,41 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
     parent_ = parent->id;
   }
 
+  void reopenStorageKeepingMeta() {
+    // Call only after every direct RPC has returned. This closes and reloads
+    // the real Engine in this process; it is not a process-crash simulation.
+    ASSERT_TRUE(storageInitialized_);
+    ASSERT_NE(storageServer_, nullptr);
+    storageServer_->stopAndJoin();
+    storageServer_.reset();
+    ASSERT_OK(components_->storageOperator.stopAndJoin());
+    storageInitialized_ = false;
+    {
+      auto map = components_->targetMap.release();
+      ASSERT_NE(map, nullptr);
+      for (const auto &[id, target] : map->getTargets()) {
+        if (target.storageTarget) ASSERT_OK(target.storageTarget->release());
+      }
+    }
+    ASSERT_OK(components_->storageTargets.globalFileStore().clear(loader_));
+    components_.reset();
+    components_ = std::make_unique<storage::Components>(storageConfig_);
+    components_->appInfo.nodeId = storageNode_;
+    ASSERT_OK(components_->storageTargets.load(loader_));
+    ASSERT_OK(components_->targetMap.updateRouting(fakeMgmtd_->getRoutingInfo()));
+    ASSERT_OK(components_->storageOperator.init(1));
+    storageInitialized_ = true;
+    routing_ = std::make_shared<flat::RoutingInfo>(*routing_);
+    ASSERT_NO_FATAL_FAILURE(
+        startServer(storageServerConfig_, storageServer_,
+                    std::make_unique<GatedReadStorageService>(components_->storageOperator, readGate_, receiverTrace_),
+                    storageNode_, flat::NodeType::STORAGE, "StorageSerde"));
+    routing_->routingInfoVersion = flat::RoutingInfoVersion(routing_->routingInfoVersion.toUnderType() + 1);
+    fakeMgmtd_->setRoutingInfo(routing_);
+    ASSERT_OK(components_->targetMap.updateRouting(fakeMgmtd_->getRoutingInfo()));
+    RecordProperty("receiver_restart", "Storage service, operator and real Engine reconstructed; same process and FDB");
+  }
+
   void startMetaClient(const ClientId &identity) {
     smallClient(metaNetConfig_);
     metaNet_ = std::make_unique<net::Client>(metaNetConfig_, "EcNativeMeta");
@@ -644,7 +766,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
     return data;
   }
 
-  void prepare(Mutation &out, const EcObjectRef &object, uint64_t base, uint32_t seed, bool badParity = false) {
+  void prepareInput(Mutation &out, const EcObjectRef &object, uint64_t base, uint32_t seed, bool badParity = false) {
     out.logical = bytes(10 * kShardBytes - 37, seed);
     auto encoded = storage::EcCodec::encode(out.logical, kShardBytes);
     ASSERT_OK(encoded);
@@ -667,13 +789,15 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
                                                           out.shards[i].size());
       out.begin.fragmentCrc32c[i] = ~checksum.value;
     }
-    auto reserved = blockingWait(metaClient_->beginEcMutation(out.begin));
-    ASSERT_OK(reserved);
-    ASSERT_EQ(reserved->record.state, EcOperationState::Preparing);
-    out.reservation = std::move(*reserved);
+  }
+
+  void finishPreparation(Mutation &out, EcOperationRsp reserved) {
+    ASSERT_EQ(reserved.record.state, EcOperationState::Preparing);
+    out.reservation = std::move(reserved);
     out.publish = request<PublishEcMutationReq>();
-    out.publish.object = object;
+    out.publish.object = out.begin.object;
     out.publish.operation = out.begin.operation;
+    std::optional<storage::EcDataWindow> window;
     for (size_t i = 0; i != 12; ++i) {
       const auto &fragment = out.reservation.record.candidate.fragments[i];
       auto descriptor = storage::computeEcIntegrity(fragment.identity, out.shards[i]);
@@ -686,6 +810,41 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
       ASSERT_EQ(binding.clientUuid, metaClientId_.uuid);
       ASSERT_NE(binding.clientUuid, storageClientId_.uuid);
       ASSERT_EQ(binding.fragmentOperationId, fragment.operation);
+      ASSERT_NO_FATAL_FAILURE(expectClock(binding, window));
+    }
+  }
+
+  void prepare(Mutation &out, const EcObjectRef &object, uint64_t base, uint32_t seed, bool badParity = false) {
+    ASSERT_NO_FATAL_FAILURE(prepareInput(out, object, base, seed, badParity));
+    auto reserved = blockingWait(metaClient_->beginEcMutation(out.begin));
+    ASSERT_OK(reserved);
+    ASSERT_NO_FATAL_FAILURE(finishPreparation(out, std::move(*reserved)));
+  }
+
+  CoTryTask<void> changePermission(InodeId inodeId, Permission permission) {
+    auto txn = kv_->createReadWriteTransaction();
+    auto inode = co_await Inode::load(*txn, inodeId);
+    CO_RETURN_ON_ERROR(inode);
+    if (!inode->has_value()) co_return makeError(MetaCode::kNotFound);
+    (**inode).acl.perm = permission;
+    CO_RETURN_ON_ERROR(co_await (**inode).store(*txn));
+    CO_RETURN_ON_ERROR(co_await txn->commit());
+    co_return Void{};
+  }
+
+  void expectClock(const storage::EcGrantClaims &claims, std::optional<storage::EcDataWindow> &window) {
+    if (legacyFragmentTiming()) {
+      ASSERT_EQ(claims.version, storage::kEcGrantVersion);
+      EXPECT_EQ(claims.receiver, storage::EcDataWindow{});
+      EXPECT_GT(claims.expiresAtSeconds, claims.issuedAtSeconds);
+    } else {
+      ASSERT_EQ(claims.version, storage::kEcFragmentReceiverGrantVersion);
+      EXPECT_EQ(claims.issuedAtSeconds, 0u);
+      EXPECT_EQ(claims.expiresAtSeconds, 0u);
+      EXPECT_FALSE(claims.receiver.runtime.is_nil());
+      EXPECT_GT(claims.receiver.expiresBootMicros, claims.receiver.issuedBootMicros);
+      if (!window) window = claims.receiver;
+      else EXPECT_EQ(*window, claims.receiver);
     }
   }
 
@@ -760,12 +919,14 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
   void verifyRead(const AcquireEcReadRsp &pinned, const Mutation &expected) {
     storage::EcCodec::Shards received;
     std::array<storage::EcCodecShardView, 12> views;
+    std::optional<storage::EcDataWindow> window;
     for (size_t i = 0; i != 12; ++i) {
       SCOPED_TRACE(fmt::format("read shard {}", i));
       const auto &fragment = pinned.manifest.fragments[i];
       ASSERT_TRUE(pinned.readGrants[i].has_value());
       ASSERT_EQ(pinned.readGrants[i]->claims.fragmentOperationId, fragment.operation);
       ASSERT_EQ(pinned.readGrants[i]->claims.scopeKind, storage::EcGrantScope::ReadPin);
+      ASSERT_NO_FATAL_FAILURE(expectClock(pinned.readGrants[i]->claims, window));
       storage::EcAuthorizedReadReq authorized;
       auto &req = authorized.request;
       req.identity = fragment.identity;
@@ -823,6 +984,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
       req.checksum = {storage::ChecksumType::CRC32C, ~fragment.integrity.wholeCrc32c};
       authorized.grant = *pinned.readGrants[i];
     }
+    ASSERT_OK(input.setGrants(pinned.readGrants));
     if (badMac) {
       // Preserve a valid schema and request binding, but invalidate the actual
       // MAC by changing the signed grant UUID. Storage must reject it itself.
@@ -940,6 +1102,7 @@ class TestEcNativePublication : public hf3fs::testing::SetupFDB {
   InodeId parent_;
   PublishReplyDrop replyDrop_;
   ReadResponseGate readGate_;
+  FragmentReceiverTrace receiverTrace_;
   storage::client::StorageClient::Config selectorClientConfig_;
   std::shared_ptr<storage::client::StorageClient> selectorClient_;
   net::Server::Config metaServerConfig_;
@@ -1181,6 +1344,7 @@ TEST_F(TestEcNativePublication, RepairsOneAndTwoAllocationsFromTenActualHealthyR
       ASSERT_TRUE(serde::equals(*integrity, base.manifest.fragments[i].integrity));
       repair.begin.fragmentCrc32c[i] = integrity->wholeCrc32c;
     }
+    receiverTrace_.reset();
     auto reserved = blockingWait(metaClient_->beginEcMutation(repair.begin));
     ASSERT_OK(reserved);
     ASSERT_EQ(reserved->record.state, EcOperationState::Preparing);
@@ -1190,6 +1354,7 @@ TEST_F(TestEcNativePublication, RepairsOneAndTwoAllocationsFromTenActualHealthyR
     repair.publish = request<PublishEcMutationReq>();
     repair.publish.object = object;
     repair.publish.operation = repair.begin.operation;
+    std::optional<storage::EcDataWindow> replacementWindow;
     for (size_t i = 0; i != 12; ++i) {
       const auto &fragment = reserved->record.candidate.fragments[i];
       const auto &old = base.manifest.fragments[i];
@@ -1199,6 +1364,7 @@ TEST_F(TestEcNativePublication, RepairsOneAndTwoAllocationsFromTenActualHealthyR
         ASSERT_NE(fragment.identity.allocation, old.identity.allocation);
         ASSERT_EQ(fragment.operation, repair.begin.operation);
         ASSERT_EQ(reserved->createGrants[i]->claims.fragmentOperationId, repair.begin.operation);
+        ASSERT_NO_FATAL_FAILURE(expectClock(reserved->createGrants[i]->claims, replacementWindow));
       } else {
         ASSERT_TRUE(serde::equals(fragment, old));
       }
@@ -1210,9 +1376,32 @@ TEST_F(TestEcNativePublication, RepairsOneAndTwoAllocationsFromTenActualHealthyR
     // This helper submits only mask-selected creates. All healthy allocations
     // remain the exact old identities and are shared by the new manifest.
     ASSERT_NO_FATAL_FAILURE(writeFragments(repair));
+    {
+      const auto trace = receiverTrace_.snapshot();
+      EXPECT_EQ(trace.samples, 1u);
+      EXPECT_EQ(trace.acceptedSamples, 1u);
+      EXPECT_EQ(trace.masks[FragmentReceiverTrace::Create], mask);
+      EXPECT_EQ(trace.calls[FragmentReceiverTrace::Create], mask == 1 ? 1u : 2u);
+      EXPECT_EQ(trace.versions[FragmentReceiverTrace::Create], storage::kEcFragmentReceiverGrantVersion);
+      ASSERT_TRUE(trace.sample && replacementWindow);
+      EXPECT_EQ(*trace.sample, *replacementWindow);
+      EXPECT_FALSE(trace.mixed);
+    }
+    receiverTrace_.reset();
     auto result = blockingWait(metaClient_->publishEcMutation(repair.publish));
     ASSERT_OK(result);
     ASSERT_EQ(result->record.state, EcOperationState::Published);
+    {
+      const auto trace = receiverTrace_.snapshot();
+      EXPECT_EQ(trace.samples, 1u);
+      EXPECT_EQ(trace.acceptedSamples, 1u);
+      for (auto method : {FragmentReceiverTrace::Read, FragmentReceiverTrace::Reconcile}) {
+        EXPECT_EQ(trace.calls[method], 12u);
+        EXPECT_EQ(trace.masks[method], kEcAllShards);
+        EXPECT_EQ(trace.versions[method], storage::kEcFragmentReceiverGrantVersion);
+      }
+      EXPECT_FALSE(trace.mixed);
+    }
     history.push_back(result->record.candidate);
     auto repeated = blockingWait(metaClient_->publishEcMutation(repair.publish));
     ASSERT_OK(repeated);
@@ -1299,6 +1488,8 @@ TEST_F(TestEcNativeReadSelector, QuorumPrecedesTcpCleanupAndRejectsBadGrant) {
                  "after actual service completion, before TCP response serialization; not remote drain");
   RecordProperty("selector_decode", "EcCodec recover from selected actual bytes equals original logical data");
 }
+
+#include "EcFragmentReceiverNativeTests.inc"
 
 }  // namespace
 }  // namespace hf3fs::meta::server

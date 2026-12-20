@@ -42,12 +42,57 @@ Result<Void> EcCoordinator::checkEnabled() const {
   return Void{};
 }
 
-Result<storage::VersionedChainId> EcCoordinator::route(const EcPlacement &p) const {
-  bool allowed = false;
-  for (size_t i = 0; i != config_.ec_targets_length(); ++i) {
-    allowed |= serde::equals(config_.ec_targets(i).placement(), p);
+namespace {
+bool configured(const Config &config, const EcPlacement &p) {
+  for (size_t i = 0; i != config.ec_targets_length(); ++i)
+    if (serde::equals(config.ec_targets(i).placement(), p)) return true;
+  return false;
+}
+}  // namespace
+
+CoTryTask<EcReceiverClocks> EcCoordinator::sample(const EcManifest &manifest, Purpose purpose,
+                                                  uint16_t mask, SteadyTime deadline) const {
+  if (!needsReceiver() || !storage_ || !mask || (mask & ~kEcAllShards) ||
+      (purpose != Purpose::Create && mask != kEcAllShards))
+    co_return makeError(StatusCode::kInvalidArg);
+  using Control = storage::client::EcRequestControl;
+  Control control;
+  control.transport = config_.ec_storage_transport() == "rdma" ? Control::TransportPolicy::RdmaOnly
+                                                               : Control::TransportPolicy::TcpOnly;
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
+  control.deadline = deadline;
+  std::set<storage::NodeId> nodes;
+  EcReceiverClocks::SourceNodes sources{};
+  for (size_t i = 0; i < manifest.fragments.size(); ++i) {
+    const auto &p = manifest.fragments[i].placement;
+    if (!configured(config_, p)) co_return makeError(MetaCode::kNoPermission);
+    sources[i] = p.node;
+    if (mask & (uint16_t{1} << i)) nodes.insert(p.node);
   }
-  if (!allowed) {
+  if (purpose == Purpose::ReadPin) {
+    auto clocks = co_await EcReceiverClocks::collectRead(*storage_, *key_, sources, config_.ec_grant_ttl_seconds(), control);
+    CO_RETURN_ON_ERROR(clocks);
+    // A live node may serve several targets and have lost just one of
+    // them. Check the intersection before committing a new pin, then
+    // check each route again when issuing a grant after commit.
+    size_t usable = 0;
+    for (const auto &fragment : manifest.fragments) {
+      if (!clocks->find(fragment.placement.node)) continue;
+      auto current = route(fragment.placement);
+      if (!current && current.error().code() == StorageClientCode::kRoutingError) continue;
+      CO_RETURN_ON_ERROR(current);
+      ++usable;
+    }
+    if (usable < 10) co_return makeError(StorageClientCode::kRoutingError);
+    CO_RETURN_ON_ERROR(clocks->check());
+    co_return std::move(*clocks);
+  }
+  co_return co_await EcReceiverClocks::collect(*storage_, *key_, std::move(nodes),
+                                               config_.ec_grant_ttl_seconds(), control);
+}
+
+Result<storage::VersionedChainId> EcCoordinator::route(const EcPlacement &p) const {
+  if (!configured(config_, p)) {
     return makeError(MetaCode::kNoPermission, "EC placement is outside the configured target pool");
   }
   auto routing = mgmtd_->getRoutingInfo();
@@ -88,8 +133,8 @@ Result<Void> EcCoordinator::validatePlacements(const EcOperationRecord &record) 
   return Void{};
 }
 
-CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPublish(const PublishEcMutationReq &req,
-                                                                                    const EcOperationRsp &snapshot) {
+CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPublish(
+    const PublishEcMutationReq &req, const EcOperationRsp &snapshot, ReloadMutation reload) {
   CO_RETURN_ON_ERROR(checkEnabled());
   if (!storage_ || snapshot.record.state != EcOperationState::Preparing ||
       !serde::equals(req.object, snapshot.record.intent.object) || req.operation != snapshot.record.intent.operation) {
@@ -99,6 +144,7 @@ CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPubl
   auto admitted = folly::makeGuard([&] { verifying_.signal(); });
   const auto deadline = SteadyClock::now() + config_.ec_verify_timeout();
   auto timedOut = [&] { return SteadyClock::now() >= deadline; };
+  std::optional<EcReceiverClocks> clocks;
   EcManifest manifest = snapshot.record.candidate;
   std::array<storage::EcReadResult, 12> reads;
   std::array<storage::EcFragmentReceipt, 12> seals;
@@ -119,6 +165,21 @@ CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPubl
         !serde::equals(fragment.integrity, snapshot.record.candidate.fragments[i].integrity)) {
       co_return makeError(StatusCode::kTokenMismatch, "repair must retain published content integrity");
     }
+  }
+  if (needsReceiver()) {
+    auto collected = co_await sample(manifest, Purpose::Publish, kEcAllShards, deadline);
+    CO_RETURN_ON_ERROR(collected);
+    clocks.emplace(std::move(*collected));
+    if (!reload) co_return makeError(StatusCode::kInvalidArg);
+    auto current = co_await reload(deadline);
+    CO_RETURN_ON_ERROR(current);
+    if (!serde::equals(current->record, snapshot.record) || current->object.shardBytes != snapshot.object.shardBytes)
+      co_return makeError(StatusCode::kTokenStale, "EC operation changed during receiver sampling");
+    CO_RETURN_ON_ERROR(clocks->check());
+  }
+  for (size_t i = 0; i != 12; ++i) {
+    if (timedOut()) co_return makeError(MetaCode::kOperationTimeout);
+    const auto &fragment = manifest.fragments[i];
     auto chain = route(fragment.placement);
     CO_RETURN_ON_ERROR(chain);
     storage::EcReadReq read;
@@ -137,7 +198,8 @@ CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPubl
                               req.operation,
                               static_cast<uint8_t>(storage::EcGrantRight::Read),
                               fragment.integrity.wholeLength,
-                              fragment.integrity.wholeCrc32c);
+                              fragment.integrity.wholeCrc32c,
+                              clocks ? &*clocks : nullptr);
       CO_RETURN_ON_ERROR(grant);
       storage::EcAuthorizedReadReq authorized;
       authorized.request = read;
@@ -191,7 +253,8 @@ CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPubl
                               req.operation,
                               static_cast<uint8_t>(storage::EcGrantRight::Reconcile),
                               fragment.integrity.wholeLength,
-                              fragment.integrity.wholeCrc32c);
+                              fragment.integrity.wholeCrc32c,
+                              clocks ? &*clocks : nullptr);
       CO_RETURN_ON_ERROR(grant);
       storage::EcAuthorizedReconcileReq authorized;
       authorized.request = reconcile;
@@ -204,6 +267,7 @@ CoTryTask<std::shared_ptr<const EcPublishEvidence>> EcCoordinator::verifyForPubl
     seals[i] = std::move(*seal);
   }
   CO_RETURN_ON_ERROR(validatePlacements(snapshot.record));
+  if (clocks) CO_RETURN_ON_ERROR(clocks->check());
   if (timedOut()) co_return makeError(MetaCode::kOperationTimeout, "EC verification deadline exceeded");
   auto verified = EcVerifiedManifest::fromStorageResponses(std::move(manifest), reads, seals);
   CO_RETURN_ON_ERROR(verified);
@@ -216,11 +280,10 @@ Result<storage::EcCapability> EcCoordinator::issueGrant(const EcFragment &fragme
                                                         const Uuid &scopeId,
                                                         uint8_t rights,
                                                         uint32_t length,
-                                                        uint32_t crc) const {
+                                                        uint32_t crc,
+                                                        const EcReceiverClocks *clocks) const {
   if (!key_) return makeError(StatusCode::kNotImplemented, "EC capability key is not configured");
   RETURN_ON_ERROR(route(fragment.placement));
-  const auto now = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   storage::EcGrantClaims claims;
   claims.identity = fragment.identity;
   claims.fragmentOperationId = fragment.operation;
@@ -234,6 +297,16 @@ Result<storage::EcCapability> EcCoordinator::issueGrant(const EcFragment &fragme
   claims.scopeObject = fragment.identity.object;
   claims.scopeKind = scope;
   claims.scopeId = scopeId;
+  if (needsReceiver() != bool(clocks)) return makeError(StatusCode::kTokenMismatch);
+  if (clocks) {
+    RETURN_ON_ERROR(clocks->check());
+    const auto *sample = clocks->find(claims.nodeId);
+    if (!sample) return makeError(StatusCode::kTokenMismatch);
+    return storage::signEcReceiverFragmentGrant(*key_, *sample, claims, rights, config_.ec_grant_ttl_seconds());
+  }
+  const auto now = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+  if (now > UINT64_MAX - config_.ec_grant_ttl_seconds()) return makeError(StatusCode::kInvalidArg);
   claims.rights = rights;
   claims.grantId = Uuid::random();
   claims.issuedAtSeconds = now;
@@ -241,51 +314,37 @@ Result<storage::EcCapability> EcCoordinator::issueGrant(const EcFragment &fragme
   return storage::signEcGrant(*key_, claims, now, config_.ec_grant_ttl_seconds());
 }
 
-Result<storage::EcCapability> EcCoordinator::issueCreateGrant(const EcFragment &fragment,
-                                                              const EcOwner &owner,
-                                                              const Uuid &operation,
-                                                              uint32_t length,
-                                                              uint32_t crc) const {
-  return issueGrant(
-      fragment,
-      owner,
-      storage::EcGrantScope::WriteOperation,
-      operation,
-      static_cast<uint8_t>(storage::EcGrantRight::Create) | static_cast<uint8_t>(storage::EcGrantRight::Reconcile),
-      length,
-      crc);
-}
-Result<storage::EcCapability> EcCoordinator::issueReadGrant(const EcFragment &fragment,
-                                                            const EcOwner &owner,
-                                                            const Uuid &pin) const {
-  return issueGrant(fragment,
-                    owner,
-                    storage::EcGrantScope::ReadPin,
-                    pin,
-                    static_cast<uint8_t>(storage::EcGrantRight::Read),
-                    fragment.integrity.wholeLength,
-                    fragment.integrity.wholeCrc32c);
-}
-Result<Void> EcCoordinator::addCreateGrants(EcOperationRsp &rsp) const {
+Result<Void> EcCoordinator::addCreateGrants(EcOperationRsp &rsp, const EcReceiverClocks *clocks) const {
   if (!key_ || rsp.record.state != EcOperationState::Preparing) return Void{};
+  constexpr uint8_t rights = uint8_t(storage::EcGrantRight::Create) | uint8_t(storage::EcGrantRight::Reconcile);
   for (size_t i = 0; i != 12; ++i) {
     if (!(rsp.record.intent.replacementMask & (1u << i))) continue;
-    CHECK_RESULT(grant,
-                 issueCreateGrant(rsp.record.candidate.fragments[i],
-                                  rsp.record.owner,
-                                  rsp.record.intent.operation,
-                                  rsp.object.shardBytes,
-                                  rsp.record.intent.fragmentCrc32c[i]));
+    CHECK_RESULT(grant, issueGrant(rsp.record.candidate.fragments[i], rsp.record.owner,
+                                   storage::EcGrantScope::WriteOperation, rsp.record.intent.operation, rights,
+                                   rsp.object.shardBytes, rsp.record.intent.fragmentCrc32c[i], clocks));
     rsp.createGrants[i] = std::move(grant);
   }
+  if (clocks) RETURN_ON_ERROR(clocks->check());
   return Void{};
 }
-Result<Void> EcCoordinator::addReadGrants(AcquireEcReadRsp &rsp, const EcOwner &owner) const {
+
+Result<Void> EcCoordinator::addReadGrants(AcquireEcReadRsp &rsp, const EcOwner &owner,
+                                          const EcReceiverClocks *clocks) const {
   if (!key_) return Void{};
+  size_t issued = 0;
   for (size_t i = 0; i != 12; ++i) {
-    CHECK_RESULT(grant, issueReadGrant(rsp.manifest.fragments[i], owner, rsp.pin));
-    rsp.readGrants[i] = std::move(grant);
+    const auto &f = rsp.manifest.fragments[i];
+    if (clocks && !clocks->find(f.placement.node)) continue;
+    auto grant = issueGrant(f, owner, storage::EcGrantScope::ReadPin, rsp.pin,
+                            uint8_t(storage::EcGrantRight::Read), f.integrity.wholeLength, f.integrity.wholeCrc32c,
+                            clocks);
+    if (!grant && clocks && grant.error().code() == StorageClientCode::kRoutingError) continue;
+    RETURN_ON_ERROR(grant);
+    rsp.readGrants[i] = std::move(*grant);
+    ++issued;
   }
+  if (issued < 10) return makeError(StorageClientCode::kRoutingError);
+  if (clocks) RETURN_ON_ERROR(clocks->check());
   return Void{};
 }
 Result<Void> EcCoordinator::confirmReadDrained(const EcPinRecord &pin) const {

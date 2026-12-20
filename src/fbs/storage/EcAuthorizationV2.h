@@ -46,28 +46,6 @@ struct EcGrantBindingV2 {
   Uuid scopeId = Uuid::zero();
 };
 
-struct EcDataWindow {
-  Uuid runtime = Uuid::zero();
-  uint64_t issuedBootMicros = 0;
-  uint64_t expiresBootMicros = 0;
-  bool operator==(const EcDataWindow &) const = default;
-};
-
-// A legacy integer always means wall seconds. Even an empty runtime in a
-// receiver sample cannot implicitly select the legacy verifier.
-struct EcGrantTime {
-  EcGrantTime(uint64_t wallSeconds) : now(wallSeconds) {}
-  static EcGrantTime receiver(const Uuid &runtime, uint64_t bootMicros) {
-    EcGrantTime t(bootMicros);
-    t.runtime = runtime;
-    t.isReceiver = true;
-    return t;
-  }
-  uint64_t now;
-  Uuid runtime = Uuid::zero();
-  bool isReceiver = false;
-};
-
 struct EcGrantClaimsV2 : EcGrantBindingV2 {
   uint16_t version = kEcGrantVersionV2;
   uint16_t rights = 0;

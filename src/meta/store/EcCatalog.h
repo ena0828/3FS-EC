@@ -53,11 +53,13 @@ class EcCatalog {
                                               const Uuid &operation,
                                               const EcVerifiedManifest &);
   static CoTryTask<EcOperationRecord> cancel(Transaction &, const EcObjectRef &, const Uuid &operation);
+  enum class PinAction { Acquire, Inspect };
   static CoTryTask<EcManifest> acquireRead(Transaction &,
                                            const EcObjectRef &,
                                            uint64_t stripe,
                                            const Uuid &pin,
-                                           EcOwner owner = {});
+                                           EcOwner owner = {},
+                                           PinAction = PinAction::Acquire);
   static CoTryTask<EcPinRecord> getPin(Transaction &, const EcObjectRef &, const Uuid &pin);
   // The service may release a pin only after all its admitted reads have drained.
   // There is intentionally no expiry-based or administrative forced release.

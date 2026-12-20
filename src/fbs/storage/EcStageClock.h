@@ -55,6 +55,8 @@ Result<VerifiedEcStageClock> verifyEcStageClockSample(const EcCapabilityKey &, c
 // window cannot be extended or projected onto the issuing Meta's clock.
 Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &, const VerifiedEcStageClock &,
                                       const EcGrantBindingV2 &, uint16_t rights, uint64_t maxTtlSeconds);
+Result<EcCapability> signEcReceiverFragmentGrant(const EcCapabilityKey &, const VerifiedEcStageClock &,
+                                                 const EcGrantBinding &, uint8_t rights, uint64_t maxTtlSeconds);
 // Mode4 internal source reads only. Invoke after the same ECSP/ECFE issuance
 // transaction commits, with the independently checked fixed source-pin ID.
 // This does not issue an ordinary read-pin challenge or grant any write right.

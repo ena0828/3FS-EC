@@ -321,13 +321,12 @@ class EcQuorumRead {
     // the relative order of every other candidate, including both parities.
     const size_t required = policy_->required(*state->input);
     auto order = options.order;
-    size_t candidates = order.size();
-    if (required < 10) {
-      auto end = std::remove_if(order.begin(), order.end(), [required](uint16_t i) {
-        return i >= required && i < 10;
-      });
-      candidates = end - order.begin();
-    }
+    auto end = std::remove_if(order.begin(), order.end(), [&](uint16_t i) {
+      if (i >= required && i < 10) return true;
+      if constexpr (requires { policy_->eligible(*state->input, i); }) return !policy_->eligible(*state->input, i);
+      return false;
+    });
+    const size_t candidates = end - order.begin();
     size_t launched = 0, inflight = 0, wanted = required + !options.quorumFirst, accepted = 0, rejected = 0;
     std::array<typename Selection::Shard, 10> selected;
     auto progress = Clock::now();

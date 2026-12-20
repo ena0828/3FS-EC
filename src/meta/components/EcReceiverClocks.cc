@@ -47,6 +47,12 @@ CoTryTask<EcReceiverClocks> EcReceiverClocks::collectWorker(
   return collectImpl(client, key, {worker}, ttlSeconds, std::move(control), sources);
 }
 
+CoTryTask<EcReceiverClocks> EcReceiverClocks::collectRead(
+    storage::client::StorageClient &client, const storage::EcCapabilityKey &key, SourceNodes sources,
+    uint64_t ttlSeconds, storage::client::EcRequestControl control) {
+  return collectImpl(client, key, {}, ttlSeconds, std::move(control), sources);
+}
+
 Result<storage::EcGrantTime> EcReceiverClocks::limitToWorker(storage::NodeId worker,
                                                             const storage::EcDataWindow &issued) {
   const auto *fresh = find(worker);
@@ -67,7 +73,7 @@ CoTryTask<EcReceiverClocks> EcReceiverClocks::collectImpl(
     storage::client::StorageClient &client, const storage::EcCapabilityKey &key,
     std::set<storage::NodeId> nodes, uint64_t ttlSeconds, storage::client::EcRequestControl control,
     std::optional<SourceNodes> sources) {
-  if (nodes.empty() || nodes.size() > 24 || !ttlSeconds || ttlSeconds > storage::kEcGrantMaxTtlSeconds ||
+  if ((!sources && nodes.empty()) || nodes.size() > 24 || !ttlSeconds || ttlSeconds > storage::kEcGrantMaxTtlSeconds ||
       !storage::client::isExplicitEcTransportPolicy(control.transport))
     co_return makeError(StatusCode::kInvalidArg);
   try {
@@ -85,7 +91,7 @@ CoTryTask<EcReceiverClocks> EcReceiverClocks::collectImpl(
     clocks.deadline_ = control.deadline;
     // Each receiving process supplies a single sample for all its targets.
     // No data authority is transferred in either direction.
-    const auto worker = *nodes.begin();
+    const auto worker = nodes.empty() ? storage::NodeId{} : *nodes.begin();
     if (sources) nodes.insert(sources->begin(), sources->end());
     std::vector<storage::EcStageClockReq> requests;
     for (auto node : nodes) {
@@ -128,7 +134,7 @@ CoTryTask<EcReceiverClocks> EcReceiverClocks::collectImpl(
       clocks.samples_.push_back(std::move(*verified));
     }
     if (sources) {
-      if (!clocks.find(worker)) co_return makeError(StatusCode::kAuthenticationFail);
+      if (worker != storage::NodeId{} && !clocks.find(worker)) co_return makeError(StatusCode::kAuthenticationFail);
       if (std::count_if(sources->begin(), sources->end(), [&](auto node) { return clocks.find(node) != nullptr; }) < 10) {
         for (auto &failure : absent) {
           if (failure) co_return makeError(std::move(*failure));

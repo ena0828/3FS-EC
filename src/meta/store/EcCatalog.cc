@@ -437,7 +437,8 @@ CoTryTask<EcManifest> EcCatalog::acquireRead(Tx &txn,
                                              const EcObjectRef &object,
                                              uint64_t stripe,
                                              const Uuid &pin,
-                                             EcOwner owner) {
+                                             EcOwner owner,
+                                             PinAction action) {
   CO_RETURN_ON_ERROR(validObject(object));
   if (pin.is_nil()) co_return makeError(StatusCode::kInvalidArg, "zero EC read pin");
   auto packed = idKey(KeyPrefix::EcPin, object.incarnation, pin);
@@ -465,6 +466,7 @@ CoTryTask<EcManifest> EcCatalog::acquireRead(Tx &txn,
   if (manifest->retired || manifest->referencesReleased || manifest->pins == std::numeric_limits<uint64_t>::max()) {
     co_return makeError(StatusCode::kDataCorruption, "current EC revision cannot be pinned");
   }
+  if (action == PinAction::Inspect) co_return manifest->manifest;
   ++manifest->pins;
   EcPinRecord record;
   record.object = object;

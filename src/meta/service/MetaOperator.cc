@@ -314,14 +314,39 @@ CoTryTask<CreateEcFileRsp> MetaOperator::createEcFile(CreateEcFileReq req) {
   co_return co_await runOp(&MetaStore::createEcFile, req);
 }
 
+// The sample RPC carries no data authority. Check the owner, WRITE access
+// and current operation again without replaying Begin or using a cached GRV.
+CoTryTask<EcOperationRsp> MetaOperator::reloadEcMutation(PublishEcMutationReq &req, SteadyTime deadline) {
+  CO_RETURN_ON_ERROR(co_await authenticateEc(req));
+  if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
+  auto op = metaStore_->prepareEcPublish(req);
+  auto driver = OperationDriver(*op, req, std::optional<SteadyTime>{deadline});
+  co_return co_await driver.run(kvEngine_->createReadWriteTransaction(), createRetryConfig(), false, false);
+}
+
 CoTryTask<EcOperationRsp> MetaOperator::beginEcMutation(BeginEcMutationReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEc(req));
+  const auto deadline = SteadyClock::now() + config_.ec_verify_timeout();
   EcBeginContext context;
   static_cast<BeginEcMutationReq &>(context) = std::move(req);
   context.coordinator = ecCoordinator_.get();
   auto result = co_await runOp(&MetaStore::beginEcMutation, context);
   CO_RETURN_ON_ERROR(result);
-  CO_RETURN_ON_ERROR(ecCoordinator_->addCreateGrants(*result));
+  std::optional<EcReceiverClocks> clocks;
+  if (ecCoordinator_->needsReceiver() && result->record.state == EcOperationState::Preparing) {
+    auto samples = co_await ecCoordinator_->sample(result->record.candidate, EcCoordinator::Purpose::Create,
+                                                   result->record.intent.replacementMask, deadline);
+    CO_RETURN_ON_ERROR(samples);
+    clocks.emplace(std::move(*samples));
+    PublishEcMutationReq check;
+    static_cast<EcOperationReq &>(check) = context;
+    auto current = co_await reloadEcMutation(check, deadline);
+    CO_RETURN_ON_ERROR(current);
+    if (current->record.state != EcOperationState::Preparing) co_return std::move(*current);
+    if (!serde::equals(current->record, result->record) || current->object.shardBytes != result->object.shardBytes)
+      co_return makeError(StatusCode::kTokenMismatch);
+  }
+  CO_RETURN_ON_ERROR(ecCoordinator_->addCreateGrants(*result, clocks ? &*clocks : nullptr));
   co_return *result;
 }
 
@@ -335,7 +360,9 @@ CoTryTask<EcOperationRsp> MetaOperator::publishEcMutation(PublishEcMutationReq r
   if (snapshot->record.state != EcOperationState::Preparing) {
     co_return makeError(StatusCode::kTokenStale, "EC operation was canceled");
   }
-  auto evidence = co_await ecCoordinator_->verifyForPublish(req, *snapshot);
+  auto evidence = co_await ecCoordinator_->verifyForPublish(req, *snapshot, [&](SteadyTime deadline) {
+    return reloadEcMutation(req, deadline);
+  });
   CO_RETURN_ON_ERROR(evidence);
   // Authentication is refreshed as well as inode ACLs after the I/O interval.
   CO_RETURN_ON_ERROR(co_await authenticateEc(req));
@@ -359,11 +386,31 @@ CoTryTask<EcOperationRsp> MetaOperator::cancelEcMutation(CancelEcMutationReq req
 CoTryTask<AcquireEcReadRsp> MetaOperator::acquireEcRead(AcquireEcReadReq req) {
   CO_RETURN_ON_ERROR(co_await authenticateEc(req));
   CO_RETURN_ON_ERROR(req.valid());
-  auto txn = kvEngine_->createReadWriteTransaction();
-  auto op = metaStore_->acquireEcRead(req);
   auto deadline = config_.operation_timeout() == 0_s
                       ? std::optional<SteadyTime>{}
                       : std::optional<SteadyTime>{SteadyClock::now() + config_.operation_timeout()};
+  std::optional<EcReceiverClocks> clocks;
+  std::optional<EcManifest> expected;
+  if (ecCoordinator_->needsReceiver()) {
+    const auto limit = SteadyClock::now() + config_.ec_verify_timeout();
+    if (!deadline || limit < *deadline) deadline = limit;
+    {
+      // A failed clock exchange must not create a new pin. Existing pins
+      // observe their retained revision, even after a concurrent publish.
+      auto inspect = metaStore_->inspectEcRead(req);
+      auto driver = OperationDriver(*inspect, req, deadline);
+      auto preview = co_await driver.run(kvEngine_->createReadWriteTransaction(), createRetryConfig(), false, false);
+      CO_RETURN_ON_ERROR(preview);
+      expected.emplace(std::move(preview->manifest));
+    }
+    auto samples = co_await ecCoordinator_->sample(*expected, EcCoordinator::Purpose::ReadPin, kEcAllShards, *deadline);
+    CO_RETURN_ON_ERROR(samples);
+    clocks.emplace(std::move(*samples));
+    CO_RETURN_ON_ERROR(co_await authenticateEc(req));
+    CO_RETURN_ON_ERROR(clocks->check());
+  }
+  auto txn = kvEngine_->createReadWriteTransaction();
+  auto op = metaStore_->acquireEcRead(req, expected ? &*expected : nullptr);
   auto driver = OperationDriver(*op, req, deadline);
   // Narrow readonly exception: acquiring a read reference changes no file data.
   auto result = co_await driver.run(std::move(txn), createRetryConfig(), false, false);
@@ -371,7 +418,7 @@ CoTryTask<AcquireEcReadRsp> MetaOperator::acquireEcRead(AcquireEcReadReq req) {
   EcOwner owner;
   owner.uid = req.user.uid;
   owner.client = req.client.uuid;
-  CO_RETURN_ON_ERROR(ecCoordinator_->addReadGrants(*result, owner));
+  CO_RETURN_ON_ERROR(ecCoordinator_->addReadGrants(*result, owner, clocks ? &*clocks : nullptr));
   co_return *result;
 }
 
