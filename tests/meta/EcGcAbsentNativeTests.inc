@@ -495,6 +495,112 @@ TEST_F(TestEcFileNativeAbsent, MixedBoundCandidatesRequireDistinctCollectedOrAbs
   RecordProperty("capacity", "AbsentAfterClose permits only candidate reservation classification; no reclaimed bytes claim");
 }
 
+TEST_F(TestEcFileNativeAbsent, ReceiverDiscoveryNeverFallsBackAndExplicitLegacyRemainsAvailable) {
+  ASSERT_FALSE(metaConfig_.ec_gc_legacy_timing());
+  CandidateRun run;
+  ASSERT_NO_FATAL_FAILURE(prepareCandidates(run, uint16_t{(1u << 0) | (1u << 3)}, "receiver-gc-discovery"));
+  ASSERT_NO_FATAL_FAILURE(closeCandidates(run));
+  const auto gcClaim = Uuid::random(), absentClaim = Uuid::random();
+  auto collect = adminRequest<CollectEcFragmentV2Req>(run, 0, gcClaim);
+  auto confirm = adminRequest<ConfirmEcFragmentAbsentReq>(run, 1, absentClaim);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.refuseGcProbeChallenge = StatusCode::kNotImplemented;
+  }
+  ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(collect)), StatusCode::kNotImplemented);
+  ASSERT_ERROR(blockingWait(metaClient_->confirmEcFragmentAbsent(confirm)), StatusCode::kNotImplemented);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{1, 1}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{0, 0}));
+    EXPECT_EQ(controlFault_.legacyGcDiscoveries, 0);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 0);
+    EXPECT_EQ(controlFault_.gcExchangeRequests, 0);
+    EXPECT_EQ(controlFault_.absentExchangeRequests, 0);
+    EXPECT_EQ(controlFault_.actualGcCollects, 0);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 0);
+    controlFault_.refuseGcProbeChallenge.reset();
+    controlFault_.refuseGcProbeObservation = StatusCode::kNotImplemented;
+  }
+  // Reuse the same durable claims. Refusal in phase two is not a reason to
+  // dispatch an old discovery or to create replacement identities.
+  ASSERT_ERROR(blockingWait(metaClient_->collectEcFragmentV2(collect)), StatusCode::kNotImplemented);
+  ASSERT_ERROR(blockingWait(metaClient_->confirmEcFragmentAbsent(confirm)), StatusCode::kNotImplemented);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{2, 2}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{1, 1}));
+    EXPECT_EQ(controlFault_.legacyGcDiscoveries, 0);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 0);
+    EXPECT_EQ(controlFault_.gcExchangeRequests, 0);
+    EXPECT_EQ(controlFault_.absentExchangeRequests, 0);
+    EXPECT_EQ(controlFault_.actualGcCollects, 0);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 0);
+    controlFault_.refuseGcProbeObservation.reset();
+  }
+  auto collected = blockingWait(metaClient_->collectEcFragmentV2(collect));
+  ASSERT_OK(collected);
+  auto absent = blockingWait(metaClient_->confirmEcFragmentAbsent(confirm));
+  ASSERT_OK(absent);
+  ASSERT_OK(absent->valid());
+  EXPECT_EQ(collected->claimId, gcClaim);
+  EXPECT_EQ(absent->claimId, absentClaim);
+  EXPECT_EQ(absent->state, storage::EcGcAbsentState::AbsentAfterClose);
+  EXPECT_FALSE(absent->physicalReclamationConfirmed);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{3, 3}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{2, 2}));
+    EXPECT_EQ(controlFault_.legacyGcDiscoveries, 0);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 0);
+    EXPECT_EQ(controlFault_.gcExchangeRequests, 1);
+    EXPECT_EQ(controlFault_.absentExchangeRequests, 1);
+    EXPECT_EQ(controlFault_.actualGcCollects, 1);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 1);
+    EXPECT_EQ(controlFault_.actualGcQueries, 0);
+    EXPECT_EQ(controlFault_.actualAbsentQueries, 0);
+    ASSERT_TRUE(controlFault_.observedGcCollect);
+    ASSERT_TRUE(controlFault_.observedAbsent);
+    EXPECT_EQ(controlFault_.observedGcCollect->claims.claimId, gcClaim);
+    EXPECT_EQ(controlFault_.observedAbsent->claims.claimId, absentClaim);
+    EXPECT_EQ(controlFault_.observedGcCollect->claims.version, storage::kEcGcControlCertificateVersion);
+    EXPECT_EQ(controlFault_.observedAbsent->claims.version, storage::kEcGcAbsentCertificateVersion);
+    controlFault_.refuseGcProbeChallenge = StatusCode::kNotImplemented;
+    controlFault_.refuseGcProbeObservation = StatusCode::kNotImplemented;
+  }
+  // Compatibility is a deliberate configuration choice, on fresh claims.
+  // Both new phases still refuse, so success must use the old wire methods.
+  metaConfig_.set_ec_gc_legacy_timing(true);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+  auto legacyCollect = adminRequest<CollectEcFragmentV2Req>(run, 3, Uuid::random());
+  auto legacyConfirm = adminRequest<ConfirmEcFragmentAbsentReq>(run, 2, Uuid::random());
+  ASSERT_OK(blockingWait(metaClient_->collectEcFragmentV2(legacyCollect)));
+  ASSERT_OK(blockingWait(metaClient_->confirmEcFragmentAbsent(legacyConfirm)));
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{3, 3}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{2, 2}));
+    EXPECT_EQ(controlFault_.legacyGcDiscoveries, 1);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 1);
+    EXPECT_EQ(controlFault_.gcExchangeRequests, 2);
+    EXPECT_EQ(controlFault_.absentExchangeRequests, 2);
+    EXPECT_EQ(controlFault_.actualGcCollects, 2);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 2);
+    EXPECT_EQ(controlFault_.actualGcQueries, 0);
+    EXPECT_EQ(controlFault_.actualAbsentQueries, 0);
+    ASSERT_TRUE(controlFault_.observedGcCollect);
+    ASSERT_TRUE(controlFault_.observedAbsent);
+    EXPECT_EQ(controlFault_.observedGcCollect->claims.claimId, legacyCollect.claimId);
+    EXPECT_EQ(controlFault_.observedAbsent->claims.claimId, legacyConfirm.claimId);
+    EXPECT_EQ(controlFault_.observedGcCollect->claims.version, storage::kEcGcControlVersion);
+    EXPECT_EQ(controlFault_.observedAbsent->claims.version, storage::kEcGcAbsentProtocol);
+  }
+  RecordProperty("discovery", "real Meta/FDB and Storage TCP; both receiver phases; no fallback on either refusal");
+  RecordProperty("action_admission",
+                 "GC/Absent RPC entries 0 after either discovery refusal, 1 after same-claim recovery, "
+                 "2 after explicit legacy success; successes counted separately");
+}
+
 TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalFact) {
   // Keep the original durable-close proof after Engine reopen. A v3 runtime
   // mismatch would reject earlier and would not test that persisted fence.
@@ -522,6 +628,9 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
     }));
     ASSERT_EQ(controlFault_.absentShutdownResult, 0);
     ASSERT_EQ(controlFault_.actualAbsentConfirms, 1);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 1);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{0, 0}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{0, 0}));
     ASSERT_TRUE(controlFault_.observedAbsent);
     acknowledged = *controlFault_.observedAbsent;
   }
@@ -549,6 +658,9 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
     std::lock_guard lock(controlFault_.mutex);
     EXPECT_EQ(controlFault_.actualAbsentConfirms, 1);
     EXPECT_EQ(controlFault_.actualAbsentQueries, 1);
+    EXPECT_EQ(controlFault_.legacyAbsentDiscoveries, 1);
+    EXPECT_EQ(controlFault_.gcProbeChallenges, (std::array<size_t, 2>{0, 1}));
+    EXPECT_EQ(controlFault_.gcProbeObservations, (std::array<size_t, 2>{0, 1}));
   }
   auto tx = kv_->createReadWriteTransaction();
   auto saved = blockingWait(ec_tree_detail::load<EcGcAbsentCompletion>(*tx, *key));

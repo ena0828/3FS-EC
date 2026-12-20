@@ -1,5 +1,7 @@
 #include "EcGcAbsentExecutor.h"
 
+#include "EcGcProbeObserver.h"
+
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/WithCancellation.h>
@@ -78,6 +80,7 @@ Result<Void> EcGcAbsentExecutor::stopAndJoin() {
   std::unique_lock lock(stopMutex_);
   if (stopped_) return Void{};
   acceptingObservations_.store(false, std::memory_order_release);
+  probe_.stop();
   sessions_->closeAndWait();
   // Every admitted coroutine has observed its actual completion before the
   // sentinel. This is not a detached task or a timeout-based drain assertion.
@@ -144,6 +147,65 @@ Result<EcGcAbsentDiscoveryObservation> EcGcAbsentExecutor::observeCapabilities(
     if (readOnly_() != readOnly) return makeError(StorageClientCode::kResourceBusy, "GC admission policy changed");
     RETURN_ON_ERROR(validateDiscoveryRequest(request));
     return observed;
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    return makeError(StatusCode::kIOError);
+  }
+}
+
+Result<EcGcProbeChallenge> EcGcAbsentExecutor::challengeProbe(const EcGcProbeRequest &request) {
+  try {
+    if (std::this_thread::get_id() == workerId_) return makeError(StatusCode::kInvalidArg);
+    if (!acceptingObservations_.load(std::memory_order_acquire))
+      return makeError(StorageClientCode::kResourceBusy, "absence executor is closing");
+    auto session = sessions_->acquire();
+    RETURN_ON_ERROR(session);
+    if (!budget_.try_wait()) return makeError(StorageClientCode::kResourceBusy);
+    active_.fetch_add(1);
+    auto release = folly::makeGuard([this] {
+      active_.fetch_sub(1);
+      budget_.signal();
+    });
+    CHECK_RESULT(challenge, probe_.challenge(*key_, EcGcProbeKind::Absent, authority_, node_, bootNonce_, request));
+    if (!acceptingObservations_.load(std::memory_order_acquire))
+      return makeError(StorageClientCode::kResourceBusy, "absence executor is closing");
+    return challenge;
+  } catch (const std::bad_alloc &) {
+    return makeError(StatusCode::kNotEnoughMemory);
+  } catch (...) {
+    return makeError(StatusCode::kIOError);
+  }
+}
+
+Result<Void> EcGcAbsentExecutor::validateProbe(const EcGcProbeConfirmation &confirmation) {
+  if (!acceptingObservations_.load(std::memory_order_acquire))
+    return makeError(StorageClientCode::kResourceBusy, "absence executor is closing");
+  return probe_.verify(*key_, EcGcProbeKind::Absent, authority_, node_, bootNonce_, confirmation);
+}
+
+Result<EcGcProbeObservation> EcGcAbsentExecutor::observeProbe(
+    const EcGcProbeConfirmation &confirmation,
+    std::shared_ptr<StorageTarget> target,
+    const std::function<Result<Void>()> &validateLoadedTarget) {
+  try {
+    if (std::this_thread::get_id() == workerId_ || !target || !validateLoadedTarget)
+      return makeError(StatusCode::kInvalidArg);
+    auto session = sessions_->acquire();
+    RETURN_ON_ERROR(session);
+    if (!budget_.try_wait()) return makeError(StorageClientCode::kResourceBusy);
+    active_.fetch_add(1);
+    auto release = folly::makeGuard([this] {
+      active_.fetch_sub(1);
+      budget_.signal();
+    });
+    return ec_gc_probe_execution_detail::observeLoaded(
+        [&] { return validateProbe(confirmation); }, validateLoadedTarget, readOnly_,
+        [&] { return target->gcLocalTarget(node_); },
+        [&](const EcGcLocalTarget &actual, bool readOnly) {
+          return probe_.observe(*key_, EcGcProbeKind::Absent, authority_, node_, bootNonce_, confirmation, actual,
+                                readOnly ? kEcGcAbsentDiscoveryQueryOnly : kEcGcAbsentDiscoveryConfirmQuery);
+        });
   } catch (const std::bad_alloc &) {
     return makeError(StatusCode::kNotEnoughMemory);
   } catch (...) {

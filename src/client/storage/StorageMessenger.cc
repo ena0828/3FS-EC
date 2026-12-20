@@ -404,6 +404,20 @@ CoTryTask<EcGcDiscoveryRsp> StorageMessenger::getEcGcCapability(const net::Addre
                                                                                                  timestamp);
 }
 
+CoTryTask<EcGcProbeChallengeRsp> StorageMessenger::challengeEcGcProbe(
+    const net::Address &address, const EcGcProbeRequest &request,
+    const net::UserRequestOptions *options, serde::Timestamp *timestamp) {
+  co_return co_await callSerdeRpcMethod<EcGcProbeRequest, EcGcProbeChallengeRsp,
+      StorageSerde<>::challengeEcGcProbe<serde::ClientContext>>(client_, address, request, options, timestamp);
+}
+
+CoTryTask<EcGcProbeObservationRsp> StorageMessenger::observeEcGcProbe(
+    const net::Address &address, const EcGcProbeConfirmation &request,
+    const net::UserRequestOptions *options, serde::Timestamp *timestamp) {
+  co_return co_await callSerdeRpcMethod<EcGcProbeConfirmation, EcGcProbeObservationRsp,
+      StorageSerde<>::observeEcGcProbe<serde::ClientContext>>(client_, address, request, options, timestamp);
+}
+
 CoTryTask<EcTargetRetirementRsp> StorageMessenger::prepareEcTargetRetirement(
     const net::Address &address, const EcTargetRetirementRequest &request,
     const net::UserRequestOptions *options, serde::Timestamp *timestamp) {

@@ -4182,6 +4182,82 @@ CoTryTask<EcTargetDiscoveryObservation> StorageClientImpl::getEcTargetIdentityCo
   co_return std::move(*response->result);
 }
 
+CoTryTask<EcGcProbeObservation> StorageClientImpl::getEcGcProbeControlled(
+    std::shared_ptr<EcGcProbeSession> session, EcRequestControl control) {
+  if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
+  if (!session) co_return makeError(StatusCode::kAuthenticationFail, "discovery requires its originating G session");
+  const auto check = [&]() -> Result<Void> {
+    if (std::chrono::steady_clock::now() >= control.deadline) return makeError(StorageClientCode::kTimeout);
+    if (control.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
+    return session->check();
+  };
+  CO_RETURN_ON_ERROR(check());
+  if (!isExplicitEcTransportPolicy(control.transport) || control.workerWindow || control.helperBootDeadlineMicros ||
+      control.deadline - std::chrono::steady_clock::now() > std::chrono::microseconds(kEcGcProbeMaxMicros))
+    co_return makeError(StatusCode::kInvalidArg, "discovery requires an explicit transport and its own finite control");
+  // Both native Waiters retain this one permit, originating session and fixed
+  // caller budget. An unavailable peer never causes a legacy discovery retry.
+  if (!ecControlConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
+  auto release = folly::makeGuard([this] { ecControlConcurrency_.signal(); });
+  const auto &request = session->request();
+  const auto locate = [&]() -> Result<flat::NodeInfo> {
+    auto routing = getCurrentRoutingInfo();
+    if (!routing || !routing->raw()) return makeError(StorageClientCode::kRoutingError);
+    auto node = getNodeInfo(routing, request.nodeId);
+    RETURN_ON_ERROR(node);
+    if (node->app.nodeId != request.nodeId || node->type != flat::NodeType::STORAGE)
+      return makeError(StorageClientCode::kRoutingVersionMismatch);
+    return std::move(*node);
+  };
+  auto node = locate();
+  CO_RETURN_ON_ERROR(node);
+  CO_RETURN_ON_ERROR(check());
+  const DebugOptions debug;
+  const auto remaining = control.deadline - std::chrono::steady_clock::now();
+  if (remaining <= remaining.zero()) co_return makeError(StorageClientCode::kTimeout);
+  ClientRequestContext challengeContext(MethodType::challengeEcGcProbe, flat::UserInfo(), debug, config_,
+                                        1, 0, Duration(remaining));
+  challengeContext.ecControl = &control;
+  auto challenge = co_await folly::coro::co_withCancellation(
+      {}, callMessengerMethod<EcGcProbeRequest, EcGcProbeChallengeRsp, &StorageMessenger::challengeEcGcProbe>(
+              messenger_, challengeContext, *node, request, 0, nullptr, true,
+              control.transport == EcTransportPolicy::TcpOnly, nullptr,
+              control.transport == EcTransportPolicy::RdmaOnly));
+  if (!challenge) {
+    if (challenge.error().code() == RPCCode::kTimeout)
+      co_return makeError(challenge.error().convert(StorageClientCode::kTimeout));
+    co_return makeError(std::move(challenge.error()));
+  }
+  CO_RETURN_ON_ERROR(challenge->result);
+  CO_RETURN_ON_ERROR(check());
+  auto confirmation = session->confirm(*challenge->result);
+  CO_RETURN_ON_ERROR(confirmation);
+  // Re-read routing; neither an old address nor a new route may change the
+  // node/target/instance binding authenticated by this same confirmation.
+  node = locate();
+  CO_RETURN_ON_ERROR(node);
+  CO_RETURN_ON_ERROR(check());
+  const auto left = control.deadline - std::chrono::steady_clock::now();
+  if (left <= left.zero()) co_return makeError(StorageClientCode::kTimeout);
+  ClientRequestContext observeContext(MethodType::observeEcGcProbe, flat::UserInfo(), debug, config_, 1, 0, Duration(left));
+  observeContext.ecControl = &control;
+  auto observed = co_await folly::coro::co_withCancellation(
+      {}, callMessengerMethod<EcGcProbeConfirmation, EcGcProbeObservationRsp, &StorageMessenger::observeEcGcProbe>(
+              messenger_, observeContext, *node, *confirmation, 0, nullptr, true,
+              control.transport == EcTransportPolicy::TcpOnly, nullptr,
+              control.transport == EcTransportPolicy::RdmaOnly));
+  if (!observed) {
+    if (observed.error().code() == RPCCode::kTimeout)
+      co_return makeError(observed.error().convert(StorageClientCode::kTimeout));
+    co_return makeError(std::move(observed.error()));
+  }
+  CO_RETURN_ON_ERROR(observed->result);
+  CO_RETURN_ON_ERROR(check());
+  CO_RETURN_ON_ERROR(session->verify(*observed->result));
+  CO_RETURN_ON_ERROR(check());
+  co_return std::move(*observed->result);
+}
+
 CoTryTask<EcGcDiscoveryObservation> StorageClientImpl::getEcGcCapabilityControlled(EcGcDiscoveryRequest request,
                                                                                    std::shared_ptr<const EcGcKey> key,
                                                                                    EcRequestControl control) {

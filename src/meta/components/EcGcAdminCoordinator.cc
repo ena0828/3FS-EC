@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <folly/ScopeGuard.h>
 #include <folly/logging/xlog.h>
 #include <limits>
@@ -11,6 +12,7 @@
 
 #include "fbs/storage/EcGcDiscovery.h"
 #include "fbs/storage/EcGcAbsentDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 #include "meta/store/EcExactGcCatalog.h"
 
 namespace hf3fs::meta::server {
@@ -42,6 +44,91 @@ EcGcAdminRsp response(const EcGcCompletion &completed) {
   out.ledgerSha256 = completed.ack.claims.ledgerSha256;
   out.terminalRevision = completed.ack.claims.terminalRevision;
   return out;
+}
+
+struct AdminGcDiscovery {
+  storage::EcScopeEndpoint endpoint;
+  uint16_t dataProtocol;
+  uint16_t diskFormat;
+  uint16_t gcProtocol;
+  uint16_t capabilities;
+  // Own the exact request/observation, or the originating receiver-clock
+  // session, until the coordinator's final adoption boundary.
+  std::function<Result<Void>()> recheck;
+};
+
+template <typename Observation, typename Check>
+AdminGcDiscovery discoverySnapshot(const Observation &actual, Check check) {
+  return {actual.endpoint, actual.dataProtocol, actual.diskFormat, actual.gcProtocol,
+          actual.capabilities, std::move(check)};
+}
+
+CoTryTask<AdminGcDiscovery> discoverAdminGc(std::shared_ptr<storage::client::StorageClient> client,
+                                           std::shared_ptr<const storage::EcGcKey> key,
+                                           Uuid authority, storage::EcScopeEndpoint endpoint,
+                                           storage::EcGcProbeKind kind, bool legacy,
+                                           storage::client::EcRequestControl control) {
+  if (!legacy) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(control.deadline - SteadyClock::now());
+    if (remaining <= remaining.zero()) co_return makeError(StorageClientCode::kTimeout);
+    auto session = storage::EcGcProbeSession::start(key, kind, authority, endpoint.nodeId, endpoint.chainId,
+        endpoint.targetId, std::min<uint64_t>(remaining.count(), storage::kEcGcProbeMaxMicros));
+    CO_RETURN_ON_ERROR(session);
+    auto observed = co_await folly::coro::co_withCancellation({}, client->getEcGcProbeControlled(*session, control));
+    CO_RETURN_ON_ERROR(observed);
+    const auto actual = *observed;
+    co_return discoverySnapshot(actual, [session = std::move(*session), observation = std::move(*observed)] {
+      return session->verify(observation);
+    });
+  }
+  // Compatibility is explicit and fixed before issuing any request. No error
+  // from either receiver-clock phase selects one of these old wire methods.
+  const auto now = wallSeconds();
+  if (kind == storage::EcGcProbeKind::Gc) {
+    if (now > std::numeric_limits<uint64_t>::max() - storage::kEcGcDiscoveryMaxTtlSeconds)
+      co_return makeError(StatusCode::kInvalidArg);
+    storage::EcGcDiscoveryClaims claims;
+    claims.keyId = key->keyId();
+    claims.authority = authority;
+    claims.nodeId = endpoint.nodeId;
+    claims.chainId = endpoint.chainId;
+    claims.targetId = endpoint.targetId;
+    claims.nonce = Uuid::random();
+    claims.issuedAtSeconds = now;
+    claims.expiresAtSeconds = now + storage::kEcGcDiscoveryMaxTtlSeconds;
+    auto request = storage::signEcGcDiscovery(*key, claims, now);
+    CO_RETURN_ON_ERROR(request);
+    auto observed = co_await folly::coro::co_withCancellation(
+        {}, client->getEcGcCapabilityControlled(*request, key, control));
+    CO_RETURN_ON_ERROR(observed);
+    const auto actual = observed->claims;
+    co_return discoverySnapshot(actual, [key = std::move(key), request = std::move(*request),
+                                         observation = std::move(*observed)] {
+      return storage::verifyEcGcDiscoveryObservation(*key, observation, request, wallSeconds());
+    });
+  }
+  if (kind != storage::EcGcProbeKind::Absent ||
+      now > std::numeric_limits<uint64_t>::max() - storage::kEcGcAbsentDiscoveryMaxTtlSeconds)
+    co_return makeError(StatusCode::kInvalidArg);
+  storage::EcGcAbsentDiscoveryClaims claims;
+  claims.keyId = key->keyId();
+  claims.authority = authority;
+  claims.nodeId = endpoint.nodeId;
+  claims.chainId = endpoint.chainId;
+  claims.targetId = endpoint.targetId;
+  claims.nonce = Uuid::random();
+  claims.issuedAtSeconds = now;
+  claims.expiresAtSeconds = now + storage::kEcGcAbsentDiscoveryMaxTtlSeconds;
+  auto request = storage::signEcGcAbsentDiscovery(*key, claims, now);
+  CO_RETURN_ON_ERROR(request);
+  auto observed = co_await folly::coro::co_withCancellation(
+      {}, client->getEcGcAbsentCapabilityControlled(*request, key, control));
+  CO_RETURN_ON_ERROR(observed);
+  const auto actual = observed->claims;
+  co_return discoverySnapshot(actual, [key = std::move(key), request = std::move(*request),
+                                       observation = std::move(*observed)] {
+    return storage::verifyEcGcAbsentDiscoveryObservation(*key, observation, request, wallSeconds());
+  });
 }
 }  // namespace
 
@@ -275,33 +362,20 @@ CoTryTask<EcAbsentAdminRsp> EcGcAdminCoordinator::executeAbsentOwned(std::shared
       co_return makeError(StatusCode::kTokenMismatch, "absence authority differs from original T2");
     }
     CO_RETURN_ON_ERROR(state->ready(oldAction, deadline));
-    const auto now = wallSeconds();
-    if (now > std::numeric_limits<uint64_t>::max() - storage::kEcGcAbsentDiscoveryMaxTtlSeconds)
-      co_return makeError(StatusCode::kInvalidArg);
-    storage::EcGcAbsentDiscoveryClaims claims;
-    claims.keyId = state->key->keyId();
-    claims.authority = state->authority;
-    claims.nodeId = certificate->endpoint.nodeId;
-    claims.chainId = certificate->endpoint.chainId;
-    claims.targetId = certificate->endpoint.targetId;
-    claims.nonce = Uuid::random();
-    claims.issuedAtSeconds = now;
-    claims.expiresAtSeconds = now + storage::kEcGcAbsentDiscoveryMaxTtlSeconds;
-    auto request = storage::signEcGcAbsentDiscovery(*state->key, claims, now);
-    CO_RETURN_ON_ERROR(request);
+    const bool legacy = state->config.ec_gc_legacy_timing();
     storage::client::EcRequestControl control;
     control.deadline = deadline;
     control.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
     auto discoveryControl = control;
     discoveryControl.deadline = std::min(deadline, SteadyClock::now() + 60_s);
-    auto observation = co_await folly::coro::co_withCancellation({}, state->client->getEcGcAbsentCapabilityControlled(
-        *request, state->key, discoveryControl));
+    auto observation = co_await discoverAdminGc(state->client, state->key, state->authority, certificate->endpoint,
+                                               storage::EcGcProbeKind::Absent, legacy, discoveryControl);
     if (!observation) diagnose("discovery", observation.error().code());
     CO_RETURN_ON_ERROR(observation);
-    auto verified = storage::verifyEcGcAbsentDiscoveryObservation(*state->key, *observation, *request, wallSeconds());
+    auto verified = observation->recheck();
     if (!verified) diagnose("discovery_ack", verified.error().code());
     CO_RETURN_ON_ERROR(verified);
-    const auto &actual = observation->claims;
+    const auto &actual = *observation;
     const uint16_t required = action == storage::EcGcAbsentAction::ConfirmAbsent ? 1 : 2;
     if (!sameEndpoint(actual.endpoint, certificate->endpoint)) {
       diagnose("discovery_endpoint", StatusCode::kTokenMismatch);
@@ -314,14 +388,16 @@ CoTryTask<EcAbsentAdminRsp> EcGcAdminCoordinator::executeAbsentOwned(std::shared
     config.authority = state->authority;
     config.controlAuthority = state->controlAuthority;
     config.requestTtlSeconds = state->config.ec_gc_request_ttl_seconds();
-    config.authorization = state->config.ec_gc_legacy_timing() ? EcGcAuthorization::LegacyTimed
-                                                             : EcGcAuthorization::Certificate;
+    config.authorization = legacy ? EcGcAuthorization::LegacyTimed : EcGcAuthorization::Certificate;
     config.maxConcurrent = 1;
     config.targets.push_back({actual.endpoint, actual.dataProtocol, actual.diskFormat, actual.gcProtocol, true});
     auto coordinator = EcGcAbsentCoordinator::create(std::move(config), state->engine, state->controlKey,
                                                      state->key, state->absentTransport);
     CO_RETURN_ON_ERROR(coordinator);
     CO_RETURN_ON_ERROR(state->ready(oldAction, deadline));
+    auto adopted = observation->recheck();
+    if (!adopted) diagnose("discovery_adoption", adopted.error().code());
+    CO_RETURN_ON_ERROR(adopted);
     coordinatorInvoked = true;
     auto result = action == storage::EcGcAbsentAction::ConfirmAbsent
         ? co_await folly::coro::co_withCancellation({}, (*coordinator)->confirm(req.object, req.identity, req.claimId, control))
@@ -407,34 +483,20 @@ CoTryTask<EcGcAdminRsp> EcGcAdminCoordinator::executeOwned(std::shared_ptr<State
     if (!certificate) diagnose("project_certificate", certificate.error().code());
     CO_RETURN_ON_ERROR(certificate);
     CO_RETURN_ON_ERROR(state->ready(action, deadline));
-    const auto now = wallSeconds();
-    if (now > std::numeric_limits<uint64_t>::max() - storage::kEcGcDiscoveryMaxTtlSeconds)
-      co_return makeError(StatusCode::kInvalidArg);
-    storage::EcGcDiscoveryClaims discoveryClaims;
-    discoveryClaims.keyId = state->key->keyId();
-    discoveryClaims.authority = state->authority;
-    discoveryClaims.nodeId = certificate->endpoint.nodeId;
-    discoveryClaims.chainId = certificate->endpoint.chainId;
-    discoveryClaims.targetId = certificate->endpoint.targetId;
-    discoveryClaims.nonce = Uuid::random();
-    discoveryClaims.issuedAtSeconds = now;
-    discoveryClaims.expiresAtSeconds = now + storage::kEcGcDiscoveryMaxTtlSeconds;
-    auto request = storage::signEcGcDiscovery(*state->key, discoveryClaims, now);
-    CO_RETURN_ON_ERROR(request);
+    const bool legacy = state->config.ec_gc_legacy_timing();
     storage::client::EcRequestControl control;
     control.deadline = deadline;
     control.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
     auto discoveryControl = control;
     discoveryControl.deadline = std::min(deadline, SteadyClock::now() + 60_s);
-    auto observed = co_await folly::coro::co_withCancellation(
-        {},
-        state->client->getEcGcCapabilityControlled(*request, state->key, discoveryControl));
+    auto observed = co_await discoverAdminGc(state->client, state->key, state->authority, certificate->endpoint,
+                                            storage::EcGcProbeKind::Gc, legacy, discoveryControl);
     if (!observed) diagnose("discovery", observed.error().code());
     CO_RETURN_ON_ERROR(observed);
-    auto verified = storage::verifyEcGcDiscoveryObservation(*state->key, *observed, *request, wallSeconds());
+    auto verified = observed->recheck();
     if (!verified) diagnose("discovery_ack", verified.error().code());
     CO_RETURN_ON_ERROR(verified);
-    const auto &actual = observed->claims;
+    const auto &actual = *observed;
     const uint16_t required = action == storage::EcGcAction::Collect ? uint16_t{1} : uint16_t{2};
     if (!sameEndpoint(actual.endpoint, certificate->endpoint)) {
       diagnose("discovery_endpoint", StatusCode::kTokenMismatch);
@@ -447,8 +509,7 @@ CoTryTask<EcGcAdminRsp> EcGcAdminCoordinator::executeOwned(std::shared_ptr<State
     EcGcCoordinator::Config config;
     config.authority = state->authority;
     config.requestTtlSeconds = state->config.ec_gc_request_ttl_seconds();
-    config.authorization = state->config.ec_gc_legacy_timing() ? EcGcAuthorization::LegacyTimed
-                                                             : EcGcAuthorization::Certificate;
+    config.authorization = legacy ? EcGcAuthorization::LegacyTimed : EcGcAuthorization::Certificate;
     config.maxConcurrent = 1;
     // This is a point-in-time authenticated observation, never a lease. The
     // subsequent actual Storage handler rechecks instance, authority and policy.
@@ -456,6 +517,9 @@ CoTryTask<EcGcAdminRsp> EcGcAdminCoordinator::executeOwned(std::shared_ptr<State
     auto coordinator = EcGcCoordinator::create(std::move(config), state->engine, state->key, state->transport);
     CO_RETURN_ON_ERROR(coordinator);
     CO_RETURN_ON_ERROR(state->ready(action, deadline));
+    auto adopted = observed->recheck();
+    if (!adopted) diagnose("discovery_adoption", adopted.error().code());
+    CO_RETURN_ON_ERROR(adopted);
     coordinatorInvoked = true;
     auto result = action == storage::EcGcAction::Collect
                       ? co_await folly::coro::co_withCancellation(

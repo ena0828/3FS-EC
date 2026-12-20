@@ -174,6 +174,8 @@ class StorageOperator {
   CoTryTask<EcGcRsp> exchangeEcGc(const EcGcRequest &request);
   CoTryTask<EcTargetDiscoveryRsp> getEcTargetIdentity(const EcTargetDiscoveryRequest &req);
   CoTryTask<EcGcDiscoveryRsp> getEcGcCapability(const EcGcDiscoveryRequest &request);
+  CoTryTask<EcGcProbeChallengeRsp> challengeEcGcProbe(const EcGcProbeRequest &request);
+  CoTryTask<EcGcProbeObservationRsp> observeEcGcProbe(const EcGcProbeConfirmation &confirmation);
 
   CoTryTask<EcReadBlockV2Rsp> readEcBlockV2(const EcReadBlockV2Req &request);
   CoTryTask<EcReadPinChallengeRsp> challengeEcReadPin(const EcReadPinChallengeReq &request);

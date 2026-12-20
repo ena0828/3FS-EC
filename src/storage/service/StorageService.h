@@ -133,6 +133,17 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
     return storageOperator_.getEcGcCapability(req);
   }
 
+  CoTryTask<EcGcProbeChallengeRsp> challengeEcGcProbe(serde::CallContext &ctx, const EcGcProbeRequest &request) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.challengeEcGcProbe(request);
+  }
+
+  CoTryTask<EcGcProbeObservationRsp> observeEcGcProbe(serde::CallContext &ctx,
+                                                  const EcGcProbeConfirmation &confirmation) {
+    reportDefaultQueueLatency(ctx);
+    return storageOperator_.observeEcGcProbe(confirmation);
+  }
+
   CoTryTask<EcTargetDiscoveryRsp> getEcTargetIdentity(serde::CallContext &ctx, const EcTargetDiscoveryRequest &req) {
     reportDefaultQueueLatency(ctx);
     return storageOperator_.getEcTargetIdentity(req);

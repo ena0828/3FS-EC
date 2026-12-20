@@ -14,6 +14,7 @@
 #include "fbs/storage/EcAuthorized.h"
 #include "fbs/storage/EcGcDiscovery.h"
 #include "fbs/storage/EcGcAbsentDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcHelper.h"
 #include "fbs/storage/EcHelperClock.h"
@@ -141,6 +142,14 @@ class StorageMessenger {
                                                 const EcGcDiscoveryRequest &request,
                                                 const net::UserRequestOptions *options = nullptr,
                                                 serde::Timestamp *timestamp = nullptr);
+  CoTryTask<EcGcProbeChallengeRsp> challengeEcGcProbe(const net::Address &address,
+                                                   const EcGcProbeRequest &request,
+                                                   const net::UserRequestOptions *options = nullptr,
+                                                   serde::Timestamp *timestamp = nullptr);
+  CoTryTask<EcGcProbeObservationRsp> observeEcGcProbe(const net::Address &address,
+                                                   const EcGcProbeConfirmation &request,
+                                                   const net::UserRequestOptions *options = nullptr,
+                                                   serde::Timestamp *timestamp = nullptr);
   CoTryTask<EcTargetRetirementRsp> prepareEcTargetRetirement(const net::Address &address,
       const EcTargetRetirementRequest &request,
       const net::UserRequestOptions *options = nullptr,

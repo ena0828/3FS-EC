@@ -1,15 +1,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <fstream>
+#include <future>
 #include <linux/magic.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <thread>
+#include <vector>
 
 #include "client/storage/StorageClient.h"
 #include "fbs/storage/EcGcAbsentDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 #include "common/net/Server.h"
 #include "storage/service/Components.h"
 #include "storage/service/StorageService.h"
@@ -44,6 +49,7 @@ class TestEcGcDiscoveryService : public ::testing::Test {
   virtual bool enableAbsence() const { return false; }
   std::atomic<int> offset{0};
   std::atomic<uint64_t> frozen{0};
+  std::atomic<uint64_t> wallSamples{0};
   void SetUp() override {
     struct statfs fs {};
     ASSERT_EQ(::statfs(directory.path().c_str(), &fs), 0);
@@ -114,6 +120,7 @@ class TestEcGcDiscoveryService : public ::testing::Test {
     smallDiscoveryClient(config.forward_client());
     components = std::make_unique<Components>(config);
     StorageEcAuthorizationTestAccess::clock(components->storageOperator, [this] {
+      wallSamples.fetch_add(1);
       const auto fixed = frozen.load();
       return fixed ? fixed : static_cast<uint64_t>(static_cast<int64_t>(now()) + offset.load());
     });
@@ -219,6 +226,114 @@ class TestEcGcDiscoveryService : public ::testing::Test {
     client::EcRequestControl value;
     value.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     return value;
+  }
+  Result<std::shared_ptr<EcGcProbeSession>> probeSession(EcGcProbeKind kind,
+                                                         uint64_t lifetime = 5'000'000) const {
+    return EcGcProbeSession::start(key, kind, authority, nodeId, chainId, targetId, lifetime);
+  }
+  void expectProbe(const EcGcProbeObservation &observed, EcGcProbeKind kind, uint16_t capabilities) const {
+    EXPECT_EQ(observed.endpoint.nodeId, nodeId);
+    EXPECT_EQ(observed.endpoint.chainId, chainId);
+    EXPECT_EQ(observed.endpoint.targetId, targetId);
+    EXPECT_EQ(observed.endpoint.engineUuid, fromBytes(identity.engine));
+    EXPECT_EQ(observed.endpoint.targetIncarnation, fromBytes(identity.incarnation));
+    EXPECT_EQ(observed.dataProtocol, 2);
+    EXPECT_EQ(observed.diskFormat, 3);
+    EXPECT_EQ(observed.gcProtocol, kind == EcGcProbeKind::Absent ? 2 : kEcGcSupportedProtocol);
+    EXPECT_EQ(observed.capabilities, capabilities);
+    EXPECT_EQ(observed.confirmation.challenge.request.kind, kind);
+    EXPECT_EQ(observed.confirmation.challenge.request.keyId, keyId);
+    EXPECT_EQ(observed.confirmation.challenge.request.authority, authority);
+    EXPECT_FALSE(observed.confirmation.challenge.bootNonce.is_nil());
+    using Codec = ec_gc_probe_detail::Codec;
+    static_assert(EcGcProbeObservation::kFrameBytes == 345);
+    const auto bytes = Codec::frame(observed);
+    const std::string_view frame(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    EXPECT_EQ(frame.substr(0, 8), kind == EcGcProbeKind::Gc ? "3FSGPR01" : "3FSAPR01");
+    EXPECT_EQ(serde::serialize(observed), serde::serialize(frame));
+    EcGcProbeObservation decoded;
+    ASSERT_OK(serde::deserialize(decoded, serde::serialize(observed)));
+    EXPECT_EQ(Codec::frame(decoded), bytes);
+    EXPECT_FALSE(Codec::decode<EcGcProbeObservation>(frame.substr(0, frame.size() - 1)));
+    std::string wrongDomain(frame);
+    wrongDomain[3] = kind == EcGcProbeKind::Gc ? 'A' : 'G';
+    EXPECT_FALSE(Codec::decode<EcGcProbeObservation>(wrongDomain));
+    EXPECT_EQ(fmt::format("{}", observed), "EcGcProbeObservation(REDACTED)");
+    EXPECT_EQ(serde::toJsonString(observed), "\"EcGcProbeObservation(REDACTED)\"");
+    EXPECT_FALSE(serde::fromJsonString(decoded, serde::toJsonString(observed)));
+  }
+  template <typename Executor>
+  void probeFences(Executor &executor, EcGcProbeKind kind, std::atomic<bool> &readOnly) {
+    auto session = probeSession(kind, 60'000'000);
+    ASSERT_OK(session);
+    auto challenge = executor.challengeProbe((*session)->request());
+    ASSERT_OK(challenge);
+    auto confirmation = (*session)->confirm(*challenge);
+    ASSERT_OK(confirmation);
+    auto found = components->targetMap.getByTargetId(targetId);
+    ASSERT_OK(found);
+    auto actual = (*found)->storageTarget;
+    size_t checks = 0;
+    auto changed = executor.observeProbe(*confirmation, actual, [&]() -> Result<Void> {
+      if (++checks == 2) return makeError(StorageCode::kTargetStateInvalid);
+      return Void{};
+    });
+    ASSERT_ERROR(changed, StorageCode::kTargetStateInvalid);
+    EXPECT_EQ(checks, 2u);
+    EXPECT_EQ(executor.activeRequests(), 0u);
+    checks = 0;
+    changed = executor.observeProbe(*confirmation, actual, [&]() -> Result<Void> {
+      if (++checks == 2) readOnly = true;
+      return Void{};
+    });
+    ASSERT_ERROR(changed, StorageClientCode::kResourceBusy);
+    EXPECT_EQ(checks, 2u);
+    EXPECT_EQ(executor.activeRequests(), 0u);
+    readOnly = false;
+
+    std::promise<void> entered, release;
+    auto enteredFuture = entered.get_future();
+    auto released = release.get_future().share();
+    // These futures precede the guard so failed assertions release the actual
+    // observer before either future's destructor waits for completion.
+    std::future<Result<EcGcProbeObservation>> observing;
+    std::future<Result<Void>> stopping;
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    observing = std::async(std::launch::async, [&] {
+      bool first = true;
+      return executor.observeProbe(*confirmation, actual, [&]() -> Result<Void> {
+        if (first) {
+          first = false;
+          entered.set_value();
+          released.wait();
+        }
+        return Void{};
+      });
+    });
+    ASSERT_EQ(enteredFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(executor.activeRequests(), 1u);
+    stopping = std::async(std::launch::async, [&] { return executor.stopAndJoin(); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool closed = false;
+    while (std::chrono::steady_clock::now() < until) {
+      auto next = executor.challengeProbe((*session)->request());
+      if (!next && next.error().code() == StorageClientCode::kResourceBusy) {
+        closed = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(closed);
+    EXPECT_EQ(stopping.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    EXPECT_EQ(executor.activeRequests(), 1u);
+    release.set_value();
+    unblock.dismiss();
+    auto observed = observing.get();
+    EXPECT_FALSE(observed);
+    ASSERT_OK(stopping.get());
+    EXPECT_EQ(executor.activeRequests(), 0u);
+    ASSERT_ERROR(executor.challengeProbe((*session)->request()), StorageClientCode::kResourceBusy);
+    ASSERT_ERROR(executor.validateProbe(*confirmation), StorageClientCode::kResourceBusy);
   }
   const NodeId nodeId{61};
   const ChainId chainId{81};
@@ -378,6 +493,175 @@ TEST_F(TestEcGcDiscoveryService, StoppedRuntimeDoesNotAdvertiseViaNonNullOwner) 
   // lifecycle gate is closed. Successful prior observations cannot reopen it.
   ASSERT_ERROR(blockingWait(storageClient->getEcGcCapabilityControlled(*request, key, control())),
                StorageClientCode::kResourceBusy);
+}
+
+TEST_F(TestEcGcDiscoveryDisabled, ProbeRequiresInitializedGcAuthority) {
+  auto session = probeSession(EcGcProbeKind::Gc);
+  ASSERT_OK(session);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*session, control())),
+               StatusCode::kAuthenticationFail);
+}
+
+TEST_F(TestEcGcDiscoveryService, ProbeRealTcpUsesReceiverClockAndCurrentReadOnlyMask) {
+  frozen = 1;
+  const auto samples = wallSamples.load();
+  auto session = probeSession(EcGcProbeKind::Gc);
+  ASSERT_OK(session);
+  auto observed = blockingWait(storageClient->getEcGcProbeControlled(*session, control()));
+  ASSERT_OK(observed);
+  ASSERT_OK((*session)->verify(*observed));
+  expectProbe(*observed, EcGcProbeKind::Gc, kEcGcDiscoveryCollectQuery);
+  config.storage().set_read_only(true);
+  auto next = probeSession(EcGcProbeKind::Gc);
+  ASSERT_OK(next);
+  auto readOnly = blockingWait(storageClient->getEcGcProbeControlled(*next, control()));
+  ASSERT_OK(readOnly);
+  ASSERT_OK((*next)->verify(*readOnly));
+  expectProbe(*readOnly, EcGcProbeKind::Gc, kEcGcDiscoveryQueryOnly);
+  EXPECT_EQ(observed->confirmation.challenge.bootNonce, readOnly->confirmation.challenge.bootNonce);
+  EXPECT_FALSE((*session)->verify(*readOnly));
+  EXPECT_EQ(wallSamples.load(), samples);
+}
+
+TEST_F(TestEcGcDiscoveryService, ProbeDoesNotAdvertiseAbsenceWithoutControlAuthority) {
+  ASSERT_FALSE(config.storage().enable_ec_scope_control());
+  auto session = probeSession(EcGcProbeKind::Absent);
+  ASSERT_OK(session);
+  ASSERT_ERROR(blockingWait(storageClient->getEcGcProbeControlled(*session, control())),
+               StatusCode::kAuthenticationFail);
+}
+
+TEST_F(TestEcGcAbsentDiscoveryService, ProbeRealTcpSeparatesKindsAndPreservesReadOnlyPolicy) {
+  frozen = 1;
+  const auto samples = wallSamples.load();
+  Uuid gcRuntime = Uuid::zero();
+  for (const auto kind : {EcGcProbeKind::Gc, EcGcProbeKind::Absent}) {
+    SCOPED_TRACE(static_cast<unsigned>(kind));
+    for (const bool readOnly : {false, true}) {
+      config.storage().set_read_only(readOnly);
+      auto session = probeSession(kind);
+      ASSERT_OK(session);
+      auto observed = blockingWait(storageClient->getEcGcProbeControlled(*session, control()));
+      ASSERT_OK(observed);
+      ASSERT_OK((*session)->verify(*observed));
+      expectProbe(*observed, kind, readOnly ? 2 : 3);
+      if (kind == EcGcProbeKind::Gc) {
+        gcRuntime = observed->confirmation.challenge.bootNonce;
+      } else {
+        EXPECT_NE(observed->confirmation.challenge.bootNonce, gcRuntime);
+      }
+    }
+  }
+  EXPECT_EQ(wallSamples.load(), samples);
+}
+
+TEST_F(TestEcGcAbsentDiscoveryService, ProbeAuthenticatesBeforeTargetLookupAndRejectsCrossKind) {
+  for (const auto kind : {EcGcProbeKind::Gc, EcGcProbeKind::Absent}) {
+    SCOPED_TRACE(static_cast<unsigned>(kind));
+    auto session = probeSession(kind);
+    ASSERT_OK(session);
+    auto challenge = blockingWait(components->storageOperator.challengeEcGcProbe((*session)->request()));
+    ASSERT_OK(challenge);
+    ASSERT_OK(challenge->result);
+    auto confirmation = (*session)->confirm(*challenge->result);
+    ASSERT_OK(confirmation);
+    auto forged = *confirmation;
+    forged.challenge.request.targetId = TargetId{999};
+    auto rejected = blockingWait(components->storageOperator.observeEcGcProbe(forged));
+    ASSERT_OK(rejected);
+    ASSERT_ERROR(rejected->result, StatusCode::kAuthenticationFail);
+    forged = *confirmation;
+    forged.challenge.request.kind = kind == EcGcProbeKind::Gc ? EcGcProbeKind::Absent : EcGcProbeKind::Gc;
+    rejected = blockingWait(components->storageOperator.observeEcGcProbe(forged));
+    ASSERT_OK(rejected);
+    ASSERT_ERROR(rejected->result, StatusCode::kAuthenticationFail);
+    // The original confirmation remains valid; malformed copies cannot
+    // consume or extend its fixed receiver deadline.
+    auto observed = blockingWait(components->storageOperator.observeEcGcProbe(*confirmation));
+    ASSERT_OK(observed);
+    ASSERT_OK(observed->result);
+    ASSERT_OK((*session)->verify(*observed->result));
+    auto missing = EcGcProbeSession::start(key, kind, authority, nodeId, chainId, TargetId{999}, 5'000'000);
+    ASSERT_OK(missing);
+    // Bootstrap does not access an actual target, while confirmed observation does.
+    auto minted = blockingWait(components->storageOperator.challengeEcGcProbe((*missing)->request()));
+    ASSERT_OK(minted);
+    ASSERT_OK(minted->result);
+    auto confirmedMissing = (*missing)->confirm(*minted->result);
+    ASSERT_OK(confirmedMissing);
+    rejected = blockingWait(components->storageOperator.observeEcGcProbe(*confirmedMissing));
+    ASSERT_OK(rejected);
+    ASSERT_ERROR(rejected->result, StorageCode::kTargetStateInvalid);
+  }
+}
+
+TEST_F(TestEcGcAbsentDiscoveryService, ProbeStopClosesBothNonNullRuntimeOwners) {
+  std::vector<EcGcProbeConfirmation> confirmations;
+  for (const auto kind : {EcGcProbeKind::Gc, EcGcProbeKind::Absent}) {
+    auto session = probeSession(kind);
+    ASSERT_OK(session);
+    auto challenge = blockingWait(components->storageOperator.challengeEcGcProbe((*session)->request()));
+    ASSERT_OK(challenge);
+    ASSERT_OK(challenge->result);
+    auto confirmation = (*session)->confirm(*challenge->result);
+    ASSERT_OK(confirmation);
+    confirmations.push_back(*confirmation);
+  }
+  ASSERT_OK(components->storageOperator.stopAndJoin());
+  for (const auto &confirmation : confirmations) {
+    auto observed = blockingWait(components->storageOperator.observeEcGcProbe(confirmation));
+    ASSERT_OK(observed);
+    ASSERT_ERROR(observed->result, StorageClientCode::kResourceBusy);
+    auto challenge = blockingWait(components->storageOperator.challengeEcGcProbe(confirmation.challenge.request));
+    ASSERT_OK(challenge);
+    ASSERT_ERROR(challenge->result, StorageClientCode::kResourceBusy);
+  }
+}
+
+TEST_F(TestEcGcAbsentDiscoveryService, ProbeKeepsPolicyMapFencesAndJoinsAnAdmittedObserver) {
+  std::atomic<bool> readOnly{false};
+  std::atomic<size_t> samples{0};
+  auto wall = [&] {
+    samples.fetch_add(1);
+    return uint64_t{1};
+  };
+  auto policy = [&] { return readOnly.load(); };
+  auto gc = EcGcExecutor::create(key, authority, nodeId, wall, policy);
+  ASSERT_OK(gc);
+  ASSERT_NO_FATAL_FAILURE(probeFences(**gc, EcGcProbeKind::Gc, readOnly));
+  auto absent = EcGcAbsentExecutor::create(key, authority, Uuid::from(205, 206), nodeId, wall, policy);
+  ASSERT_OK(absent);
+  ASSERT_NO_FATAL_FAILURE(probeFences(**absent, EcGcProbeKind::Absent, readOnly));
+  EXPECT_EQ(samples.load(), 0u);
+}
+
+TEST_F(TestEcGcAbsentDiscoveryService, ProbeExpiredConfirmationsCannotAcquireAFreshLifetime) {
+  std::vector<EcGcProbeConfirmation> confirmations;
+  for (const auto kind : {EcGcProbeKind::Gc, EcGcProbeKind::Absent}) {
+    auto session = probeSession(kind, 1'000'000);
+    ASSERT_OK(session);
+    auto challenge = blockingWait(components->storageOperator.challengeEcGcProbe((*session)->request()));
+    ASSERT_OK(challenge);
+    ASSERT_OK(challenge->result);
+    auto confirmation = (*session)->confirm(*challenge->result);
+    ASSERT_OK(confirmation);
+    confirmations.push_back(*confirmation);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  for (const auto &confirmation : confirmations) {
+    auto observed = blockingWait(components->storageOperator.observeEcGcProbe(confirmation));
+    ASSERT_OK(observed);
+    ASSERT_ERROR(observed->result, StatusCode::kAuthenticationFail);
+    // Replaying bootstrap is harmless; it produces a different challenge but
+    // does not authorize the old confirmation or return actual target state.
+    auto replacement = blockingWait(components->storageOperator.challengeEcGcProbe(confirmation.challenge.request));
+    ASSERT_OK(replacement);
+    ASSERT_OK(replacement->result);
+    EXPECT_NE(replacement->result->nonce, confirmation.challenge.nonce);
+    observed = blockingWait(components->storageOperator.observeEcGcProbe(confirmation));
+    ASSERT_OK(observed);
+    ASSERT_ERROR(observed->result, StatusCode::kAuthenticationFail);
+  }
 }
 }  // namespace
 }  // namespace hf3fs::storage

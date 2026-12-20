@@ -8,6 +8,7 @@ class EcGcCoordinator;
 
 namespace hf3fs::storage {
 class EcGcExecutor;
+namespace ec_gc_probe_detail { class Codec; }
 namespace ec_gc_absent_detail { class Codec; }
 namespace ec_gc_absent_discovery_detail { class Codec; }
 namespace ec_gc_discovery_detail {
@@ -65,6 +66,7 @@ class EcGcKey final {
   friend class ec_gc_absent_detail::Codec;
   friend class ec_gc_absent_discovery_detail::Codec;
   friend class ec_gc_discovery_detail::Codec;
+  friend class ec_gc_probe_detail::Codec;
   EcGcKey(std::unique_ptr<EcCapabilityKey> key, Uuid keyId, EcGcRoleFileIdentity fileIdentity)
       : key_(std::move(key)),
         keyId_(keyId),

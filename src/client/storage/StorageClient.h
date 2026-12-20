@@ -18,6 +18,7 @@
 #include "fbs/storage/EcAuthorized.h"
 #include "fbs/storage/EcGcDiscovery.h"
 #include "fbs/storage/EcGcAbsentDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 #include "fbs/storage/EcGcRpc.h"
 #include "fbs/storage/EcHelper.h"
 #include "fbs/storage/EcHelperDirect.h"
@@ -400,6 +401,8 @@ class StorageClient : public folly::MoveOnly {
     readbackEcReplacementV2,
     challengeEcReadPin,
     readEcBlockBoundV2,
+    challengeEcGcProbe,
+    observeEcGcProbe,
     sampleEcStageClock,
   };
 
@@ -717,6 +720,10 @@ class StorageClient : public folly::MoveOnly {
     co_return makeError(StatusCode::kNotImplemented);
   }
   // Independent G-role capability observation; no claim or deletion authority.
+  virtual CoTryTask<EcGcProbeObservation> getEcGcProbeControlled(std::shared_ptr<EcGcProbeSession>,
+                                                               EcRequestControl) {
+    co_return makeError(StatusCode::kNotImplemented, "receiver-clock discovery requires the RPC storage client");
+  }
   virtual CoTryTask<EcGcDiscoveryObservation> getEcGcCapabilityControlled(EcGcDiscoveryRequest,
                                                                           std::shared_ptr<const EcGcKey>,
                                                                           EcRequestControl) {

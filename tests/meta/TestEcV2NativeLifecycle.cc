@@ -866,8 +866,20 @@ struct ControlFailure {
   std::array<uint16_t, 10> actualHelperBlocks{};
   std::array<uint16_t, 10> clockedHelperBlocks{};
   Uuid dropGcCollectReply = Uuid::zero();
+  // Count every RPC entry before forwarding, including Query and rejection.
+  // The actual* counters below count only successful Storage responses.
+  size_t gcExchangeRequests = 0;
+  size_t absentExchangeRequests = 0;
   size_t actualGcCollects = 0;
   size_t actualGcQueries = 0;
+  // Receiver discovery is counted independently from permanent GC actions.
+  // Index 0 is ordinary GC; index 1 is absence discovery.
+  std::array<size_t, 2> gcProbeChallenges{};
+  std::array<size_t, 2> gcProbeObservations{};
+  size_t legacyGcDiscoveries = 0;
+  size_t legacyAbsentDiscoveries = 0;
+  std::optional<status_code_t> refuseGcProbeChallenge;
+  std::optional<status_code_t> refuseGcProbeObservation;
   std::optional<storage::EcGcAck> observedGcCollect;
   Uuid dropGcAbsentReply = Uuid::zero();
   size_t actualAbsentConfirms = 0;
@@ -1368,7 +1380,45 @@ class ControlFailureStorageService : public storage::StorageService {
     }
     co_return response;
   }
+  CoTryTask<storage::EcGcProbeChallengeRsp> challengeEcGcProbe(serde::CallContext &ctx,
+                                                            const storage::EcGcProbeRequest &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.gcProbeChallenges[req.kind == storage::EcGcProbeKind::Absent ? 1 : 0];
+      if (fault_.refuseGcProbeChallenge) co_return makeError(*fault_.refuseGcProbeChallenge);
+    }
+    co_return co_await storage::StorageService::challengeEcGcProbe(ctx, req);
+  }
+  CoTryTask<storage::EcGcProbeObservationRsp> observeEcGcProbe(serde::CallContext &ctx,
+                                                            const storage::EcGcProbeConfirmation &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.gcProbeObservations[req.challenge.request.kind == storage::EcGcProbeKind::Absent ? 1 : 0];
+      if (fault_.refuseGcProbeObservation) co_return makeError(*fault_.refuseGcProbeObservation);
+    }
+    co_return co_await storage::StorageService::observeEcGcProbe(ctx, req);
+  }
+  CoTryTask<storage::EcGcDiscoveryRsp> getEcGcCapability(serde::CallContext &ctx,
+                                                       const storage::EcGcDiscoveryRequest &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.legacyGcDiscoveries;
+    }
+    co_return co_await storage::StorageService::getEcGcCapability(ctx, req);
+  }
+  CoTryTask<storage::EcGcAbsentDiscoveryRsp> getEcGcAbsentCapability(
+      serde::CallContext &ctx, const storage::EcGcAbsentDiscoveryRequest &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.legacyAbsentDiscoveries;
+    }
+    co_return co_await storage::StorageService::getEcGcAbsentCapability(ctx, req);
+  }
   CoTryTask<storage::EcGcRsp> exchangeEcGc(serde::CallContext &ctx, const storage::EcGcRequest &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.gcExchangeRequests;
+    }
     auto response = co_await storage::StorageService::exchangeEcGc(ctx, req);
     bool drop = false;
     if (response && response->result) {
@@ -1415,6 +1465,10 @@ class ControlFailureStorageService : public storage::StorageService {
   }
   CoTryTask<storage::EcGcAbsentRsp> exchangeEcGcAbsent(serde::CallContext &ctx,
                                                     const storage::EcGcAbsentRequest &req) {
+    {
+      std::lock_guard lock(fault_.mutex);
+      ++fault_.absentExchangeRequests;
+    }
     auto response = co_await storage::StorageService::exchangeEcGcAbsent(ctx, req);
     bool drop = false;
     if (response && response->result) {

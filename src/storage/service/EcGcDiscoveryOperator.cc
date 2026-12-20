@@ -2,6 +2,55 @@
 #include "storage/service/StorageOperator.h"
 
 namespace hf3fs::storage {
+CoTryTask<EcGcProbeChallengeRsp> StorageOperator::challengeEcGcProbe(const EcGcProbeRequest &request) {
+  EcGcProbeChallengeRsp response;
+  switch (request.kind) {
+    case EcGcProbeKind::Gc:
+      response.result = ecGc_ ? ecGc_->challengeProbe(request)
+                              : Result<EcGcProbeChallenge>{makeError(StatusCode::kAuthenticationFail)};
+      break;
+    case EcGcProbeKind::Absent:
+      response.result = ecGcAbsent_ ? ecGcAbsent_->challengeProbe(request)
+                                    : Result<EcGcProbeChallenge>{makeError(StatusCode::kAuthenticationFail)};
+      break;
+    default:
+      response.result = makeError(StatusCode::kInvalidArg);
+      break;
+  }
+  co_return response;
+}
+
+CoTryTask<EcGcProbeObservationRsp> StorageOperator::observeEcGcProbe(const EcGcProbeConfirmation &confirmation) {
+  EcGcProbeObservationRsp response;
+  const auto &request = confirmation.challenge.request;
+  const auto observe = [&](auto &executor) -> Result<EcGcProbeObservation> {
+    if (!executor) return makeError(StatusCode::kAuthenticationFail);
+    // Authenticate the confirmation before exposing whether a target exists.
+    RETURN_ON_ERROR(executor->validateProbe(confirmation));
+    auto found = components_.targetMap.getByTargetId(request.targetId);
+    if (!found || !(*found)->storageTarget) return makeError(StorageCode::kTargetStateInvalid);
+    auto actual = (*found)->storageTarget;
+    return executor->observeProbe(confirmation, actual, [&]() -> Result<Void> {
+      auto current = components_.targetMap.getByTargetId(request.targetId);
+      if (!current || (*current)->storageTarget != actual)
+        return makeError(StorageCode::kTargetStateInvalid, "loaded GC target changed during probe observation");
+      return Void{};
+    });
+  };
+  switch (request.kind) {
+    case EcGcProbeKind::Gc:
+      response.result = observe(ecGc_);
+      break;
+    case EcGcProbeKind::Absent:
+      response.result = observe(ecGcAbsent_);
+      break;
+    default:
+      response.result = makeError(StatusCode::kInvalidArg);
+      break;
+  }
+  co_return response;
+}
+
 CoTryTask<EcGcDiscoveryRsp> StorageOperator::getEcGcCapability(const EcGcDiscoveryRequest &request) {
   EcGcDiscoveryRsp response;
   if (!ecGc_) {

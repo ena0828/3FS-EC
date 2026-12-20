@@ -10,6 +10,7 @@
 #include "common/utils/Semaphore.h"
 #include "fbs/storage/EcGcControl.h"
 #include "fbs/storage/EcGcDiscovery.h"
+#include "fbs/storage/EcGcProbe.h"
 #include "storage/update/EcWorkerSession.h"
 
 namespace hf3fs::storage {
@@ -48,6 +49,13 @@ class EcGcExecutor final {
                                                        const std::function<Result<Void>()> &validateLoadedTarget);
   CoTryTask<Void> awaitDiscoveryRequest(const EcGcDiscoveryRequest &);
   Result<Void> validateDiscoveryRequest(const EcGcDiscoveryRequest &) const;
+  // A challenge discloses no target state. Observation retains the same
+  // session, admission budget and actual-target fences as legacy discovery.
+  Result<EcGcProbeChallenge> challengeProbe(const EcGcProbeRequest &);
+  Result<Void> validateProbe(const EcGcProbeConfirmation &);
+  Result<EcGcProbeObservation> observeProbe(const EcGcProbeConfirmation &,
+                                           std::shared_ptr<StorageTarget>,
+                                           const std::function<Result<Void>()> &validateLoadedTarget);
   Result<Void> stopAndJoin();
   uint32_t activeRequests() const { return active_.load(); }
 
@@ -62,6 +70,7 @@ class EcGcExecutor final {
   Clock clock_;
   ReadOnly readOnly_;
   Uuid bootNonce_ = Uuid::random();
+  EcGcProbeRuntime probe_;
   BoundedQueue<Job *> queue_{kCapacity};
   Semaphore budget_{kCapacity, kCapacity};
   std::shared_ptr<EcWorkerSessions> sessions_ = std::make_shared<EcWorkerSessions>();
