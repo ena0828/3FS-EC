@@ -123,8 +123,8 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(ec_allow_unauthorized_storage_for_tests, false);
   CONFIG_ITEM(ec_capability_key_file, Path{});
   CONFIG_ITEM(ec_grant_ttl_seconds, uint64_t{300});
-  // Flat writes and repairs, and both file repair layouts including verification.
-  // RMW retains its own worker contract.
+  // Flat writes and repairs, file repair, partial writes, truncate and
+  // publication verification. Legacy wall timing is an explicit opt-in.
   CONFIG_ITEM(ec_v2_stage_legacy_timing, false);
   CONFIG_OBJ_ARRAY(ec_targets, EcTargetConfig, 13, [](auto &) { return 0ul; });
   CONFIG_ITEM(ec_max_verifying_stripes, 1u, ConfigCheckers::checkPositive);

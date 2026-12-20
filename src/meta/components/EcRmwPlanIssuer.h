@@ -42,8 +42,8 @@ class EcRmwPlanIssuer final {
     Uuid authority = Uuid::zero();
     uint64_t ttlSeconds = 60;
     std::function<uint64_t()> now;
-    // Set by Meta for file repairs. A failed RPC never falls back to
-    // wall-clock issuance. Other operations retain their own worker policy.
+    // Set by Meta for file repairs, RMW and verification. An unavailable
+    // receiver never causes a fallback to wall-clock authorization.
     std::shared_ptr<storage::client::StorageClient> sharedClockClient{};
   };
   static Result<std::shared_ptr<EcRmwPlanIssuer>> create(Config,
@@ -53,6 +53,8 @@ class EcRmwPlanIssuer final {
   // Owns a fresh transaction, including W2 session/parent/child and source-pin
   // issuance conflict writes. No signing occurs after MaybeCommitted/error.
   CoTryTask<EcRmwIssuedExecution> issue(EcObjectRef, EcOwner, Uuid child) const;
+  CoTryTask<EcRmwIssuedExecution> issueWorker(const EcFileExecutionObservation &, EcObjectRef, EcOwner,
+                                             Uuid child, storage::client::EcRequestControl) const;
   CoTryTask<EcSharedRepairAccess> issueSharedRepair(EcObjectRef, EcOwner, Uuid child,
                                                    std::array<EcRepairLayoutProposal, 2>,
                                                    storage::client::EcRequestControl = {}) const;
@@ -62,7 +64,8 @@ class EcRmwPlanIssuer final {
                                        EcOwner,
                                        Uuid child,
                                        storage::EcRmwGrant,
-                                       storage::EcRmwComputedCommitment) const;
+                                       storage::EcRmwComputedCommitment,
+                                       storage::client::EcRequestControl = {}) const;
 
  private:
   friend class MetaOperator;
@@ -92,7 +95,8 @@ class EcRmwPlanIssuer final {
         db_(std::move(db)),
         rmw_(std::move(rmw)),
         data_(std::move(data)) {}
-  Result<EcRmwIssuedExecution> sign(EcFileExecutionObservation, uint16_t directMask = 0) const;
+  Result<EcRmwIssuedExecution> sign(EcFileExecutionObservation, uint16_t directMask = 0,
+                                   const EcReceiverClocks * = nullptr) const;
   Result<Void> signTargets(EcRmwIssuedExecution &, const EcFileExecutionObservation &, uint16_t directMask,
                            uint16_t rights, uint64_t now, const EcReceiverClocks *) const;
   Result<storage::EcCapabilityV2> dataGrant(const storage::EcRepairFragment &,

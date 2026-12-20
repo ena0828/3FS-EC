@@ -350,13 +350,13 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     // parent/session/source state before creating any candidate reservation.
     // A fenced child with no ECFE remains recoverable by the existing cleanup
     // path. The issuer is reached only after this reservation commit succeeds.
-    auto reserved = co_await transaction<Void>(*kvEngine_, [&](Tx &txn) -> CoTryTask<Void> {
-      auto execution = co_await EcFileExecutionCatalog::reserveExecution(txn, owner, req.object, req.child, *pool, 0);
-      CO_RETURN_ON_ERROR(execution);
-      co_return Void{};
+    auto reserved = co_await transaction<EcFileExecutionObservation>(*kvEngine_, [&](Tx &txn) {
+      return EcFileExecutionCatalog::reserveExecution(txn, owner, req.object, req.child, *pool, 0);
     });
     CO_RETURN_ON_ERROR(reserved);
-    auto issued = co_await ecRmwIssuer_->issue(req.object, owner, req.child);
+    auto sampling = control;
+    sampling.cancellation = co_await folly::coro::co_current_cancellation_token;
+    auto issued = co_await ecRmwIssuer_->issueWorker(*reserved, req.object, owner, req.child, std::move(sampling));
     CO_RETURN_ON_ERROR(issued);
     const auto &p = issued->observed.plan->input();
     const auto &worker = issued->observed.record.candidates[p.workerIndex].endpoint;
@@ -365,8 +365,8 @@ CoTryTask<EcFilePwriteRsp> MetaOperator::advanceEcFilePwrite(AdvanceEcFilePwrite
     storage::EcRmwInstallReq install;
     install.plan.input = p;
     install.grant = issued->install;
-    install.reads = issued->reads;
-    install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
+    if (issued->reads) install.reads.emplace(std::move(*issued->reads));
+    if (issued->install.claims.version == 1) install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
     auto installed = co_await ecRmwTransport_->install(*address, std::move(install), control);
     CO_RETURN_ON_ERROR(installed);
     if (installed->planId != p.planId || installed->planDigest != issued->observed.plan->digest() ||

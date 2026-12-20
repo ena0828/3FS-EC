@@ -3,10 +3,11 @@
 #include <chrono>
 
 #include "fbs/storage/EcAuthorizedV2.h"
+#include "fbs/storage/EcReadSources.h"
 #include "storage/ec_rmw/EcRmwWire.h"
 
-// Exactly twelve valid source credentials, present only for a Data plan. A
-// Zero install omits the optional array instead of encoding twelve nil grants.
+// Full arrays, including bound outputs, always require twelve valid grants.
+// Only EcReadSources can encode omissions on a degraded Data install.
 template <>
 struct hf3fs::serde::SerdeMethod<std::array<hf3fs::storage::EcCapabilityV2, 12>> {
   using Values = std::array<storage::EcCapabilityV2, 12>;
@@ -35,8 +36,9 @@ namespace hf3fs::storage {
 struct EcRmwInstallReq {
   SERDE_STRUCT_FIELD(plan, EcRmwPlanWire{});
   SERDE_STRUCT_FIELD(grant, EcRmwGrant{});
-  SERDE_STRUCT_FIELD(reads, (std::optional<std::array<EcCapabilityV2, 12>>{}));
-  // Server derives a finite local deadline and fresh grant expiry checks.
+  SERDE_STRUCT_FIELD(reads, (std::optional<EcReadSources>{}));
+  // Must be zero for receiver grants. The signed worker window already
+  // supplies the exact local limit. Zero source plans omit reads entirely.
   SERDE_STRUCT_FIELD(deadlineUnixMillis, uint64_t{});
 };
 struct EcRmwPutReq {

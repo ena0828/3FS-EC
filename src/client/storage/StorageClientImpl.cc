@@ -41,11 +41,41 @@ std::chrono::steady_clock::duration ecTimeLeft(const EcRequestControl &control) 
   const auto now = steady_clock::now();
   if (control.deadline <= now) return steady_clock::duration::zero();
   const auto left = control.deadline - now;
-  if (!control.helperBootDeadlineMicros) return left;
-  const auto boot = ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros);
+  if (!control.helperBootDeadlineMicros)
+    return control.workerReceiver ? steady_clock::duration::zero() : left;
+  uint64_t boot = 0;
+  if (control.workerReceiver) {
+    if (control.workerWindow) return steady_clock::duration::zero();
+    const auto sampled = control.workerReceiver->observe(ecHelperBootMicros);
+    if (sampled && *sampled < *control.helperBootDeadlineMicros)
+      boot = *control.helperBootDeadlineMicros - *sampled - 1;
+  } else {
+    boot = ecHelperClockRemainingMicros(*control.helperBootDeadlineMicros);
+  }
   // Bound the unsigned value before converting to the clock's signed ticks.
   if (boot > static_cast<uint64_t>(duration_cast<microseconds>(left).count())) return left;
   return duration_cast<steady_clock::duration>(microseconds(boot));
+}
+
+// The local worker fence is not a general client credential. Only the six
+// D3 data operations used by RMW may carry it, never a clock sample, helper
+// request or a different read protocol. The target still authenticates its D3.
+template <typename Req>
+Result<Void> checkEcWorkerReceiver(const Req &request, const EcRequestControl &control) {
+  constexpr bool data = std::is_same_v<Req, EcReadBlockV2Req> || std::is_same_v<Req, EcBeginStageV2Req> ||
+                        std::is_same_v<Req, EcAppendStageV2Req> || std::is_same_v<Req, EcQueryStageV2Req> ||
+                        std::is_same_v<Req, EcReconcileStageV2Req> || std::is_same_v<Req, EcSealStageV2Req>;
+  if constexpr (data) {
+    if (request.grant.claims.version != kEcGrantVersionV2 && control.workerWindow)
+      return makeError(StatusCode::kInvalidArg, "receiver data grants cannot use a legacy worker window");
+  }
+  if (!control.workerReceiver) return Void{};
+  if (control.workerWindow || !control.helperBootDeadlineMicros)
+    return makeError(StatusCode::kInvalidArg, "receiver worker requires an exclusive local boot deadline");
+  if constexpr (data) {
+    if (request.grant.claims.version == kEcReceiverGrantVersion) return Void{};
+  }
+  return makeError(StatusCode::kInvalidArg, "receiver worker fence requires a D3 data operation");
 }
 
 Result<Duration> ecHelperTimeLeft(const EcRequestControl &control) {
@@ -1067,6 +1097,7 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
   const auto &address = *selectedAddress;
   serde::Timestamp timestamp;
   if (const auto *control = requestCtx.ecControl) {
+    CO_RETURN_ON_ERROR(checkEcWorkerReceiver(request, *control));
     const auto left = ecTimeLeft(*control);
     if (left <= left.zero()) co_return makeError(StorageClientCode::kTimeout);
     if (control->cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
@@ -1075,6 +1106,14 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
     if (requestCtx.requestTimeout <= Duration::zero()) co_return makeError(StorageClientCode::kTimeout);
     options.timeout = requestCtx.requestTimeout;
     options.firstWrite = std::make_shared<EcQueuedSend>(*control, requestCtx.legacyEcDeadline);
+    if (control->workerReceiver) {
+      auto remaining = options.firstWrite->remaining();
+      if (!remaining) {
+        auto error = std::move(remaining.error());
+        co_return makeError(error.code() == RPCCode::kTimeout ? error.convert(StorageClientCode::kTimeout) : error);
+      }
+      options.timeout = std::min(*options.timeout, *remaining);
+    }
     // A matching activation refusal cleared the previous dispatch. Refuse
     // locally before marking a second attempt as potentially durable.
     if (control->workerWindow && !control->workerWindow->active()) co_return makeError(StatusCode::kAuthenticationFail);
@@ -3281,6 +3320,7 @@ CoTryTask<Response> StorageClientImpl::boundedStageRequestV2(const WireReq &requ
                                 : EcRequestControl{scopeControlDeadline(std::chrono::steady_clock::time_point::max()),
                                                    {},
                                                    EcTransportPolicy::Automatic};
+  CO_RETURN_ON_ERROR(checkEcWorkerReceiver(request, control));
   const auto now = std::chrono::steady_clock::now();
   if (control.deadline <= now) co_return makeError(StorageClientCode::kTimeout);
   if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
@@ -3446,7 +3486,8 @@ CoTryTask<EcStageClockSample> StorageClientImpl::sampleEcStageClockOwned(EcStage
   CO_RETURN_ON_ERROR(check());
   if (!isExplicitEcTransportPolicy(control.transport))
     co_return makeError(StatusCode::kNotImplemented, "stage clock sampling requires an explicit transport");
-  if (control.workerWindow || control.deadline - std::chrono::steady_clock::now() > std::chrono::hours(1))
+  if (control.workerWindow || control.workerReceiver ||
+      control.deadline - std::chrono::steady_clock::now() > std::chrono::hours(1))
     co_return makeError(StatusCode::kInvalidArg, "stage clock sampling requires its own finite control");
   if (!clientStarted_) co_return makeError(StorageClientCode::kNotInitialized);
   CO_RETURN_ON_ERROR(validateEcStageClockRequest(request));

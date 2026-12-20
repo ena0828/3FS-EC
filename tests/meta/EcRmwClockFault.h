@@ -3,6 +3,7 @@
 #include <chrono>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,8 @@ struct EcRmwClockFault {
   }
   uint64_t now(bool dataPlane = false) {
     std::lock_guard lock(mutex);
+    ++wallSamples;
+    if (rejectWall) throw std::runtime_error("receiver RMW must not sample the legacy authorization clock");
     if (!dataPlane && drainRound && drainRound->issued) return drainRound->reading;
     const auto sampled = Steady::now();
     if (dataPlane && sampled >= until && sampled < dataUntil) ++lateDataSamples;
@@ -44,21 +47,33 @@ struct EcRmwClockFault {
   void installStarted(const storage::EcRmwInstallReq &req) {
     std::lock_guard lock(mutex);
     // The service records receipt before entering the production handler.
-    installArrivalMillis = wallMillis();
+    installArrivalMillis = req.grant.claims.version == storage::kEcRmwReceiverVersion ? 0 : wallMillis();
     firstInstallWallSecond = 0;
     ++installs;
     earlySamples = 0;
     captured = req;
+    installations.push_back(req);
     installIssued = req.grant.claims.issuedAtSeconds;
     if (req.reads) dataInstalls++;
-    setLocked(installMode, installIssued);
+    if (req.grant.claims.version == storage::kEcRmwReceiverVersion) {
+      // A zero wall field is not an early legacy tick. Do not underflow it
+      // or make the independent control service inherit a synthetic delay.
+      until = {};
+      dataUntil = {};
+    } else {
+      setLocked(installMode, installIssued);
+    }
   }
-  void outputBound(uint64_t issued) {
+  void outputBound(const storage::EcRmwGrant &execution, const storage::EcRmwComputedCommitment &computed,
+                   status_code_t status, const std::array<storage::EcCapabilityV2, 12> *writes) {
     std::lock_guard lock(mutex);
+    bindings.push_back({execution, computed, status, writes ? std::make_optional(*writes) : std::nullopt});
+    if (!writes) return;
     ++binds;
-    bindIssued = issued;
+    bindIssued = writes->front().claims.issuedAtSeconds;
     boundAt = Steady::now();
-    if (bindMode != Mode::Normal) setLocked(bindMode, issued);
+    if (execution.claims.version == storage::kEcRmwReceiverVersion) return;
+    if (bindMode != Mode::Normal) setLocked(bindMode, bindIssued);
     if (bindMode == Mode::CatchUp && dataDelay) dataUntil = boundAt + *dataDelay;
   }
   void observeControl(const storage::EcScopeControlRequest &request) {
@@ -119,6 +134,16 @@ struct EcRmwClockFault {
   uint64_t pendingInflight = 0;
   uint64_t reading = 0, installIssued = 0, bindIssued = 0;
   size_t installs = 0, dataInstalls = 0, binds = 0, begins = 0;
+  bool rejectWall = false;
+  size_t wallSamples = 0;
+  struct Binding {
+    storage::EcRmwGrant execution;
+    storage::EcRmwComputedCommitment computed;
+    status_code_t status;
+    std::optional<std::array<storage::EcCapabilityV2, 12>> writes;
+  };
+  std::vector<storage::EcRmwInstallReq> installations;
+  std::vector<Binding> bindings;
   Uuid revokeScope = Uuid::zero();
   storage::TargetId revokeTarget{};
   struct DrainRound {

@@ -418,12 +418,10 @@ Result<Void> VerifiedEcGrantV2::checkLifetime(EcGrantTime time) const {
   return checkTime(claims_, time);
 }
 
-Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
-                                          const EcCapabilityV2 &grant,
-                                          const EcGrantBindingV2 &expected,
-                                          EcGrantRightV2 requiredRight,
-                                          EcGrantTime time,
-                                          uint64_t maxTtlSeconds) {
+namespace {
+Result<Void> authenticateBinding(const EcCapabilityKey &key, const EcCapabilityV2 &grant,
+                                 const EcGrantBindingV2 &expected, EcGrantRightV2 requiredRight,
+                                 uint64_t maxTtlSeconds) {
   RETURN_ON_ERROR(validateClaims(grant.claims, maxTtlSeconds));
   RETURN_ON_ERROR(validateBinding(expected));
   if (!oneRight(requiredRight))
@@ -444,6 +442,28 @@ Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
   } else {
     RETURN_ON_ERROR(authenticate(ec_authorization_v2_detail::encodeClaims));
   }
+  return Void{};
+}
+}  // namespace
+
+Result<Void> authenticateEcRmwData(const EcCapabilityKey &key, const EcCapabilityV2 &grant,
+                                   const EcGrantBindingV2 &expected) {
+  const bool source = expected.scopeKind == EcGrantScope::ReadPin;
+  if ((!source && expected.scopeKind != EcGrantScope::WriteOperation) ||
+      grant.claims.version != kEcReceiverGrantVersion ||
+      grant.claims.rights != (source ? uint16_t(EcGrantRightV2::ReadBlock) : kEcGrantAllRightsV2))
+    return makeError(StatusCode::kAuthenticationFail);
+  return authenticateBinding(key, grant, expected, source ? EcGrantRightV2::ReadBlock : EcGrantRightV2::Begin,
+                             kEcGrantMaxTtlSeconds);
+}
+
+Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
+                                          const EcCapabilityV2 &grant,
+                                          const EcGrantBindingV2 &expected,
+                                          EcGrantRightV2 requiredRight,
+                                          EcGrantTime time,
+                                          uint64_t maxTtlSeconds) {
+  RETURN_ON_ERROR(authenticateBinding(key, grant, expected, requiredRight, maxTtlSeconds));
   RETURN_ON_ERROR(checkTime(grant.claims, time));
   return VerifiedEcGrantV2(grant.claims, requiredRight);
 }

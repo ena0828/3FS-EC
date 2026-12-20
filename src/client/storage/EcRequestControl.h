@@ -2,9 +2,14 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include "common/utils/Coroutine.h"
+
+namespace hf3fs::storage {
+class EcReceiverClockFence;
+}
 
 namespace hf3fs::storage::client {
 
@@ -37,6 +42,11 @@ struct EcRequestControl {
   // The native pipeline supplies its fixed origin across every helper block.
   std::optional<uint64_t> helperBootDeadlineMicros{};
   std::optional<EcWorkerWindow> workerWindow{};
+  // Only an executing receiver-clock RMW worker supplies this fence, paired
+  // with its own helperBootDeadlineMicros. It never names the remote target's
+  // clock and must not coexist with the legacy wall-clock workerWindow.
+  // Queued writes retain this small state, not the worker/service or a callback.
+  std::shared_ptr<EcReceiverClockFence> workerReceiver{};
 };
 
 // Automatic is a legacy routing policy, never an implicit controlled-EC fallback.

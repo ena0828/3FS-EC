@@ -4,6 +4,7 @@
 class TestEcFileNativeWrite : public TestEcV2NativeLifecycle {
  protected:
   bool enableFileRmw() const override { return true; }
+  void exerciseTruncateRecovery(bool receiver);
   Result<QueryEcFileOutputReq> fileOutputRequest(const EcFileOutputIdentity &identity) {
     auto tx = kv_->createReadWriteTransaction();
     core::UserStore store;

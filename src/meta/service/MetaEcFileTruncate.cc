@@ -281,7 +281,9 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
     bool completed = true;
     if (execution->record.state == EcFileExecutionState::Reserved ||
         execution->record.state == EcFileExecutionState::Bound) {
-      auto issued = co_await ecRmwIssuer_->issue(i.object, owner, i.child);
+      auto sampling = control;
+      sampling.cancellation = co_await folly::coro::co_current_cancellation_token;
+      auto issued = co_await ecRmwIssuer_->issueWorker(*execution, i.object, owner, i.child, std::move(sampling));
       CO_RETURN_ON_ERROR(issued);
       const auto &plan = issued->observed.plan->input();
       if (plan.action != storage::EcRmwAction::TruncateTail || plan.parentId != i.operation ||
@@ -294,8 +296,9 @@ CoTryTask<EcFileTruncateRsp> MetaOperator::advanceEcFileTruncate(AdvanceEcFileTr
       storage::EcRmwInstallReq install;
       install.plan.input = plan;
       install.grant = issued->install;
-      install.reads = issued->reads;
-      install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
+      if (issued->reads) install.reads.emplace(std::move(*issued->reads));
+      if (issued->install.claims.version == 1)
+        install.deadlineUnixMillis = issued->install.claims.expiresAtSeconds * 1000;
       auto installed = co_await ecRmwTransport_->install(*address, std::move(install), control);
       CO_RETURN_ON_ERROR(installed);
       const auto validProgress = [&](const storage::EcRmwStatus &reply, uint8_t minimumState) {

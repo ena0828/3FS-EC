@@ -244,3 +244,5 @@ TEST(TestEcTransportPolicy, LegacyAutomaticAndChunkRoutesKeepTheirOriginalPrefer
 
 }  // namespace
 }  // namespace hf3fs::storage::client::test
+
+#include "EcReceiverWorkerControlTests.inc"

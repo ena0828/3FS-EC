@@ -4,6 +4,7 @@ class TestEcRmwBindConflict : public TestEcFileNativeWrite {
  protected:
   using Fault = detail::EcRmwBindConflictFault;
   bool enableRmwBindConflictFault() const override { return true; }
+  bool enableRmwClockFault() const override { return true; }
   struct Attempt {
     AdvanceEcFilePwriteReq accepted;
     EcFileExecutionObservation before;
@@ -18,6 +19,11 @@ class TestEcRmwBindConflict : public TestEcFileNativeWrite {
         tx, EcOwner{user_.uid, metaClientId_.uuid}, accepted.object, accepted.child));
   }
   void runWorker(Fault::Mode mode, size_t count, Attempt &attempt) {
+    {
+      std::lock_guard lock(controlFault_.rmwClock->mutex);
+      controlFault_.rmwClock->wallSamples = 0;
+      controlFault_.rmwClock->rejectWall = true;
+    }
     auto open = request<OpenEcFileSessionReq>();
     open.createNew = true;
     open.path = PathAt(parent_, "bind-conflict");
@@ -97,6 +103,16 @@ class TestEcRmwBindConflict : public TestEcFileNativeWrite {
     EXPECT_FALSE(trace.overflow);
     EXPECT_EQ(trace.planDigest, attempt.before.record.planDigest);
     EXPECT_EQ(trace.contentSha256, attempt.expectedContent);
+    ASSERT_NO_FATAL_FAILURE(checkReceiverRmwTraffic(*controlFault_.rmwClock, attempt.accepted.child,
+                                                    storage::EcRmwSourceKind::Data));
+    {
+      std::lock_guard lock(controlFault_.rmwClock->mutex);
+      EXPECT_EQ(controlFault_.rmwClock->wallSamples, 0u);
+      ASSERT_FALSE(controlFault_.rmwClock->bindings.empty());
+      const auto &reply = controlFault_.rmwClock->bindings.back();
+      EXPECT_EQ(reply.status, attempt.metaStatus);
+      EXPECT_EQ(reply.writes.has_value(), attempt.metaStatus == StatusCode::kOK);
+    }
   }
   void closeOriginal(const Attempt &attempt) {
     auto cleanup = attempt.accepted;

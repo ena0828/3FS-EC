@@ -16,8 +16,30 @@ struct AuthorizationTestAccess {
   }
   static Result<EcRmwComputedCommitment> computed(const EcRmwKey &key,
                                                   const EcRmwPlan &plan,
-                                                  const EcRmwOutputCommitment &out) {
-    return EcRmwComputationAuthorization::sign(key, plan, out);
+                                                  const EcRmwOutputCommitment &out,
+                                                  const Uuid &executionGrantId = Uuid::zero()) {
+    return EcRmwComputationAuthorization::sign(key, plan, out, executionGrantId);
+  }
+  static Result<EcRmwGrant> sign(const EcRmwKey &key, EcRmwGrantClaims claims, EcGrantTime time) {
+    return EcRmwAuthorization::sign(key, std::move(claims), time);
+  }
+  static Result<Void> authenticateExecution(const EcRmwKey &key, const EcRmwGrant &grant,
+                                             std::shared_ptr<const EcRmwPlan> plan, const Uuid &authority) {
+    return EcRmwAuthorization::authenticateExecution(key, grant, std::move(plan), authority);
+  }
+  static Result<EcRmwGrant> receiverGrant(const EcRmwKey &key, const EcRmwPlan &plan,
+                                           EcDataWindow window, uint16_t rights = kEcRmwAllRights,
+                                           Uuid id = Uuid::from(93, 94)) {
+    EcRmwGrantClaims claims;
+    claims.version = kEcRmwReceiverVersion;
+    claims.rights = rights;
+    claims.authority = Uuid::from(91, 92);
+    claims.planDigest = plan.digest();
+    claims.worker = plan.worker();
+    claims.grantId = id;
+    claims.receiver = window;
+    return EcRmwAuthorization::sign(key, claims,
+                                    EcGrantTime::receiver(window.runtime, window.issuedBootMicros));
   }
   static Result<EcRmwGrant> grant(const EcRmwKey &key,
                                   const EcRmwPlan &plan,

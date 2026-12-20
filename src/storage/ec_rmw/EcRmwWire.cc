@@ -206,55 +206,94 @@ Result<EcRmwPlanWire> EcRmwWireCodec::plan(std::string_view bytes) {
   return v;
 }
 std::string EcRmwWireCodec::encode(const EcRmwGrant &v) {
-  Writer w;
-  w.out.reserve(kEcRmwGrantWireBytes);
   const auto &c = v.claims;
+  const bool receiver = c.version == kEcRmwReceiverVersion;
+  if ((receiver && (c.issuedAtSeconds || c.expiresAtSeconds)) ||
+      (!receiver && (c.version != 1 || c.receiver != EcDataWindow{}))) return {};
+  Writer w;
+  w.out.reserve(receiver ? kEcRmwReceiverGrantWireBytes : kEcRmwGrantWireBytes);
   w.n(c.version, 2);
   w.n(c.rights, 2);
   w.uuid(c.authority);
   w.hash(c.planDigest);
   w.endpoint(c.worker);
   w.uuid(c.grantId);
-  w.n(c.issuedAtSeconds, 8);
-  w.n(c.expiresAtSeconds, 8);
+  if (receiver) {
+    w.uuid(c.receiver.runtime);
+    w.n(c.receiver.issuedBootMicros, 8);
+    w.n(c.receiver.expiresBootMicros, 8);
+  } else {
+    w.n(c.issuedAtSeconds, 8);
+    w.n(c.expiresAtSeconds, 8);
+  }
   w.hash(v.signature_);
   return std::move(w.out);
 }
 Result<EcRmwGrant> EcRmwWireCodec::grant(std::string_view bytes) {
-  if (bytes.size() != kEcRmwGrantWireBytes) return makeError(StatusCode::kInvalidFormat);
+  const bool receiver = bytes.size() == kEcRmwReceiverGrantWireBytes;
+  if (!receiver && bytes.size() != kEcRmwGrantWireBytes) return makeError(StatusCode::kInvalidFormat);
   Reader r{bytes};
   EcRmwGrant v;
   auto &c = v.claims;
   c.version = r.n(2);
+  if (c.version != (receiver ? kEcRmwReceiverVersion : 1)) return makeError(StatusCode::kInvalidFormat);
   c.rights = r.n(2);
   c.authority = r.uuid();
   c.planDigest = r.hash();
   c.worker = r.endpoint();
   c.grantId = r.uuid();
-  c.issuedAtSeconds = r.n(8);
-  c.expiresAtSeconds = r.n(8);
+  if (receiver) {
+    c.receiver.runtime = r.uuid();
+    c.receiver.issuedBootMicros = r.n(8);
+    c.receiver.expiresBootMicros = r.n(8);
+  } else {
+    c.issuedAtSeconds = r.n(8);
+    c.expiresAtSeconds = r.n(8);
+  }
   v.signature_ = r.hash();
   if (r.cursor != bytes.size()) return makeError(StatusCode::kInvalidFormat);
   return v;
 }
 std::string EcRmwWireCodec::encode(const EcRmwComputedCommitment &v) {
+  const bool receiver = v.version == kEcRmwReceiverVersion;
+  if ((v.version != 1 && !receiver) || receiver == v.executionGrantId.is_nil()) return {};
   Writer w;
-  w.out.reserve(kEcRmwComputedWireBytes);
+  w.out.reserve(receiver ? kEcRmwReceiverComputedWireBytes : kEcRmwComputedWireBytes);
+  if (receiver) w.n(v.version, 2);
   w.hash(v.output.planDigest);
   w.hash(v.output.logicalSha256);
   for (const auto &d : v.output.descriptors) w.descriptor(d);
   w.endpoint(v.worker);
+  if (receiver) w.uuid(v.executionGrantId);
   w.hash(v.signature_);
   return std::move(w.out);
 }
 Result<EcRmwComputedCommitment> EcRmwWireCodec::computed(std::string_view bytes) {
-  if (bytes.size() != kEcRmwComputedWireBytes) return makeError(StatusCode::kInvalidFormat);
+  const bool receiver = bytes.size() == kEcRmwReceiverComputedWireBytes;
+  if (!receiver && bytes.size() != kEcRmwComputedWireBytes) return makeError(StatusCode::kInvalidFormat);
   Reader r{bytes};
   EcRmwComputedCommitment v;
+  if (receiver) {
+    v.version = r.n(2);
+    if (v.version != kEcRmwReceiverVersion) return makeError(StatusCode::kInvalidFormat);
+  }
   v.output.planDigest = r.hash();
   v.output.logicalSha256 = r.hash();
-  for (auto &d : v.output.descriptors) d = r.descriptor();
+  for (auto &d : v.output.descriptors) {
+    d = r.descriptor();
+    // V2 has an explicit prefix. In addition to its exact extent, require the
+    // fixed descriptor format so an old frame followed by eighteen bytes
+    // cannot be reinterpreted after shifting its fields by that prefix.
+    if (receiver && (d.version != 1 || d.codecId != 1 || d.matrixVersion != 1 ||
+                     d.dataShards != 10 || d.parityShards != 2 || d.fieldPolynomial != 0x11d ||
+                     d.blockBytes != kEcIntegrityBlockBytes))
+      return makeError(StatusCode::kInvalidFormat);
+  }
   v.worker = r.endpoint();
+  if (receiver) {
+    v.executionGrantId = r.uuid();
+    if (v.executionGrantId.is_nil()) return makeError(StatusCode::kInvalidFormat);
+  }
   v.signature_ = r.hash();
   if (r.cursor != bytes.size()) return makeError(StatusCode::kInvalidFormat);
   return v;

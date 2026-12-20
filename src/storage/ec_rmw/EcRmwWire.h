@@ -6,6 +6,8 @@ namespace hf3fs::storage {
 inline constexpr size_t kEcRmwPlanWireBytes = 11469;
 inline constexpr size_t kEcRmwGrantWireBytes = 164;
 inline constexpr size_t kEcRmwComputedWireBytes = 8520;
+inline constexpr size_t kEcRmwReceiverGrantWireBytes = kEcRmwGrantWireBytes + 16;
+inline constexpr size_t kEcRmwReceiverComputedWireBytes = kEcRmwComputedWireBytes + 18;
 struct EcRmwPlanWire {
   EcRmwPlanInput input;
 };

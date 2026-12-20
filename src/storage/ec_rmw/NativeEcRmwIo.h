@@ -6,10 +6,12 @@
 #include "EcRmwResources.h"
 #include "client/storage/EcRequestControl.h"
 #include "client/storage/StorageClient.h"
+#include "fbs/storage/EcReadSources.h"
 #include "storage/ec_scope/EcScope.h"
 
 namespace hf3fs::storage {
 class StorageTarget;
+class EcReadAuthorizationRuntime;
 // NativeEcRmwOutputBinder supplies real Meta52 transport, which rereads/commits the
 // immutable computed binding. It returns exact signed data credentials, not a
 // caller boolean claiming durability. It must never expose these to clients.
@@ -25,7 +27,7 @@ class NativeEcRmwIo final : public EcRmwIo {
   using Clock = std::function<uint64_t()>;
   using Route = std::function<Result<VersionedChainId>(const EcScopeEndpoint &)>;
   static Result<Void> validateSourceGrants(const EcRmwPlan &, const EcCapabilityKey &,
-                                           const std::array<EcCapabilityV2, 12> &, const Clock &);
+                                           const EcReadSources &, const Clock &, const EcRmwGrant *receiver = nullptr);
   // This is an internal runtime constructor, not a wire/Meta authorization
   // factory. freshLocalFence must check the actual map/route/target identity;
   // all captured owners outlive the job via the runtime's owned stop/join.
@@ -39,12 +41,13 @@ class NativeEcRmwIo final : public EcRmwIo {
                                                        EcScopeTicket,
                                                        std::shared_ptr<EcRmwJobLease>,
                                                        std::shared_ptr<client::StorageClient>,
-                                                       std::array<EcCapabilityV2, 12> internalReads,
+                                                       EcReadSources internalReads,
                                                        std::shared_ptr<EcRmwOutputBinder>,
                                                        Route,
                                                        Clock,
                                                        std::function<Result<Void>()> freshLocalFence,
-                                                       client::EcRequestControl);
+                                                       client::EcRequestControl,
+                                                       std::shared_ptr<EcReadAuthorizationRuntime> = {});
   const EcSha256 &planDigest() const noexcept { return plan_->digest(); }
   client::EcRequestControl::TransportPolicy transportPolicy() const noexcept { return control_.transport; }
   Result<Void> check() const override;
@@ -55,8 +58,8 @@ class NativeEcRmwIo final : public EcRmwIo {
  private:
   friend class EcRmwRuntime;
   NativeEcRmwIo() = default;
-  Result<Void> checkExecutionAt(uint64_t now) const;
-  Result<Void> checkInstallAt(uint64_t now) const;
+  Result<Void> checkExecutionAt(EcGrantTime now) const;
+  Result<Void> checkInstallAt(EcGrantTime now) const;
   Status preserve(uint8_t, Status);
   // Declared first so reservations remain until buffers, credentials, target,
   // ticket and owned transport references have been destroyed.
@@ -70,11 +73,13 @@ class NativeEcRmwIo final : public EcRmwIo {
   std::shared_ptr<StorageTarget> target_;
   std::optional<EcScopeTicket> ticket_;
   std::shared_ptr<client::StorageClient> client_;
-  std::array<EcCapabilityV2, 12> reads_;
+  EcReadSources reads_;
+  uint16_t present_ = 0;
   std::array<EcCapabilityV2, 12> writes_;
   std::shared_ptr<EcRmwOutputBinder> binder_;
   Route route_;
   Clock clock_;
+  std::shared_ptr<EcReadAuthorizationRuntime> receiver_;
   std::function<Result<Void>()> localFence_;
   client::EcRequestControl control_;
   std::optional<EcRmwOutputCommitment> bound_;

@@ -29,6 +29,7 @@ Result<std::shared_ptr<EcRmwPlanIssuer>> EcRmwPlanIssuer::create(Config c,
       new EcRmwPlanIssuer(std::move(c), std::move(db), std::move(rmw), std::move(data)));
 }
 CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issue(EcObjectRef object, EcOwner owner, Uuid child) const {
+  if (config_.sharedClockClient) co_return makeError(StatusCode::kTokenMismatch, "receiver projection required");
   auto raw = db_->createReadWriteTransaction();
   if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
   EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Rmw);
@@ -37,7 +38,6 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issue(EcObjectRef object, EcOwn
   std::optional<std::array<uint8_t, 10>> selected;
   uint16_t directMask = 0;
   if (observed->record.ownerKind == EcFileExecutionOwner::Repair) {
-    if (config_.sharedClockClient) co_return makeError(StatusCode::kTokenMismatch, "use bound repair issuance");
     auto repair = co_await EcFileRepairCatalog::byChild(txn, owner, object, child);
     CO_RETURN_ON_ERROR(repair);
     selected = repair->intent.selection.sourceOrder;
@@ -65,11 +65,82 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issue(EcObjectRef object, EcOwn
   }
   co_return std::move(*result);
 }
+CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issueWorker(
+    const EcFileExecutionObservation &prior, EcObjectRef object, EcOwner owner, Uuid child,
+    storage::client::EcRequestControl control) const {
+  if (!prior.plan || prior.record.ownerKind == EcFileExecutionOwner::Repair ||
+      prior.record.child.intent.object != object || prior.record.child.intent.child != child ||
+      prior.record.child.owner.uid != owner.uid || prior.record.child.owner.client != owner.client)
+    co_return makeError(StatusCode::kTokenMismatch);
+  if (!config_.sharedClockClient) co_return co_await issue(object, owner, child);
+  if (prior.record.drain || (prior.record.state != EcFileExecutionState::Reserved &&
+                             prior.record.state != EcFileExecutionState::Bound))
+    co_return makeError(StatusCode::kTokenStale);
+  const auto &p = prior.plan->input();
+  const auto worker = prior.plan->worker().nodeId;
+  const auto sample = [&]() -> CoTryTask<EcReceiverClocks> {
+    if (p.sourceKind == EcRmwSourceKind::Zero) {
+      std::set<storage::NodeId> nodes{worker};
+      co_return co_await EcReceiverClocks::collect(*config_.sharedClockClient, *data_, std::move(nodes),
+                                                   config_.ttlSeconds, control);
+    }
+    EcReceiverClocks::SourceNodes old;
+    for (size_t i = 0; i < old.size(); ++i) old[i] = p.sources[i].endpoint.nodeId;
+    co_return co_await EcReceiverClocks::collectWorker(*config_.sharedClockClient, *data_, worker, old,
+                                                       config_.ttlSeconds, control);
+  };
+  auto clocks = co_await sample();
+  CO_RETURN_ON_ERROR(clocks);
+  auto raw = db_->createReadWriteTransaction();
+  if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+  EcFileTreeTxnBudget txn(*raw, EcFileTreeTxnBudget::Profile::Rmw);
+  auto current = co_await EcFileExecutionCatalog::reserveIssuance(txn, owner, object, child);
+  CO_RETURN_ON_ERROR(current);
+  if (!current->plan || current->plan->digest() != prior.plan->digest() ||
+      current->record.ownerKind != prior.record.ownerKind || current->record.drain)
+    co_return makeError(StatusCode::kTokenMismatch);
+  CO_RETURN_ON_ERROR(clocks->check());
+  CO_RETURN_ON_ERROR(co_await txn.commit());
+  CO_RETURN_ON_ERROR(clocks->check());
+  co_return sign(std::move(*current), 0, &*clocks);
+}
+
 CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::bind(EcObjectRef object,
                                                       EcOwner owner,
                                                       Uuid child,
                                                       EcRmwGrant execution,
-                                                      EcRmwComputedCommitment computed) const {
+                                                      EcRmwComputedCommitment computed,
+                                                      storage::client::EcRequestControl control) const {
+  std::optional<EcReceiverClocks> clocks;
+  std::optional<EcGrantTime> workerTime;
+  const auto grantId = config_.sharedClockClient ? execution.claims.grantId : Uuid::zero();
+  if (config_.sharedClockClient) {
+    std::set<storage::NodeId> nodes;
+    {
+      auto preview = db_->createReadWriteTransaction();
+      if (!preview) co_return makeError(StatusCode::kKVStoreNotFound);
+      EcFileTreeTxnBudget tx(*preview, EcFileTreeTxnBudget::Profile::Rmw);
+      auto view = co_await EcFileExecutionCatalog::get(tx, owner, object, child);
+      CO_RETURN_ON_ERROR(view);
+      if (!view->plan || view->record.ownerKind == EcFileExecutionOwner::Repair || !view->record.issuanceSequence)
+        co_return makeError(StatusCode::kTokenMismatch);
+      CO_RETURN_ON_ERROR(EcRmwAuthorization::authenticateExecution(*rmw_, execution, view->plan, config_.authority));
+      CO_RETURN_ON_ERROR(EcRmwComputationAuthorization::verify(*rmw_, view->plan, computed, grantId));
+      if (view->record.drain || (view->record.state != EcFileExecutionState::Reserved &&
+                                 view->record.state != EcFileExecutionState::Bound))
+        co_return makeError(StatusCode::kTokenStale);
+      for (const auto &target : view->plan->input().targets) nodes.insert(target.endpoint.nodeId);
+    }
+    // The worker is itself a target. Reuse its fresh nonce-bound sample
+    // to check the original execution window, even on a different Meta.
+    auto fresh = co_await EcReceiverClocks::collect(*config_.sharedClockClient, *data_, std::move(nodes),
+                                                   config_.ttlSeconds, std::move(control));
+    CO_RETURN_ON_ERROR(fresh);
+    clocks.emplace(std::move(*fresh));
+    auto instant = clocks->limitToWorker(execution.claims.worker.nodeId, execution.claims.receiver);
+    CO_RETURN_ON_ERROR(instant);
+    workerTime.emplace(*instant);
+  }
   // Only a definitively uncommitted conflict may replay this exact binding.
   // Each fresh transaction rechecks the live owner, plan, grant and issuance gate.
   constexpr size_t kMaxAttempts = 4;
@@ -85,13 +156,14 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::bind(EcObjectRef object,
                                               current->plan->worker(),
                                               config_.authority,
                                               EcRmwRight::Execute,
-                                              config_.now());
+                                              workerTime ? *workerTime : EcGrantTime(config_.now()));
     if (!allowed) co_return makeError(std::move(allowed.error()));
-    auto verified = EcRmwComputationAuthorization::verify(*rmw_, current->plan, computed);
+    auto verified = EcRmwComputationAuthorization::verify(*rmw_, current->plan, computed, grantId);
     if (!verified) co_return makeError(std::move(verified.error()));
     auto bound = co_await EcFileExecutionCatalog::bindOutput(txn, owner, object, child, *verified);
     if (!bound) co_return makeError(std::move(bound.error()));
     // bindOutput already performs the one ECFE/ECSP issuance increment.
+    if (clocks) CO_RETURN_ON_ERROR(clocks->check());
     auto committed = co_await txn.commit();
     if (!committed) {
       const auto code = committed.error().code();
@@ -99,7 +171,13 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::bind(EcObjectRef object,
       if (code == TransactionCode::kConflict && attempt < kMaxAttempts) continue;
       co_return makeError(std::move(committed.error()));
     }
-    co_return sign(std::move(*bound));
+    if (!clocks) co_return sign(std::move(*bound));
+    CO_RETURN_ON_ERROR(clocks->check());
+    EcRmwIssuedExecution issued;
+    CO_RETURN_ON_ERROR(signTargets(issued, *bound, 0, kEcGrantAllRightsV2, 0, &*clocks));
+    CO_RETURN_ON_ERROR(clocks->check());
+    issued.observed = std::move(*bound);
+    co_return issued;
   }
 }
 Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
@@ -319,8 +397,7 @@ Result<EcRmwIssuedExecution> EcRmwPlanIssuer::signFullRepair(
 CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issuePublication(
     const EcFileExecutionObservation &prior, EcObjectRef object, EcOwner owner, Uuid child,
     storage::client::EcRequestControl control) const {
-  if (!config_.sharedClockClient || prior.record.ownerKind != EcFileExecutionOwner::Repair)
-    co_return co_await issue(object, owner, child);
+  if (!config_.sharedClockClient) co_return co_await issue(object, owner, child);
   if (prior.record.state != EcFileExecutionState::Bound || !prior.record.allocations || !prior.plan ||
       prior.record.drain || prior.record.child.intent.object != object || prior.record.child.intent.child != child ||
       prior.record.child.owner.uid != owner.uid || prior.record.child.owner.client != owner.client)
@@ -353,12 +430,13 @@ CoTryTask<EcRmwIssuedExecution> EcRmwPlanIssuer::issuePublication(
   co_return issued;
 }
 
-Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation observation, uint16_t directMask) const {
+Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation observation, uint16_t directMask,
+                                                   const EcReceiverClocks *clocks) const {
   if (!observation.plan || observation.record.issuanceSequence == 0 ||
       (observation.record.state != EcFileExecutionState::Reserved &&
        observation.record.state != EcFileExecutionState::Bound))
     return makeError(StatusCode::kTokenStale);
-  const auto now = config_.now();
+  const auto now = clocks ? 0 : config_.now();
   if (now > std::numeric_limits<uint64_t>::max() - config_.ttlSeconds) return makeError(StatusCode::kInvalidArg);
   const auto &plan = *observation.plan;
   const auto &p = plan.input();
@@ -368,25 +446,42 @@ Result<EcRmwIssuedExecution> EcRmwPlanIssuer::sign(EcFileExecutionObservation ob
   c.planDigest = plan.digest();
   c.worker = plan.worker();
   c.grantId = Uuid::random();
-  c.issuedAtSeconds = now;
-  c.expiresAtSeconds = now + config_.ttlSeconds;
+  EcGrantTime instant(now);
+  if (clocks) {
+    const auto *sample = clocks->find(c.worker.nodeId);
+    if (!sample || sample->keyIdentity() != data_.get() || p.action == EcRmwAction::Repair || directMask)
+      return makeError(StatusCode::kTokenMismatch);
+    c.version = kEcRmwReceiverVersion;
+    c.receiver = sample->window();
+    instant = EcGrantTime::receiver(c.receiver.runtime, c.receiver.issuedBootMicros);
+  } else {
+    c.issuedAtSeconds = now;
+    c.expiresAtSeconds = now + config_.ttlSeconds;
+  }
   c.rights = kEcRmwAllRights;
-  CHECK_RESULT(internal, EcRmwAuthorization::sign(*rmw_, c, now));
+  CHECK_RESULT(internal, EcRmwAuthorization::sign(*rmw_, c, instant));
   issued.install = std::move(internal);
   c.rights = uint16_t(EcRmwRight::Upload) | uint16_t(EcRmwRight::Execute) | uint16_t(EcRmwRight::Observe);
   c.grantId = Uuid::random();
-  CHECK_RESULT(clientGrant, EcRmwAuthorization::sign(*rmw_, c, now));
+  CHECK_RESULT(clientGrant, EcRmwAuthorization::sign(*rmw_, c, instant));
   issued.client = std::move(clientGrant);
   if (p.sourceKind == EcRmwSourceKind::Data) {
     issued.reads.emplace();
+    size_t count = 0;
     for (size_t i = 0; i < 12; ++i) {
-      CHECK_RESULT(
-          grant,
-          dataGrant(p.sources[i], plan, EcGrantScope::ReadPin, p.sourcePin, uint16_t(EcGrantRightV2::ReadBlock), now));
+      if (clocks && !clocks->find(p.sources[i].endpoint.nodeId)) continue;
+      CHECK_RESULT(grant, dataGrant(p.sources[i], plan, EcGrantScope::ReadPin, p.sourcePin,
+                                    uint16_t(EcGrantRightV2::ReadBlock), now, clocks));
       (*issued.reads)[i] = std::move(grant);
+      ++count;
     }
+    if (count < 10) return makeError(StatusCode::kTokenMismatch);
   }
-  RETURN_ON_ERROR(signTargets(issued, observation, directMask, kEcGrantAllRightsV2, now, nullptr));
+  if (clocks) {
+    RETURN_ON_ERROR(clocks->check());
+  } else {
+    RETURN_ON_ERROR(signTargets(issued, observation, directMask, kEcGrantAllRightsV2, now, nullptr));
+  }
   issued.observed = std::move(observation);
   return issued;
 }

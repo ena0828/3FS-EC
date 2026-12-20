@@ -21,7 +21,8 @@ class EcQueuedSend final : public net::FirstWriteBudget {
       : deadline_(control.deadline),
         cancellation_(control.cancellation),
         boot_(control.helperBootDeadlineMicros),
-        worker_(control.workerWindow) {
+        worker_(control.workerWindow),
+        receiver_(control.workerReceiver) {
     if (legacy) legacy_ = *legacy;
   }
   EcQueuedSend(const EcHelperDeadline &budget, EcWorkerWindow worker,
@@ -42,6 +43,7 @@ class EcQueuedSend final : public net::FirstWriteBudget {
     using namespace std::chrono;
     const auto now = steady_clock::now();
     if (now >= deadline_) return makeError(RPCCode::kTimeout);
+    if (receiver_ && (worker_ || legacy_ || !boot_)) return makeError(StatusCode::kInvalidArg);
     auto left = Duration(deadline_ - now);
     if (receiver_) {
       const auto sample = receiver_->observe(ecHelperBootMicros);

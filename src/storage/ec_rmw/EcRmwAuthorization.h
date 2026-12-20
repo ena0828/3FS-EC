@@ -11,6 +11,8 @@ struct AuthorizationTestAccess;
 }
 enum class EcRmwRight : uint16_t { Install = 1, Upload = 2, Execute = 4, Observe = 8 };
 inline constexpr uint16_t kEcRmwAllRights = 15;
+inline constexpr uint16_t kEcRmwReceiverVersion = 2;
+inline constexpr uint64_t kEcRmwMaxTtlSeconds = 300;
 class EcRmwKey final {
  public:
   // The bootstrap caller supplies the identities of ALL other enabled roles,
@@ -39,6 +41,7 @@ struct EcRmwGrantClaims {
   Uuid grantId = Uuid::zero();
   uint64_t issuedAtSeconds = 0;
   uint64_t expiresAtSeconds = 0;
+  EcDataWindow receiver;
 };
 // Binary Serde is the fixed bounded EcRmwWire codec; readable output is redacted,
 // never a permissive reflection of this bearer.
@@ -74,13 +77,20 @@ class EcRmwAuthorization final {
                                           const EcScopeEndpoint &actualWorker,
                                           const Uuid &configuredAuthority,
                                           EcRmwRight,
-                                          uint64_t nowSeconds);
+                                          EcGrantTime time);
+  // Bounded shape and local clock only; not MAC, plan or admission evidence.
+  static Result<Void> checkLifetime(const EcRmwGrantClaims &, EcGrantTime);
 
  private:
   friend class hf3fs::meta::server::EcRmwPlanIssuer;
   friend struct ec_rmw_detail::AuthorizationTestAccess;
   // The sole production friend is the committed-plan Meta issuer, not a
   // generic client or Storage helper. Its fresh transaction must commit first.
-  static Result<EcRmwGrant> sign(const EcRmwKey &, EcRmwGrantClaims, uint64_t nowSeconds);
+  static Result<EcRmwGrant> sign(const EcRmwKey &, EcRmwGrantClaims, EcGrantTime);
+  // Preliminary authentication before obtaining a fresh receiver sample. This
+  // grants no time validity; the issuer must subsequently call verify.
+  static Result<Void> authenticateExecution(const EcRmwKey &, const EcRmwGrant &,
+                                             std::shared_ptr<const EcRmwPlan>, const Uuid &authority);
+  static Result<Void> authenticateSignature(const EcRmwKey &, const EcRmwGrant &);
 };
 }  // namespace hf3fs::storage

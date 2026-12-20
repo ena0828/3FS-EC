@@ -1,4 +1,5 @@
 #include "EcRmwRuntime.h"
+#include "EcRmwClock.h"
 
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Sleep.h>
@@ -10,9 +11,11 @@ namespace hf3fs::storage {
 Result<std::unique_ptr<EcRmwRuntime>> EcRmwRuntime::create(std::shared_ptr<const EcRmwKey> key,
                                                            Uuid authority,
                                                            flat::NodeId node,
-                                                           Clock clock) {
+                                                           Clock clock,
+                                                           std::shared_ptr<EcReadAuthorizationRuntime> receiver) {
   if (!key || authority.is_nil() || node == flat::NodeId{} || !clock) return makeError(StatusCode::kInvalidArg);
-  auto runtime = std::unique_ptr<EcRmwRuntime>(new EcRmwRuntime(std::move(key), authority, node, std::move(clock)));
+  auto runtime = std::unique_ptr<EcRmwRuntime>(
+      new EcRmwRuntime(std::move(key), authority, node, std::move(clock), std::move(receiver)));
   try {
     runtime->worker_ = std::thread([raw = runtime.get()] { raw->work(); });
   } catch (...) {
@@ -26,8 +29,10 @@ EcRmwRuntime::~EcRmwRuntime() {
   if (worker_.joinable()) std::terminate();
 }
 Result<VerifiedEcRmwPlan> EcRmwRuntime::verify(const Entry &entry, const EcRmwGrant &grant, EcRmwRight right) const {
-  if (entry.plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
-  return EcRmwAuthorization::verify(*key_, grant, entry.plan, entry.plan->worker(), authority_, right, clock_());
+  if (entry.plan->worker().nodeId != node_ || entry.installed.claims.version != grant.claims.version)
+    return makeError(StatusCode::kAuthenticationFail);
+  return EcRmwAuthorization::verify(*key_, grant, entry.plan, entry.plan->worker(), authority_, right,
+                                    ecRmwNow(grant, receiver_, clock_));
 }
 Result<EcRmwRuntime::Preparation> EcRmwRuntime::prepareInstall(std::shared_ptr<const EcRmwPlan> plan,
                                                               const EcRmwGrant &grant,
@@ -36,14 +41,14 @@ Result<EcRmwRuntime::Preparation> EcRmwRuntime::prepareInstall(std::shared_ptr<c
   if (!client::isExplicitEcTransportPolicy(transport)) return makeError(StatusCode::kInvalidArg);
   if (!plan || plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
   auto verified =
-      EcRmwAuthorization::verify(*key_, grant, plan, plan->worker(), authority_, EcRmwRight::Install, clock_());
+      EcRmwAuthorization::verify(*key_, grant, plan, plan->worker(), authority_, EcRmwRight::Install,
+                                 ecRmwNow(grant, receiver_, clock_));
   RETURN_ON_ERROR(verified);
   std::lock_guard lock(mutex_);
   if (closing_) return makeError(StorageClientCode::kResourceBusy);
-  const auto now = clock_();
+  const auto now = ecRmwNow(grant, receiver_, clock_);
   if (std::chrono::steady_clock::now() >= deadline) return makeError(StorageClientCode::kTimeout);
-  if (now < grant.claims.issuedAtSeconds || now >= grant.claims.expiresAtSeconds)
-    return makeError(StatusCode::kAuthenticationFail);
+  RETURN_ON_ERROR(EcRmwAuthorization::checkLifetime(grant.claims, now));
   if (installBinding_ && installBinding_->planId == plan->input().planId &&
       (installBinding_->digest != plan->digest() || installBinding_->transport != transport))
     return makeError(StatusCode::kTokenMismatch);
@@ -95,7 +100,8 @@ Result<Void> EcRmwRuntime::installInternal(std::shared_ptr<const EcRmwPlan> plan
     return makeError(StatusCode::kInvalidArg);
   if (plan->worker().nodeId != node_) return makeError(StatusCode::kAuthenticationFail);
   auto verified =
-      EcRmwAuthorization::verify(*key_, grant, plan, plan->worker(), authority_, EcRmwRight::Install, clock_());
+      EcRmwAuthorization::verify(*key_, grant, plan, plan->worker(), authority_, EcRmwRight::Install,
+                                 ecRmwNow(grant, receiver_, clock_));
   RETURN_ON_ERROR(verified);
   RETURN_ON_ERROR(io->check());
   std::lock_guard lock(mutex_);
@@ -133,11 +139,10 @@ Result<Void> EcRmwRuntime::installInternal(std::shared_ptr<const EcRmwPlan> plan
   entry->observation.planDigest = entry->plan->digest();
   if (native) {
     RETURN_ON_ERROR(native->check());
-    const auto now = clock_();
+    const auto now = ecRmwNow(grant, receiver_, clock_);
     RETURN_ON_ERROR(native->checkInstallAt(now));
     if (renewal && std::chrono::steady_clock::now() >= renewal->deadline) return makeError(StorageClientCode::kTimeout);
-    if (now < grant.claims.issuedAtSeconds || now >= grant.claims.expiresAtSeconds)
-      return makeError(StatusCode::kAuthenticationFail);
+    RETURN_ON_ERROR(EcRmwAuthorization::checkLifetime(grant.claims, now));
   }
   // Commit only after all checks and allocations. A malformed uploaded
   // block can only be detected by the final patch SHA. Keep the allocation,

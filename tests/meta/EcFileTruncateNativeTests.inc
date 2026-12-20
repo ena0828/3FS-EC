@@ -1,7 +1,20 @@
 // Extends the existing private-FDB/real-TCP W2 fixture. No metadata installer
 // test seam is used: source Data comes from actual W1/W2 service publication.
-TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectBytes) {
+void TestEcFileNativeWrite::exerciseTruncateRecovery(bool receiver) {
   using namespace hf3fs::client::ec;
+  if (receiver) {
+    ASSERT_TRUE(controlFault_.rmwClock);
+    std::lock_guard lock(controlFault_.rmwClock->mutex);
+    controlFault_.rmwClock->wallSamples = 0;
+    controlFault_.rmwClock->rejectWall = true;
+  }
+  auto restoreClock = folly::makeGuard([&] {
+    if (receiver) {
+      std::lock_guard lock(controlFault_.rmwClock->mutex);
+      EXPECT_EQ(controlFault_.rmwClock->wallSamples, 0u);
+      controlFault_.rmwClock->rejectWall = false;
+    }
+  });
   auto opening = request<OpenEcFileSessionReq>();
   opening.createNew = true;
   opening.path = PathAt(parent_, "native-truncate-file");
@@ -103,6 +116,9 @@ TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectByt
   ASSERT_TRUE(outputObservation->observation.allocations);
   EXPECT_EQ(outputObservation->observation.allocations->size(), 12);
   EXPECT_EQ(outputObservation->observation.identity.ownerKind, EcFileOutputOwner::TruncateTail);
+  if (receiver)
+    ASSERT_NO_FATAL_FAILURE(checkReceiverRmwTraffic(*controlFault_.rmwClock, run->intent.child,
+                                                    storage::EcRmwSourceKind::Data));
   EXPECT_EQ(serde::serialize(journal->record()), serde::serialize(*run));
   const auto published = *observed->observed->publishedRoot;
   auto replay = blockingWait(client->truncate(journal, deadline()));
@@ -204,6 +220,10 @@ TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectByt
   RecordProperty("coverage",
                  "private FDB + actual Meta56-59/W1 Data TruncateTail + lost committed reply + native tree read; not "
                  "crash/power-loss proof");
+}
+
+TEST_F(TestEcFileNativeWrite, TruncateTailLostReplyAndExtensionDoNotResurrectBytes) {
+  ASSERT_NO_FATAL_FAILURE(exerciseTruncateRecovery(false));
 }
 
 TEST_F(TestEcFileNativeWrite, TruncatePublicationSurvivesClosingLastUnlinkedSession) {

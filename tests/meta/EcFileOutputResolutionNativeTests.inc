@@ -171,6 +171,12 @@ class TestEcFileOutputResolution : public TestEcFileNativeWrite {
 class TestEcRmwMaximumTtl : public TestEcFileOutputResolution {
  protected:
   bool enableRmwClockFault() const override { return true; }
+  void SetUp() override {
+    TestEcFileOutputResolution::SetUp();
+    if (HasFatalFailure() || IsSkipped()) return;
+    metaConfig_.set_ec_v2_stage_legacy_timing(true);
+    ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+  }
 };
 
 TEST_F(TestEcRmwMaximumTtl, ExactExpirySurvivesAdjacentSecondAndFencesReplay) {
@@ -308,6 +314,10 @@ TEST_F(TestEcRmwMaximumTtl, ExactExpirySurvivesAdjacentSecondAndFencesReplay) {
 }
 
 TEST_F(TestEcFileOutputResolution, PublicationChecksLogicalBoundariesParityAndCanonicalPadding) {
+  // This fixture signs intentionally inconsistent computed outputs with its
+  // existing legacy test signer. It is not a receiver-worker execution proof.
+  metaConfig_.set_ec_v2_stage_legacy_timing(true);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
   // The fixture's worker signs its actual candidate. Every target is separately
   // bound, written and sealed, including the intentionally inconsistent cases.
   enum class Fault { None, Parity, Padding, Order };

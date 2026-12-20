@@ -1234,3 +1234,5 @@ TEST_F(TestEcFileTree, SharedReceiverCommitFailuresReturnNoAuthorityAndRecoverEx
     EXPECT_EQ(f.clock->calls, 2u);
   }
 }
+
+#include "EcWorkerIssuanceTests.inc"

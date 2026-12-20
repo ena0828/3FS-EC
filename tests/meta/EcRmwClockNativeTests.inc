@@ -2,6 +2,14 @@ class TestEcRmwGrantClock : public TestEcFileNativeWrite {
  protected:
   using Mode = detail::EcRmwClockFault::Mode;
   bool enableRmwClockFault() const override { return true; }
+  void SetUp() override {
+    TestEcFileNativeWrite::SetUp();
+    if (HasFatalFailure() || IsSkipped()) return;
+    // These cases deliberately exercise adjacent wall seconds and shortened
+    // Unix deadlines. Receiver grants have a separate native test group.
+    metaConfig_.set_ec_v2_stage_legacy_timing(true);
+    ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+  }
   void modes(Mode install, Mode bind) {
     auto &clock = *controlFault_.rmwClock;
     std::lock_guard lock(clock.mutex);

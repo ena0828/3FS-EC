@@ -6,6 +6,7 @@
 #include "client/storage/EcGrantActivation.h"
 #include "common/utils/SemaphoreGuard.h"
 #include "storage/ec_rmw/EcRmwActivation.h"
+#include "storage/ec_rmw/EcRmwClock.h"
 #include "storage/ec_rmw/NativeEcRmwOutputBinder.h"
 #include "storage/ec_scope/EcScopeLoadBudget.h"
 #include "storage/service/Components.h"
@@ -114,7 +115,8 @@ Result<Void> StorageOperator::initEcRmw() {
   auto closeTransport = folly::makeGuard([&] { transport->stopAndJoin(); });
   auto resources = EcRmwResources::create();
   auto runtime =
-      EcRmwRuntime::create(sharedKey, *authority, components_.appInfo.nodeId, [this] { return ecAuthorizationNow_(); });
+      EcRmwRuntime::create(sharedKey, *authority, components_.appInfo.nodeId,
+                           [this] { return ecAuthorizationNow_(); }, ecReadAuthorization_);
   RETURN_ON_ERROR(runtime);
   // No throwing operation follows the thread's transfer into application ownership.
   closeTransport.dismiss();
@@ -143,16 +145,30 @@ CoTryTask<EcRmwStatusRsp> StorageOperator::installEcRmw(const EcRmwInstallReq &w
     // Charge copying the owned request and scheduling the installer to
     // the same budget used for activation, admission and final replacement.
     const auto received = std::chrono::steady_clock::now();
-    const auto budget = installBudgetMillis(wire, rmwMillis());
-    if (!budget) {
-      out.result = makeError(StorageClientCode::kTimeout);
-      co_return out;
-    }
     client::EcRequestControl control;
     control.transport = transportType == net::Address::RDMA
                             ? client::EcRequestControl::TransportPolicy::RdmaOnly
                             : client::EcRequestControl::TransportPolicy::TcpOnly;
-    control.deadline = received + std::chrono::milliseconds(budget);
+    if (wire.grant.claims.version == kEcRmwReceiverVersion) {
+      const auto now = ecRmwNow(wire.grant, ecReadAuthorization_, ecAuthorizationNow_);
+      if (wire.deadlineUnixMillis || !ecReadAuthorization_ ||
+          ecReadAuthorization_->keyIdentity() != components_.getEcCapabilityKey() ||
+          !EcRmwAuthorization::checkLifetime(wire.grant.claims, now)) {
+        out.result = makeError(StatusCode::kAuthenticationFail);
+        co_return out;
+      }
+      const auto end = wire.grant.claims.receiver.expiresBootMicros;
+      control.deadline = received + std::chrono::microseconds(end - now.now - 1);
+      control.helperBootDeadlineMicros = end;
+      control.workerReceiver = ecReadAuthorization_->sendFence();
+    } else {
+      const auto budget = installBudgetMillis(wire, rmwMillis());
+      if (!budget) {
+        out.result = makeError(StorageClientCode::kTimeout);
+        co_return out;
+      }
+      control.deadline = received + std::chrono::milliseconds(budget);
+    }
     out.result = co_await folly::coro::co_withCancellation({}, installEcRmwOwned(wire, control, received));
   } catch (const std::bad_alloc &) {
     out.result = makeError(StatusCode::kNotEnoughMemory);
@@ -173,11 +189,22 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
     co_return makeError(StatusCode::kAuthenticationFail);
   EcRmwActivation activation;
   std::shared_ptr<EcWorkerSession> activationSession;
-  const auto sampled = ecAuthorizationNow_();
+  const bool receiver = req.grant.claims.version == kEcRmwReceiverVersion;
+  if (receiver) {
+    if (plan->worker().nodeId != components_.appInfo.nodeId || req.grant.claims.rights != kEcRmwAllRights)
+      co_return makeError(StatusCode::kAuthenticationFail);
+    CO_RETURN_ON_ERROR(EcRmwAuthorization::verify(*ecRmwKey_, req.grant, plan, plan->worker(), ecRmwAuthority_,
+                                                  EcRmwRight::Install,
+                                                  ecRmwNow(req.grant, ecReadAuthorization_, ecAuthorizationNow_)));
+    if (req.reads)
+      CO_RETURN_ON_ERROR(NativeEcRmwIo::validateSourceGrants(*plan, *components_.getEcCapabilityKey(), *req.reads,
+                                                             ecAuthorizationNow_, &req.grant));
+  }
+  const auto sampled = receiver ? 0 : ecAuthorizationNow_();
   const auto startsNext = [sampled](const auto &grant) {
     return client::nextGrantTick(grant.claims.issuedAtSeconds, sampled);
   };
-  if (plan->worker().nodeId == components_.appInfo.nodeId &&
+  if (!receiver && plan->worker().nodeId == components_.appInfo.nodeId &&
       (startsNext(req.grant) || (req.reads && std::any_of(req.reads->begin(), req.reads->end(), startsNext)))) {
     // Authenticated start times may reserve a short wait, never a worker or
     // scope ticket. The normal admission path below checks the real target.
@@ -237,7 +264,7 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
                                                actual,
                                                ecRmwAuthority_,
                                                EcRmwRight::Install,
-                                               ecAuthorizationNow_()));
+                                               ecRmwNow(grant, ecReadAuthorization_, ecAuthorizationNow_)));
     return Void{};
   };
   CO_RETURN_ON_ERROR(validate());
@@ -251,9 +278,14 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
   auto session = updateWorker_.acquireEcSession();
   CO_RETURN_ON_ERROR(session);
   const auto budget = activation.scopeBudget(config_.ec_scope_load_wait_ms(), received, control.deadline);
-  const auto expires = req.grant.claims.expiresAtSeconds;
-  EcAdmissionJob admission(binding, scope->first, *session, target->storageTarget, validate, [this, budget, expires] {
-    return budget.remaining(EcScopeLoadBudget::Clock::now(), expires, ecAuthorizationNow_());
+  EcAdmissionJob admission(binding, scope->first, *session, target->storageTarget, validate,
+                           [this, budget, grant = req.grant]() -> Result<uint32_t> {
+    const auto now = ecRmwNow(grant, ecReadAuthorization_, ecAuthorizationNow_);
+    RETURN_ON_ERROR(EcRmwAuthorization::checkLifetime(grant.claims, now));
+    if (now.isReceiver)
+      return budget.remainingReceiver(EcScopeLoadBudget::Clock::now(),
+                                      grant.claims.receiver.expiresBootMicros - now.now - 1);
+    return budget.remaining(EcScopeLoadBudget::Clock::now(), grant.claims.expiresAtSeconds, now.now);
   });
   co_await folly::coro::co_withCancellation({}, updateWorker_.enqueue(&admission));
   co_await folly::coro::co_withCancellation({}, admission.complete());
@@ -262,7 +294,8 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
   CO_RETURN_ON_ERROR(validate());
   // Keep the signed worker interval across target activation waits, limiter
   // queues and output binding. The target independently checks its own grant.
-  control.workerWindow = client::EcWorkerWindow{req.grant.claims.issuedAtSeconds, req.grant.claims.expiresAtSeconds};
+  if (!receiver)
+    control.workerWindow = client::EcWorkerWindow{req.grant.claims.issuedAtSeconds, req.grant.claims.expiresAtSeconds};
   auto mgmtd = ecRmwMgmtd_;
   auto binder = std::make_shared<NativeEcRmwOutputBinder>(
       ecRmwTransport_,
@@ -279,12 +312,13 @@ CoTryTask<EcRmwStatus> StorageOperator::installEcRmwOwned(EcRmwInstallReq req,
       std::move(*ticket),
       std::move(lease),
       ecRmwStorage_,
-      req.reads.value_or(std::array<EcCapabilityV2, 12>{}),
+      std::move(req.reads).value_or(EcReadSources{}),
       std::move(binder),
       [mgmtd](const EcScopeEndpoint &endpoint) { return rmwRoute(*mgmtd, endpoint); },
       [this] { return ecAuthorizationNow_(); },
       validate,
-      control);
+      control,
+      ecReadAuthorization_);
   CO_RETURN_ON_ERROR(io);
   CO_RETURN_ON_ERROR(ecRmw_->install(plan, req.grant, std::move(*io), prepare->renewal));
   co_return rmwStatus(ecRmw_->query(plan->input().planId, req.grant));

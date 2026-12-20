@@ -96,6 +96,10 @@ struct EcCapabilityV2 {
 };
 
 class VerifiedEcGrantV2;
+// A worker cannot read a remote Storage process's BOOTTIME. Check the
+// complete D3 MAC, descriptor, scope and exact RMW rights for forwarding
+// only. No VerifiedEcGrantV2 or local admission authority is produced.
+Result<Void> authenticateEcRmwData(const EcCapabilityKey &, const EcCapabilityV2 &, const EcGrantBindingV2 &);
 Result<VerifiedEcGrantV2> verifyEcGrantV2(const EcCapabilityKey &key,
                                           const EcCapabilityV2 &grant,
                                           const EcGrantBindingV2 &expected,

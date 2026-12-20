@@ -11,10 +11,16 @@ void hash(std::string &out, const EcSha256 &value) {
   out.append(reinterpret_cast<const char *>(value.data()), value.size());
 }
 Result<std::string> canonical(const EcRmwPlan &plan, const EcRmwComputedCommitment &value) {
-  if (value.output.planDigest != plan.digest() || value.output.logicalSha256 == EcSha256{} ||
+  if ((value.version != 1 && value.version != kEcRmwReceiverVersion) ||
+      (value.version == 1) != value.executionGrantId.is_nil() ||
+      value.output.planDigest != plan.digest() || value.output.logicalSha256 == EcSha256{} ||
       !ec_rmw_detail::sameEndpoint(value.worker, plan.worker()))
     return makeError(StatusCode::kAuthenticationFail);
-  std::string out = "3FS-RMW-COMPUTED-v1";
+  std::string out = value.version == kEcRmwReceiverVersion ? "3FS-RMW-COMPUTED-v2" : "3FS-RMW-COMPUTED-v1";
+  if (value.version == kEcRmwReceiverVersion) {
+    number(out, value.version, 2);
+    out.append(value.executionGrantId.asStringView());
+  }
   hash(out, value.output.planDigest);
   hash(out, value.output.logicalSha256);
   number(out, value.worker.nodeId.toUnderType(), 4);
@@ -33,8 +39,11 @@ Result<std::string> canonical(const EcRmwPlan &plan, const EcRmwComputedCommitme
 }  // namespace
 Result<EcRmwComputedCommitment> EcRmwComputationAuthorization::sign(const EcRmwKey &key,
                                                                     const EcRmwPlan &plan,
-                                                                    const EcRmwOutputCommitment &output) {
+                                                                    const EcRmwOutputCommitment &output,
+                                                                    const Uuid &executionGrantId) {
   EcRmwComputedCommitment value;
+  value.version = executionGrantId.is_nil() ? 1 : kEcRmwReceiverVersion;
+  value.executionGrantId = executionGrantId;
   value.output = output;
   value.worker = plan.worker();
   CHECK_RESULT(bytes, canonical(plan, value));
@@ -47,8 +56,12 @@ Result<EcRmwComputedCommitment> EcRmwComputationAuthorization::sign(const EcRmwK
 }
 Result<VerifiedEcRmwComputation> EcRmwComputationAuthorization::verify(const EcRmwKey &key,
                                                                        std::shared_ptr<const EcRmwPlan> plan,
-                                                                       const EcRmwComputedCommitment &value) {
+                                                                       const EcRmwComputedCommitment &value,
+                                                                       const Uuid &executionGrantId) {
   if (!plan) return makeError(StatusCode::kInvalidArg);
+  if (value.version != (executionGrantId.is_nil() ? 1 : kEcRmwReceiverVersion) ||
+      value.executionGrantId != executionGrantId)
+    return makeError(StatusCode::kAuthenticationFail, "RMW computation belongs to another execution grant");
   CHECK_RESULT(bytes, canonical(*plan, value));
   CHECK_RESULT(mac,
                ec_authorization_detail::Access::authenticate(

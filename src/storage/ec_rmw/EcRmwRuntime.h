@@ -35,7 +35,8 @@ class EcRmwRuntime final {
   static Result<std::unique_ptr<EcRmwRuntime>> create(std::shared_ptr<const EcRmwKey>,
                                                       Uuid authority,
                                                       flat::NodeId localNode,
-                                                      Clock);
+                                                      Clock,
+                                                      std::shared_ptr<EcReadAuthorizationRuntime> = {});
   ~EcRmwRuntime();
   // An upload with acknowledged blocks keeps its ticket and bytes until its
   // replacement is ready. The candidate shares only the job reservation.
@@ -87,11 +88,13 @@ class EcRmwRuntime final {
     // A retry can install a new Entry for the very same plan and credentials.
     std::weak_ptr<folly::CancellationSource> observer;
   };
-  EcRmwRuntime(std::shared_ptr<const EcRmwKey> key, Uuid authority, flat::NodeId node, Clock clock)
+  EcRmwRuntime(std::shared_ptr<const EcRmwKey> key, Uuid authority, flat::NodeId node, Clock clock,
+               std::shared_ptr<EcReadAuthorizationRuntime> receiver)
       : key_(std::move(key)),
         authority_(authority),
         node_(node),
-        clock_(std::move(clock)) {}
+        clock_(std::move(clock)),
+        receiver_(std::move(receiver)) {}
   Result<Void> installInternal(std::shared_ptr<const EcRmwPlan>, const EcRmwGrant &, std::shared_ptr<EcRmwIo>,
                                TransportPolicy = TransportPolicy::TcpOnly, const NativeEcRmwIo * = nullptr,
                                const std::shared_ptr<const Renewal> & = {});
@@ -102,6 +105,7 @@ class EcRmwRuntime final {
   Uuid authority_;
   flat::NodeId node_;
   Clock clock_;
+  std::shared_ptr<EcReadAuthorizationRuntime> receiver_;
   mutable std::mutex mutex_;
   std::mutex stopMutex_;
   std::condition_variable wake_;

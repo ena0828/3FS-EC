@@ -19,11 +19,17 @@ Result<Void> ready(const net::Address &a, const EcRequestControl &c, bool metaCo
   if (!matching ||
       c.deadline == std::chrono::steady_clock::time_point::max())
     return makeError(StatusCode::kInvalidArg);
+  if (c.workerReceiver && (!metaControl || c.workerWindow || !c.helperBootDeadlineMicros))
+    return makeError(StatusCode::kInvalidArg, "only worker Bind accepts an exclusive receiver clock fence");
   if (c.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
   const auto now = std::chrono::steady_clock::now();
   if (now >= c.deadline) return makeError(StorageClientCode::kTimeout);
   if (c.deadline - now > std::chrono::seconds(300))
     return makeError(StatusCode::kInvalidArg);
+  if (c.workerReceiver) {
+    auto remaining = EcQueuedSend(c).remaining();
+    RETURN_ON_ERROR(remaining);
+  }
   return Void{};
 }
 Status normalized(Status error, bool unknown) {

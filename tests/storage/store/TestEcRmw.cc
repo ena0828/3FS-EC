@@ -3,6 +3,8 @@
 #include <folly/experimental/coro/Baton.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <future>
+#include <limits>
+#include <openssl/hmac.h>
 #include <thread>
 
 #include "storage/ec_codec/EcCodec.h"
@@ -89,6 +91,341 @@ Result<EcRmwPlanInput> rmwDataInput(const repair_test::Data &old, std::string_vi
     p.targets[i].identity.allocation = Uuid::from(500 + i, 1);
   }
   return p;
+}
+
+// Independent fixed-field construction checks the historical wire bytes as
+// well as the new domains; it does not use EcRmwWireCodec or private MACs.
+struct RmwReferenceBytes {
+  std::string bytes;
+  void number(uint64_t value, size_t width) {
+    for (size_t n = width; n; --n) bytes.push_back(static_cast<char>(value >> ((n - 1) * 8)));
+  }
+  void uuid(const Uuid &value) { bytes.append(value.asStringView()); }
+  void hash(const EcSha256 &value) {
+    bytes.append(reinterpret_cast<const char *>(value.data()), value.size());
+  }
+  void endpoint(const EcScopeEndpoint &value) {
+    number(value.nodeId.toUnderType(), 4);
+    number(value.chainId.toUnderType(), 4);
+    number(value.targetId.toUnderType(), 8);
+    uuid(value.engineUuid);
+    uuid(value.targetIncarnation);
+  }
+  void descriptor(const EcIntegrityDescriptor &value) {
+    number(value.version, 2);
+    number(value.codecId, 2);
+    number(value.matrixVersion, 2);
+    number(value.dataShards, 2);
+    number(value.parityShards, 2);
+    number(value.fieldPolynomial, 2);
+    number(value.blockBytes, 4);
+    number(value.wholeLength, 4);
+    number(value.wholeCrc32c, 4);
+    number(value.blockCount, 2);
+    for (const auto &block : value.blocks) {
+      number(block.validLength, 4);
+      number(block.crc32c, 4);
+      hash(block.sha256);
+    }
+    hash(value.root);
+  }
+};
+Result<std::string> rmwReferenceMac(std::string_view bytes) {
+  std::array<uint8_t, 32> key{}, mac{};
+  for (size_t n = 0; n < key.size(); ++n) key[n] = static_cast<uint8_t>(n + 73);
+  unsigned int length = 0;
+  if (!HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), reinterpret_cast<const uint8_t *>(bytes.data()),
+            bytes.size(), mac.data(), &length) || length != mac.size())
+    return makeError(StatusCode::kInvalidArg);
+  return std::string(reinterpret_cast<const char *>(mac.data()), mac.size());
+}
+Result<std::string> rmwGrantReference(const EcRmwGrantClaims &c) {
+  RmwReferenceBytes fields;
+  fields.number(c.version, 2);
+  fields.number(c.rights, 2);
+  fields.uuid(c.authority);
+  fields.hash(c.planDigest);
+  fields.endpoint(c.worker);
+  fields.uuid(c.grantId);
+  const bool receiver = c.version == kEcRmwReceiverVersion;
+  if (receiver) {
+    fields.uuid(c.receiver.runtime);
+    fields.number(c.receiver.issuedBootMicros, 8);
+    fields.number(c.receiver.expiresBootMicros, 8);
+  } else {
+    fields.number(c.issuedAtSeconds, 8);
+    fields.number(c.expiresAtSeconds, 8);
+  }
+  CHECK_RESULT(mac, rmwReferenceMac(std::string(receiver ? "3FS-RMW-GRANT-v2" : "3FS-RMW-GRANT-v1") + fields.bytes));
+  return fields.bytes + mac;
+}
+Result<EcRmwOutputCommitment> rmwCommitment(const EcRmwPlan &plan, std::string_view logical) {
+  CHECK_RESULT(shards, EcCodec::encode(logical, plan.input().shardBytes));
+  EcRmwOutputCommitment output;
+  output.planDigest = plan.digest();
+  CHECK_RESULT(logicalSha, sha256(logical));
+  output.logicalSha256 = logicalSha;
+  for (size_t n = 0; n < output.descriptors.size(); ++n) {
+    CHECK_RESULT(descriptor, computeEcIntegrity(plan.input().targets[n].identity, shards[n]));
+    output.descriptors[n] = descriptor;
+  }
+  return output;
+}
+Result<std::string> rmwComputedReference(const EcRmwPlan &plan, const EcRmwComputedCommitment &value) {
+  const bool receiver = value.version == kEcRmwReceiverVersion;
+  RmwReferenceBytes wire, canonical;
+  canonical.bytes = receiver ? "3FS-RMW-COMPUTED-v2" : "3FS-RMW-COMPUTED-v1";
+  if (receiver) {
+    wire.number(value.version, 2);
+    canonical.number(value.version, 2);
+    canonical.uuid(value.executionGrantId);
+  }
+  wire.hash(value.output.planDigest);
+  wire.hash(value.output.logicalSha256);
+  canonical.hash(value.output.planDigest);
+  canonical.hash(value.output.logicalSha256);
+  canonical.endpoint(value.worker);
+  for (size_t n = 0; n < value.output.descriptors.size(); ++n) {
+    wire.descriptor(value.output.descriptors[n]);
+    CHECK_RESULT(digest, digestEcIntegrityV2(plan.input().targets[n].identity, value.output.descriptors[n]));
+    canonical.hash(digest);
+  }
+  wire.endpoint(value.worker);
+  if (receiver) wire.uuid(value.executionGrantId);
+  CHECK_RESULT(mac, rmwReferenceMac(canonical.bytes));
+  return wire.bytes + mac;
+}
+
+TEST(TestEcRmw, ReceiverGrantPreservesLegacyWireAndUsesOnlyItsLocalWindow) {
+  auto plan = EcRmwPlan::create(zeroPlan("receiver", 17));
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto legacy = AuthorizationTestAccess::grant(*key, **plan);
+  ASSERT_OK(legacy);
+  const EcDataWindow window{Uuid::from(159, 1), 1000, 1100};
+  auto receiver = AuthorizationTestAccess::receiverGrant(*key, **plan, window);
+  ASSERT_OK(receiver);
+  auto oldReference = rmwGrantReference(legacy->claims);
+  auto newReference = rmwGrantReference(receiver->claims);
+  ASSERT_OK(oldReference);
+  ASSERT_OK(newReference);
+  EXPECT_EQ(oldReference->size(), kEcRmwGrantWireBytes);
+  EXPECT_EQ(newReference->size(), kEcRmwReceiverGrantWireBytes);
+  EXPECT_EQ(EcRmwWireCodec::encode(*legacy), *oldReference);
+  EXPECT_EQ(EcRmwWireCodec::encode(*receiver), *newReference);
+  auto decoded = EcRmwWireCodec::grant(*newReference);
+  ASSERT_OK(decoded);
+  EXPECT_EQ(decoded->claims.receiver, window);
+  EXPECT_EQ(decoded->claims.issuedAtSeconds, 0u);
+  EXPECT_EQ(decoded->claims.expiresAtSeconds, 0u);
+  const auto verify = [&](const EcRmwGrant &value, EcRmwRight right, EcGrantTime now) {
+    return EcRmwAuthorization::verify(*key, value, *plan, (*plan)->worker(), value.claims.authority, right, now);
+  };
+  for (auto right : {EcRmwRight::Install, EcRmwRight::Upload, EcRmwRight::Execute, EcRmwRight::Observe}) {
+    ASSERT_OK(verify(*decoded, right, EcGrantTime::receiver(window.runtime, 1000)));
+    ASSERT_OK(verify(*decoded, right, EcGrantTime::receiver(window.runtime, 1099)));
+    EXPECT_FALSE(verify(*decoded, right, EcGrantTime::receiver(window.runtime, 999)));
+    EXPECT_FALSE(verify(*decoded, right, EcGrantTime::receiver(window.runtime, 1100)));
+    EXPECT_FALSE(verify(*decoded, right, EcGrantTime::receiver(Uuid::from(159, 2), 1000)));
+    EXPECT_FALSE(verify(*decoded, right, 1000));
+    ASSERT_OK(verify(*legacy, right, 1000));
+    EXPECT_FALSE(verify(*legacy, right, EcGrantTime::receiver(window.runtime, 1000)));
+    auto single = AuthorizationTestAccess::receiverGrant(*key, **plan, window, uint16_t(right));
+    ASSERT_OK(single);
+    for (auto required : {EcRmwRight::Install, EcRmwRight::Upload, EcRmwRight::Execute, EcRmwRight::Observe})
+      EXPECT_EQ(bool(verify(*single, required, EcGrantTime::receiver(window.runtime, 1000))), right == required);
+  }
+  EXPECT_FALSE(verify(*decoded, static_cast<EcRmwRight>(3), EcGrantTime::receiver(window.runtime, 1000)));
+  EcRmwGrant roundTrip;
+  ASSERT_OK(serde::deserialize(roundTrip, serde::serialize(*receiver)));
+  EXPECT_EQ(EcRmwWireCodec::encode(roundTrip), *newReference);
+  for (auto wire : {*oldReference, *newReference}) {
+    EXPECT_FALSE(EcRmwWireCodec::grant(wire + "x"));
+    EXPECT_FALSE(EcRmwWireCodec::grant(std::string_view(wire).substr(1)));
+    wire[1] = wire.size() == kEcRmwGrantWireBytes ? 2 : 1;
+    EXPECT_FALSE(EcRmwWireCodec::grant(wire));
+  }
+}
+
+TEST(TestEcRmw, ReceiverGrantRejectsMixedDomainsUnboundedTimeAndChangedBindings) {
+  auto plan = EcRmwPlan::create(zeroPlan("receiver", 17));
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  const EcDataWindow window{Uuid::from(159, 1), 1000, 1100};
+  auto grant = AuthorizationTestAccess::receiverGrant(*key, **plan, window);
+  ASSERT_OK(grant);
+  const auto now = EcGrantTime::receiver(window.runtime, 1000);
+  for (int fault = 0; fault < 11; ++fault) {
+    SCOPED_TRACE(fault);
+    auto claims = grant->claims;
+    switch (fault) {
+      case 0: claims.issuedAtSeconds = 1; break;
+      case 1: claims.expiresAtSeconds = 1; break;
+      case 2: claims.receiver.runtime = Uuid::zero(); break;
+      case 3: claims.receiver.expiresBootMicros = claims.receiver.issuedBootMicros; break;
+      case 4: claims.receiver.expiresBootMicros = claims.receiver.issuedBootMicros + 300000001; break;
+      case 5: claims.receiver.issuedBootMicros = std::numeric_limits<uint64_t>::max(); break;
+      case 6: claims.rights = 0; break;
+      case 7: claims.rights |= 16; break;
+      case 8: claims.version = 3; break;
+      case 9: claims.grantId = Uuid::zero(); break;
+      case 10: claims.worker.nodeId = NodeId{}; break;
+    }
+    EXPECT_FALSE(AuthorizationTestAccess::sign(*key, claims, now));
+    EXPECT_FALSE(EcRmwAuthorization::checkLifetime(claims, now));
+  }
+  auto maximum = window;
+  maximum.expiresBootMicros = maximum.issuedBootMicros + 300000000;
+  ASSERT_OK(AuthorizationTestAccess::receiverGrant(*key, **plan, maximum));
+  const auto end = std::numeric_limits<uint64_t>::max();
+  auto nearLimit = AuthorizationTestAccess::receiverGrant(*key, **plan, {window.runtime, end - 10, end});
+  ASSERT_OK(nearLimit);
+  ASSERT_OK(EcRmwAuthorization::checkLifetime(nearLimit->claims, EcGrantTime::receiver(window.runtime, end - 1)));
+  EXPECT_FALSE(EcRmwAuthorization::checkLifetime(nearLimit->claims, EcGrantTime::receiver(window.runtime, end)));
+  auto legacy = AuthorizationTestAccess::grant(*key, **plan);
+  ASSERT_OK(legacy);
+  legacy->claims.receiver = window;
+  EXPECT_FALSE(AuthorizationTestAccess::sign(*key, legacy->claims, 1000));
+  EXPECT_FALSE(EcRmwWireCodec::grant(EcRmwWireCodec::encode(*legacy)));
+  auto mixed = *grant;
+  mixed.claims.expiresAtSeconds = 1100;
+  EXPECT_FALSE(EcRmwWireCodec::grant(EcRmwWireCodec::encode(mixed)));
+  for (int field = 0; field < 10; ++field) {
+    SCOPED_TRACE(field);
+    auto changed = *grant;
+    auto &c = changed.claims;
+    switch (field) {
+      case 0: c.authority = Uuid::from(700, 1); break;
+      case 1: c.planDigest[0] ^= 1; break;
+      case 2: c.worker.nodeId = NodeId(2); break;
+      case 3: c.worker.chainId = ChainId(777); break;
+      case 4: c.worker.targetId = TargetId(777); break;
+      case 5: c.worker.engineUuid = Uuid::from(777, 1); break;
+      case 6: c.worker.targetIncarnation = Uuid::from(777, 2); break;
+      case 7: c.grantId = Uuid::from(777, 3); break;
+      case 8: ++c.receiver.expiresBootMicros; break;
+      case 9: c.receiver.runtime = Uuid::from(777, 4); break;
+    }
+    EXPECT_FALSE(EcRmwAuthorization::verify(*key, changed, *plan, c.worker, c.authority,
+                                           EcRmwRight::Execute, EcGrantTime::receiver(c.receiver.runtime, 1000)));
+  }
+}
+
+TEST(TestEcRmw, PreliminaryExecutionAuthenticationDoesNotGrantTimeValidity) {
+  auto input = zeroPlan("receiver", 17);
+  auto plan = EcRmwPlan::create(input);
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  const EcDataWindow window{Uuid::from(159, 1), 1000, 1100};
+  auto grant = AuthorizationTestAccess::receiverGrant(*key, **plan, window);
+  ASSERT_OK(grant);
+  const auto authority = grant->claims.authority;
+  ASSERT_OK(AuthorizationTestAccess::authenticateExecution(*key, *grant, *plan, authority));
+  EXPECT_FALSE(EcRmwAuthorization::verify(*key, *grant, *plan, (*plan)->worker(), authority,
+                                         EcRmwRight::Execute, EcGrantTime::receiver(window.runtime, 1100)));
+  // The preliminary result intentionally remains a MAC/identity fact only.
+  ASSERT_OK(AuthorizationTestAccess::authenticateExecution(*key, *grant, *plan, authority));
+  for (uint16_t rights : {uint16_t{1}, uint16_t{4}, uint16_t{5}, uint16_t{14}}) {
+    auto restricted = AuthorizationTestAccess::receiverGrant(*key, **plan, window, rights);
+    ASSERT_OK(restricted);
+    EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *restricted, *plan, authority));
+  }
+  auto legacy = AuthorizationTestAccess::grant(*key, **plan);
+  ASSERT_OK(legacy);
+  EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *legacy, *plan, authority));
+  EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *grant, nullptr, authority));
+  EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *grant, *plan, Uuid::from(888, 1)));
+  input.planId = Uuid::from(888, 2);
+  auto other = EcRmwPlan::create(input);
+  ASSERT_OK(other);
+  EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *grant, *other, authority));
+  auto bytes = EcRmwWireCodec::encode(*grant);
+  bytes.back() ^= 1;
+  auto changed = EcRmwWireCodec::grant(bytes);
+  ASSERT_OK(changed);
+  EXPECT_FALSE(AuthorizationTestAccess::authenticateExecution(*key, *changed, *plan, authority));
+}
+
+TEST(TestEcRmw, ComputedReceiverResultBindsTheExactExecutionAndKeepsTheLegacyDomain) {
+  const std::string patch = "receiver";
+  auto plan = EcRmwPlan::create(zeroPlan(patch, 17));
+  ASSERT_OK(plan);
+  auto key = AuthorizationTestAccess::key();
+  auto execution = AuthorizationTestAccess::receiverGrant(*key, **plan, {Uuid::from(159, 1), 1000, 1100});
+  ASSERT_OK(execution);
+  const auto executionId = execution->claims.grantId;
+  const auto otherId = Uuid::from(159, 99);
+  auto otherExecution = AuthorizationTestAccess::receiverGrant(*key, **plan,
+                                                              execution->claims.receiver, kEcRmwAllRights, otherId);
+  ASSERT_OK(otherExecution);
+  auto output = rmwCommitment(**plan, std::string(3, '\0') + patch);
+  ASSERT_OK(output);
+  auto legacy = AuthorizationTestAccess::computed(*key, **plan, *output);
+  auto receiver = AuthorizationTestAccess::computed(*key, **plan, *output, executionId);
+  ASSERT_OK(legacy);
+  ASSERT_OK(receiver);
+  auto oldReference = rmwComputedReference(**plan, *legacy);
+  auto newReference = rmwComputedReference(**plan, *receiver);
+  ASSERT_OK(oldReference);
+  ASSERT_OK(newReference);
+  EXPECT_EQ(oldReference->size(), kEcRmwComputedWireBytes);
+  EXPECT_EQ(newReference->size(), kEcRmwReceiverComputedWireBytes);
+  EXPECT_EQ(EcRmwWireCodec::encode(*legacy), *oldReference);
+  EXPECT_EQ(EcRmwWireCodec::encode(*receiver), *newReference);
+  ASSERT_OK(EcRmwComputationAuthorization::verify(*key, *plan, *legacy));
+  ASSERT_OK(EcRmwComputationAuthorization::verify(*key, *plan, *receiver, executionId));
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *receiver));
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *legacy, executionId));
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *receiver, otherId));
+  auto changed = *receiver;
+  changed.executionGrantId = otherId;
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, changed, otherId));
+  changed = *receiver;
+  changed.executionGrantId = Uuid::zero();
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, changed));
+  EXPECT_FALSE(EcRmwWireCodec::computed(EcRmwWireCodec::encode(changed)));
+  changed.version = 1;
+  auto stripped = EcRmwWireCodec::computed(EcRmwWireCodec::encode(changed));
+  ASSERT_OK(stripped);  // A legacy-shaped frame still carries the V2 MAC.
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *stripped));
+  changed = *legacy;
+  changed.version = kEcRmwReceiverVersion;
+  changed.executionGrantId = executionId;
+  auto promoted = EcRmwWireCodec::computed(EcRmwWireCodec::encode(changed));
+  ASSERT_OK(promoted);
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *promoted, executionId));
+  EcRmwComputedCommitment roundTrip;
+  ASSERT_OK(serde::deserialize(roundTrip, serde::serialize(*receiver)));
+  ASSERT_OK(EcRmwComputationAuthorization::verify(*key, *plan, roundTrip, executionId));
+  EXPECT_EQ(EcRmwWireCodec::encode(roundTrip), *newReference);
+  for (const auto &wire : {*oldReference, *newReference}) {
+    EXPECT_FALSE(EcRmwWireCodec::computed(wire + "x"));
+    EXPECT_FALSE(EcRmwWireCodec::computed(std::string_view(wire).substr(1)));
+  }
+  // Exact lengths and explicit V2 version do not reinterpret a V1 prefix.
+  EXPECT_FALSE(EcRmwWireCodec::computed(*oldReference + std::string(18, '\0')));
+  auto wrongVersion = *newReference;
+  wrongVersion[1] = 1;
+  EXPECT_FALSE(EcRmwWireCodec::computed(wrongVersion));
+  auto missingId = *newReference;
+  missingId.replace(missingId.size() - 48, 16, std::string(16, '\0'));
+  EXPECT_FALSE(EcRmwWireCodec::computed(missingId));
+  auto changedId = *newReference;
+  changedId.replace(changedId.size() - 48, 16, otherId.asStringView());
+  auto parsed = EcRmwWireCodec::computed(changedId);
+  ASSERT_OK(parsed);
+  EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, *parsed, otherId));
+  for (int field = 0; field < 4; ++field) {
+    SCOPED_TRACE(field);
+    auto altered = *receiver;
+    switch (field) {
+      case 0: altered.output.planDigest[0] ^= 1; break;
+      case 1: altered.output.logicalSha256[0] ^= 1; break;
+      case 2: altered.worker.targetIncarnation = Uuid::from(159, 100); break;
+      case 3: altered.output.descriptors[0].root[0] ^= 1; break;
+    }
+    EXPECT_FALSE(EcRmwComputationAuthorization::verify(*key, *plan, altered, executionId));
+  }
 }
 
 TEST(TestEcRmw, ReconstructedDataMustMatchThePinnedRowEvenOutsideTheRetainedExtent) {

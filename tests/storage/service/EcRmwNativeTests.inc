@@ -68,7 +68,7 @@ class TestEcRmwNative : public TestEcNativeRepairService {
                                                 const EcRmwGrant &grant,
                                                 std::shared_ptr<const EcRmwKey> key,
                                                 std::shared_ptr<const EcCapabilityKey> data,
-                                                std::shared_ptr<RmwFixtureBinder> binder,
+                                                std::shared_ptr<EcRmwOutputBinder> binder,
                                                 std::shared_ptr<EcRmwResources> resources,
                                                 std::array<EcCapabilityV2, 12> reads = {},
                                                 client::EcRequestControl::TransportPolicy transport =
@@ -77,7 +77,8 @@ class TestEcRmwNative : public TestEcNativeRepairService {
                                                 folly::CancellationToken cancellation = {},
                                                 std::function<uint64_t()> clock = [] { return uint64_t{1000}; },
                                                 std::function<void()> onRoute = {},
-                                                std::function<void()> onFence = {}) {
+                                                std::function<void()> onFence = {},
+                                                std::shared_ptr<EcReadAuthorizationRuntime> receiver = {}) {
     CHECK_RESULT(loaded, components_->targetMap.getByTargetId(plan->worker().targetId));
     auto target = loaded->storageTarget;
     CHECK_RESULT(state, target->ecScopeState());
@@ -101,6 +102,10 @@ class TestEcRmwNative : public TestEcNativeRepairService {
     auto requestControl = control();
     requestControl.transport = transport;
     requestControl.cancellation = std::move(cancellation);
+    if (receiver) {
+      requestControl.workerReceiver = receiver->sendFence();
+      requestControl.helperBootDeadlineMicros = grant.claims.receiver.expiresBootMicros;
+    }
     return NativeEcRmwIo::create(
         plan,
         grant,
@@ -125,7 +130,8 @@ class TestEcRmwNative : public TestEcNativeRepairService {
           if (onFence) onFence();
           return target->checkEcScopeTarget(actual);
         },
-        requestControl);
+        requestControl,
+        std::move(receiver));
   }
 };
 TEST_F(TestEcRmwNative, ReceivingRenewalKeepsAcknowledgedBlocksUntilCommit) {
@@ -869,3 +875,5 @@ TEST_F(TestEcRmwNative, ExplicitRdmaNativeIoRejectsTcpOnlyTargetsBeforeBegin) {
   RecordProperty("transport_coverage", "real target ticket and NativeEcRmwIo with RDMA policy; TCP-only route "
                                       "rejected before Begin; fixture binder is not Meta; no RDMA hardware run");
 }
+
+#include "EcRmwReceiverNativeTests.inc"

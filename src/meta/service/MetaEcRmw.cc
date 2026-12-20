@@ -64,8 +64,14 @@ CoTryTask<BindEcRmwOutputRsp> MetaOperator::bindEcRmwOutput(BindEcRmwOutputReq r
   // No user-supplied endpoint or descriptor is trusted here. Both RMW MACs
   // are checked against the committed mode4 plan, then its exact binding and
   // issuance counter commit before any new data credentials leave this call.
-  auto issued =
-      co_await ecRmwIssuer_->bind(req.object, req.owner, req.child, std::move(req.execution), std::move(req.computed));
+  using Control = storage::client::EcRequestControl;
+  Control control;
+  control.transport = config_.ec_storage_transport() == "rdma" ? Control::TransportPolicy::RdmaOnly
+                                                               : Control::TransportPolicy::TcpOnly;
+  control.deadline = std::chrono::steady_clock::now() + config_.ec_verify_timeout().asMs();
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
+  auto issued = co_await ecRmwIssuer_->bind(req.object, req.owner, req.child, std::move(req.execution),
+                                            std::move(req.computed), std::move(control));
   if (!issued) co_return makeError(std::move(issued.error()));
   if (!issued->writes) co_return makeError(StatusCode::kDataCorruption);
   BindEcRmwOutputRsp result;

@@ -6,10 +6,13 @@ namespace hf3fs::storage {
 class NativeEcRmwIo;
 class EcRmwComputationAuthorization;
 // Worker-authenticated computed bytes commitment. It is neither an upload
-// capability nor a durable candidate/publication proof. No readable Serde.
+// capability nor a durable candidate/publication proof. V2 binds the original
+// internal execution grant; it does not renew that grant. No readable Serde.
 struct EcRmwComputedCommitment {
+  uint16_t version = 1;
   EcRmwOutputCommitment output;
   EcScopeEndpoint worker;
+  Uuid executionGrantId = Uuid::zero();
 
  private:
   friend class EcRmwWireCodec;
@@ -38,11 +41,13 @@ class EcRmwComputationAuthorization final {
   // cannot authorize arbitrary metadata installation or bypass scope Closing.
   static Result<VerifiedEcRmwComputation> verify(const EcRmwKey &,
                                                  std::shared_ptr<const EcRmwPlan>,
-                                                 const EcRmwComputedCommitment &);
+                                                 const EcRmwComputedCommitment &,
+                                                 const Uuid &executionGrantId = Uuid::zero());
 
  private:
   friend class NativeEcRmwIo;
   friend struct ec_rmw_detail::AuthorizationTestAccess;
-  static Result<EcRmwComputedCommitment> sign(const EcRmwKey &, const EcRmwPlan &, const EcRmwOutputCommitment &);
+  static Result<EcRmwComputedCommitment> sign(const EcRmwKey &, const EcRmwPlan &, const EcRmwOutputCommitment &,
+                                              const Uuid &executionGrantId = Uuid::zero());
 };
 }  // namespace hf3fs::storage

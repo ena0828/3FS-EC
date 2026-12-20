@@ -1,4 +1,5 @@
 #include "NativeEcRmwIo.h"
+#include "EcRmwClock.h"
 
 #include <algorithm>
 
@@ -42,16 +43,23 @@ Result<std::shared_ptr<NativeEcRmwIo>> NativeEcRmwIo::create(std::shared_ptr<con
                                                              EcScopeTicket ticket,
                                                              std::shared_ptr<EcRmwJobLease> lease,
                                                              std::shared_ptr<client::StorageClient> client,
-                                                             std::array<EcCapabilityV2, 12> reads,
+                                                             EcReadSources reads,
                                                              std::shared_ptr<EcRmwOutputBinder> binder,
                                                              Route route,
                                                              Clock clock,
                                                              std::function<Result<Void>()> localFence,
-                                                             client::EcRequestControl control) {
+                                                             client::EcRequestControl control,
+                                                             std::shared_ptr<EcReadAuthorizationRuntime> receiver) {
   if (!plan || !key || !dataKey || !target || !lease || !client || !binder || !route || !clock || !localFence ||
       !client::isExplicitEcTransportPolicy(control.transport))
     return makeError(StatusCode::kInvalidArg);
   const auto &p = plan->input();
+  const bool local = grant.claims.version == kEcRmwReceiverVersion;
+  if (local && (!receiver || receiver->keyIdentity() != dataKey.get() ||
+                control.workerReceiver != receiver->sendFence() || control.workerWindow ||
+                control.helperBootDeadlineMicros != grant.claims.receiver.expiresBootMicros))
+    return makeError(StatusCode::kAuthenticationFail, "RMW job lost its receiver window");
+  if (!local && control.workerReceiver) return makeError(StatusCode::kAuthenticationFail);
   const auto &b = ticket.binding();
   if (b.kind != 2 || b.object != bytes(p.object) || b.scope != bytes(p.operationId) ||
       b.owner_uid != p.ownerUid.toUnderType() || b.client_namespace != bytes(p.clientNamespace) ||
@@ -73,40 +81,46 @@ Result<std::shared_ptr<NativeEcRmwIo>> NativeEcRmwIo::create(std::shared_ptr<con
   out->binder_ = std::move(binder);
   out->route_ = std::move(route);
   out->clock_ = std::move(clock);
+  out->receiver_ = std::move(receiver);
   out->localFence_ = std::move(localFence);
   out->control_ = std::move(control);
   RETURN_ON_ERROR(out->check());
-  if (p.sourceKind == EcRmwSourceKind::Data)
-    RETURN_ON_ERROR(validateSourceGrants(*out->plan_, *out->dataKey_, out->reads_, out->clock_));
+  if (p.sourceKind == EcRmwSourceKind::Data) {
+    const auto mask = out->reads_.presentMask();
+    if (!mask) return makeError(StatusCode::kAuthenticationFail);
+    out->present_ = *mask;
+    RETURN_ON_ERROR(validateSourceGrants(*out->plan_, *out->dataKey_, out->reads_, out->clock_,
+                                         local ? &out->grant_ : nullptr));
+  }
   return out;
 }
 Result<Void> NativeEcRmwIo::check() const {
   if (control_.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
   if (std::chrono::steady_clock::now() >= control_.deadline) return makeError(StorageClientCode::kTimeout);
-  RETURN_ON_ERROR(EcRmwAuthorization::verify(*key_, grant_, plan_, actual_, authority_, EcRmwRight::Execute, clock_()));
+  RETURN_ON_ERROR(EcRmwAuthorization::verify(*key_, grant_, plan_, actual_, authority_, EcRmwRight::Execute,
+                                             ecRmwNow(grant_, receiver_, clock_)));
   RETURN_ON_ERROR(localFence_());
   if (!target_->usesEcStagingEngine()) return makeError(StorageCode::kTargetStateInvalid);
   RETURN_ON_ERROR(target_->checkEcScopeTarget(ticket_->binding().target));
   RETURN_ON_ERROR(ticket_->checkExecution());
   // The local route and ticket checks can block. The authenticated grant is
   // immutable, but the worker may have crossed either lifetime boundary.
-  return checkExecutionAt(clock_());
+  return checkExecutionAt(ecRmwNow(grant_, receiver_, clock_));
 }
-Result<Void> NativeEcRmwIo::checkExecutionAt(uint64_t now) const {
+Result<Void> NativeEcRmwIo::checkExecutionAt(EcGrantTime now) const {
   if (control_.cancellation.isCancellationRequested()) return makeError(StorageClientCode::kRequestCanceled);
   if (std::chrono::steady_clock::now() >= control_.deadline) return makeError(StorageClientCode::kTimeout);
-  if (now < grant_.claims.issuedAtSeconds || now >= grant_.claims.expiresAtSeconds)
-    return makeError(StatusCode::kAuthenticationFail);
-  return Void{};
+  return EcRmwAuthorization::checkLifetime(grant_.claims, now);
 }
-Result<Void> NativeEcRmwIo::checkInstallAt(uint64_t now) const {
-  // Use the installer's final sample for every grant.
+Result<Void> NativeEcRmwIo::checkInstallAt(EcGrantTime now) const {
   RETURN_ON_ERROR(checkExecutionAt(now));
-  if (plan_->input().sourceKind == EcRmwSourceKind::Data) {
+  // Only legacy grants share a wall-clock domain. Each D3 source checks
+  // its own runtime at actual admission and again after queuing.
+  if (!now.isReceiver && plan_->input().sourceKind == EcRmwSourceKind::Data) {
     // create() has already authenticated each immutable source binding. Only
     // time can change while waiting for the runtime's replacement lock.
     for (const auto &read : reads_) {
-      if (now < read.claims.issuedAtSeconds || now >= read.claims.expiresAtSeconds)
+      if (now.now < read.claims.issuedAtSeconds || now.now >= read.claims.expiresAtSeconds)
         return makeError(StatusCode::kAuthenticationFail);
     }
   }
@@ -137,11 +151,28 @@ EcGrantBindingV2 expected(const EcRmwPlanInput &plan, const EcRepairFragment &f,
 }
 }  // namespace
 Result<Void> NativeEcRmwIo::validateSourceGrants(const EcRmwPlan &plan, const EcCapabilityKey &key,
-                                                  const std::array<EcCapabilityV2, 12> &reads, const Clock &clock) {
+                                                  const EcReadSources &reads, const Clock &clock,
+                                                  const EcRmwGrant *receiver) {
   const auto &p = plan.input();
-  for (size_t i = 0; i < reads.size(); ++i)
-    RETURN_ON_ERROR(verifyEcGrantV2(key, reads[i], expected(p, p.sources[i], EcGrantScope::ReadPin, p.sourcePin),
-                                    EcGrantRightV2::ReadBlock, clock()));
+  auto present = reads.presentMask();
+  if (!present || p.sourceKind != EcRmwSourceKind::Data || (!receiver && *present != EcReadSources::kAll))
+    return makeError(StatusCode::kAuthenticationFail);
+  for (size_t i = 0; i < reads.size(); ++i) {
+    const auto binding = expected(p, p.sources[i], EcGrantScope::ReadPin, p.sourcePin);
+    const bool sameNode = binding.nodeId == plan.worker().nodeId;
+    if (!(*present & (uint16_t{1} << i))) {
+      if (sameNode) return makeError(StatusCode::kAuthenticationFail);
+      continue;
+    }
+    if (receiver) {
+      if (receiver->claims.version != kEcRmwReceiverVersion ||
+          (sameNode && reads[i].claims.receiver != receiver->claims.receiver))
+        return makeError(StatusCode::kAuthenticationFail);
+      RETURN_ON_ERROR(authenticateEcRmwData(key, reads[i], binding));
+    } else {
+      RETURN_ON_ERROR(verifyEcGrantV2(key, reads[i], binding, EcGrantRightV2::ReadBlock, clock()));
+    }
+  }
   return Void{};
 }
 CoTryTask<std::string> NativeEcRmwIo::readSource(uint8_t index) {
@@ -149,11 +180,13 @@ CoTryTask<std::string> NativeEcRmwIo::readSource(uint8_t index) {
   const auto &p = plan_->input();
   const auto &source = p.sources[index];
   CO_RETURN_ON_ERROR(check());
-  CO_RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_,
-                                     reads_[index],
-                                     expected(p, source, EcGrantScope::ReadPin, p.sourcePin),
-                                     EcGrantRightV2::ReadBlock,
-                                     clock_()));
+  if (!(present_ & (uint16_t{1} << index))) co_return makeError(StorageClientCode::kRoutingError);
+  const auto binding = expected(p, source, EcGrantScope::ReadPin, p.sourcePin);
+  if (grant_.claims.version == kEcRmwReceiverVersion) {
+    CO_RETURN_ON_ERROR(authenticateEcRmwData(*dataKey_, reads_[index], binding));
+  } else {
+    CO_RETURN_ON_ERROR(verifyEcGrantV2(*dataKey_, reads_[index], binding, EcGrantRightV2::ReadBlock, clock_()));
+  }
   std::string output;
   output.reserve(p.shardBytes);
   for (uint32_t block = 0; block < source.integrity.blockCount; ++block) {
@@ -184,7 +217,9 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
     if (commitment.descriptors[i].wholeLength != plan_->input().shardBytes)
       co_return makeError(StatusCode::kInvalidArg);
   }
-  auto authenticated = EcRmwComputationAuthorization::sign(*key_, *plan_, commitment);
+  const bool receiver = grant_.claims.version == kEcRmwReceiverVersion;
+  auto authenticated = EcRmwComputationAuthorization::sign(
+      *key_, *plan_, commitment, receiver ? grant_.claims.grantId : Uuid::zero());
   if (!authenticated) co_return makeError(std::move(authenticated.error()));
   CO_RETURN_ON_ERROR(check());
   auto grants = co_await binder_->bind(*plan_, *authenticated, control_);
@@ -199,6 +234,12 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
       f.operationId = p.operationId;
       f.integrity = commitment.descriptors[i];
       const auto b = expected(p, f, EcGrantScope::WriteOperation, p.operationId);
+      if (receiver) {
+        RETURN_ON_ERROR(authenticateEcRmwData(*dataKey_, (*grants)[i], b));
+        if (b.nodeId == actual_.nodeId && (*grants)[i].claims.receiver.runtime != grant_.claims.receiver.runtime)
+          return makeError(StatusCode::kAuthenticationFail);
+        continue;
+      }
       // This preflight checks one immutable, fully signed rights mask per
       // fragment. Each storage operation still verifies its own grant.
       auto verified = verifyEcGrantV2(*dataKey_, (*grants)[i], b, EcGrantRightV2::Begin, clock());
@@ -211,8 +252,8 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
     }
     return Void{};
   };
-  const auto sampled = clock_();
-  if (std::any_of(grants->begin(), grants->end(), [sampled](const auto &g) {
+  const auto sampled = receiver ? 0 : clock_();
+  if (!receiver && std::any_of(grants->begin(), grants->end(), [sampled](const auto &g) {
         return client::nextGrantTick(g.claims.issuedAtSeconds, sampled);
       }) && validateGrants([sampled] { return sampled + 1; })) {
     // Meta already bound the commitment. Retain this one job's signed reply
@@ -221,6 +262,7 @@ CoTryTask<Void> NativeEcRmwIo::bindOutput(const EcRmwOutputCommitment &commitmen
     CO_RETURN_ON_ERROR(check());
   }
   CO_RETURN_ON_ERROR(validateGrants(clock_));
+  if (receiver) CO_RETURN_ON_ERROR(check());
   writes_ = std::move(*grants);
   bound_ = commitment;
   co_return Void{};

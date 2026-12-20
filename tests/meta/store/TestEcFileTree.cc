@@ -45,6 +45,7 @@
 #include "storage/store/StorageTargets.h"
 #include "tests/GtestHelpers.h"
 #include "tests/FakeMgmtdClient.h"
+#include "tests/storage/EcRmwTestAccess.h"
 #include "tests/fdb/SetupFDB.h"
 
 namespace hf3fs::meta::server {

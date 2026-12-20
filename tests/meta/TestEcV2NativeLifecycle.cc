@@ -243,7 +243,8 @@ class DropPublishMetaService : public MetaSerdeService {
       bool separateIssueTimes = false;
       {
         std::lock_guard lock(probe->mutex);
-        separateIssueTimes = probe->bindMode != detail::EcRmwClockFault::Mode::Normal;
+        separateIssueTimes = req.execution.claims.version != storage::kEcRmwReceiverVersion &&
+                             probe->bindMode != detail::EcRmwClockFault::Mode::Normal;
       }
       // The outer Install/Execute grant must already be valid while the
       // newly signed write grants are one tick ahead of the worker.
@@ -251,7 +252,9 @@ class DropPublishMetaService : public MetaSerdeService {
         co_await folly::coro::sleep(std::chrono::milliseconds(10));
     }
     auto response = co_await MetaSerdeService::bindEcRmwOutput(ctx, req);
-    if (response && fault_.rmwClock) fault_.rmwClock->outputBound(response->writes.front().claims.issuedAtSeconds);
+    if (fault_.rmwClock)
+      fault_.rmwClock->outputBound(req.execution, req.computed, response ? StatusCode::kOK : response.error().code(),
+                                   response ? &response->writes : nullptr);
     if (fault_.bindConflict) {
       std::lock_guard lock(fault_.mutex);
       if (fault_.bindTrackedChild == req.child) {
@@ -2506,6 +2509,7 @@ struct ExpectedRepairRpcs {
 #include "EcFileNativeWriteTests.inc"
 #include "EcFileOpenResolutionNativeTests.inc"
 #include "EcRmwClockNativeTests.inc"
+#include "EcRmwReceiverNativeTests.inc"
 #include "EcRevokeClockNativeTests.inc"
 #include "EcRmwBindConflictNativeTests.inc"
 #include "EcFileOutputNativeTests.inc"
