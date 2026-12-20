@@ -217,7 +217,7 @@ class Acceptance:
         values = self.invoke(action, run, *options)
         require(len(values) == 1, f"Expected exactly one {action} JSON object")
         value = values[0]
-        if action.endswith("repair") or action == "close-repair-debt":
+        if action.endswith("repair") or action in ("close-repair-debt", "repair-missing", "prepare-repair-missing"):
             eq(value, "failure", None)
         else:
             eq(value, "error_code", 0)
@@ -290,6 +290,220 @@ class Acceptance:
         eq(released, "all_cleanup_complete", True)
         require(identity(released, ("range",)) == fixed_range, "Release changed range")
         self.checked(remote_range_released=True)
+        return run, fixed_range
+
+    def export_read_bindings(self, run, fixed_range, session_id, shard, size):
+        # Export the already verified Released snapshot. This command is local
+        # metadata inspection, not twelve physical-fragment reads or new pins.
+        output = self.outputs / (run.name + "-allocations.json")
+        values = self.invoke("export-read-allocations", run, "--output", output)
+        require(len(values) == 1, "Expected one local snapshot export receipt")
+        eq(values[0], "kind", "ec_tree_read_allocations_exported")
+        eq(values[0], "network_io_performed", False)
+        self.input_locks[str(output)] = self.hash(output)
+        value = self.w.load_json(output)
+        for key, wanted in (("schema", 1), ("kind", "ec_tree_read_allocations"),
+                            ("scope", "captured_read_snapshot"), ("metadata_observation_only", True),
+                            ("gc_authorized", False), ("network_io_performed", False), ("shard_bytes", shard)):
+            eq(value, key, wanted)
+        require(value["object"] == {key: session_id[key] for key in ("inode_decimal", "incarnation")}
+                and value["session"] == session_id["session"] and value["birth"] == session_id["birth"]
+                and value["owner"]["client_namespace"] == session_id["client_namespace"],
+                "Snapshot changed object, session or owner")
+        require(identity(value, ("range",)) == fixed_range, "Export changed the verified read range")
+        eq(value["journal"], "snapshot_state", "released")
+        require(value["journal"]["record_sha256"] == self.records[str(run / "record.data")],
+                "Export does not name the immutable read record")
+        count = (size + 10 * shard - 1) // (10 * shard)
+        require(value["selection"] == {"offset_decimal": "0", "requested_length_decimal": str(size + 1),
+                                      "readable_length_decimal": str(size), "stripe_count": count}
+                and decimal(value["root"], "visible_length_decimal") == size,
+                "Snapshot does not cover the verified complete file")
+        require(len(value["slots"]) == len(value["revisions"]) == count, "Incomplete Data snapshot")
+        allocations = set()
+        for stripe, row in enumerate(value["revisions"]):
+            require(decimal(row, "stripe_decimal") == stripe and decimal(row, "generation_decimal") > 0
+                    and decimal(row, "revision_decimal") > 0
+                    and decimal(row, "logical_length_decimal") == min(10 * shard, size - stripe * 10 * shard),
+                    "Unexpected revision geometry")
+            require(value["slots"][stripe] == {"kind": "data", "stripe_decimal": str(stripe),
+                                                "revision_decimal": row["revision_decimal"]},
+                    "Snapshot slot differs from its revision")
+            require(all(type(row.get(key)) is str and re.fullmatch(r"[0-9a-f]{64}", row[key])
+                        for key in ("content_sha256", "endpoint_set_sha256")), "Invalid snapshot digest")
+            require(len(row["allocations"]) == len(row["endpoints"]) == 12,
+                    "Every Data revision requires twelve complete bindings")
+            for index, (allocation, endpoint) in enumerate(zip(row["allocations"], row["endpoints"])):
+                require(set(allocation) == {"version", "object", "stripe_decimal", "generation_decimal",
+                                            "shard", "allocation"}
+                        and set(endpoint) == {"shard", "origin_operation", "node_decimal", "chain_decimal",
+                                              "target_decimal", "engine_uuid", "target_incarnation"},
+                        "Incomplete physical allocation binding")
+                eq(allocation, "version", 1)
+                eq(allocation, "shard", index)
+                eq(endpoint, "shard", index)
+                require(allocation["object"] == session_id["incarnation"]
+                        and allocation["stripe_decimal"] == row["stripe_decimal"]
+                        and allocation["generation_decimal"] == row["generation_decimal"],
+                        "Allocation identity differs from revision")
+                for token in (allocation["allocation"], endpoint["origin_operation"],
+                              endpoint["engine_uuid"], endpoint["target_incarnation"]):
+                    require(type(token) is str and str(uuid.UUID(token)) == token and uuid.UUID(token).int != 0,
+                            "Invalid physical binding UUID")
+                require(all(decimal(endpoint, key) > 0 for key in ("node_decimal", "chain_decimal", "target_decimal")),
+                        "Invalid physical placement")
+                require(allocation["allocation"] not in allocations, "Repeated allocation in read snapshot")
+                allocations.add(allocation["allocation"])
+        self.checked(local_snapshot_export=True, snapshot_state="released", output=str(output),
+                     output_sha256=self.hash(output), physical_fragment_readback_claimed=False)
+        return value
+
+    @staticmethod
+    def missing_repair_metrics(value):
+        eq(value, "telemetry_unavailable", False)
+        metrics = value.get("metrics")
+        require(type(metrics) is dict, "Real resume telemetry is required")
+        eq(metrics, "schema", 1)
+        eq(metrics, "scope", "this_call")
+        for key in ("overflow", "clock_anomaly", "deadline_expired", "cancellation_requested"):
+            eq(metrics, key, False)
+        zero = ("entered_decimal", "finished_decimal", "succeeded_decimal", "active_decimal",
+                "api_invocations_decimal", "submitted_payload_bytes_decimal", "validated_returned_payload_bytes_decimal")
+        for name in ("healthy_copy", "copy_read", "copy_begin", "copy_reconcile", "copy_append", "copy_seal"):
+            require(all(decimal(metrics["points"][name], key) == 0 for key in zero),
+                    "Shared repair entered the healthy-copy path")
+        rpc = metrics["storage_rpc"]
+        eq(rpc, "schema", 1)
+        eq(rpc, "coverage", "controlled_client_to_storage_first_hop")
+        eq(rpc, "overflow", False)
+        eq(rpc, "clock_anomaly", False)
+        eq(rpc["by_phase"], "schema", 1)
+        required = {"read_block", "begin_stage", "append_stage", "query_stage", "reconcile_stage",
+                    "seal_stage", "helper", "helper_direct"}
+        for name in ("selected_repair", "healthy_copy"):
+            phase = rpc["by_phase"][name]
+            eq(phase, "overflow", False)
+            eq(phase, "clock_anomaly", False)
+            require(set(phase["methods"]) in (required, required | {"helper_clock_prepare"}),
+                    "Incomplete phase RPC observations")
+        healthy = rpc["by_phase"]["healthy_copy"]["methods"]
+        for method in healthy.values():
+            require(all(decimal(method, key) == 0 for key in
+                        ("frame_entered_decimal", "frame_finished_decimal", "frame_active_decimal",
+                         "messenger_invocations_decimal", "request_frame_bytes_decimal", "response_frame_bytes_decimal")),
+                    "Healthy-copy RPC or encoded-frame bytes were observed")
+        selected = rpc["by_phase"]["selected_repair"]["methods"]
+        counts = {}
+        for method in ("helper_direct", "seal_stage"):
+            row = selected[method]
+            entered = decimal(row, "frame_entered_decimal")
+            require(entered >= 2 and decimal(row, "frame_finished_decimal") == entered
+                    and decimal(row, "frame_active_decimal") == 0
+                    and decimal(row, "messenger_invocations_decimal") >= 2,
+                    "Missing completed real direct-repair RPC observations")
+            counts[method] = {key: decimal(row, key) for key in
+                              ("frame_entered_decimal", "messenger_invocations_decimal", "frame_finished_decimal")}
+        return {"healthy_copy_api_invocations": 0, "healthy_copy_rpc_frames": 0,
+                "selected_repair_first_hop": counts,
+                "counter_scope": "observed client calls/frames; not network retry or helper downstream counts"}
+
+    def repair_missing_shared(self, session, session_id, shard, payload):
+        before_run, before_range = self.readback(session, payload, "missing-direct-before")
+        before = self.export_read_bindings(before_run, before_range, session_id, shard, len(payload))
+        run = self.runs / "missing-direct-0-11"
+        sources = tuple(range(1, 11))
+        # The upper-level missing-only entry chooses its default. Do not pass a
+        # layout override; the native command remains mode4-prepare-repair.
+        prepared = self.one("prepare-repair-missing", run, "--session", session, "--stripe", 0,
+                            "--targets", "0,11", "--sources", ",".join(map(str, sources)),
+                            "--strategy", "helper", "--delivery", "direct", "--window", 2)
+        eq(prepared, "schema", 1)
+        eq(prepared, "command", "mode4-prepare-repair")
+        eq(prepared, "state", "Missing")
+        for key in ("observed", "published", "revalidated", "output_drained", "source_released",
+                    "output_closing", "all_cleanup_complete"):
+            eq(prepared, key, False)
+        fixed = identity(prepared, REPAIR)
+        require(all(prepared[key] == session_id[key] for key in
+                    ("client_namespace", "inode_decimal", "incarnation", "session")),
+                "Prepare changed its accepted session")
+        require(prepared["cluster"] == before["cluster"] and prepared["captured_root"] == before["root"]["node"]
+                and prepared["captured_sequence_decimal"] == before["root"]["sequence_decimal"]
+                and prepared["captured_epoch_decimal"] == before["root"]["epoch_decimal"],
+                "Prepare did not capture the verified source root")
+        frozen_record = dict(self.steps[-1]["journal_sha256"])
+        prepare_index = len(self.runner.commands) - 1
+
+        def selection(value):
+            require(identity(value, REPAIR) == fixed, "Missing-only repair changed its fixed identities")
+            for key, wanted in (("repair_layout", "shared"), ("strategy", "helper"), ("delivery", "direct"),
+                                ("window", 2), ("source_order", list(sources))):
+                eq(value, key, wanted)
+            require(decimal(value, "stripe_decimal") == 0 and decimal(value, "replacement_mask_decimal") == 2049,
+                    "Missing-only repair changed its two targets")
+            require(self.steps[-1]["journal_sha256"] == frozen_record, "Immutable repair journal changed")
+
+        selection(prepared)
+        self.checked(repair_identity=fixed, missing_only_default="shared", prepare_only=True,
+                     physical_fault_injected=False)
+        completed = self.one("resume-repair", run, "--metrics")
+        self.repair_state(completed)
+        eq(completed, "command", "mode4-resume-repair")
+        selection(completed)
+        counts = self.missing_repair_metrics(completed)
+        require(len(self.runner.commands) == prepare_index + 2 and self.runner.child is None,
+                "Prepare/resume must be separate joined command invocations")
+        for command in self.runner.commands[prepare_index:]:
+            eq(command, "process_started", True)
+            eq(command, "process_exited", True)
+            eq(command, "returncode", 0)
+        self.checked(repair_identity=fixed, separate_prepare_resume_processes=True, real_metrics=counts)
+        for action in ("query-repair", "close-repair-debt"):
+            value = self.one(action, run)
+            self.repair_state(value)
+            eq(value, "command", "mode4-" + action)
+            selection(value)
+            if action == "query-repair":
+                eq(value, "journal_data_complete", True)
+            else:
+                eq(value, "source_released", True)
+                eq(value, "all_cleanup_complete", True)
+            self.checked(repair_identity=fixed, remote_source_released=value["source_released"])
+        after_run, after_range = self.readback(session, payload, "missing-direct-after")
+        after = self.export_read_bindings(after_run, after_range, session_id, shard, len(payload))
+        require(before["cluster"] == after["cluster"] and before["owner"] == after["owner"]
+                and decimal(after["root"], "sequence_decimal") > decimal(before["root"], "sequence_decimal"),
+                "Repair did not publish a new root for the same owner")
+        require(before["revisions"][1:] == after["revisions"][1:], "Repair changed another stripe")
+        old, new = before["revisions"][0], after["revisions"][0]
+        require(all(old[key] == new[key] for key in ("stripe_decimal", "generation_decimal",
+                                                     "logical_length_decimal", "content_sha256"))
+                and decimal(new, "revision_decimal") > decimal(old, "revision_decimal"),
+                "Repair changed logical content or failed to advance the revision")
+        old_allocations = {item["allocation"] for row in before["revisions"] for item in row["allocations"]}
+        inherited, replacements = [], []
+        for index in range(12):
+            old_id, new_id = old["allocations"][index], new["allocations"][index]
+            old_endpoint, new_endpoint = old["endpoints"][index], new["endpoints"][index]
+            if index in (0, 11):
+                require(new_id["allocation"] not in old_allocations
+                        and {k: v for k, v in new_id.items() if k != "allocation"} ==
+                            {k: v for k, v in old_id.items() if k != "allocation"}
+                        and new_endpoint["origin_operation"] == fixed["child"],
+                        "Replacement did not receive a fresh allocation owned by the original repair child")
+                replacements.append(index)
+            else:
+                require(new_id == old_id and new_endpoint == old_endpoint,
+                        "Healthy allocation or its complete physical endpoint changed")
+                inherited.append(index)
+        require(inherited == list(range(1, 11)) and replacements == [0, 11], "Unexpected binding delta")
+        self.save("missing-direct-binding-check.json", {
+            "repair_identity": fixed, "layout": "shared", "inherited_shards": inherited,
+            "replacement_shards": replacements, "before": before, "after": after, "real_metrics": counts,
+            "file_readback_byte_equal": True, "physical_fault_injected": False,
+            "physical_fragment_readback_performed": False,
+            "separate_native_fragment_oracle":
+                "TestEcFileNativeRepair.SharedHelperDirectPublishesTwoReplacements; not executed by this CLI case"})
 
     def truncate(self, name, session, length):
         run = self.runs / name
@@ -410,6 +624,8 @@ class Acceptance:
                 eq(value, "source_released", True)
                 eq(value, "all_cleanup_complete", True)
                 self.checked(repair_identity=fixed, remote_source_released=True)
+            if strategy == "helper":
+                self.repair_missing_shared(session, session_id, shard, payload)
             self.close(session, session_id)
 
     @staticmethod

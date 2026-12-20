@@ -30,6 +30,25 @@ spec.loader.exec_module(file_command)
 
 
 class PortableExperiments(unittest.TestCase):
+    def test_file_menu_distinguishes_missing_repair_from_full_relocation(self):
+        spec = importlib.util.spec_from_file_location("experiment_menu", SCRIPTS / "experiment-menu.py")
+        menu = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(menu)
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent).resolve()
+            (root / "cluster.json").write_text(json.dumps({"file_api": True, "root": str(root)}))
+            for choice, action, layout in (("7", "repair-missing", "shared"), ("9", "repair", "full")):
+                answers = [choice, "case", str(root), "1", "0", "0,11", "1,2,3,4,5,6,7,8,9,10", "2"]
+                with self.subTest(choice=choice), mock.patch("builtins.input", side_effect=answers), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    command = menu.file_selection(root, SCRIPTS)
+                    self.assertEqual(command[:3], [sys.executable, "-B", str(SCRIPTS / "file-command.py")])
+                    options = file_command.parser().parse_args(command[3:])
+                    self.assertEqual(options.action, action)
+                    native = file_command.command(options)
+                    self.assertEqual(native[-1], "mode4-repair")
+                    self.assertIn("--config.repair_layout=" + layout, native)
+
     def test_output_identity_export_forwards_original_paths_without_transport_or_new_identity(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent).resolve()
@@ -164,9 +183,9 @@ class PortableExperiments(unittest.TestCase):
             (root / "cluster.json").write_text(json.dumps({"root": str(root), "file_api": True}))
             run, session = root / "fixed repair", root / "fixed session"
             before = sorted(path.name for path in root.iterdir())
-            for action in ("repair", "resume-repair", "query-repair", "close-repair-debt"):
+            for action in ("repair", "repair-missing", "resume-repair", "query-repair", "close-repair-debt"):
                 args = ["--root", str(root), action, "--run-dir", str(run)]
-                if action == "repair":
+                if action in ("repair", "repair-missing"):
                     args += ["--session", str(session), "--stripe", "0", "--targets", "0,11",
                              "--sources", "10,9,8,7,6,5,4,3,2,1", "--strategy", "helper", "--window", "4"]
                 baseline = file_command.command(file_command.parser().parse_args(args))
@@ -193,7 +212,7 @@ class PortableExperiments(unittest.TestCase):
                 args = ["--root", str(root), action, "--run-dir", str(run), *options]
                 return file_command.command(parser.parse_args(args))
 
-            for action in ("repair", "prepare-repair"):
+            for action in ("repair", "prepare-repair", "repair-missing", "prepare-repair-missing"):
                 common = ["--session", str(root / "session"), "--stripe", "9", "--targets", "0,11", "--strategy"]
                 for strategy in ("central", "pipeline", "helper"):
                     manual = command(action, *common, strategy, "--sources", fixed)
@@ -215,6 +234,58 @@ class PortableExperiments(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     command(action, "--sources", "auto")
             self.assertFalse(run.exists())
+
+    def test_missing_repair_aliases_fix_shared_layout_and_preserve_legacy_commands(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent).resolve()
+            (root / "cluster.json").write_text(json.dumps({"root": str(root), "file_api": True}))
+            parser = file_command.parser()
+            run, session = root / "fixed repair", root / "accepted session"
+            common = ["--run-dir", str(run), "--session", str(session), "--stripe", "9",
+                      "--targets", "0,11", "--strategy", "helper", "--delivery", "direct"]
+
+            def parse(action, *options):
+                return parser.parse_args(["--root", str(root), action, *options])
+
+            for alias, original in (("repair-missing", "repair"),
+                                    ("prepare-repair-missing", "prepare-repair")):
+                with self.subTest(action=alias):
+                    legacy = file_command.command(parse(original, *common))
+                    self.assertFalse(any(value.startswith("--config.repair_layout=") for value in legacy))
+                    full = file_command.command(parse(original, *common, "--layout", "full"))
+                    self.assertEqual(full, legacy[:-1] + ["--config.repair_layout=full", legacy[-1]])
+                    expected = file_command.command(parse(original, *common, "--layout", "shared"))
+                    for layout in ([], ["--layout", "shared"], ["--layout", "shared", "--layout", "shared"]):
+                        actual = file_command.command(parse(alias, *common, *layout))
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(actual[-1], "mode4-" + original)
+                        self.assertEqual(actual.count("--config.repair_layout=shared"), 1)
+                        self.assertIn("--config.repair_delivery=direct", actual)
+                        self.assertIn("--config.repair_source_order=auto", actual)
+                    for conflict in (["--layout", "full"], ["--layout", "full", "--layout", "shared"]):
+                        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                            parse(alias, *common, *conflict)
+                    incompatible = parse(alias, *common)
+                    incompatible.layout = "full"
+                    with self.assertRaisesRegex(ValueError, "shared"):
+                        file_command.command(incompatible)
+                    # The aliases are fresh operations, not a way to reinterpret a stored run.
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        parse(alias, "--run-dir", str(run))
+
+            for action in ("resume-repair", "query-repair", "close-repair-debt"):
+                actual = file_command.command(parse(action, "--run-dir", str(run)))
+                self.assertEqual(actual, [str(root / "bin/ec_file_cli"),
+                                         f"--cfg={root / 'client/file-client.toml'}",
+                                         "--config.run_dir=" + str(run), "mode4-" + action])
+                for override in (["--layout", "shared"], ["--layout", "full"],
+                                 ["--session", str(session)], ["--targets", "0,11"]):
+                    with self.subTest(action=action, override=override), \
+                         contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        parse(action, "--run-dir", str(run), *override)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse("resume-repair-missing", "--run-dir", str(run))
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["cluster.json"])
 
     def test_file_wrapper_preserves_paths_and_decimal_arguments_without_creating_runs(self):
         with tempfile.TemporaryDirectory() as parent:

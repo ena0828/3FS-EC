@@ -133,8 +133,9 @@ def file_selection(root, script_directory):
         "4": ("truncate", "截断或扩展文件"),
         "5": ("append", "在服务端原子确定的末尾追加"),
         "6": ("fsync", "建立持久性屏障"),
-        "7": ("repair", "选择策略与源分片，修复一个文件条带"),
+        "7": ("repair-missing", "修复条带的缺片，保留健康分片的原有位置"),
         "8": ("manage", "恢复、查询或终结已有操作；关闭会话"),
+        "9": ("repair", "完整换址，为条带的全部十二片重新分配空间"),
     })
     if action == "manage":
         category = choose("选择原操作类型", {
@@ -157,7 +158,7 @@ def file_selection(root, script_directory):
         }
         action = choose("选择处理方式", {str(i + 1): value for i, value in enumerate(actions[category])})
     command = [sys.executable, "-B", str(script_directory / "file-command.py"), "--root", str(root), action]
-    if action not in ("create", "pwrite", "read", "truncate", "append", "fsync", "repair"):
+    if action not in ("create", "pwrite", "read", "truncate", "append", "fsync", "repair", "repair-missing"):
         if action in ("seal", "seal-append", "close-truncate-debt", "close-repair-debt"):
             print("此操作会终结原操作；尚未发布的部分不能再用原操作继续写入。")
         command += ["--run-dir", existing_path("原操作日志目录的绝对路径：")]
@@ -170,7 +171,9 @@ def file_selection(root, script_directory):
     if action == "create":
         return command + ["--path", input("3FS 中新文件的绝对路径（例如 /ec-lab/file-a）：").strip()]
     command += ["--session", existing_path("已打开会话的原日志目录：")]
-    if action == "repair":
+    if action in ("repair", "repair-missing"):
+        if action == "repair":
+            command += ["--layout", "full"]
         print("会话须同时具有读写权限。目标选择本身不等于真实节点离线。")
         strategy = choose("修复策略", STRATEGIES)
         delivery = []
