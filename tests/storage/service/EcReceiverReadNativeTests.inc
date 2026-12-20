@@ -283,3 +283,284 @@ TEST_F(TestEcReceiverReadService, CancelledReadRetainsItsTicketUntilTheActualQue
   EXPECT_TRUE(drained->drained);
   EXPECT_EQ(drained->inflight, 0u);
 }
+
+// Occupy each actual disk worker without entering the receiver clock callback.
+// stop() can therefore take the runtime mutex while these jobs remain owned.
+class ReceiverReadWorkerBlockade {
+ public:
+  ReceiverReadWorkerBlockade(UpdateWorker &worker, std::shared_ptr<StorageTarget> target,
+                            std::shared_ptr<EcScope> scope, EcScopeBinding binding, size_t count)
+      : worker_(worker), target_(std::move(target)), scope_(std::move(scope)), binding_(binding), count_(count),
+        entered_(enteredPromise_.get_future()) {}
+  ~ReceiverReadWorkerBlockade() { finish(); }
+  Result<Void> start() {
+    CHECK_RESULT(session, worker_.acquireEcSession());
+    session_ = std::move(session);
+    for (size_t i = 0; i < count_; ++i) {
+      auto binding = binding_;
+      binding.scope[0] ^= static_cast<uint8_t>(0x80 + i);
+      jobs_.push_back(std::make_unique<EcAdmissionJob>(
+          binding, scope_, session_, target_, [this, entered = false]() mutable -> Result<Void> {
+            std::unique_lock lock(mutex_);
+            if (!entered) {
+              entered = true;
+              if (++enteredCount_ == count_) enteredPromise_.set_value();
+            }
+            released_.wait(lock, [this] { return release_; });
+            return Void{};
+          }));
+      blockingWait(worker_.enqueue(jobs_.back().get()));
+      ++submitted_;
+    }
+    return Void{};
+  }
+  bool entered() { return entered_.wait_for(std::chrono::seconds(5)) == std::future_status::ready; }
+  void release() {
+    std::lock_guard lock(mutex_);
+    release_ = true;
+    released_.notify_all();
+  }
+  void finish() {
+    if (finished_) return;
+    release();
+    for (size_t i = 0; i < submitted_; ++i) {
+      blockingWait(jobs_[i]->complete());
+      auto ticket = jobs_[i]->takeTicket();
+      if (ticket) ++completed_;
+    }
+    jobs_.clear();
+    session_.reset();
+    finished_ = true;
+  }
+  size_t completed() const { return completed_; }
+
+ private:
+  UpdateWorker &worker_;
+  std::shared_ptr<StorageTarget> target_;
+  std::shared_ptr<EcScope> scope_;
+  EcScopeBinding binding_;
+  size_t count_, enteredCount_ = 0, submitted_ = 0, completed_ = 0;
+  bool release_ = false, finished_ = false;
+  std::mutex mutex_;
+  std::condition_variable released_;
+  std::promise<void> enteredPromise_;
+  std::future<void> entered_;
+  std::shared_ptr<EcWorkerSession> session_;
+  std::vector<std::unique_ptr<EcAdmissionJob>> jobs_;
+};
+
+bool receiverReadQueueReaches(StorageOperator &op, size_t count) {
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (StorageEcStageAuthorizationTestAccess::queued(op, 0) != count) {
+    if (std::chrono::steady_clock::now() >= limit) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+size_t receiverReadAvailableBudget(StorageOperator &op) {
+  auto &budget = StorageEcStageAuthorizationTestAccess::fragmentBudget(op);
+  size_t available = 0;
+  while (budget.try_wait()) ++available;
+  for (size_t i = 0; i < available; ++i) budget.signal();
+  return available;
+}
+
+TEST_F(TestEcReceiverReadService, OperatorStopJoinsTheActualQueuedReadAfterClosingItsRuntime) {
+  using namespace std::chrono_literals;
+  auto stored = storeForReceiver(4097, 152040);
+  ASSERT_OK(stored);
+  ASSERT_OK(installClock([] { return std::optional<uint64_t>{kBootNow}; }));
+  auto wire = approved(*stored);
+  ASSERT_OK(wire);
+  auto target = components_->targetMap.getByTargetId(targetId_);
+  ASSERT_OK(target);
+  auto scope = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(scope);
+  auto &op = components_->storageOperator;
+  auto &worker = StorageEcStageAuthorizationTestAccess::worker(op);
+  ReceiverReadWorkerBlockade blockade(worker, (*target)->storageTarget, scope->first, scopeBinding(stored->binding),
+                                     config_.storage().write_worker().num_threads());
+  ASSERT_OK(blockade.start());
+  ASSERT_TRUE(blockade.entered());
+  auto pending = std::async(std::launch::async, [&] { return blockingWait(op.readEcBlockBoundV2(*wire)); });
+  std::future<Result<Void>> stopped;
+  SCOPE_EXIT {
+    blockade.finish();
+    if (pending.valid()) pending.wait();
+    if (stopped.valid()) {
+      auto result = stopped.get();
+      EXPECT_TRUE(result) << result.error().describe();
+      if (result) operatorInitialized_ = false;
+    }
+  };
+  ASSERT_TRUE(receiverReadQueueReaches(op, 1));
+  stopped = std::async(std::launch::async, [&] { return op.stopAndJoin(); });
+  // Observe the real worker admission gate closing, not merely the stopper
+  // thread starting. Every temporary successful session dies in this loop.
+  bool closed = false;
+  const auto limit = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < limit) {
+    auto probe = worker.acquireEcSession();
+    if (!probe) {
+      ASSERT_ERROR(probe, StorageClientCode::kResourceBusy);
+      closed = true;
+      break;
+    }
+    std::this_thread::yield();
+  }
+  ASSERT_TRUE(closed);
+  auto lateChallenge = approved(*stored);
+  ASSERT_ERROR(lateChallenge, StorageClientCode::kRequestCanceled);
+  EXPECT_EQ(pending.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(stopped.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(StorageEcStageAuthorizationTestAccess::queued(op, 0), 1u);
+  blockade.finish();
+  EXPECT_EQ(blockade.completed(), config_.storage().write_worker().num_threads());
+  ASSERT_EQ(pending.wait_for(5s), std::future_status::ready);
+  auto response = pending.get();
+  ASSERT_OK(response);
+  ASSERT_ERROR(response->result, StorageClientCode::kRequestCanceled);
+  ASSERT_EQ(stopped.wait_for(5s), std::future_status::ready);
+  auto result = stopped.get();
+  ASSERT_OK(result);
+  operatorInitialized_ = false;
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  EcScopeRevocation revoke{};
+  revoke.binding = scopeBinding(stored->binding);
+  std::copy_n(Uuid::random().data, 16, revoke.id.begin());
+  revoke.endpoint_set_digest.fill(0x74);
+  auto drained = scope->first->revoke(revoke);
+  ASSERT_OK(drained);
+  EXPECT_TRUE(drained->durable && drained->drained);
+  EXPECT_EQ(drained->inflight, 0u);
+}
+
+TEST_F(TestEcReceiverReadService, FragmentQuotaRefusalPreservesQueuedReadsAndRestoresEveryPermit) {
+  using namespace std::chrono_literals;
+  auto stored = storeForReceiver(4097, 152041);
+  ASSERT_OK(stored);
+  ASSERT_OK(installClock([] { return std::optional<uint64_t>{kBootNow}; }));
+  auto wire = approved(*stored);
+  ASSERT_OK(wire);
+  auto target = components_->targetMap.getByTargetId(targetId_);
+  ASSERT_OK(target);
+  auto scope = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(scope);
+  ASSERT_OK(scope->first->prepare(scopeBinding(stored->binding)));
+  auto &op = components_->storageOperator;
+  ReceiverReadWorkerBlockade blockade(StorageEcStageAuthorizationTestAccess::worker(op), (*target)->storageTarget,
+                                     scope->first, scopeBinding(stored->binding),
+                                     config_.storage().write_worker().num_threads());
+  ASSERT_OK(blockade.start());
+  ASSERT_TRUE(blockade.entered());
+  std::vector<std::future<Result<EcReadBlockV2Rsp>>> pending;
+  SCOPE_EXIT {
+    blockade.finish();
+    for (auto &future : pending) {
+      if (future.valid()) future.wait();
+    }
+  };
+  pending.reserve(fragmentAdmissionLimit());
+  for (size_t i = 0; i < fragmentAdmissionLimit(); ++i) {
+    pending.push_back(std::async(std::launch::async, [&] { return blockingWait(op.readEcBlockBoundV2(*wire)); }));
+  }
+  ASSERT_TRUE(receiverReadQueueReaches(op, fragmentAdmissionLimit()));
+  EXPECT_EQ(receiverReadAvailableBudget(op), 0u);
+  auto refused = blockingWait(op.readEcBlockBoundV2(*wire));
+  ASSERT_OK(refused);
+  ASSERT_ERROR(refused->result, StorageClientCode::kResourceBusy);
+  EXPECT_EQ(StorageEcStageAuthorizationTestAccess::queued(op, 0), fragmentAdmissionLimit());
+  for (auto &future : pending) EXPECT_EQ(future.wait_for(0ms), std::future_status::timeout);
+  blockade.finish();
+  EXPECT_EQ(blockade.completed(), config_.storage().write_worker().num_threads());
+  for (auto &future : pending) {
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    auto response = future.get();
+    ASSERT_OK(response);
+    ASSERT_OK(response->result);
+    EXPECT_EQ(response->result->payload.data, stored->data);
+  }
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  auto retried = blockingWait(op.readEcBlockBoundV2(*wire));
+  ASSERT_OK(retried);
+  ASSERT_OK(retried->result);
+  EXPECT_EQ(retried->result->payload.data, stored->data);
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  EcScopeRevocation revoke{};
+  revoke.binding = scopeBinding(stored->binding);
+  std::copy_n(Uuid::random().data, 16, revoke.id.begin());
+  revoke.endpoint_set_digest.fill(0x76);
+  auto drained = scope->first->revoke(revoke);
+  ASSERT_OK(drained);
+  EXPECT_TRUE(drained->durable && drained->drained);
+  EXPECT_EQ(drained->inflight, 0u);
+}
+
+TEST_F(TestEcReceiverReadService, FullWorkerQueueRefusesAdmissionAndRecoversOnTheOriginalGrant) {
+  auto stored = storeForReceiver(4097, 152042);
+  ASSERT_OK(stored);
+  ASSERT_OK(installClock([] { return std::optional<uint64_t>{kBootNow}; }));
+  auto wire = approved(*stored);
+  ASSERT_OK(wire);
+  auto target = components_->targetMap.getByTargetId(targetId_);
+  ASSERT_OK(target);
+  auto scope = (*target)->storageTarget->ecScopeState();
+  ASSERT_OK(scope);
+  const auto binding = scopeBinding(stored->binding);
+  ASSERT_OK(scope->first->prepare(binding));
+  auto &op = components_->storageOperator;
+  auto &worker = StorageEcStageAuthorizationTestAccess::worker(op);
+  ReceiverReadWorkerBlockade blockade(worker, (*target)->storageTarget, scope->first, binding,
+                                     config_.storage().write_worker().num_threads());
+  ASSERT_OK(blockade.start());
+  ASSERT_TRUE(blockade.entered());
+  auto session = worker.acquireEcSession();
+  ASSERT_OK(session);
+  std::vector<std::unique_ptr<EcAdmissionJob>> backlog;
+  size_t submitted = 0, consumed = 0;
+  SCOPE_EXIT {
+    blockade.release();
+    for (; consumed < submitted; ++consumed) {
+      blockingWait(backlog[consumed]->complete());
+      (void)backlog[consumed]->takeTicket();
+    }
+    session->reset();
+    blockade.finish();
+  };
+  for (size_t i = 0; i < config_.storage().write_worker().queue_size(); ++i) {
+    backlog.push_back(std::make_unique<EcAdmissionJob>(binding, scope->first, *session, (*target)->storageTarget,
+                                                     []() -> Result<Void> { return Void{}; }));
+    blockingWait(worker.enqueue(backlog.back().get()));
+    ++submitted;
+    ASSERT_TRUE(backlog.back()->queued());
+  }
+  ASSERT_EQ(StorageEcStageAuthorizationTestAccess::queued(op, 0), submitted);
+  auto refused = blockingWait(op.readEcBlockBoundV2(*wire));
+  ASSERT_OK(refused);
+  ASSERT_ERROR(refused->result, StorageClientCode::kResourceBusy);
+  EXPECT_EQ(StorageEcStageAuthorizationTestAccess::queued(op, 0), submitted);
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  blockade.finish();
+  EXPECT_EQ(blockade.completed(), config_.storage().write_worker().num_threads());
+  for (; consumed < submitted; ++consumed) {
+    blockingWait(backlog[consumed]->complete());
+    auto ticket = backlog[consumed]->takeTicket();
+    ASSERT_OK(ticket);
+  }
+  session->reset();
+  ASSERT_TRUE(receiverReadQueueReaches(op, 0));
+  auto retried = blockingWait(op.readEcBlockBoundV2(*wire));
+  ASSERT_OK(retried);
+  ASSERT_OK(retried->result);
+  EXPECT_EQ(retried->result->payload.data, stored->data);
+  EXPECT_EQ(receiverReadAvailableBudget(op), fragmentAdmissionLimit());
+  EcScopeRevocation revoke{};
+  revoke.binding = binding;
+  std::copy_n(Uuid::random().data, 16, revoke.id.begin());
+  revoke.endpoint_set_digest.fill(0x75);
+  auto drained = scope->first->revoke(revoke);
+  ASSERT_OK(drained);
+  EXPECT_TRUE(drained->durable && drained->drained);
+  EXPECT_EQ(drained->inflight, 0u);
+}
