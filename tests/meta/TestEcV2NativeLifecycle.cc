@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <linux/magic.h>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1342,6 +1344,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   virtual bool enableMountedTruncateFault() const { return false; }
   virtual bool enableRmwBindConflictFault() const { return false; }
   virtual bool enableRmwClockFault() const { return false; }
+  virtual bool legacyControlTiming() const { return false; }
   struct Mutation {
     std::string logical;
     storage::EcCodec::Shards shards;
@@ -1742,6 +1745,7 @@ class TestEcV2NativeLifecycle : public hf3fs::testing::SetupFDB {
   void startMeta() {
     metaConfig_.set_enable_ec_catalog(true);
     metaConfig_.set_enable_ec_v2(true);
+    metaConfig_.set_ec_v2_control_legacy_timing(legacyControlTiming());
     metaConfig_.set_enable_ec_target_retirement(enableTargetRetirement());
     if (enableFileRmw()) {
       metaConfig_.set_enable_ec_rmw(true);

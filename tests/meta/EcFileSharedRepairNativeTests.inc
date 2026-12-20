@@ -172,6 +172,7 @@ TEST_F(TestEcFileNativeRepair, AdminRediscoversOnlyIssuedTargetsAfterSharedPrepa
 class TestEcSharedRevokeClock : public TestEcFileNativeRepair {
  protected:
   bool enableRmwClockFault() const override { return true; }
+  bool legacyControlTiming() const override { return true; }
 
   auto issuedLayout(const EcFileRepairIntent &i) {
     auto raw = kv_->createReadWriteTransaction();
@@ -270,7 +271,7 @@ TEST_F(TestEcSharedRevokeClock, SharedPublicationAndAbortPersistExactReplacement
       ASSERT_EQ(pending->layout.activeNewAllocations, 2u);
       for (const auto &ack : pending->drain->observations) ASSERT_FALSE(ack);
       auto query = blockingWait(exchangeEcDrain(*storageClient_, *pending->drain, 0, **key, Clock::wall, control(),
-                                                storage::EcScopeControlAction::Query));
+                                                storage::EcScopeControlAction::Query, EcDrainAuthorization::LegacyTimed));
       ASSERT_OK(query);
       ASSERT_TRUE(query->ack.claims.durable);
       ASSERT_EQ(query->ack.claims.state, storage::EcScopeControlState::Drained);

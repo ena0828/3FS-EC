@@ -189,7 +189,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
   CO_RETURN_ON_ERROR(candidate);
   if (*candidate && (**candidate).state == EcV2DrainState::Closing) {
     const auto frozen = **candidate;
-    EcDrainRound round;
+    EcDrainRound round(coordinator.controlAuthorization());
     for (size_t i = 0; i < frozen.identity.endpoints.count; ++i) {
       if (ecTerminalAt(frozen, i)) continue;
       auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &txn) {
@@ -233,7 +233,7 @@ CoTryTask<Void> cleanup(kv::IKVEngine &db,
     CO_RETURN_ON_ERROR(closing);
     CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
         db, Tx::Profile::Rmw, storage, coordinator.controlKey(), pin, std::move(*closing), wallSeconds, control,
-        sourceBatch));
+        sourceBatch, coordinator.controlAuthorization()));
     CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &txn) -> CoTryTask<Void> {
       auto released = co_await EcTreeSourcePinCatalog::finishRelease(txn, pin, coordinator.controlKey());
       CO_RETURN_ON_ERROR(released);

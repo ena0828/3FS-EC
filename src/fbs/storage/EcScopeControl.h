@@ -15,6 +15,9 @@ class Codec;
 }
 
 inline constexpr uint16_t kEcScopeControlVersion = 1;
+// Version 1 retains its bounded wall-clock interval. Version 2 certifies an
+// irreversible Closing decision and reserves every time field as zero.
+inline constexpr uint16_t kEcScopeControlCertificateVersion = 2;
 inline constexpr size_t kEcScopeControlRequestBytes = 208;
 inline constexpr size_t kEcScopeControlAckBytes = 108;
 inline constexpr uint64_t kEcScopeControlMaxTtlSeconds = 300;
@@ -106,6 +109,8 @@ struct EcScopeEndpoint {
 Result<EcSha256> computeEcScopeEndpointDigest(std::span<const EcScopeEndpoint> endpoints);
 
 // Signing requests is a coordinator capability, never a client-data right.
+// A version 2 certificate must originate from an already committed Closing
+// decision for a scope that can never reopen. nowSeconds applies only to v1.
 Result<EcScopeControlRequest> signEcScopeControl(const EcScopeControlKey &key,
                                                  const EcScopeControlClaims &claims,
                                                  uint64_t nowSeconds);

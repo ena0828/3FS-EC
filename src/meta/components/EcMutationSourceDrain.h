@@ -27,7 +27,8 @@ inline CoTryTask<Void> drainMutationSource(kv::IKVEngine &db,
                                           EcV2DrainRecord source,
                                           uint64_t (*clock)(),
                                           const storage::client::EcRequestControl &control,
-                                          uint32_t batch) {
+                                          uint32_t batch,
+                                          EcDrainAuthorization authorization = EcDrainAuthorization::Certificate) {
   using Tx = EcFileTreeTxnBudget;
   if (!batch || batch > EcIndexedDrainAck::kMaxBatch) co_return makeError(StatusCode::kInvalidConfig);
   if (source.identity.endpoints.count > source.observations.size()) co_return makeError(StatusCode::kDataCorruption);
@@ -59,7 +60,7 @@ inline CoTryTask<Void> drainMutationSource(kv::IKVEngine &db,
     pending.clear();
     co_return Void{};
   };
-  EcDrainRound round;
+  EcDrainRound round(authorization);
   std::optional<Status> stopped;
   std::exception_ptr exception;
   for (size_t n = 0; n < source.identity.endpoints.count; ++n) {

@@ -199,6 +199,10 @@ struct Config : ConfigBase<Config> {
   });
 
   CONFIG_OBJ(user_cache, core::UserCache::Config);
+
+  // Explicit protocol compatibility only; failed certificates never fall
+  // back to timed controls. New deployments use permanent Closing evidence.
+  CONFIG_ITEM(ec_v2_control_legacy_timing, false);
 };
 
 }  // namespace hf3fs::meta::server

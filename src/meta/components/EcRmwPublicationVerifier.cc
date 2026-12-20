@@ -78,7 +78,7 @@ struct EcRmwPublicationVerifier::State {
   template <typename Persist>
   CoTryTask<Void> drainForPublication(EcV2DrainRecord &record, const Control &control, Persist persist) {
     if (record.identity.endpoints.count > record.observations.size()) co_return makeError(StatusCode::kDataCorruption);
-    EcDrainRound round;
+    EcDrainRound round(config.controlAuthorization);
     std::vector<EcIndexedDrainAck> pending;
     pending.reserve(config.ackBatch);
     auto flush = [&]() -> CoTryTask<Void> {

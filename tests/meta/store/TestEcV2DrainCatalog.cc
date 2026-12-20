@@ -532,8 +532,10 @@ class TestEcV2DrainPersistence : public hf3fs::testing::SetupFDB {
     return state.first->tryAdmit(binding);
   }
   Result<std::pair<storage::EcScopeControlRequest, storage::EcScopeControlAck>>
-  observe(const EcV2DrainRecord &record, size_t index, storage::EcScopeControlAction action) {
-    CHECK_RESULT(request, Drain::makeRequest(record, index, action, *key, kNow));
+  observe(const EcV2DrainRecord &record, size_t index, storage::EcScopeControlAction action,
+          bool certificate = false) {
+    CHECK_RESULT(request, certificate ? Drain::makeCertificate(record, index, action, *key)
+                                     : Drain::makeRequest(record, index, action, *key, kNow));
     CHECK_RESULT(target, map.getByTargetId(request.claims.targetId));
     CHECK_RESULT(ack, blockingWait(control->execute(action, request, target->storageTarget)));
     return std::pair{std::move(request), std::move(ack)};
@@ -556,6 +558,91 @@ class TestEcV2DrainPersistence : public hf3fs::testing::SetupFDB {
   std::shared_ptr<const storage::EcScopeControlKey> key;
   std::unique_ptr<storage::EcScopeControlExecutor> control;
 };
+
+TEST_F(TestEcV2DrainPersistence, MixedTimedAndCertificateObservationsReloadBeforeExactReadRelease) {
+  using Action = storage::EcScopeControlAction;
+  for (const bool fdb : {false, true}) {
+    if (fdb && !std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "EC_CATALOG_TEST_CLUSTER not set";
+    CatalogFixture f;
+    ASSERT_NO_FATAL_FAILURE(initialize(f, fdb));
+    auto published = f.publishedFixture();
+    ASSERT_OK(published);
+    const auto pin = Uuid::random();
+    ASSERT_OK(f.run([&](auto &tx) { return EcV2BindingCatalog::acquireRead(tx, f.object, 0, pin, f.owner); }));
+    const auto revocation = Uuid::random();
+    auto closing = f.run([&](auto &tx) {
+      return Drain::startRead(tx, f.object, pin, f.owner, f.authority, revocation);
+    });
+    ASSERT_OK(closing);
+    ASSERT_EQ(closing->identity.endpoints.count, 12u);
+    auto held = hold(*closing, 11);
+    ASSERT_OK(held);
+    std::optional<storage::EcScopeTicket> ticket(std::move(*held));
+    for (size_t i = 0; i != 12; ++i) {
+      auto observed = observe(*closing, i, Action::Revoke, i >= 6);
+      ASSERT_OK(observed);
+      EXPECT_EQ(observed->first.claims.version, i < 6 ? storage::kEcScopeControlVersion
+                                                     : storage::kEcScopeControlCertificateVersion);
+      EXPECT_EQ(observed->second.claims.version, observed->first.claims.version);
+      auto verified = EcVerifiedDrainAck::verify(*key, *closing, i, observed->first, observed->second);
+      if (i == 11) {
+        ASSERT_EQ(observed->second.claims.state, storage::EcScopeControlState::Pending);
+        ASSERT_ERROR(verified, StatusCode::kTokenStale);
+      } else {
+        ASSERT_OK(verified);
+        ASSERT_OK(f.run([&](auto &tx) { return Drain::recordAck(tx, *verified, *key); }));
+      }
+    }
+    ASSERT_ERROR(f.run([&](auto &tx) { return Drain::finishRead(tx, f.object, pin, f.owner, *key); }),
+                 StatusCode::kTokenStale);
+    auto reload = [&] {
+      return f.run([&](auto &tx) { return Drain::get(tx, f.object, Kind::ReadPin, pin, f.owner); });
+    };
+    auto saved = reload();
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    ASSERT_ERROR(Drain::makeCertificate(**saved, 0, Action::Revoke, *key), StatusCode::kTokenStale);
+    ASSERT_ERROR(Drain::makeCertificate(**saved, 12, Action::Query, *key), StatusCode::kTokenStale);
+    ASSERT_OK(Drain::makeCertificate(**saved, 11, Action::Query, *key));
+    EcV2DrainRecord decoded;
+    const auto bytes = serde::serialize(**saved);
+    ASSERT_OK(serde::deserialize(decoded, bytes));
+    ASSERT_EQ(serde::serialize(decoded), bytes);
+    ASSERT_OK(verifyEcDrainObservations(decoded, *key));
+    ASSERT_FALSE(decoded.observations[11]);
+    for (size_t i = 0; i != 11; ++i) {
+      ASSERT_TRUE(decoded.observations[i]);
+      ASSERT_EQ(decoded.observations[i]->request.claims.version,
+                i < 6 ? storage::kEcScopeControlVersion : storage::kEcScopeControlCertificateVersion);
+    }
+    auto mismatched = decoded;
+    mismatched.observations[6]->ack.claims.version = storage::kEcScopeControlVersion;
+    ASSERT_FALSE(verifyEcDrainObservations(mismatched, *key));
+    mismatched = decoded;
+    mismatched.observations[6]->ack.claims.observedAtSeconds = kNow;
+    ASSERT_FALSE(verifyEcDrainObservations(mismatched, *key));
+    ticket.reset();
+    auto last = observe(*closing, 11, Action::Query, true);
+    ASSERT_OK(last);
+    auto verified = EcVerifiedDrainAck::verify(*key, *closing, 11, last->first, last->second);
+    ASSERT_OK(verified);
+    ASSERT_OK(f.run([&](auto &tx) { return Drain::recordAck(tx, *verified, *key); }));
+    ASSERT_OK(f.run([&](auto &tx) { return Drain::finishRead(tx, f.object, pin, f.owner, *key); }));
+    ASSERT_OK(f.run([&](auto &tx) { return Drain::finishRead(tx, f.object, pin, f.owner, *key); }));
+    saved = reload();
+    ASSERT_OK(saved);
+    ASSERT_TRUE(*saved);
+    ASSERT_EQ((**saved).state, EcV2DrainState::ReadReleased);
+    ASSERT_ERROR(Drain::makeCertificate(**saved, 11, Action::Query, *key), StatusCode::kTokenStale);
+    ASSERT_OK(verifyEcDrainObservations(**saved, *key));
+    auto manifest = f.run([&](auto &tx) {
+      return EcCatalog::getManifest(tx, f.object, 0, published->candidate.revision);
+    });
+    ASSERT_OK(manifest);
+    EXPECT_EQ(manifest->pins, 0);
+    control.reset();
+  }
+}
 
 TEST_F(TestEcV2DrainPersistence, RealFdbReadDrainKeepsOneControlKeyAcrossRetries) {
   if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "EC_CATALOG_TEST_CLUSTER not set";

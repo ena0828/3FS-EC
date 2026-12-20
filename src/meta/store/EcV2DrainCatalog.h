@@ -76,14 +76,21 @@ class EcVerifiedDrainAck {
 class EcV2DrainCatalog {
  public:
   using Transaction = kv::IReadWriteTransaction;
-  // Pure signing helper outside the transaction; retries can use a fresh
-  // nonce/time without changing the durable revocation or endpoint set.
+  // Legacy timed signing helper; its version 1 wire semantics are unchanged.
   static Result<storage::EcScopeControlRequest> makeRequest(const EcV2DrainRecord &,
                                                             size_t index,
                                                             storage::EcScopeControlAction,
                                                             const storage::EcScopeControlKey &,
                                                             uint64_t nowSeconds,
                                                             uint64_t ttlSeconds = 60);
+  // Call only with a Closing record obtained after its transaction commits.
+  // This helper checks the record's shape, not the fact of commit. Its exact
+  // scope and revocation must remain irreversible and must never be reused.
+  // A new nonce does not change that durable decision or its endpoint set.
+  static Result<storage::EcScopeControlRequest> makeCertificate(const EcV2DrainRecord &,
+                                                                size_t index,
+                                                                storage::EcScopeControlAction,
+                                                                const storage::EcScopeControlKey &);
   static CoTryTask<std::optional<EcV2DrainRecord>> get(Transaction &,
                                                        const EcObjectRef &,
                                                        storage::EcGrantScope,

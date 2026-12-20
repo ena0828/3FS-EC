@@ -40,13 +40,19 @@ CoTryTask<EcV2DrainObservation> exchangeBefore(storage::client::StorageClient &c
                                               std::function<uint64_t()> clock,
                                               storage::client::EcRequestControl control,
                                               storage::EcScopeControlAction action,
-                                              EcDrainRound *round = nullptr) {
+                                              EcDrainRound *round = nullptr,
+                                              EcDrainAuthorization authorization = EcDrainAuthorization::Certificate) {
   using namespace hf3fs::storage;
+  if (authorization != EcDrainAuthorization::Certificate && authorization != EcDrainAuthorization::LegacyTimed)
+    co_return makeError(StatusCode::kInvalidArg, "unknown EC drain authorization policy");
   if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
   if (SteadyClock::now() >= control.deadline) co_return makeError(StorageClientCode::kTimeout);
   auto request = round ? round->take(record, index, key, action, clock)
-                       : EcV2DrainCatalog::makeRequest(record, index, action, key, clock());
+                       : authorization == EcDrainAuthorization::LegacyTimed
+                             ? EcV2DrainCatalog::makeRequest(record, index, action, key, clock())
+                             : EcV2DrainCatalog::makeCertificate(record, index, action, key);
   CO_RETURN_ON_ERROR(request);
+  if (round) control.deadline = std::min(control.deadline, round->deadline());
   auto ack = co_await client.controlEcScopeBefore(*request, control);
   if (!ack && ec_scope_control_detail::Codec::matchesEarlyControl(key, *request, ack.error())) {
     // The first native request has returned, releasing its I/O permit. No
@@ -71,9 +77,12 @@ CoTryTask<EcV2DrainObservation> exchangeBefore(storage::client::StorageClient &c
 }  // namespace
 
 Result<Void> EcDrainRound::checkLifetime(uint64_t now) {
-  // Fail closed on an observed rollback, even inside the signed interval.
-  // A frozen wall clock cannot keep a prepared pass alive indefinitely.
-  if (now < lastWall_ || SteadyClock::now() >= expiry_)
+  // Legacy requests additionally fail closed on an observed wall rollback.
+  // Neither version can extend the pass by freezing or moving wall time.
+  const bool legacy = authorization_ == EcDrainAuthorization::LegacyTimed;
+  if (!legacy && SteadyClock::now() >= expiry_)
+    return makeError(StorageClientCode::kTimeout, "EC drain pass execution budget exhausted");
+  if (legacy && (now < lastWall_ || SteadyClock::now() >= expiry_))
     return makeError(StatusCode::kAuthenticationFail, "clock regressed or drain pass expired");
   lastWall_ = now;
   return Void{};
@@ -84,6 +93,8 @@ Result<storage::EcScopeControlRequest> EcDrainRound::take(const EcV2DrainRecord 
                                                           const storage::EcScopeControlKey &key,
                                                           storage::EcScopeControlAction action,
                                                           const std::function<uint64_t()> &clock) {
+  if (authorization_ != EcDrainAuthorization::Certificate && authorization_ != EcDrainAuthorization::LegacyTimed)
+    return makeError(StatusCode::kInvalidArg, "unknown EC drain authorization policy");
   const auto count = record.identity.endpoints.count;
   if (record.state != EcV2DrainState::Closing || count > record.observations.size() || index >= count ||
       ecTerminalAt(record, index))
@@ -91,15 +102,20 @@ Result<storage::EcScopeControlRequest> EcDrainRound::take(const EcV2DrainRecord 
   if (!identity_) {
     std::vector<std::optional<storage::EcScopeControlRequest>> batch(count);
     const auto start = SteadyClock::now();
-    const auto issued = clock();
+    const bool legacy = authorization_ == EcDrainAuthorization::LegacyTimed;
+    const auto issued = legacy ? clock() : 0;
     for (size_t i = 0; i < count; ++i) {
       if (ecTerminalAt(record, i)) continue;
-      auto request = EcV2DrainCatalog::makeRequest(record, i, action, key, issued);
+      auto request = legacy ? EcV2DrainCatalog::makeRequest(record, i, action, key, issued)
+                            : EcV2DrainCatalog::makeCertificate(record, i, action, key);
       RETURN_ON_ERROR(request);
       batch[i] = std::move(*request);
     }
     lastWall_ = issued;
-    expiry_ = start + std::chrono::seconds(batch[index]->claims.expiresAtSeconds - issued);
+    // This is an execution budget, independent of certificate validity.
+    // Keep the legacy factory's 60-second pass limit for both versions.
+    const auto seconds = legacy ? batch[index]->claims.expiresAtSeconds - issued : 60;
+    expiry_ = start + std::chrono::seconds(seconds);
     identity_ = record.identity;
     pending_ = std::move(batch);
   } else {
@@ -111,7 +127,7 @@ Result<storage::EcScopeControlRequest> EcDrainRound::take(const EcV2DrainRecord 
   auto request = std::move(*pending_[index]);
   pending_[index].reset();
   const auto node = record.identity.endpoints.endpoints[index].placement.node;
-  const auto now = clock();
+  const auto now = authorization_ == EcDrainAuthorization::LegacyTimed ? clock() : 0;
   RETURN_ON_ERROR(verifyEcScopeControl(key, request, record.identity.clusterAuthority, node, action, now));
   RETURN_ON_ERROR(checkLifetime(now));
   return request;
@@ -134,9 +150,10 @@ CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &
                                                const storage::EcScopeControlKey &key,
                                                std::function<uint64_t()> clock,
                                                storage::client::EcRequestControl control,
-                                               storage::EcScopeControlAction action) {
+                                               storage::EcScopeControlAction action,
+                                               EcDrainAuthorization authorization) {
   control.deadline = client.scopeControlDeadline(control.deadline);
-  return exchangeBefore(client, record, index, key, std::move(clock), std::move(control), action);
+  return exchangeBefore(client, record, index, key, std::move(clock), std::move(control), action, nullptr, authorization);
 }
 
 EcV2Coordinator::EcV2Coordinator(const Config &config,
@@ -523,7 +540,8 @@ CoTryTask<std::optional<EcVerifiedDrainAck>> EcV2Coordinator::observeDrain(
   storage::client::EcRequestControl control;
   control.deadline = storage_->scopeControlDeadline(deadline);
   control.cancellation = co_await folly::coro::co_current_cancellation_token;
-  auto observation = co_await exchangeBefore(*storage_, record, index, *controlKey_, wallSeconds, control, action, round);
+  auto observation = co_await exchangeBefore(*storage_, record, index, *controlKey_, wallSeconds, control, action, round,
+                                             controlAuthorization());
   if (!observation && control.deadline == deadline) {
     const auto &status = observation.error();
     // Waiter schedules floor(now in ms) + floor(remaining in ms). Both

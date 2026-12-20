@@ -6,6 +6,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <thread>
@@ -161,6 +162,106 @@ TEST(TestEcScopeControl, EveryRequestFieldIsAuthenticatedAndActionsAreSeparated)
   ASSERT_ERROR(
       verifyEcScopeControl(**key, *request, claims().clusterAuthority, NodeId(1), EcScopeControlAction::Revoke, issued),
       StatusCode::kTokenMismatch);
+}
+
+TEST(TestEcScopeControl, CertificateCanonicalGoldenAndEveryWireByteRemainAuthenticated) {
+  folly::test::TemporaryDirectory directory;
+  auto key = testKey(directory.path());
+  ASSERT_OK(key);
+  auto intent = claims();
+  intent.version = kEcScopeControlCertificateVersion;
+  intent.issuedAtSeconds = intent.expiresAtSeconds = 0;
+  auto request = signEcScopeControl(**key, intent, std::numeric_limits<uint64_t>::max());
+  ASSERT_OK(request);
+  // Independent Python struct.pack/HMAC fixture; the new domain and version
+  // are authenticated together, and neither time field carries authority.
+  const std::string expected =
+      "33465345435251320002010102030405060708090a0b0c0d0e0f10"
+      "1020304001020304112233445566778815161718191a1b1c1d1e1f2021222324"
+      "292a2b2c2d2e2f3031323334353637383d3e3f404142434445464748494a4b4c"
+      "015152535455565758595a5b5c5d5e5f60000003e865666768696a6b6c6d6e6f7071727374"
+      "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      "797a7b7c7d7e7f8081828384858687888d8e8f909192939495969798999a9b9c"
+      "00000000000000000000000000000000";
+  const auto canonical = ec_scope_control_detail::Codec::encode(intent);
+  ASSERT_EQ(canonical.size(), 208);
+  ASSERT_EQ(hex(canonical), expected);
+  const auto wire = serde::serialize(*request);
+  EXPECT_EQ(hex({reinterpret_cast<const uint8_t *>(wire.data() + wire.size() - 32), 32}),
+            "a5ab9701581a936ababaf33b637fda0c5b1f5e53381280f6f36dcceb76e3c007");
+  EcScopeControlRequest decoded;
+  ASSERT_OK(serde::deserialize(decoded, wire));
+  EXPECT_EQ(serde::serialize(decoded), wire);
+  for (const auto now : {uint64_t{0}, issued - 1, issued + 60, std::numeric_limits<uint64_t>::max()}) {
+    ASSERT_OK(verifyEcScopeControl(**key, decoded, intent.clusterAuthority, intent.nodeId, intent.action, now));
+  }
+  const std::string bytes(reinterpret_cast<const char *>(canonical.data()), canonical.size());
+  const auto start = wire.find(bytes);
+  ASSERT_NE(start, std::string::npos);
+  ASSERT_EQ(wire.find(bytes, start + 1), std::string::npos);
+  for (size_t i = 0; i < canonical.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto changed = wire;
+    changed[start + i] ^= 1;
+    EcScopeControlRequest altered;
+    if (serde::deserialize(altered, changed)) {
+      EXPECT_FALSE(verifyEcScopeControl(**key, altered, intent.clusterAuthority, intent.nodeId, intent.action, 0));
+    }
+  }
+  auto other = testKey(directory.path(), 1);
+  ASSERT_OK(other);
+  EXPECT_FALSE(verifyEcScopeControl(**other, decoded, intent.clusterAuthority, intent.nodeId, intent.action, 0));
+  EXPECT_FALSE(verifyEcScopeControl(**key, decoded, intent.clusterAuthority, intent.nodeId,
+                                    EcScopeControlAction::Query, 0));
+  for (const auto times : {std::pair{uint64_t{1}, uint64_t{0}}, std::pair{uint64_t{0}, uint64_t{1}},
+                          std::pair{issued, issued + 60}}) {
+    auto malformed = intent;
+    malformed.issuedAtSeconds = times.first;
+    malformed.expiresAtSeconds = times.second;
+    EXPECT_FALSE(signEcScopeControl(**key, malformed, times.first));
+    const auto encoded = ec_scope_control_detail::Codec::encode(malformed);
+    EXPECT_FALSE(ec_scope_control_detail::Codec::decodeRequest(
+        {reinterpret_cast<const char *>(encoded.data()), encoded.size()}));
+  }
+}
+
+TEST(TestEcScopeControl, CertificateAckCanonicalDomainVersionAndZeroObservationTime) {
+  using ec_scope_control_detail::Codec;
+  EcScopeControlAckClaims claims;
+  claims.version = kEcScopeControlCertificateVersion;
+  for (size_t i = 0; i != 32; ++i) {
+    claims.requestDigest[i] = i;
+    claims.revocationDigest[i] = 32 + i;
+  }
+  claims.bootNonce = uuid(65);
+  claims.state = EcScopeControlState::Drained;
+  claims.durable = true;
+  const auto canonical = Codec::encode(claims);
+  ASSERT_EQ(canonical.size(), 108);
+  // Independent big-endian fixture, including the distinct v2 ACK domain.
+  EXPECT_EQ(hex(canonical),
+            "3346534543414b320002"
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+            "4142434445464748494a4b4c4d4e4f50020100000000000000000000000000000000");
+  const std::string bytes(reinterpret_cast<const char *>(canonical.data()), canonical.size());
+  auto decoded = Codec::decodeAck(bytes);
+  ASSERT_OK(decoded);
+  EXPECT_EQ(Codec::encode(*decoded), canonical);
+  for (const auto position : {size_t{7}, size_t{9}}) {
+    auto mismatched = bytes;
+    mismatched[position] = position == 7 ? '1' : char{1};
+    EXPECT_FALSE(Codec::decodeAck(mismatched));
+  }
+  auto timed = bytes;
+  timed.back() = 1;
+  EXPECT_FALSE(Codec::decodeAck(timed));
+  auto legacy = claims;
+  legacy.version = kEcScopeControlVersion;
+  legacy.observedAtSeconds = issued;
+  const auto old = Codec::encode(legacy);
+  EXPECT_EQ(hex(std::span(old).first(8)), "3346534543414b31");
+  EXPECT_TRUE(Codec::decodeAck({reinterpret_cast<const char *>(old.data()), old.size()}));
 }
 
 TEST(TestEcScopeControl, ExpiryWrongKeyAndMalformedFramesFailClosed) {
@@ -366,6 +467,76 @@ TEST_F(TestEcScopeControlExecutor, RealDurableDenySignsPendingThenExactDrainedAc
   ASSERT_OK(verifyEcScopeControlAck(*key, decoded, *query));
 }
 
+TEST_F(TestEcScopeControlExecutor, CertificateRevokeAndQueryNeverReadWallClockOrReleaseInflightWork) {
+  std::atomic<size_t> sampled{0};
+  auto opened = EcScopeControlExecutor::create(key, original.clusterAuthority, original.nodeId, [&] {
+    return sampled.fetch_add(1) % 2 ? std::numeric_limits<uint64_t>::max() : uint64_t{0};
+  });
+  ASSERT_OK(opened);
+  control = std::move(*opened);
+  original.version = kEcScopeControlCertificateVersion;
+  original.issuedAtSeconds = original.expiresAtSeconds = 0;
+  auto revoke = signEcScopeControl(*key, original, 0);
+  ASSERT_OK(revoke);
+  ASSERT_OK(control->validateRequest(EcScopeControlAction::Revoke, *revoke,
+                                    [&](TargetId id) { return id == original.targetId ? target : nullptr; }));
+  auto queryClaims = original;
+  queryClaims.action = EcScopeControlAction::Query;
+  queryClaims.nonce = Uuid::random();
+  auto query = signEcScopeControl(*key, queryClaims, std::numeric_limits<uint64_t>::max());
+  ASSERT_OK(query);
+  ASSERT_FALSE(execute(*query, EcScopeControlAction::Query));  // No persistent deny exists yet.
+  ASSERT_OK(scope->prepare(binding));
+  {
+    auto ticket = scope->tryAdmit(binding);
+    ASSERT_OK(ticket);
+    auto pending = execute(*revoke, EcScopeControlAction::Revoke);
+    ASSERT_OK(pending);
+    ASSERT_OK(verifyEcScopeControlAck(*key, *pending, *revoke));
+    EXPECT_EQ(pending->claims.version, kEcScopeControlCertificateVersion);
+    EXPECT_EQ(pending->claims.observedAtSeconds, 0);
+    EXPECT_EQ(pending->claims.state, EcScopeControlState::Pending);
+    EXPECT_TRUE(pending->claims.durable);
+    EXPECT_EQ(pending->claims.inflight, 1);
+    ASSERT_ERROR(ticket->checkExecution(), StatusCode::kTokenStale);
+    auto repeated = execute(*revoke, EcScopeControlAction::Revoke);
+    ASSERT_OK(repeated);
+    EXPECT_EQ(repeated->claims.inflight, 1);
+    auto waiting = execute(*query, EcScopeControlAction::Query);
+    ASSERT_OK(waiting);
+    EXPECT_EQ(waiting->claims.state, EcScopeControlState::Pending);
+  }
+  auto drained = execute(*query, EcScopeControlAction::Query);
+  ASSERT_OK(drained);
+  ASSERT_OK(verifyEcScopeControlAck(*key, *drained, *query));
+  EXPECT_EQ(drained->claims.version, kEcScopeControlCertificateVersion);
+  EXPECT_EQ(drained->claims.observedAtSeconds, 0);
+  EXPECT_EQ(drained->claims.state, EcScopeControlState::Drained);
+  EXPECT_TRUE(drained->claims.durable);
+  EXPECT_EQ(drained->claims.inflight, 0);
+  EXPECT_FALSE(scope->tryAdmit(binding));
+  EcScopeControlAck decoded;
+  ASSERT_OK(serde::deserialize(decoded, serde::serialize(*drained)));
+  ASSERT_OK(verifyEcScopeControlAck(*key, decoded, *query));
+  for (const auto field : {0, 1}) {
+    auto altered = *drained;
+    if (field == 0) altered.claims.version = kEcScopeControlVersion;
+    else altered.claims.observedAtSeconds = issued;
+    EXPECT_FALSE(verifyEcScopeControlAck(*key, altered, *query));
+  }
+  auto wrong = original;
+  wrong.targetIncarnation = Uuid::random();
+  auto wrongInstance = signEcScopeControl(*key, wrong, 0);
+  ASSERT_OK(wrongInstance);
+  ASSERT_ERROR(execute(*wrongInstance, EcScopeControlAction::Revoke), StatusCode::kTokenMismatch);
+  wrong = original;
+  wrong.revocationId = Uuid::random();
+  auto wrongRevoke = signEcScopeControl(*key, wrong, 0);
+  ASSERT_OK(wrongRevoke);
+  ASSERT_FALSE(execute(*wrongRevoke, EcScopeControlAction::Revoke));
+  EXPECT_EQ(sampled.load(), 0);
+}
+
 TEST_F(TestEcScopeControlExecutor, MissingDenyAndWrongInstanceNeverProduceAck) {
   auto query = original;
   query.action = EcScopeControlAction::Query;
@@ -530,7 +701,7 @@ TEST_F(TestEcScopeControlExecutor, DifferentRevocationCannotReplaceExistingFence
   ASSERT_ERROR(execute(*second, EcScopeControlAction::Revoke), StatusCode::kTokenMismatch);
 }
 
-TEST(TestEcScopeControl, ColdReopenQueryConfirmsSamePersistentDeny) {
+void coldReopenQuery(uint16_t version) {
   folly::test::TemporaryDirectory directory, keys;
   auto loaded = testKey(keys.path());
   ASSERT_OK(loaded);
@@ -542,6 +713,8 @@ TEST(TestEcScopeControl, ColdReopenQueryConfirmsSamePersistentDeny) {
   config.set_ec_staging_v2(true);
   CPUExecutorGroup cpu(1, "EcControlReopen");
   auto original = claims();
+  original.version = version;
+  if (version == kEcScopeControlCertificateVersion) original.issuedAtSeconds = original.expiresAtSeconds = 0;
   original.chainId = ChainId(91);
   original.targetId = TargetId(92);
   Uuid priorBoot = Uuid::zero();
@@ -569,20 +742,32 @@ TEST(TestEcScopeControl, ColdReopenQueryConfirmsSamePersistentDeny) {
       original.action = EcScopeControlAction::Query;
       original.nonce.data[0] ^= 1;
     }
-    auto control =
-        EcScopeControlExecutor::create(key, original.clusterAuthority, original.nodeId, [] { return issued + 1; });
+    auto control = EcScopeControlExecutor::create(key, original.clusterAuthority, original.nodeId, [version] {
+      if (version == kEcScopeControlCertificateVersion) throw std::logic_error("certificate sampled wall clock");
+      return issued + 1;
+    });
     ASSERT_OK(control);
     auto request = signEcScopeControl(*key, original, issued);
     ASSERT_OK(request);
     auto result = folly::coro::blockingWait((*control)->execute(original.action, *request, (*target)->storageTarget));
     ASSERT_OK(result);
     ASSERT_OK(verifyEcScopeControlAck(*key, *result, *request));
+    EXPECT_EQ(result->claims.version, version);
+    if (version == kEcScopeControlCertificateVersion) EXPECT_EQ(result->claims.observedAtSeconds, 0);
     EXPECT_EQ(result->claims.state, EcScopeControlState::Drained);
     if (reopen) EXPECT_NE(result->claims.bootNonce, priorBoot);
     priorBoot = result->claims.bootNonce;
     control->reset();
     // No ticket or scope handle crosses the physical close/reopen boundary.
   }
+}
+
+TEST(TestEcScopeControl, ColdReopenQueryConfirmsSamePersistentDeny) {
+  coldReopenQuery(kEcScopeControlVersion);
+}
+
+TEST(TestEcScopeControl, CertificateColdReopenQueryConfirmsSamePersistentDeny) {
+  coldReopenQuery(kEcScopeControlCertificateVersion);
 }
 
 TEST(TestEcScopeControl, LegacyTargetCannotIssueDrainedEvenIfLocalScopeWasInitialized) {

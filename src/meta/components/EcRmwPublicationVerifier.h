@@ -2,6 +2,7 @@
 
 #include "EcRmwPlanIssuer.h"
 #include "EcRmwPublicationProof.h"
+#include "EcDrainExchange.h"
 #include "client/storage/EcRequestControl.h"
 #include "client/storage/StorageClient.h"
 
@@ -15,6 +16,7 @@ class EcRmwPublicationVerifier final {
     uint32_t publicationSlots = 1;
     bool sharedRepairLocalReadback = false;
     uint32_t ackBatch = 1;
+    EcDrainAuthorization controlAuthorization = EcDrainAuthorization::Certificate;
   };
   static Result<std::shared_ptr<EcRmwPublicationVerifier>> create(Config,
                                                                   std::shared_ptr<kv::IKVEngine>,

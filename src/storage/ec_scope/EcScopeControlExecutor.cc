@@ -72,6 +72,8 @@ EcScopeControlExecutor::~EcScopeControlExecutor() { stopAndJoin(); }
 Result<Void> EcScopeControlExecutor::validateRequest(EcScopeControlAction action,
                                                      const EcScopeControlRequest &request,
                                                      const TargetLookup &getTarget) const {
+  if (request.claims.version == kEcScopeControlCertificateVersion)
+    return verifyEcScopeControl(*key_, request, authority_, node_, action, 0);
   const auto now = clock_();
   const auto issued = request.claims.issuedAtSeconds;
   if ((action == EcScopeControlAction::Revoke || action == EcScopeControlAction::Query) &&
@@ -112,7 +114,8 @@ CoTryTask<EcScopeControlAck> EcScopeControlExecutor::executeImpl(EcScopeControlA
   if (!session) co_return makeError(session.error());
   if (!budget_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy, "EC control admission limit reached");
   auto releaseBudget = folly::makeGuard([this] { budget_.signal(); });
-  auto verified = verifyEcScopeControl(*key_, request, authority_, node_, action, clock_());
+  const auto now = request.claims.version == kEcScopeControlCertificateVersion ? 0 : clock_();
+  auto verified = verifyEcScopeControl(*key_, request, authority_, node_, action, now);
   if (!verified) co_return makeError(verified.error());
   if (!target || !target->usesEcStagingEngine()) {
     co_return makeError(StorageCode::kTargetStateInvalid,
@@ -140,7 +143,8 @@ CoTryTask<EcScopeControlAck> EcScopeControlExecutor::executeImpl(EcScopeControlA
   co_return std::move(job.result);
 }
 Result<EcScopeControlAck> EcScopeControlExecutor::process(const Job &job) {
-  RETURN_ON_ERROR(verifyEcScopeControl(*key_, job.request, authority_, node_, job.action, clock_()));
+  const bool certificate = job.request.claims.version == kEcScopeControlCertificateVersion;
+  RETURN_ON_ERROR(verifyEcScopeControl(*key_, job.request, authority_, node_, job.action, certificate ? 0 : clock_()));
   if (!job.target->usesEcStagingEngine()) {
     return makeError(StorageCode::kTargetStateInvalid, "EC control target is not a V2-only instance");
   }
@@ -163,7 +167,7 @@ Result<EcScopeControlAck> EcScopeControlExecutor::process(const Job &job) {
     return makeError(StatusCode::kFoundBug, "contradictory local EC drain observation; no ACK issued");
   }
   RETURN_ON_ERROR(job.target->checkEcScopeTarget(revocation.binding.target));
-  const auto now = clock_();
+  const auto now = certificate ? 0 : clock_();
   RETURN_ON_ERROR(verifyEcScopeControl(*key_, job.request, authority_, node_, job.action, now));
   return ec_scope_control_detail::Codec::signObserved(*key_,
                                                       job.request,

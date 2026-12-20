@@ -12,6 +12,29 @@ namespace hf3fs::meta::server {
 namespace {
 using namespace ec_v2_lifecycle;
 using Kind = storage::EcGrantScope;
+storage::EcScopeControlClaims controlClaims(const EcV2DrainRecord &record,
+                                             size_t index,
+                                             storage::EcScopeControlAction action) {
+  const auto &id = record.identity;
+  const auto &endpoint = id.endpoints.endpoints[index];
+  storage::EcScopeControlClaims claims;
+  claims.action = action;
+  claims.clusterAuthority = id.clusterAuthority;
+  claims.nodeId = endpoint.placement.node;
+  claims.chainId = endpoint.placement.chain;
+  claims.targetId = endpoint.placement.target;
+  claims.engineUuid = endpoint.engineUuid;
+  claims.targetIncarnation = endpoint.targetIncarnation;
+  claims.object = id.object.incarnation;
+  claims.scopeKind = id.kind;
+  claims.scopeId = id.scopeId;
+  claims.ownerUid = id.owner.uid;
+  claims.clientNamespace = id.owner.client;
+  claims.endpointSetDigest = id.endpoints.digest;
+  claims.revocationId = id.revocationId;
+  claims.nonce = Uuid::random();
+  return claims;
+}
 // The callers validate the record once before walking its fixed endpoints.
 Result<Void> checkObservation(const EcV2DrainIdentity &id,
                               const storage::EcScopeControlKey &key,
@@ -30,7 +53,7 @@ Result<Void> checkObservation(const EcV2DrainIdentity &id,
     return makeError(StatusCode::kTokenMismatch, "control request differs from fixed drain scope or endpoint");
   }
   // Durable deny evidence has no TTL. Both MACs, the canonical request
-  // binding and the original observation time still have to match.
+  // binding and the version-specific time fields still have to match.
   RETURN_ON_ERROR(storage::verifyEcScopeControlAck(key, observed, issued));
   if (observed.claims.state != storage::EcScopeControlState::Drained || !observed.claims.durable ||
       observed.claims.inflight != 0) {
@@ -173,27 +196,22 @@ Result<storage::EcScopeControlRequest> EcV2DrainCatalog::makeRequest(const EcV2D
       now > std::numeric_limits<uint64_t>::max() - ttl) {
     return makeError(StatusCode::kInvalidArg, "invalid drain request index or lifetime");
   }
-  const auto &id = record.identity;
-  const auto &endpoint = id.endpoints.endpoints[index];
-  storage::EcScopeControlClaims claims;
-  claims.action = action;
-  claims.clusterAuthority = id.clusterAuthority;
-  claims.nodeId = endpoint.placement.node;
-  claims.chainId = endpoint.placement.chain;
-  claims.targetId = endpoint.placement.target;
-  claims.engineUuid = endpoint.engineUuid;
-  claims.targetIncarnation = endpoint.targetIncarnation;
-  claims.object = id.object.incarnation;
-  claims.scopeKind = id.kind;
-  claims.scopeId = id.scopeId;
-  claims.ownerUid = id.owner.uid;
-  claims.clientNamespace = id.owner.client;
-  claims.endpointSetDigest = id.endpoints.digest;
-  claims.revocationId = id.revocationId;
-  claims.nonce = Uuid::random();
+  auto claims = controlClaims(record, index, action);
   claims.issuedAtSeconds = now;
   claims.expiresAtSeconds = now + ttl;
   return storage::signEcScopeControl(key, claims, now);
+}
+
+Result<storage::EcScopeControlRequest> EcV2DrainCatalog::makeCertificate(const EcV2DrainRecord &record,
+                                                                         size_t index,
+                                                                         storage::EcScopeControlAction action,
+                                                                         const storage::EcScopeControlKey &key) {
+  RETURN_ON_ERROR(ec_v2_lifecycle::drainValid(record));
+  if (record.state != EcV2DrainState::Closing || index >= record.identity.endpoints.count || ecTerminalAt(record, index))
+    return makeError(StatusCode::kTokenStale, "endpoint is not pending in Closing");
+  auto claims = controlClaims(record, index, action);
+  claims.version = storage::kEcScopeControlCertificateVersion;
+  return storage::signEcScopeControl(key, claims, 0);
 }
 
 CoTryTask<std::optional<EcV2DrainRecord>> EcV2DrainCatalog::get(Transaction &txn,

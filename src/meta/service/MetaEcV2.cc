@@ -154,7 +154,7 @@ CoTryTask<EcV2DrainRecord> MetaOperator::advanceEcV2Drain(const EcOperationReq &
   auto action = storage::EcScopeControlAction::Revoke;
   auto req = request;
   while (true) {
-    EcDrainRound round;
+    EcDrainRound round(ecV2Coordinator_->controlAuthorization());
     for (size_t i = 0; i != record.identity.endpoints.count; ++i) {
       if (ecTerminalAt(record, i)) continue;
       if (SteadyClock::now() >= deadline)

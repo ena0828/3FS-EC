@@ -10,6 +10,8 @@ namespace hf3fs::storage {
 namespace {
 constexpr std::string_view requestDomain = "3FSECRQ1";
 constexpr std::string_view ackDomain = "3FSECAK1";
+constexpr std::string_view certificateRequestDomain = "3FSECRQ2";
+constexpr std::string_view certificateAckDomain = "3FSECAK2";
 constexpr std::string_view denyDomain = "3FSECDN1";
 constexpr std::string_view earlyRevokeDomain = "3FSECEA1";
 constexpr std::string_view earlyRevokePrefix = "EC_REVOKE_EARLY_V1 ";
@@ -61,23 +63,30 @@ struct Reader {
 bool zero(const EcSha256 &value) {
   return std::all_of(value.begin(), value.end(), [](auto b) { return b == 0; });
 }
+bool knownVersion(uint16_t version) {
+  return version == kEcScopeControlVersion || version == kEcScopeControlCertificateVersion;
+}
 Result<Void> validate(const EcScopeControlClaims &value) {
-  if (value.version != kEcScopeControlVersion ||
+  const bool certificate = value.version == kEcScopeControlCertificateVersion;
+  const bool validTime = certificate ? value.issuedAtSeconds == 0 && value.expiresAtSeconds == 0
+                                    : value.expiresAtSeconds > value.issuedAtSeconds &&
+                                          value.expiresAtSeconds - value.issuedAtSeconds <= kEcScopeControlMaxTtlSeconds;
+  if (!knownVersion(value.version) ||
       (value.action != EcScopeControlAction::Revoke && value.action != EcScopeControlAction::Query) ||
       value.clusterAuthority.is_nil() || value.nodeId == NodeId{} || value.chainId == ChainId{} ||
       value.targetId == TargetId{} || value.engineUuid.is_nil() || value.targetIncarnation.is_nil() ||
       value.object.is_nil() || value.scopeId.is_nil() || value.clientNamespace.is_nil() ||
       value.revocationId.is_nil() || value.nonce.is_nil() || zero(value.endpointSetDigest) ||
       (value.scopeKind != EcGrantScope::ReadPin && value.scopeKind != EcGrantScope::WriteOperation) ||
-      value.expiresAtSeconds <= value.issuedAtSeconds ||
-      value.expiresAtSeconds - value.issuedAtSeconds > kEcScopeControlMaxTtlSeconds) {
-    return makeError(StatusCode::kInvalidArg, "invalid EC control identity, scope, version or bounded lifetime");
+      !validTime) {
+    return makeError(StatusCode::kInvalidArg, "invalid EC control identity, scope, version or time fields");
   }
   return Void{};
 }
 Result<Void> validate(const EcScopeControlAckClaims &value) {
-  if (value.version != kEcScopeControlVersion || zero(value.requestDigest) || zero(value.revocationDigest) ||
+  if (!knownVersion(value.version) || zero(value.requestDigest) || zero(value.revocationDigest) ||
       value.bootNonce.is_nil() ||
+      (value.version == kEcScopeControlCertificateVersion && value.observedAtSeconds != 0) ||
       (value.state != EcScopeControlState::Pending && value.state != EcScopeControlState::Drained) ||
       ((value.state == EcScopeControlState::Drained) != (value.durable && value.inflight == 0))) {
     return makeError(StatusCode::kInvalidArg, "invalid or contradictory EC drain acknowledgement");
@@ -85,6 +94,7 @@ Result<Void> validate(const EcScopeControlAckClaims &value) {
   return Void{};
 }
 Result<Void> checkTime(const EcScopeControlClaims &value, uint64_t now) {
+  if (value.version == kEcScopeControlCertificateVersion) return Void{};
   if (now < value.issuedAtSeconds || now >= value.expiresAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "EC control request is not currently valid");
   }
@@ -161,7 +171,7 @@ Result<std::unique_ptr<EcScopeControlKey>> EcScopeControlKey::loadFile(const std
 namespace ec_scope_control_detail {
 std::array<uint8_t, kEcScopeControlRequestBytes> Codec::encode(const EcScopeControlClaims &value) {
   Writer<kEcScopeControlRequestBytes> out;
-  out.domain(requestDomain);
+  out.domain(value.version == kEcScopeControlCertificateVersion ? certificateRequestDomain : requestDomain);
   out.integer(value.version, 2);
   out.integer(static_cast<uint8_t>(value.action), 1);
   out.uuid(value.clusterAuthority);
@@ -183,12 +193,17 @@ std::array<uint8_t, kEcScopeControlRequestBytes> Codec::encode(const EcScopeCont
   return out.finish();
 }
 Result<EcScopeControlClaims> Codec::decodeRequest(std::string_view bytes) {
-  if (bytes.size() != kEcScopeControlRequestBytes || bytes.substr(0, 8) != requestDomain) {
+  if (bytes.size() != kEcScopeControlRequestBytes ||
+      (bytes.substr(0, 8) != requestDomain && bytes.substr(0, 8) != certificateRequestDomain)) {
     return makeError(StatusCode::kInvalidFormat, "EC control request has invalid extent or domain");
   }
   Reader in{bytes};
   EcScopeControlClaims value;
   value.version = in.integer(2);
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcScopeControlCertificateVersion ? certificateRequestDomain : requestDomain)) {
+    return makeError(StatusCode::kInvalidFormat, "EC control request version and domain disagree");
+  }
   value.action = static_cast<EcScopeControlAction>(in.integer(1));
   value.clusterAuthority = in.uuid();
   value.nodeId = NodeId(in.integer(4));
@@ -212,7 +227,7 @@ Result<EcScopeControlClaims> Codec::decodeRequest(std::string_view bytes) {
 }
 std::array<uint8_t, kEcScopeControlAckBytes> Codec::encode(const EcScopeControlAckClaims &value) {
   Writer<kEcScopeControlAckBytes> out;
-  out.domain(ackDomain);
+  out.domain(value.version == kEcScopeControlCertificateVersion ? certificateAckDomain : ackDomain);
   out.integer(value.version, 2);
   out.raw(value.requestDigest);
   out.raw(value.revocationDigest);
@@ -224,12 +239,17 @@ std::array<uint8_t, kEcScopeControlAckBytes> Codec::encode(const EcScopeControlA
   return out.finish();
 }
 Result<EcScopeControlAckClaims> Codec::decodeAck(std::string_view bytes) {
-  if (bytes.size() != kEcScopeControlAckBytes || bytes.substr(0, 8) != ackDomain) {
+  if (bytes.size() != kEcScopeControlAckBytes ||
+      (bytes.substr(0, 8) != ackDomain && bytes.substr(0, 8) != certificateAckDomain)) {
     return makeError(StatusCode::kInvalidFormat, "EC control ACK has invalid extent or domain");
   }
   Reader in{bytes};
   EcScopeControlAckClaims value;
   value.version = in.integer(2);
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcScopeControlCertificateVersion ? certificateAckDomain : ackDomain)) {
+    return makeError(StatusCode::kInvalidFormat, "EC control ACK version and domain disagree");
+  }
   value.requestDigest = in.digest();
   value.revocationDigest = in.digest();
   value.bootNonce = in.uuid();
@@ -244,6 +264,8 @@ Result<EcScopeControlAckClaims> Codec::decodeAck(std::string_view bytes) {
   return value;
 }
 Result<std::string> Codec::earlyControlProof(const EcScopeControlKey &key, const EcScopeControlRequest &request) {
+  if (request.claims.version != kEcScopeControlVersion)
+    return makeError(StatusCode::kInvalidArg, "only legacy timed controls have an early refusal");
   // Signed over the complete immutable request, including the issuer's fresh
   // nonce, under a domain distinct from requests, ACKs and durable denies.
   Writer<8 + kEcScopeControlRequestBytes + EcSha256{}.size()> body;
@@ -270,7 +292,7 @@ bool Codec::matchesEarlyControl(const EcScopeControlKey &key,
                                const EcScopeControlRequest &request,
                                const Status &status) {
   const auto action = request.claims.action;
-  if (status.code() != StatusCode::kAuthenticationFail ||
+  if (request.claims.version != kEcScopeControlVersion || status.code() != StatusCode::kAuthenticationFail ||
       (action != EcScopeControlAction::Revoke && action != EcScopeControlAction::Query)) return false;
   const auto prefix = action == EcScopeControlAction::Query ? earlyQueryPrefix : earlyRevokePrefix;
   if (status.message().size() != prefix.size() + 2 * EcSha256{}.size() ||
@@ -312,8 +334,10 @@ Result<EcScopeControlAck> Codec::signObserved(const EcScopeControlKey &key,
                                               bool durable,
                                               uint64_t inflight,
                                               uint64_t now) {
+  RETURN_ON_ERROR(validate(request.claims));
   RETURN_ON_ERROR(checkTime(request.claims, now));
   EcScopeControlAck result;
+  result.claims.version = request.claims.version;
   CHECK_RESULT(requestHash, digest(encode(request.claims)));
   result.claims.requestDigest = requestHash;
   CHECK_RESULT(denyHash, denyDigest(request.claims));
@@ -322,7 +346,7 @@ Result<EcScopeControlAck> Codec::signObserved(const EcScopeControlKey &key,
   result.claims.durable = durable;
   result.claims.inflight = inflight;
   result.claims.state = durable && inflight == 0 ? EcScopeControlState::Drained : EcScopeControlState::Pending;
-  result.claims.observedAtSeconds = now;
+  result.claims.observedAtSeconds = request.claims.version == kEcScopeControlCertificateVersion ? 0 : now;
   RETURN_ON_ERROR(validate(result.claims));
   CHECK_RESULT(signature, Crypto::authenticate(*key.key_, encode(result.claims)));
   result.signature_ = signature;
@@ -341,10 +365,12 @@ Result<Void> Codec::verifyAck(const EcScopeControlKey &key,
   }
   CHECK_RESULT(requestHash, digest(encode(request.claims)));
   CHECK_RESULT(denyHash, denyDigest(request.claims));
-  if (!Crypto::constantTimeEqual(requestHash, ack.claims.requestDigest) ||
+  if (ack.claims.version != request.claims.version ||
+      !Crypto::constantTimeEqual(requestHash, ack.claims.requestDigest) ||
       !Crypto::constantTimeEqual(denyHash, ack.claims.revocationDigest) ||
-      ack.claims.observedAtSeconds < request.claims.issuedAtSeconds ||
-      ack.claims.observedAtSeconds >= request.claims.expiresAtSeconds) {
+      (request.claims.version == kEcScopeControlVersion &&
+       (ack.claims.observedAtSeconds < request.claims.issuedAtSeconds ||
+        ack.claims.observedAtSeconds >= request.claims.expiresAtSeconds))) {
     return makeError(StatusCode::kTokenMismatch, "EC ACK does not describe the exact issued control request");
   }
   return Void{};

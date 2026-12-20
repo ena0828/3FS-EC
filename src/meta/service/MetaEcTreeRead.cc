@@ -144,7 +144,7 @@ CoTryTask<EcTreeReadRsp> MetaOperator::releaseEcTreeRead(ReleaseEcTreeReadReq re
       co_return Void{};
     };
     while (!ecAllTerminal(*current)) {
-      EcDrainRound round;
+      EcDrainRound round(ecV2Coordinator_->controlAuthorization());
       for (size_t endpoint = 0; endpoint < current->identity.endpoints.count; ++endpoint) {
         if (ecTerminalAt(*current, endpoint)) continue;
         if (SteadyClock::now() >= deadline) {

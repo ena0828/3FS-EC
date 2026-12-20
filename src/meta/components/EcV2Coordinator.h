@@ -8,11 +8,11 @@
 #include "client/storage/StorageClient.h"
 #include "fbs/meta/Service.h"
 #include "meta/base/Config.h"
+#include "meta/components/EcDrainExchange.h"
 #include "meta/components/EcV2RepairIssuer.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
 namespace hf3fs::meta::server {
-class EcDrainRound;
 class EcV2Coordinator {
  public:
   EcV2Coordinator(const Config &,
@@ -26,6 +26,9 @@ class EcV2Coordinator {
                                      storage::client::EcRequestControl::TransportPolicy) const;
   const Uuid &authority() const { return authority_; }
   const storage::EcScopeControlKey &controlKey() const { return *controlKey_; }
+  EcDrainAuthorization controlAuthorization() const {
+    return config_.ec_v2_control_legacy_timing() ? EcDrainAuthorization::LegacyTimed : EcDrainAuthorization::Certificate;
+  }
   // Historical owner observations only: no current pool or route is needed.
   // Do not use this accessor to issue grants or to skip checkEnabled for I/O.
   Result<const storage::EcScopeControlKey *> controlKeyForObservation() const {

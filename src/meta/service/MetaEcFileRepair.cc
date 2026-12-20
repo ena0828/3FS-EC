@@ -196,7 +196,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   CO_RETURN_ON_ERROR(candidate);
   if (*candidate) {
     const auto frozen = **candidate;
-    EcDrainRound round;
+    EcDrainRound round(coordinator.controlAuthorization());
     for (size_t n = 0; n < frozen.identity.endpoints.count; ++n) {
       if (ecTerminalAt(frozen, n)) continue;
       auto retired = co_await transaction<EcV2DrainRecord>(db, [&](Tx &tx) {
@@ -246,7 +246,7 @@ CoTryTask<Void> closeDebt(kv::IKVEngine &db,
   CO_RETURN_ON_ERROR(source);
   CO_RETURN_ON_ERROR(co_await ec_tree_detail::drainMutationSource(
       db, Tx::Profile::Repair, storage, coordinator.controlKey(), pin, std::move(*source), wallSeconds, control,
-      sourceBatch));
+      sourceBatch, coordinator.controlAuthorization()));
   CO_RETURN_ON_ERROR(co_await transaction<Void>(db, [&](Tx &tx) -> CoTryTask<Void> {
     auto released = co_await EcTreeSourcePinCatalog::finishRelease(tx, pin, coordinator.controlKey());
     CO_RETURN_ON_ERROR(released);

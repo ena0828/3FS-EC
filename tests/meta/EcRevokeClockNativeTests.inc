@@ -2,6 +2,7 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
  protected:
   using Mode = detail::EcRmwClockFault::Mode;
   bool enableRmwClockFault() const override { return true; }
+  bool legacyControlTiming() const override { return true; }
 
   void closing(EcV2DrainRecord &out) {
     auto create = request<CreateEcFileV2Req>();
@@ -43,7 +44,9 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
                 storage::EcScopeControlAction action = storage::EcScopeControlAction::Revoke) {
     EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
     return blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(),
-                                        detail::EcRmwClockFault::wall, budget, action));
+                                        detail::EcRmwClockFault::wall, budget, action,
+                                        legacyControlTiming() ? EcDrainAuthorization::LegacyTimed
+                                                              : EcDrainAuthorization::Certificate));
   }
   void checkPreparedControlBounds(const EcV2DrainRecord &record) {
     using Action = storage::EcScopeControlAction;
@@ -52,7 +55,7 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     ASSERT_GE(record.identity.endpoints.count, 4u);
     uint64_t now = detail::EcRmwClockFault::wall();
     auto clock = [&] { return now; };
-    EcDrainRound round;
+    EcDrainRound round(EcDrainAuthorization::LegacyTimed);
     auto first = round.take(record, 0, key, Action::Revoke, clock);
     ASSERT_OK(first);
     ASSERT_ERROR(round.take(record, 0, key, Action::Revoke, clock), StatusCode::kTokenStale);
@@ -66,7 +69,7 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     now = first->claims.expiresAtSeconds;
     ASSERT_ERROR(round.take(record, 3, key, Action::Revoke, clock), StatusCode::kAuthenticationFail);
 
-    EcDrainRound next;
+    EcDrainRound next(EcDrainAuthorization::LegacyTimed);
     auto query = next.take(record, 0, key, Action::Query, clock);
     ASSERT_OK(query);
     EXPECT_EQ(query->claims.issuedAtSeconds, now);
@@ -175,6 +178,108 @@ class TestEcRevokeGrantClock : public TestEcV2NativeLifecycle {
     }
   }
 };
+
+class TestEcControlCertificateClock : public TestEcRevokeGrantClock {
+ protected:
+  bool legacyControlTiming() const override { return false; }
+};
+
+TEST_F(TestEcControlCertificateClock, DefaultExchangeAndRoundIgnoreWallClockWithoutRenewingDeadline) {
+  using Action = storage::EcScopeControlAction;
+  EcV2DrainRecord record;
+  ASSERT_NO_FATAL_FAILURE(closing(record));
+  ASSERT_GE(record.identity.endpoints.count, 3u);
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  std::atomic<size_t> sampled{0};
+  auto clock = [&] {
+    return sampled.fetch_add(1) % 2 ? uint64_t{0} : std::numeric_limits<uint64_t>::max();
+  };
+  EcDrainRound round;
+  auto budget = control();
+  budget.deadline = SteadyClock::now() + 20_ms;
+  const auto before = SteadyClock::now();
+  auto first = round.take(record, 0, coordinator.controlKey(), Action::Revoke, clock);
+  const auto after = SteadyClock::now();
+  ASSERT_OK(first);
+  ASSERT_EQ(first->claims.version, storage::kEcScopeControlCertificateVersion);
+  EXPECT_EQ(first->claims.issuedAtSeconds, 0);
+  EXPECT_EQ(first->claims.expiresAtSeconds, 0);
+  const auto expiry = round.deadline();
+  EXPECT_GE(expiry, before + 60_s);
+  EXPECT_LE(expiry, after + 60_s);
+  auto second = round.take(record, 1, coordinator.controlKey(), Action::Revoke, clock);
+  ASSERT_OK(second);
+  EXPECT_EQ(round.deadline(), expiry);
+  EXPECT_NE(first->claims.nonce, second->claims.nonce);
+  ASSERT_ERROR(round.take(record, 0, coordinator.controlKey(), Action::Revoke, clock), StatusCode::kTokenStale);
+  auto changed = record;
+  ++changed.identity.objectEpoch;
+  ASSERT_ERROR(round.take(changed, 2, coordinator.controlKey(), Action::Revoke, clock), StatusCode::kTokenMismatch);
+  arm(record, Mode::Frozen);
+  std::this_thread::sleep_until(budget.deadline);
+  ASSERT_ERROR(blockingWait(round.revoke(*storageClient_, record, 2, coordinator.controlKey(), clock, budget)),
+               StorageClientCode::kTimeout);
+  EXPECT_EQ(round.deadline(), expiry);
+  EXPECT_TRUE(calls().empty());
+  EXPECT_EQ(sampled.load(), 0);
+
+  CancellationSource canceled;
+  canceled.requestCancellation();
+  auto stopped = control();
+  stopped.cancellation = canceled.getToken();
+  ASSERT_ERROR(blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(), clock, stopped)),
+               StorageClientCode::kRequestCanceled);
+  EXPECT_TRUE(calls().empty());
+  EXPECT_EQ(sampled.load(), 0);
+  auto observed = blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(), clock, control()));
+  ASSERT_OK(observed);
+  ASSERT_EQ(calls().size(), 1u);
+  EXPECT_EQ(observed->request.claims.version, storage::kEcScopeControlCertificateVersion);
+  EXPECT_EQ(observed->ack.claims.version, storage::kEcScopeControlCertificateVersion);
+  EXPECT_EQ(observed->ack.claims.observedAtSeconds, 0);
+  EXPECT_EQ(observed->ack.claims.state, storage::EcScopeControlState::Drained);
+  armControl(record.identity.scopeId, record.identity.endpoints.endpoints[0].placement.target,
+             Action::Query, Mode::Distant);
+  auto query = blockingWait(exchangeEcDrain(*storageClient_, record, 0, coordinator.controlKey(), clock,
+                                           control(), Action::Query));
+  ASSERT_OK(query);
+  ASSERT_EQ(calls().size(), 1u);
+  EXPECT_EQ(query->request.claims.revocationId, record.identity.revocationId);
+  EXPECT_EQ(query->ack.claims.state, storage::EcScopeControlState::Drained);
+  EXPECT_EQ(sampled.load(), 0);
+}
+
+TEST_F(TestEcControlCertificateClock, DefaultMetaCancellationPersistsOnlyMatchingCertificateObservations) {
+  EcV2DrainRecord record;
+  ASSERT_NO_FATAL_FAILURE(closing(record));
+  arm(record, Mode::Frozen);
+  auto cancel = request<CancelEcMutationV2Req>();
+  cancel.object = record.identity.object;
+  cancel.operation = record.identity.scopeId;
+  ASSERT_OK(blockingWait(metaClient_->cancelEcMutationV2(cancel)));
+  ASSERT_EQ(calls().size(), 1u);
+  auto tx = kv_->createReadWriteTransaction();
+  auto saved = blockingWait(EcV2DrainCatalog::get(*tx, record.identity.object, record.identity.kind,
+                                                record.identity.scopeId, record.identity.owner));
+  ASSERT_OK(saved);
+  ASSERT_TRUE(*saved);
+  const auto &drain = **saved;
+  EXPECT_EQ(drain.state, EcV2DrainState::Aborted);
+  EXPECT_EQ(serde::serialize(drain.identity), serde::serialize(record.identity));
+  EcV2Coordinator coordinator(metaConfig_, mgmtd_, storageClient_);
+  for (size_t i = 0; i != drain.identity.endpoints.count; ++i) {
+    ASSERT_TRUE(drain.observations[i]);
+    const auto &observation = *drain.observations[i];
+    ASSERT_OK(EcVerifiedDrainAck::verify(coordinator.controlKey(), drain, i,
+                                        observation.request, observation.ack));
+    EXPECT_EQ(observation.request.claims.version, storage::kEcScopeControlCertificateVersion);
+    EXPECT_EQ(observation.request.claims.issuedAtSeconds, 0);
+    EXPECT_EQ(observation.request.claims.expiresAtSeconds, 0);
+    EXPECT_EQ(observation.ack.claims.version, storage::kEcScopeControlCertificateVersion);
+    EXPECT_EQ(observation.ack.claims.observedAtSeconds, 0);
+    EXPECT_EQ(observation.ack.claims.state, storage::EcScopeControlState::Drained);
+  }
+}
 
 TEST_F(TestEcRevokeGrantClock, CatchUpReturnsDurableAckForTheOriginalRequest) {
   EcV2DrainRecord record;

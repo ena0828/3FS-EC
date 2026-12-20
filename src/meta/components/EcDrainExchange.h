@@ -13,12 +13,16 @@ class StorageClient;
 }
 
 namespace hf3fs::meta::server {
-// One sequential pass over one committed Closing record. The first admitted
-// exchange signs the pending controls together. Waiting for one clock to
-// catch up then also ages the other requests, without borrowing future time.
+enum class EcDrainAuthorization { Certificate, LegacyTimed };
+
+// One sequential, locally bounded pass over one committed Closing record.
+// Certificates do not expire; this pass still has a fixed steady-clock budget.
+// Legacy compatibility signs pending requests together to retain their common
+// wall-clock interval. There is no automatic downgrade after a failed request.
 class EcDrainRound {
  public:
-  EcDrainRound() = default;
+  explicit EcDrainRound(EcDrainAuthorization authorization = EcDrainAuthorization::Certificate)
+      : authorization_(authorization) {}
   EcDrainRound(const EcDrainRound &) = delete;
   EcDrainRound &operator=(const EcDrainRound &) = delete;
 
@@ -28,6 +32,7 @@ class EcDrainRound {
                                               storage::EcScopeControlAction,
                                               const std::function<uint64_t()> &clock);
   Result<Void> checkLifetime(uint64_t now);
+  std::chrono::steady_clock::time_point deadline() const { return expiry_; }
   CoTryTask<EcV2DrainObservation> revoke(storage::client::StorageClient &,
                                         const EcV2DrainRecord &,
                                         size_t index,
@@ -36,6 +41,7 @@ class EcDrainRound {
                                         storage::client::EcRequestControl);
 
  private:
+  const EcDrainAuthorization authorization_;
   std::optional<EcV2DrainIdentity> identity_;
   uint64_t lastWall_ = 0;
   std::chrono::steady_clock::time_point expiry_{};
@@ -50,5 +56,6 @@ CoTryTask<EcV2DrainObservation> exchangeEcDrain(storage::client::StorageClient &
                                                const storage::EcScopeControlKey &key,
                                                std::function<uint64_t()> clock,
                                                storage::client::EcRequestControl control,
-                                               storage::EcScopeControlAction action = storage::EcScopeControlAction::Revoke);
+                                               storage::EcScopeControlAction action = storage::EcScopeControlAction::Revoke,
+                                               EcDrainAuthorization authorization = EcDrainAuthorization::Certificate);
 }  // namespace hf3fs::meta::server
