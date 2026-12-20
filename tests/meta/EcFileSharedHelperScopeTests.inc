@@ -1,7 +1,11 @@
 class TestEcSharedHelperScope : public TestEcFileNativeRepair {
  protected:
-  void cancelWithActiveTicket(bool holdSource) {
+  void cancelWithActiveTicket(bool holdSource, bool legacy = false) {
     using namespace hf3fs::client::ec;
+    if (legacy) {
+      metaConfig_.set_ec_v2_stage_legacy_timing(true);
+      ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+    }
     const bool direct = !holdSource;
     const auto wall = [] {
       return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
@@ -61,6 +65,7 @@ class TestEcSharedHelperScope : public TestEcFileNativeRepair {
     std::vector<storage::EcScopeEndpoint> participants;
     for (size_t n = 0; n < plan.sources.size(); ++n) {
       const auto &g = a.base.sourceReads[n].claims;
+      EXPECT_EQ(g.version, legacy ? storage::kEcGrantVersionV2 : storage::kEcReceiverGrantVersion);
       EXPECT_EQ(g.rights, static_cast<uint16_t>(storage::EcGrantRightV2::ReadBlock));
       EXPECT_EQ(g.scopeKind, storage::EcGrantScope::WriteOperation);
       EXPECT_EQ(g.scopeId, intent.child);
@@ -69,6 +74,7 @@ class TestEcSharedHelperScope : public TestEcFileNativeRepair {
     }
     for (size_t n = 0; n < plan.targetCount; ++n) {
       const auto &g = (n ? *a.base.secondWrite : a.base.firstWrite).claims;
+      EXPECT_EQ(g.version, legacy ? storage::kEcGrantVersionV2 : storage::kEcReceiverGrantVersion);
       EXPECT_EQ(g.scopeKind, storage::EcGrantScope::WriteOperation);
       EXPECT_EQ(g.scopeId, intent.child);
       EXPECT_TRUE(serde::equals(g.identity, plan.targets[n].identity));
@@ -164,11 +170,20 @@ class TestEcSharedHelperScope : public TestEcFileNativeRepair {
         EXPECT_EQ(ack.ack.claims.inflight, 0);
       }
     }
-    ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
-    ASSERT_GE(wall(), std::max(read.grant.claims.issuedAtSeconds, stage.grant.claims.issuedAtSeconds));
-    ASSERT_LT(wall(), std::min(read.grant.claims.expiresAtSeconds, stage.grant.claims.expiresAtSeconds));
+    // With the live runtime, the persistent close gate itself rejects both
+    // otherwise current authorities. Reopening also changes the v3 runtime.
     ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(read, control())), StatusCode::kTokenStale);
     ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(stage, control())), StatusCode::kTokenStale);
+    ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
+    if (legacy) {
+      ASSERT_GE(wall(), std::max(read.grant.claims.issuedAtSeconds, stage.grant.claims.issuedAtSeconds));
+      ASSERT_LT(wall(), std::min(read.grant.claims.expiresAtSeconds, stage.grant.claims.expiresAtSeconds));
+      ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(read, control())), StatusCode::kTokenStale);
+      ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(stage, control())), StatusCode::kTokenStale);
+    } else {
+      ASSERT_ERROR(blockingWait(storageClient_->readEcBlockV2Controlled(read, control())), StatusCode::kAuthenticationFail);
+      ASSERT_ERROR(blockingWait(storageClient_->beginEcStageV2Controlled(stage, control())), StatusCode::kAuthenticationFail);
+    }
     ASSERT_OK(blockingWait(metaClient_->closeEcFileRepairDebt(close)));
     ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(intent, *terminal->drain));
     ASSERT_NO_FATAL_FAILURE(checkRepairReceipt(intent, *released->drain));
@@ -183,6 +198,14 @@ TEST_F(TestEcSharedHelperScope, SourceAdmissionBlocksCloseUntilTicketLeaves) {
 
 TEST_F(TestEcSharedHelperScope, ReplacementAdmissionBlocksCloseUntilTicketLeaves) {
   cancelWithActiveTicket(false);
+}
+
+TEST_F(TestEcSharedHelperScope, LegacySourceCloseSurvivesReopenWithAnUnexpiredGrant) {
+  cancelWithActiveTicket(true, true);
+}
+
+TEST_F(TestEcSharedHelperScope, LegacyReplacementCloseSurvivesReopenWithAnUnexpiredGrant) {
+  cancelWithActiveTicket(false, true);
 }
 
 TEST_F(TestEcSharedHelperScope, AdminRediscoversTheOriginalOneOrTwoPublishedReplacements) {

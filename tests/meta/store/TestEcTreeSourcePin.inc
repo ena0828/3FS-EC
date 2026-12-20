@@ -857,3 +857,380 @@ TEST_F(TestEcFileTree, RealFdbSourceReleaseReusesOnlyValidatedHolds) {
     }
   }
 }
+
+// Only the clock transport is replaced here. Catalog reads, conflicting
+// writes and commits use the private FDB. This seam does not execute Storage
+// data RPCs or claim that the metadata-only source has been published by W1.
+class SharedIssuanceClockClient final : public storage::client::StorageClientInMem {
+ public:
+  using StorageClientInMem::StorageClientInMem;
+  std::shared_ptr<const storage::EcCapabilityKey> key;
+  std::function<CoTryTask<Void>()> afterSample;
+  size_t calls = 0;
+  const Uuid runtime = Uuid::random();
+  storage::client::EcRequestControl lastControl;
+  CoTryTask<storage::EcStageClockSample> sampleEcStageClockControlled(
+      const storage::EcStageClockReq &request, storage::client::EcRequestControl control) override {
+    ++calls;
+    lastControl = control;
+    if (request.nodeId != flat::NodeId(9)) co_return makeError(StatusCode::kTokenMismatch);
+    const storage::EcDataWindow window{runtime, 2'000'000, 2'000'000 + request.lifetimeMicros};
+    auto sample = storage::signEcStageClockSample(*key, request, window);
+    CO_RETURN_ON_ERROR(sample);
+    auto action = std::exchange(afterSample, {});
+    if (action) CO_RETURN_ON_ERROR(co_await action());
+    co_return sample;
+  }
+};
+
+struct SharedReceiverIssuanceFixture {
+  Fixture f;
+  folly::test::TemporaryDirectory keys;
+  EcFileRepairIntent intent;
+  EcTreeSourcePinIntent pin;
+  detail::EcTreeTestMetadata original;
+  std::array<EcRepairLayoutProposal, 2> proposals{};
+  Uuid authority = Uuid::random();
+  std::shared_ptr<hf3fs::tests::FakeMgmtdClient> mgmtd;
+  storage::client::StorageClient::Config clientConfig;
+  std::shared_ptr<SharedIssuanceClockClient> clock;
+  std::shared_ptr<const storage::EcCapabilityKey> dataKey;
+  std::shared_ptr<const storage::EcRmwKey> rmwKey;
+  size_t wallSamples = 0;
+
+  void initialize(bool helper = false) {
+    ASSERT_NO_FATAL_FAILURE(prepareRepairFixture(f, 3, intent, original));
+    intent.version = helper ? kEcSharedHelperRepairVersion : kEcSharedFileRepairVersion;
+    intent.mode = helper ? EcFileRepairMode::HelperChainDirect : EcFileRepairMode::ClientPipeline;
+    auto accepted = f.runProfile([&](Tx &t) { return EcFileRepairCatalog::begin(t, intent); }, Tx::Profile::Repair);
+    ASSERT_OK(accepted);
+    pin = EcFileRepairCatalog::sourceIntent(*accepted);
+    for (size_t n = 0; n != proposals.size(); ++n) {
+      proposals[n].allocation = Uuid::random();
+      proposals[n].endpoint = {{storage::ChainId(300 + n), storage::TargetId(400 + n), flat::NodeId(9)},
+                                Uuid::random(), Uuid::random()};
+    }
+    const auto dataPath = keys.path() / "data.key", rmwPath = keys.path() / "rmw.key";
+    for (const auto &[path, value] : std::array{std::pair{dataPath, 'd'}, std::pair{rmwPath, 'r'}}) {
+      std::ofstream file(path.string(), std::ios::binary);
+      file << std::string(32, value);
+      file.close();
+      ASSERT_TRUE(file.good());
+      ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+    }
+    auto data = storage::EcCapabilityKey::loadFile(dataPath.string());
+    ASSERT_OK(data);
+    const std::array roles{*(*data)->fileIdentity()};
+    auto rmw = storage::EcRmwKey::loadFile(rmwPath.string(), roles);
+    ASSERT_OK(rmw);
+    dataKey = std::shared_ptr<const storage::EcCapabilityKey>(std::move(*data));
+    rmwKey = std::shared_ptr<const storage::EcRmwKey>(std::move(*rmw));
+    mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+    clock = std::make_shared<SharedIssuanceClockClient>(ClientId::random(), clientConfig, *mgmtd);
+    clock->key = dataKey;
+  }
+  Result<std::shared_ptr<EcRmwPlanIssuer>> issuer(std::shared_ptr<kv::IKVEngine> engine = {}) {
+    if (!engine) engine = std::shared_ptr<kv::IKVEngine>(f.engine.get(), [](kv::IKVEngine *) {});
+    return EcRmwPlanIssuer::create({authority, 60, [this] { ++wallSamples; return uint64_t{1700000000}; }, clock},
+                                    std::move(engine), rmwKey, dataKey);
+  }
+  storage::client::EcRequestControl control() const {
+    storage::client::EcRequestControl c;
+    c.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    c.transport = storage::client::EcRequestControl::TransportPolicy::TcpOnly;
+    return c;
+  }
+  void expectSequence(uint64_t sequence) {
+    auto source = f.runProfile([&](Tx &t) { return SourcePins::query(t, pin); }, Tx::Profile::Repair);
+    ASSERT_OK(source);
+    EXPECT_EQ(source->issuanceSequence, sequence);
+    auto output = f.runProfile([&](Tx &t) {
+      return EcSharedRepairCatalog::get(t, intent.owner, intent.object, intent.child);
+    }, Tx::Profile::Repair);
+    if (!sequence) {
+      ASSERT_ERROR(output, MetaCode::kNotFound);
+    } else {
+      ASSERT_OK(output);
+      EXPECT_EQ(output->issuanceSequence, sequence);
+    }
+  }
+  void expectAllocation(const EcRepairLayoutProposal &proposal, size_t shard, bool present) {
+    auto identity = original.allocations[shard].fragment.identity;
+    identity.allocation = proposal.allocation;
+    for (auto prefix : {kv::KeyPrefix::EcFileExecutionAllocation, kv::KeyPrefix::EcV2Allocation}) {
+      auto key = allocationKey(prefix, identity);
+      ASSERT_OK(key);
+      auto stored = f.runProfile([&](Tx &t) { return t.get(*key); }, Tx::Profile::Repair);
+      ASSERT_OK(stored);
+      EXPECT_EQ(stored->has_value(), present);
+    }
+  }
+  void expectReceiverGrants(const EcSharedRepairAccess &issued) {
+    ASSERT_TRUE(issued.clocks);
+    EXPECT_EQ(wallSamples, 0u);
+    for (const auto &read : issued.reads) {
+      const auto &g = read.claims;
+      const bool helper = intent.version == kEcSharedHelperRepairVersion;
+      EXPECT_EQ(g.version, storage::kEcReceiverGrantVersion);
+      EXPECT_EQ(g.scopeKind, helper ? storage::EcGrantScope::WriteOperation : storage::EcGrantScope::ReadPin);
+      EXPECT_EQ(g.scopeId, helper ? intent.child : intent.sourcePin);
+      EXPECT_EQ(g.receiver.runtime, clock->runtime);
+      ASSERT_OK(storage::verifyEcGrantV2(*dataKey, read, g, storage::EcGrantRightV2::ReadBlock,
+          storage::EcGrantTime::receiver(g.receiver.runtime, g.receiver.issuedBootMicros + 1)));
+    }
+    ASSERT_EQ(issued.writes.size(), 2u);
+    for (const auto &write : issued.writes) {
+      const auto &g = write.claims;
+      EXPECT_EQ(g.version, storage::kEcReceiverGrantVersion);
+      EXPECT_EQ(g.scopeKind, storage::EcGrantScope::WriteOperation);
+      EXPECT_EQ(g.scopeId, intent.child);
+      ASSERT_OK(storage::verifyEcGrantV2(*dataKey, write, g, storage::EcGrantRightV2::Begin,
+          storage::EcGrantTime::receiver(g.receiver.runtime, g.receiver.issuedBootMicros + 1)));
+    }
+  }
+};
+
+// Intercepts only the exact first shared issuance write set. All FDB reads
+// retain their real conflict ranges; the Conflict cut commits another real
+// transaction rather than returning a fabricated conflict status.
+class SharedIssuanceCommitEngine final : public kv::IKVEngine {
+ public:
+  enum class Cut { Discard, LoseReply, Conflict };
+  SharedIssuanceCommitEngine(kv::IKVEngine &db, std::string execution, std::string source,
+                            std::set<std::string> expected, Cut cut)
+      : db_(db), execution_(std::move(execution)), source_(std::move(source)),
+        expected_(std::move(expected)), cut_(cut) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw) return raw;
+    return std::make_unique<Transaction>(*this, std::move(raw));
+  }
+  size_t attempts = 0, committed = 0, conflicts = 0;
+
+ private:
+  class Transaction final : public kv::IReadWriteTransaction {
+   public:
+    Transaction(SharedIssuanceCommitEngine &owner, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : owner_(owner), raw_(std::move(raw)) {}
+    void setReadVersion(int64_t v) override { raw_->setReadVersion(v); }
+    CoTryTask<std::optional<String>> snapshotGet(std::string_view k) override {
+      co_return co_await raw_->snapshotGet(k);
+    }
+    CoTryTask<std::optional<String>> get(std::string_view k) override {
+      readExecution_ |= k == owner_.execution_;
+      readSource_ |= k == owner_.source_;
+      co_return co_await raw_->get(k);
+    }
+    CoTryTask<GetRangeResult> snapshotGetRange(const KeySelector &a, const KeySelector &b, int32_t n) override {
+      co_return co_await raw_->snapshotGetRange(a, b, n);
+    }
+    CoTryTask<GetRangeResult> getRange(const KeySelector &a, const KeySelector &b, int32_t n) override {
+      co_return co_await raw_->getRange(a, b, n);
+    }
+    CoTryTask<void> cancel() override { co_return co_await raw_->cancel(); }
+    void reset() override {
+      raw_->reset();
+      writes_.clear();
+      readExecution_ = readSource_ = false;
+    }
+    CoTryTask<void> addReadConflict(std::string_view k) override { co_return co_await raw_->addReadConflict(k); }
+    CoTryTask<void> addReadConflictRange(std::string_view a, std::string_view b) override {
+      co_return co_await raw_->addReadConflictRange(a, b);
+    }
+    CoTryTask<void> set(std::string_view k, std::string_view v) override {
+      if (!owner_.expected_.contains(std::string(k)) || !writes_.emplace(k).second)
+        co_return makeError(StatusCode::kDataCorruption);
+      co_return co_await raw_->set(k, v);
+    }
+    CoTryTask<void> clear(std::string_view) override { co_return makeError(StatusCode::kDataCorruption); }
+    CoTryTask<void> setVersionstampedKey(std::string_view, uint32_t, std::string_view) override {
+      co_return makeError(StatusCode::kDataCorruption);
+    }
+    CoTryTask<void> setVersionstampedValue(std::string_view, std::string_view, uint32_t) override {
+      co_return makeError(StatusCode::kDataCorruption);
+    }
+    CoTryTask<void> commit() override {
+      if (writes_.empty()) co_return co_await raw_->commit();
+      if (!readExecution_ || !readSource_ || writes_ != owner_.expected_ || ++owner_.attempts != 1)
+        co_return makeError(StatusCode::kDataCorruption);
+      if (owner_.cut_ == Cut::Discard) co_return makeError(TransactionCode::kMaybeCommitted);
+      if (owner_.cut_ == Cut::Conflict) {
+        auto other = owner_.db_.createReadWriteTransaction();
+        if (!other) co_return makeError(StatusCode::kKVStoreNotFound);
+        auto before = co_await other->get(owner_.source_);
+        CO_RETURN_ON_ERROR(before);
+        if (!*before) co_return makeError(StatusCode::kDataCorruption);
+        CO_RETURN_ON_ERROR(co_await other->set(owner_.source_, **before));
+        CO_RETURN_ON_ERROR(co_await other->commit());
+      }
+      auto result = co_await raw_->commit();
+      if (!result) {
+        if (result.error().code() == TransactionCode::kConflict) ++owner_.conflicts;
+        co_return makeError(result.error());
+      }
+      ++owner_.committed;
+      if (owner_.cut_ == Cut::LoseReply) co_return makeError(TransactionCode::kMaybeCommitted);
+      co_return result;
+    }
+    int64_t getCommittedVersion() override { return raw_->getCommittedVersion(); }
+
+   private:
+    SharedIssuanceCommitEngine &owner_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+    std::set<std::string> writes_;
+    bool readExecution_ = false, readSource_ = false;
+  };
+  kv::IKVEngine &db_;
+  const std::string execution_, source_;
+  const std::set<std::string> expected_;
+  const Cut cut_;
+};
+
+TEST_F(TestEcFileTree, SharedReceiverSamplingRechecksWinningLayoutBeforeIssuing) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  SharedReceiverIssuanceFixture f;
+  ASSERT_NO_FATAL_FAILURE(f.initialize());
+  auto issuer = f.issuer();
+  ASSERT_OK(issuer);
+  auto winner = f.proposals;
+  for (auto &p : winner) p.allocation = Uuid::random();
+  std::optional<EcSharedRepairObservation> committed;
+  f.clock->afterSample = [&]() -> CoTryTask<Void> {
+    auto raw = f.f.engine->createReadWriteTransaction();
+    Tx t(*raw, Tx::Profile::Repair);
+    auto chosen = co_await EcSharedRepairCatalog::reserveIssuance(
+        t, f.intent.owner, f.intent.object, f.intent.child, f.authority, winner);
+    CO_RETURN_ON_ERROR(chosen);
+    if (chosen->issuanceSequence != 1) co_return makeError(StatusCode::kDataCorruption);
+    CO_RETURN_ON_ERROR(co_await t.commit());
+    committed = std::move(*chosen);
+    co_return Void{};
+  };
+  const auto control = f.control();
+  auto rejected = blockingWait((*issuer)->issueSharedRepair(
+      f.intent.object, f.intent.owner, f.intent.child, f.proposals, control));
+  ASSERT_ERROR(rejected, StatusCode::kTokenMismatch);
+  ASSERT_TRUE(committed);
+  EXPECT_EQ(f.clock->calls, 1u);
+  EXPECT_EQ(f.clock->lastControl.deadline, control.deadline);
+  EXPECT_EQ(f.wallSamples, 0u);
+  ASSERT_NO_FATAL_FAILURE(f.expectSequence(1));
+  for (size_t n = 0; n != winner.size(); ++n) {
+    ASSERT_NO_FATAL_FAILURE(f.expectAllocation(f.proposals[n], n, false));
+    ASSERT_NO_FATAL_FAILURE(f.expectAllocation(winner[n], n, true));
+  }
+  // A new issuer reads the committed choice, ignoring the losing proposal.
+  issuer = f.issuer();
+  ASSERT_OK(issuer);
+  auto resumed = blockingWait((*issuer)->issueSharedRepair(
+      f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control()));
+  ASSERT_OK(resumed);
+  ASSERT_NO_FATAL_FAILURE(f.expectSequence(2));
+  ASSERT_NO_FATAL_FAILURE(f.expectReceiverGrants(*resumed));
+  EXPECT_EQ(resumed->observed.layout.digest, committed->layout.digest);
+  EXPECT_EQ(resumed->observed.plan->digest(), committed->plan->digest());
+  for (size_t n = 0; n != winner.size(); ++n)
+    EXPECT_EQ(resumed->writes[n].claims.identity.allocation, winner[n].allocation);
+  EXPECT_EQ(f.clock->calls, 2u);
+}
+
+TEST_F(TestEcFileTree, SharedReceiverSamplingCannotIssuePastCommittedClosing) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  SharedReceiverIssuanceFixture f;
+  ASSERT_NO_FATAL_FAILURE(f.initialize(true));
+  auto issuer = f.issuer();
+  ASSERT_OK(issuer);
+  auto initial = blockingWait((*issuer)->issueSharedRepair(
+      f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control()));
+  ASSERT_OK(initial);
+  ASSERT_NO_FATAL_FAILURE(f.expectReceiverGrants(*initial));
+  ASSERT_TRUE(initial->direct);
+  const auto revocation = Uuid::random();
+  f.clock->afterSample = [&]() -> CoTryTask<Void> {
+    auto raw = f.f.engine->createReadWriteTransaction();
+    Tx t(*raw, Tx::Profile::Repair);
+    auto closed = co_await EcSharedRepairCatalog::startCancelClosing(
+        t, f.intent.owner, f.intent.object, f.intent.child, f.authority, revocation);
+    CO_RETURN_ON_ERROR(closed);
+    co_return co_await t.commit();
+  };
+  auto rejected = blockingWait((*issuer)->issueSharedRepair(
+      f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control()));
+  ASSERT_ERROR(rejected, StatusCode::kTokenStale);
+  ASSERT_NO_FATAL_FAILURE(f.expectSequence(1));
+  auto closed = f.f.runProfile([&](Tx &t) {
+    return EcSharedRepairCatalog::get(t, f.intent.owner, f.intent.object, f.intent.child);
+  }, Tx::Profile::Repair);
+  ASSERT_OK(closed);
+  ASSERT_TRUE(closed->drain);
+  EXPECT_EQ(closed->drain->identity.revocationId, revocation);
+  EXPECT_EQ(closed->layout.digest, initial->observed.layout.digest);
+  EXPECT_EQ(f.clock->calls, 2u);
+  // The source stays held until every child participant drains. Reopening
+  // must not sample or issue simply because its source pin remains Active.
+  auto source = f.f.runProfile([&](Tx &t) { return SourcePins::query(t, f.pin); }, Tx::Profile::Repair);
+  ASSERT_OK(source);
+  EXPECT_EQ(source->state, EcTreeSourcePinState::Active);
+  issuer = f.issuer();
+  ASSERT_OK(issuer);
+  ASSERT_ERROR(blockingWait((*issuer)->issueSharedRepair(
+      f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control())), StatusCode::kTokenStale);
+  EXPECT_EQ(f.clock->calls, 2u);
+  EXPECT_EQ(f.wallSamples, 0u);
+}
+
+TEST_F(TestEcFileTree, SharedReceiverCommitFailuresReturnNoAuthorityAndRecoverExactSequence) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  using Cut = SharedIssuanceCommitEngine::Cut;
+  for (auto cut : {Cut::Discard, Cut::LoseReply, Cut::Conflict}) {
+    SCOPED_TRACE(static_cast<int>(cut));
+    SharedReceiverIssuanceFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.initialize());
+    const auto execution = idKey(kv::KeyPrefix::EcFileExecution, f.intent.object, f.intent.child);
+    const auto source = idKey(kv::KeyPrefix::EcTreeSourcePin, f.intent.object, f.intent.sourcePin);
+    std::set<std::string> expected{execution, source};
+    for (size_t n = 0; n != f.proposals.size(); ++n) {
+      auto identity = f.original.allocations[n].fragment.identity;
+      identity.allocation = f.proposals[n].allocation;
+      auto hold = allocationKey(kv::KeyPrefix::EcFileExecutionAllocation, identity);
+      auto binding = allocationKey(kv::KeyPrefix::EcV2Allocation, identity);
+      ASSERT_OK(hold);
+      ASSERT_OK(binding);
+      expected.insert(*hold);
+      expected.insert(*binding);
+    }
+    ASSERT_EQ(expected.size(), 6u);
+    auto faults = std::make_shared<SharedIssuanceCommitEngine>(*f.f.engine, execution, source, expected, cut);
+    auto issuer = f.issuer(faults);
+    ASSERT_OK(issuer);
+    auto rejected = blockingWait((*issuer)->issueSharedRepair(
+        f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control()));
+    const auto error = cut == Cut::Conflict ? TransactionCode::kConflict : TransactionCode::kMaybeCommitted;
+    ASSERT_ERROR(rejected, error);
+    EXPECT_EQ(faults->attempts, 1u);
+    EXPECT_EQ(faults->committed, cut == Cut::LoseReply ? 1u : 0u);
+    EXPECT_EQ(faults->conflicts, cut == Cut::Conflict ? 1u : 0u);
+    EXPECT_EQ(f.clock->calls, 1u);
+    EXPECT_EQ(f.wallSamples, 0u);
+    const uint64_t sequence = cut == Cut::LoseReply ? 1 : 0;
+    ASSERT_NO_FATAL_FAILURE(f.expectSequence(sequence));
+    for (size_t n = 0; n != f.proposals.size(); ++n)
+      ASSERT_NO_FATAL_FAILURE(f.expectAllocation(f.proposals[n], n, sequence != 0));
+    const auto original = f.proposals;
+    for (auto &p : f.proposals) p.allocation = Uuid::random();
+    issuer = f.issuer();
+    ASSERT_OK(issuer);
+    auto recovered = blockingWait((*issuer)->issueSharedRepair(
+        f.intent.object, f.intent.owner, f.intent.child, f.proposals, f.control()));
+    ASSERT_OK(recovered);
+    ASSERT_NO_FATAL_FAILURE(f.expectSequence(sequence + 1));
+    ASSERT_NO_FATAL_FAILURE(f.expectReceiverGrants(*recovered));
+    const auto &fixed = cut == Cut::LoseReply ? original : f.proposals;
+    for (size_t n = 0; n != fixed.size(); ++n)
+      EXPECT_EQ(recovered->writes[n].claims.identity.allocation, fixed[n].allocation);
+    EXPECT_EQ(f.clock->calls, 2u);
+  }
+}

@@ -55,6 +55,12 @@ Result<VerifiedEcStageClock> verifyEcStageClockSample(const EcCapabilityKey &, c
 // window cannot be extended or projected onto the issuing Meta's clock.
 Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &, const VerifiedEcStageClock &,
                                       const EcGrantBindingV2 &, uint16_t rights, uint64_t maxTtlSeconds);
+// Mode4 internal source reads only. Invoke after the same ECSP/ECFE issuance
+// transaction commits, with the independently checked fixed source-pin ID.
+// This does not issue an ordinary read-pin challenge or grant any write right.
+Result<EcCapabilityV2> signEcFileSourceReadGrant(const EcCapabilityKey &, const VerifiedEcStageClock &,
+                                               const EcGrantBindingV2 &, const Uuid &sourcePin,
+                                               uint64_t maxTtlSeconds);
 
 namespace ec_stage_clock_detail {
 class Codec {

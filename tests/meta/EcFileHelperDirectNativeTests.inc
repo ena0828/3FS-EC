@@ -5,6 +5,34 @@ void checkFileDirectActivation(const storage::EcHelperKey &key,
                                const std::array<storage::EcHelperCapability, 10> &helpers,
                                const std::array<storage::EcCapabilityV2, 10> &reads,
                                const storage::EcHelperDirectDelegation &delegation) {
+  if (helpers.front().claims.version == storage::kEcReceiverHelperVersion) {
+    ASSERT_OK(storage::validateEcHelperBatch(plan, helpers, reads, &delegation));
+    for (uint8_t hop = 0; hop < helpers.size(); ++hop) {
+      SCOPED_TRACE(unsigned(hop));
+      const auto &window = helpers[hop].claims.receiver;
+      const auto node = plan.input().sources[hop].endpoint.nodeId;
+      auto binding = storage::makeEcHelperClockBinding(plan.digest(), 0, hop, storage::kEcHelperClockDirect, 2'000'000);
+      ASSERT_OK(binding);
+      ASSERT_GT(window.issuedBootMicros, 0u);
+      ASSERT_ERROR(storage::verifyEcClockSampleGrant(
+          key, helpers[hop], *binding, node,
+          storage::EcGrantTime::receiver(window.runtime, window.issuedBootMicros - 1)),
+          StatusCode::kAuthenticationFail);
+      ASSERT_OK(storage::verifyEcClockSampleGrant(
+          key, helpers[hop], *binding, node,
+          storage::EcGrantTime::receiver(window.runtime, window.issuedBootMicros)));
+      EXPECT_EQ(helpers[hop].claims.issuedAtSeconds, 0u);
+      EXPECT_EQ(helpers[hop].claims.expiresAtSeconds, 0u);
+      EXPECT_EQ(reads[hop].claims.receiver.runtime, window.runtime);
+      EXPECT_EQ(reads[hop].claims.receiver.issuedBootMicros, window.issuedBootMicros);
+      EXPECT_GE(reads[hop].claims.receiver.expiresBootMicros, window.expiresBootMicros);
+    }
+    const auto &last = helpers.back().claims.receiver;
+    EXPECT_EQ(delegation.directGrant.claims.receiver, last);
+    ASSERT_OK(storage::verifyEcHelperDirectDelegation(
+        key, plan, delegation, 0, storage::EcGrantTime::receiver(last.runtime, last.issuedBootMicros)));
+    return;
+  }
   const auto tick = helpers.front().claims.issuedAtSeconds;
   ASSERT_GT(tick, 0u);
   for (uint8_t hop = 0; hop < helpers.size(); ++hop) {

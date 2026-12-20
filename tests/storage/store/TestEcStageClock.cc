@@ -526,5 +526,164 @@ TEST_F(TestEcStageClock, SampleDeliveryRechecksTheSameDeadlineAndTextRedactsBoth
   ASSERT_ERROR(serde::fromJsonString(envelope, json), StatusCode::kInvalidFormat);
   ASSERT_ERROR(serde::fromTomlString(envelope, toml), StatusCode::kInvalidFormat);
 }
+
+TEST_F(TestEcStageClock, FileSourceReadIssuerPreservesExactRightsAndFixedReceiverWire) {
+  auto source = binding;
+  source.scopeKind = EcGrantScope::ReadPin;
+  source.scopeId = uuid(121);
+  const auto pin = source.scopeId;
+  auto sample = signEcStageClockSample(*key, request, window);
+  ASSERT_OK(sample);
+  auto clock = verifyEcStageClockSample(*key, *sample, request);
+  ASSERT_OK(clock);
+  auto issued = signEcFileSourceReadGrant(*key, *clock, source, pin, 1);
+  ASSERT_OK(issued);
+  EXPECT_EQ(issued->claims.version, kEcReceiverGrantVersion);
+  EXPECT_EQ(issued->claims.rights, static_cast<uint16_t>(EcGrantRightV2::ReadBlock));
+  EXPECT_EQ(issued->claims.scopeKind, EcGrantScope::ReadPin);
+  EXPECT_EQ(issued->claims.scopeId, pin);
+  EXPECT_EQ(issued->claims.receiver, window);
+  EXPECT_EQ(issued->claims.issuedAtSeconds, 0u);
+  EXPECT_EQ(issued->claims.expiresAtSeconds, 0u);
+  const auto expected = referenceClaims(issued->claims);
+  EXPECT_EQ(bytes(ec_authorization_v2_detail::encodeReceiverClaims(issued->claims)), expected);
+  const auto wire = serde::serialize(*issued);
+  ASSERT_EQ(wire.size(), 308u);
+  EXPECT_EQ(wire.substr(wire.size() - 32), bytes(referenceMac(expected)));
+  EcCapabilityV2 restored;
+  ASSERT_OK(serde::deserialize(restored, wire));
+  EXPECT_EQ(serde::serialize(restored), wire);
+  const auto at = EcGrantTime::receiver(window.runtime, window.issuedBootMicros);
+  for (auto right : kRights) {
+    auto verified = verifyEcGrantV2(*key, restored, source, right, at);
+    EXPECT_EQ(bool(verified), right == EcGrantRightV2::ReadBlock);
+  }
+  EcReadBlockV2Req read{access, 0, restored};
+  auto verifiedRead = verifyEcRequestV2(*key, read, local, at);
+  ASSERT_OK(verifiedRead);
+  ASSERT_ERROR(deriveEcStageSpecV2(*verifiedRead), StatusCode::kInvalidArg);
+  ASSERT_ERROR(verifyEcRequestV2(*key, EcBeginStageV2Req{access, restored}, local, at),
+               StatusCode::kAuthenticationFail);
+  ASSERT_ERROR(verifyEcRequestV2(*key, EcQueryStageV2Req{access, restored}, local, at),
+               StatusCode::kAuthenticationFail);
+  EcAppendStageV2Req append;
+  append.request = access;
+  append.grant = restored;
+  append.payload.data = payload.substr(0, kEcIntegrityBlockBytes);
+  ASSERT_ERROR(verifyEcRequestV2(*key, append, local, at), StatusCode::kAuthenticationFail);
+  // The broader stage issuer remains closed to ReadPin despite sharing the
+  // internal receiver encoder and sample/key validation with this narrow API.
+  ASSERT_ERROR(signEcStageGrant(*key, *clock, source, uint16_t(EcGrantRightV2::ReadBlock), 1),
+               StatusCode::kAuthenticationFail);
+  auto mixed = restored;
+  mixed.claims.rights |= uint16_t(EcGrantRightV2::Query);
+  ASSERT_ERROR(verifyEcGrantV2(*key, mixed, source, EcGrantRightV2::ReadBlock, at), StatusCode::kInvalidArg);
+}
+
+TEST_F(TestEcStageClock, FileSourceReadIssuerRejectsDifferentPinsBindingsAndSampleKeys) {
+  auto source = binding;
+  source.scopeKind = EcGrantScope::ReadPin;
+  source.scopeId = uuid(121);
+  const auto pin = source.scopeId;
+  auto sample = signEcStageClockSample(*key, request, window);
+  ASSERT_OK(sample);
+  auto clock = verifyEcStageClockSample(*key, *sample, request);
+  ASSERT_OK(clock);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, binding, pin, 1), StatusCode::kAuthenticationFail);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, source, Uuid::zero(), 1), StatusCode::kAuthenticationFail);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, source, uuid(7), 1), StatusCode::kAuthenticationFail);
+  auto emptyPin = source;
+  emptyPin.scopeId = Uuid::zero();
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, emptyPin, Uuid::zero(), 1), StatusCode::kAuthenticationFail);
+  auto wrongNode = source;
+  wrongNode.nodeId = NodeId(7);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, wrongNode, pin, 1), StatusCode::kAuthenticationFail);
+  auto wrongObject = source;
+  wrongObject.scopeObject = uuid(7);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, wrongObject, pin, 1), StatusCode::kInvalidArg);
+  EcCapabilityKey equivalentKey{keyBytes()};
+  ASSERT_ERROR(signEcFileSourceReadGrant(equivalentKey, *clock, source, pin, 1), StatusCode::kAuthenticationFail);
+  auto otherBytes = keyBytes();
+  otherBytes[0] ^= 1;
+  std::optional<EcCapabilityKey> reused;
+  reused.emplace(keyBytes());
+  auto firstSample = signEcStageClockSample(*reused, request, window);
+  ASSERT_OK(firstSample);
+  auto retained = verifyEcStageClockSample(*reused, *firstSample, request);
+  ASSERT_OK(retained);
+  const auto *address = &*reused;
+  reused.reset();
+  reused.emplace(otherBytes);
+  ASSERT_EQ(&*reused, address);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*reused, *retained, source, pin, 1), StatusCode::kAuthenticationFail);
+
+  auto issued = signEcFileSourceReadGrant(*key, *clock, source, pin, 1);
+  ASSERT_OK(issued);
+  const std::vector<std::function<void(EcGrantBindingV2 &)>> changes{
+      [](auto &b) { b.scopeId = uuid(7); }, [](auto &b) { b.scopeKind = EcGrantScope::WriteOperation; },
+      [](auto &b) { b.identity.object = b.scopeObject = uuid(7); }, [](auto &b) { ++b.identity.stripe; },
+      [](auto &b) { ++b.identity.generation; }, [](auto &b) { b.identity.allocation = uuid(7); },
+      [](auto &b) { b.fragmentOperationId = uuid(7); }, [](auto &b) { b.integrityDigest[0] ^= 1; },
+      [](auto &b) { b.ownerUid = flat::Uid(7); }, [](auto &b) { b.clientNamespace = uuid(7); }};
+  for (size_t i = 0; i < changes.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto expected = source;
+    changes[i](expected);
+    ASSERT_ERROR(verifyEcGrantV2(*key, *issued, expected, EcGrantRightV2::ReadBlock,
+                                EcGrantTime::receiver(window.runtime, window.issuedBootMicros)),
+                 StatusCode::kAuthenticationFail);
+  }
+}
+
+TEST_F(TestEcStageClock, FileSourceReadReissuanceCannotRenewOrChangeItsClockDomain) {
+  auto source = binding;
+  source.scopeKind = EcGrantScope::ReadPin;
+  source.scopeId = uuid(121);
+  uint64_t now = 1000;
+  auto runtime = EcReadAuthorizationRuntime::create(key, binding.nodeId, 100, [&] { return now; });
+  ASSERT_OK(runtime);
+  auto sample = (*runtime)->sampleStageClock(request);
+  ASSERT_OK(sample);
+  auto clock = verifyEcStageClockSample(*key, *sample, request);
+  ASSERT_OK(clock);
+  auto issued = signEcFileSourceReadGrant(*key, *clock, source, source.scopeId, 1);
+  ASSERT_OK(issued);
+  auto sampled = (*runtime)->sampleGrantTime();
+  ASSERT_OK(sampled);
+  EcReadBlockV2Req read{access, 0, *issued};
+  auto verified = verifyEcRequestV2(*key, read, local, *sampled);
+  ASSERT_OK(verified);
+  ASSERT_RESULT_EQ(99u, (*runtime)->remainingMicros(*verified));
+  now = 1099;
+  ASSERT_RESULT_EQ(0u, (*runtime)->remainingMicros(*verified));
+  now = 1100;
+  ASSERT_ERROR((*runtime)->recheck(*verified), StatusCode::kAuthenticationFail);
+  // Issuance has no clock of its own: reusing a committed sample may produce
+  // an already expired grant, but cannot restart or extend that sample.
+  auto repeated = signEcFileSourceReadGrant(*key, *clock, source, source.scopeId, kEcGrantMaxTtlSeconds);
+  ASSERT_OK(repeated);
+  EXPECT_NE(repeated->claims.grantId, issued->claims.grantId);
+  EXPECT_EQ(repeated->claims.receiver, issued->claims.receiver);
+  for (const auto &at : {EcGrantTime(1000), EcGrantTime::receiver(uuid(7), 1000),
+                         EcGrantTime::receiver(sample->window.runtime, 999),
+                         EcGrantTime::receiver(sample->window.runtime, 1100)})
+    ASSERT_ERROR(verifyEcGrantV2(*key, *repeated, source, EcGrantRightV2::ReadBlock, at),
+                 StatusCode::kAuthenticationFail);
+  ASSERT_FALSE(signEcGrantV2(*key, repeated->claims, 1000));
+  for (const auto invalid : {uint64_t{0}, kEcGrantMaxTtlSeconds + 1})
+    ASSERT_ERROR(signEcFileSourceReadGrant(*key, *clock, source, source.scopeId, invalid), StatusCode::kInvalidArg);
+
+  auto longerRequest = request;
+  longerRequest.lifetimeMicros = 2'000'001;
+  const EcDataWindow longer{window.runtime, 1000, 2'001'001};
+  auto longerSample = signEcStageClockSample(*key, longerRequest, longer);
+  ASSERT_OK(longerSample);
+  auto longerClock = verifyEcStageClockSample(*key, *longerSample, longerRequest);
+  ASSERT_OK(longerClock);
+  ASSERT_ERROR(signEcFileSourceReadGrant(*key, *longerClock, source, source.scopeId, 2), StatusCode::kInvalidArg);
+  auto accepted = signEcFileSourceReadGrant(*key, *longerClock, source, source.scopeId, 3);
+  ASSERT_OK(accepted);
+  EXPECT_EQ(accepted->claims.receiver, longer);
+}
 }  // namespace
 }  // namespace hf3fs::storage

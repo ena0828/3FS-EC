@@ -51,6 +51,7 @@
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/storage/EcAuthorizedV2.h"
 #include "fbs/storage/EcHelperClock.h"
+#include "fbs/storage/EcSharedRepairRights.h"
 #include "fbs/storage/EcStageValidationV2.h"
 #include "fbs/storage/EcStageClock.h"
 #include "fdb/FDBKVEngine.h"
@@ -774,8 +775,10 @@ struct StageReceiverTrace {
   std::vector<storage::EcStageClockSample> samples;
   std::optional<status_code_t> refuse;
   std::optional<status_code_t> refuseResult;
+  std::optional<size_t> refuseAfterSamples;
   // Actual RPC entries in method order 40--45, not successful I/O counts.
   std::array<size_t, 6> receiver{}, legacy{}, unexpected{};
+  std::array<uint16_t, 6> receiverShards{}, legacyShards{};
 };
 struct HelperReceiverTrace {
   enum class Fault { DropReply, HoldReply };
@@ -886,6 +889,8 @@ class ControlFailureStorageService : public storage::StorageService {
       if (trace) {
         ++trace->calls[req.nodeId];
         if (trace->refuse) co_return makeError(*trace->refuse);
+        if (trace->refuseAfterSamples && trace->samples.size() >= *trace->refuseAfterSamples)
+          co_return makeError(StatusCode::kNotImplemented);
         if (trace->refuseResult) {
           storage::EcStageClockRsp response;
           response.result = makeError(*trace->refuseResult);
@@ -1509,7 +1514,14 @@ class ControlFailureStorageService : public storage::StorageService {
     if (auto trace = fault_.stageReceiver; trace && trace->operation == request.operationId) {
       auto &counts = grant.claims.version == storage::kEcReceiverGrantVersion ? trace->receiver
                       : grant.claims.version == storage::kEcGrantVersionV2 ? trace->legacy : trace->unexpected;
-      ++counts[static_cast<size_t>(method) - static_cast<size_t>(storage::EcDataMethodV2::ReadBlock)];
+      const auto index = static_cast<size_t>(method) - static_cast<size_t>(storage::EcDataMethodV2::ReadBlock);
+      ++counts[index];
+      if (request.identity.shard < 12) {
+        if (grant.claims.version == storage::kEcReceiverGrantVersion)
+          trace->receiverShards[index] |= uint16_t{1} << request.identity.shard;
+        else if (grant.claims.version == storage::kEcGrantVersionV2)
+          trace->legacyShards[index] |= uint16_t{1} << request.identity.shard;
+      }
     }
   }
   void noteHelper(const storage::EcHelperHopReq &req, bool clocked) {
@@ -2495,6 +2507,7 @@ struct ExpectedRepairRpcs {
 #include "EcFileRepairNativeTests.inc"
 #include "EcFileHelperDirectNativeTests.inc"
 #include "EcFileSharedRepairNativeTests.inc"
+#include "EcSharedReceiverNativeTests.inc"
 #include "EcCompetingPublicationNativeTests.inc"
 #include "EcFileRepairPendingNativeTests.inc"
 #include "EcFileAppendNativeTests.inc"

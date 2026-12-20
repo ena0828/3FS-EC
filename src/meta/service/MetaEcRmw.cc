@@ -31,7 +31,8 @@ Result<Void> MetaOperator::initEcRmw() {
     return uint64_t(
         std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   };
-  auto issuer = EcRmwPlanIssuer::create({*authority, config_.ec_rmw_grant_ttl_seconds(), now},
+  auto issuer = EcRmwPlanIssuer::create({*authority, config_.ec_rmw_grant_ttl_seconds(), now,
+                                         config_.ec_v2_stage_legacy_timing() ? nullptr : ecRmwStorage_},
                                         kvEngine_,
                                         sharedKey,
                                         ecV2Coordinator_->sharedDataKey());

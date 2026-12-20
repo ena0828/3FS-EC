@@ -49,6 +49,13 @@ class EcSharedRepairCatalog {
 
  private:
   friend class EcSharedRepairPublicationVerifier;
+  friend class EcRmwPlanIssuer;
+  // Internal read-only projection and real issuance share every layout
+  // check. Only the latter can install holds, write bindings or advance pins.
+  enum class Purpose { Inspect, Issue };
+  static CoTryTask<EcSharedRepairObservation> prepareIssuance(Tx &, const EcOwner &, const EcObjectRef &,
+                                                             const Uuid &child, const Uuid &authority,
+                                                             const std::array<EcRepairLayoutProposal, 2> &, Purpose);
   friend class EcFileRepairCatalog;
   static CoTryTask<EcV2DrainRecord> startPublishClosing(Tx &, const EcOwner &, const EcObjectRef &, const Uuid &child,
                                                         const EcManifest &, const storage::EcSha256 &, const Uuid &authority,

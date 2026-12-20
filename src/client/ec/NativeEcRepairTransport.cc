@@ -32,7 +32,7 @@ Result<Void> binding(const EcRepairPlan &plan,
   if (request.version != kEcGrantVersionV2 || !serde::equals(request.identity, fragment.identity) ||
       request.operationId != fragment.operationId || request.vChainId.chainId != fragment.endpoint.chainId ||
       request.targetId != fragment.endpoint.targetId || request.integrity != fragment.integrity ||
-      !ecValidDataGrantTime(claims) || (scope == EcGrantScope::ReadPin && claims.version != kEcGrantVersionV2) ||
+      !ecValidDataGrantTime(claims) ||
       (claims.rights & rights) != rights || (exactRights && claims.rights != rights) ||
       !serde::equals(claims.identity, fragment.identity) || claims.fragmentOperationId != fragment.operationId ||
       claims.chainId != fragment.endpoint.chainId || claims.targetId != fragment.endpoint.targetId ||
@@ -118,23 +118,25 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   if (!plan) return makeError(StatusCode::kInvalidArg, "shared helper requires a fixed repair plan");
   const auto &p = plan->input();
   const auto mask = static_cast<uint16_t>((uint32_t{1} << plan->blockCount()) - 1);
+  const auto helperVersion = helpers.front().claims.version;
+  if (helperVersion != kEcHelperVersion && helperVersion != kEcReceiverHelperVersion)
+    return makeError(StatusCode::kTokenMismatch, "shared helper authority has an unsupported version");
   for (size_t i = 0; i < p.sources.size(); ++i) {
     const auto &claims = helpers[i].claims;
     const auto rights = i + 1 == helpers.size() ? uint16_t(EcHelperRight::Compute) : kEcHelperAllRights;
     if (bindings.sources[i].grant.claims.rights != uint16_t(EcGrantRightV2::ReadBlock) ||
-        claims.version != kEcHelperVersion || claims.planDigest != plan->digest() ||
+        claims.version != helperVersion || claims.planDigest != plan->digest() ||
         !ec_rmw_detail::sameEndpoint(claims.recipient, p.sources[i].endpoint) || claims.helperPosition != i ||
         claims.rights != rights || claims.blockMask != mask || claims.grantId.is_nil() ||
-        claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-        claims.expiresAtSeconds - claims.issuedAtSeconds > kEcHelperMaxTtlSeconds)
+        (helperVersion == kEcHelperVersion &&
+         (claims.expiresAtSeconds <= claims.issuedAtSeconds ||
+          claims.expiresAtSeconds - claims.issuedAtSeconds > kEcHelperMaxTtlSeconds)))
       return makeError(StatusCode::kTokenMismatch, "shared helper grant differs from its fixed source or block set");
   }
   const auto targets = std::span(p.targets).first(p.targetCount);
   for (size_t i = 0; i < targets.size(); ++i) {
     const auto &grant = bindings.targets[i].grant.claims;
-    if (grant.rights != kEcSharedRepairTargetRights || grant.grantId.is_nil() ||
-        grant.expiresAtSeconds <= grant.issuedAtSeconds ||
-        grant.expiresAtSeconds - grant.issuedAtSeconds > kEcGrantMaxTtlSeconds)
+    if (grant.rights != kEcSharedRepairTargetRights || grant.grantId.is_nil() || !ecValidDataGrantTime(grant))
       return makeError(StatusCode::kTokenMismatch, "shared helper target grant differs from replacement rights");
   }
   const auto endpoints = std::span(p.operationEndpoints).first(p.operationEndpointCount);
@@ -150,7 +152,9 @@ Result<std::shared_ptr<NativeEcRepairTransport>> NativeEcRepairTransport::create
   if (direct && direct->directGrant.claims.blockMask != mask)
     return makeError(StatusCode::kTokenMismatch, "shared helper delegation must cover every repair block");
   // create checks all source and target bindings against the child operation
-  // and validates the direct delegation. Storage authenticates the MACs.
+  // and validates the direct delegation. Receiver helpers additionally bind
+  // the complete source batch and their local windows. Storage authenticates
+  // the MACs and checks expiry on its own clock.
   return create(std::move(plan), std::move(client), std::move(bindings), std::move(helpers), observation,
                 std::move(direct), transport, reusePrefix);
 }

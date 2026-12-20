@@ -25,7 +25,6 @@ Result<Void> validateBinding(const EcBlockBinding &binding,
       (claims.scopeKind != storage::EcGrantScope::ReadPin &&
        claims.scopeKind != storage::EcGrantScope::WriteOperation) ||
       (claims.scopeKind == storage::EcGrantScope::ReadPin && claims.rights != read) ||
-      (claims.version == storage::kEcReceiverGrantVersion && claims.scopeKind != storage::EcGrantScope::WriteOperation) ||
       !serde::equals(claims.identity, binding.identity) || claims.fragmentOperationId != binding.originalOperation ||
       claims.engineUuid != endpoint.engineUuid || claims.targetIncarnation != endpoint.targetIncarnation ||
       claims.nodeId != endpoint.nodeId || claims.chainId != endpoint.chainId || claims.targetId != endpoint.targetId ||

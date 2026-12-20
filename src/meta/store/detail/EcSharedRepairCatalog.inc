@@ -230,6 +230,12 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::decodeIssuance(
 CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, const Uuid &authority,
     const std::array<EcRepairLayoutProposal, 2> &proposals) {
+  co_return co_await prepareIssuance(t, owner, object, child, authority, proposals, Purpose::Issue);
+}
+
+CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::prepareIssuance(
+    Tx &t, const EcOwner &owner, const EcObjectRef &object, const Uuid &child, const Uuid &authority,
+    const std::array<EcRepairLayoutProposal, 2> &proposals, Purpose purpose) {
   if (authority.is_nil()) co_return makeError(StatusCode::kInvalidArg);
   auto repair = co_await EcFileRepairCatalog::byChild(t, owner, object, child);
   CO_RETURN_ON_ERROR(repair);
@@ -265,6 +271,9 @@ CoTryTask<EcSharedRepairObservation> EcSharedRepairCatalog::reserveIssuance(
     out.selection_ = kSharedLayoutTag;
     out.selection_.append(serde::serialize(c));
     CO_RETURN_ON_ERROR(projectSharedPlan(out));
+  }
+  if (purpose == Purpose::Inspect) co_return out;
+  if (!*prior) {
     CO_RETURN_ON_ERROR(co_await setSharedHolds(t, out, true));
     for (const auto shard : out.plan->targets()) {
       const auto &a = out.layout.allocations[shard];

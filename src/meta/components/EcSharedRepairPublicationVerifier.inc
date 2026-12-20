@@ -139,7 +139,7 @@ class EcSharedRepairPublicationVerifier {
       });
       CO_RETURN_ON_ERROR(current);
       if (current->state == EcSharedRepairState::Issued) {
-        auto issued = co_await s->issuer->issueSharedRepairVerification(object, owner, child);
+        auto issued = co_await s->issuer->issueSharedRepairVerification(*current, control);
         CO_RETURN_ON_ERROR(issued);
         CO_RETURN_ON_ERROR(co_await verifyReplacementData(*s, *issued, control, irreversible));
         CO_RETURN_ON_ERROR(ready(control));

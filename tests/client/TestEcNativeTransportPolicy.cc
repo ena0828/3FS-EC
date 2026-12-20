@@ -8,6 +8,7 @@
 #include <folly/experimental/coro/BlockingWait.h>
 #include <sys/stat.h>
 
+#include "client/ec/EcBlockRead.h"
 #include "client/ec/NativeEcBlockTransport.h"
 #include "client/ec/NativeEcReadTransport.h"
 #include "client/ec/NativeEcRepairTransport.h"
@@ -163,7 +164,9 @@ struct ReceiverRepairAuthority {
   std::optional<EcHelperDirectDelegation> direct;
 };
 Result<ReceiverRepairAuthority> receiverAuthority(const EcRepairPlan &plan, const EcHelperKey &helper,
-                                                  bool direct) {
+                                                  bool direct, uint16_t targetRights = kEcGrantAllRightsV2,
+                                                  std::optional<Uuid> sourcePin = std::nullopt) {
+  if (sourcePin && direct) return makeError(StatusCode::kInvalidArg);
   std::array<uint8_t, 32> secret;
   secret.fill(71);
   EcCapabilityKey dataKey(secret);
@@ -177,22 +180,29 @@ Result<ReceiverRepairAuthority> receiverAuthority(const EcRepairPlan &plan, cons
     CHECK_RESULT(signedSample, signEcStageClockSample(dataKey, request, window));
     return verifyEcStageClockSample(dataKey, signedSample, request);
   };
-  const auto data = [&](const EcRepairFragment &f, uint16_t rights) -> Result<EcCapabilityV2> {
+  const auto data = [&](const EcRepairFragment &f, uint16_t rights,
+                        std::optional<Uuid> pin = std::nullopt) -> Result<EcCapabilityV2> {
     CHECK_RESULT(old, grant(plan.input(), f, rights, dataKey));
     CHECK_RESULT(clock, sample(f.endpoint.nodeId));
+    if (pin) {
+      EcGrantBindingV2 binding = old.claims;
+      binding.scopeKind = EcGrantScope::ReadPin;
+      binding.scopeId = *pin;
+      return signEcFileSourceReadGrant(dataKey, clock, binding, *pin, 30);
+    }
     return signEcStageGrant(dataKey, clock, old.claims, rights, 30);
   };
   ReceiverRepairAuthority result;
   std::array<EcCapabilityV2, 10> reads;
   for (size_t i = 0; i != reads.size(); ++i) {
-    CHECK_RESULT(read, data(plan.input().sources[i], uint16_t(EcGrantRightV2::ReadBlock)));
+    CHECK_RESULT(read, data(plan.input().sources[i], uint16_t(EcGrantRightV2::ReadBlock), sourcePin));
     reads[i] = read;
     result.bindings.sources[i] = {access(plan.input().sources[i]), 0, std::move(read)};
   }
   std::array<EcCapabilityV2, 2> append{}, query{};
   for (size_t i = 0; i != plan.input().targetCount; ++i) {
     const auto &target = plan.input().targets[i];
-    CHECK_RESULT(writer, data(target, kEcGrantAllRightsV2));
+    CHECK_RESULT(writer, data(target, targetRights));
     result.bindings.targets[i] = {access(target), std::move(writer)};
     if (direct) {
       CHECK_RESULT(a, data(target, uint16_t(EcGrantRightV2::Append)));
@@ -201,6 +211,7 @@ Result<ReceiverRepairAuthority> receiverAuthority(const EcRepairPlan &plan, cons
       query[i] = std::move(q);
     }
   }
+  if (sourcePin) return result;  // Client execution has no helper authority.
   const auto mask = uint16_t((uint32_t{1} << plan.blockCount()) - 1);
   if (direct) {
     CHECK_RESULT(last, sample(plan.input().sources[9].endpoint.nodeId));
@@ -1109,7 +1120,7 @@ TEST(TestEcNativeTransportPolicy, ReceiverHelpersForceClockedDeliveryAndRejectMi
   }
 }
 
-TEST(TestEcNativeTransportPolicy, ReceiverDataOnlyRepairKeepsClientExecutionAndLegacySharedBoundary) {
+TEST(TestEcNativeTransportPolicy, ReceiverDataOnlyRepairKeepsClientExecutionAndRejectsBroaderSharedAuthority) {
   folly::test::TemporaryDirectory directory;
   auto helper = receiverHelperKey(directory.path());
   ASSERT_OK(helper);
@@ -1131,11 +1142,190 @@ TEST(TestEcNativeTransportPolicy, ReceiverDataOnlyRepairKeepsClientExecutionAndL
   ASSERT_EQ(sdk->calls.size(), 1u);
   EXPECT_EQ(sdk->calls[0].method, "block");
   sdk->calls.clear();
+  // This flat envelope has all target rights and child-scoped sources. It is
+  // still invalid for Shared even though Shared now supports receiver time.
   EXPECT_FALSE(NativeEcRepairTransport::createSharedHelper(*plan, sdk, issued->bindings, issued->helpers,
                                                             nullptr, std::nullopt, Policy::TcpOnly));
   EXPECT_FALSE(NativeEcRepairTransport::createPinned(*plan, sdk, issued->bindings, Uuid::random(),
                                                       nullptr, Policy::TcpOnly));
   EXPECT_TRUE(sdk->calls.empty());
+}
+
+TEST(TestEcNativeTransportPolicy, SharedReceiverClientKeepsExactSourcePinAndReplacementRights) {
+  folly::test::TemporaryDirectory directory;
+  auto helper = receiverHelperKey(directory.path());
+  ASSERT_OK(helper);
+  std::array<uint8_t, 32> secret;
+  secret.fill(71);
+  EcCapabilityKey key(secret);
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  storage::client::StorageClient::Config config;
+  config.set_ec_helper_clock_handshake(false);
+  for (const auto &missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    const auto data = repair_test::makeData(17, missing);
+    auto plan = EcRepairPlan::create(data.input);
+    ASSERT_OK(plan);
+    const auto pin = Uuid::random();
+    auto issued = receiverAuthority(**plan, **helper, false, kEcSharedRepairTargetRights, pin);
+    auto child = receiverAuthority(**plan, **helper, false, kEcSharedRepairTargetRights);
+    auto broad = receiverAuthority(**plan, **helper, false, kEcGrantAllRightsV2, pin);
+    ASSERT_OK(issued);
+    ASSERT_OK(child);
+    ASSERT_OK(broad);
+    for (auto policy : {Policy::TcpOnly, Policy::RdmaOnly}) {
+      auto sdk = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+      const auto bind = [&](const EcRepairNativeBindings &bindings, Uuid expectedPin, bool reuse = false) {
+        return NativeEcRepairTransport::createPinned(*plan, sdk, bindings, expectedPin, nullptr, policy, false, reuse);
+      };
+      for (bool reuse : {false, true}) {
+        auto native = bind(issued->bindings, pin, reuse);
+        ASSERT_OK(native);
+        EXPECT_FALSE((*native)->supportsHelperChain());
+        EXPECT_FALSE((*native)->supportsHelperDirect());
+        EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10), {}};
+        // The client preserves the wire window; only Storage compares its
+        // numeric origin. No remote BOOTTIME becomes a local deadline.
+        ASSERT_ERROR(blockingWait((*native)->read(*plan, 9, 0, control)), StatusCode::kNotImplemented);
+        ASSERT_EQ(sdk->calls.size(), 1u);
+        EXPECT_EQ(sdk->calls.front().method, "block");
+        EXPECT_EQ(sdk->calls.front().deadline, control.deadline);
+        EXPECT_EQ(sdk->calls.front().transport, policy);
+        EXPECT_FALSE(sdk->calls.front().helperBootDeadlineMicros);
+        sdk->calls.clear();
+      }
+      EXPECT_FALSE(bind(issued->bindings, Uuid::random()));
+      EXPECT_FALSE(bind(issued->bindings, data.input.operationId));
+      EXPECT_FALSE(bind(child->bindings, pin));
+      EXPECT_FALSE(bind(broad->bindings, pin));
+      for (int fault : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        SCOPED_TRACE(fault);
+        auto bad = issued->bindings;
+        auto &source = bad.sources[3].grant.claims;
+        switch (fault) {
+          case 0: source.scopeId = Uuid::random(); break;
+          case 1: source.fragmentOperationId = pin; break;
+          case 2: source.clientNamespace = Uuid::random(); break;
+          case 3: source.rights |= uint16_t(EcGrantRightV2::Query); break;
+          case 4: source.receiver.runtime = Uuid::zero(); break;
+          case 5: source.issuedAtSeconds = 1; break;
+          case 6: bad.targets[0].grant.claims.scopeId = pin; break;
+          case 7: bad.targets[0].grant.claims.targetIncarnation = Uuid::random(); break;
+        }
+        EXPECT_FALSE(bind(bad, pin));
+      }
+      // Authentic legacy grants must not be mixed into a receiver batch.
+      auto oldRead = grant(data.input, data.input.sources[3], uint16_t(EcGrantRightV2::ReadBlock), key);
+      ASSERT_OK(oldRead);
+      oldRead->claims.scopeKind = EcGrantScope::ReadPin;
+      oldRead->claims.scopeId = pin;
+      auto signedPin = signEcGrantV2(key, oldRead->claims, 1000);
+      ASSERT_OK(signedPin);
+      auto mixed = issued->bindings;
+      mixed.sources[3].grant = *signedPin;
+      EXPECT_FALSE(bind(mixed, pin));
+      auto oldWrite = grant(data.input, data.input.targets[0], kEcSharedRepairTargetRights, key);
+      ASSERT_OK(oldWrite);
+      mixed = issued->bindings;
+      mixed.targets[0].grant = *oldWrite;
+      EXPECT_FALSE(bind(mixed, pin));
+      EXPECT_TRUE(sdk->calls.empty());
+      const auto &fragment = data.input.sources[3];
+      const EcBlockBinding block{fragment.identity, fragment.operationId, fragment.endpoint, fragment.integrity};
+      const auto &fixed = issued->bindings.sources[3];
+      auto request = makeEcReadBlockRequest(block, fixed.grant, fixed.request.vChainId, 0);
+      ASSERT_OK(request);
+      EXPECT_EQ(request->request.operationId, fragment.operationId);
+      EXPECT_EQ(request->grant.claims.scopeId, pin);
+      EXPECT_EQ(request->grant.claims.version, kEcReceiverGrantVersion);
+      auto overbroad = fixed.grant;
+      overbroad.claims.rights |= uint16_t(EcGrantRightV2::Query);
+      EXPECT_FALSE(makeEcReadBlockRequest(block, overbroad, fixed.request.vChainId, 0));
+    }
+  }
+}
+
+TEST(TestEcNativeTransportPolicy, SharedReceiverHelpersForceClockedDeliveryAndRejectCrossScopeBatches) {
+  folly::test::TemporaryDirectory directory;
+  auto helper = receiverHelperKey(directory.path());
+  ASSERT_OK(helper);
+  auto mgmtd = hf3fs::tests::FakeMgmtdClient::create({}, 1, 0);
+  for (const auto &missing : {std::vector<uint16_t>{0}, std::vector<uint16_t>{0, 11}}) {
+    auto p = repair_test::makeData(17, missing).input;
+    p.operationEndpoints = {};
+    p.operationEndpointCount = 0;
+    for (const auto &source : p.sources) p.operationEndpoints[p.operationEndpointCount++] = source.endpoint;
+    for (size_t i = 0; i != p.targetCount; ++i) p.operationEndpoints[p.operationEndpointCount++] = p.targets[i].endpoint;
+    auto plan = EcRepairPlan::create(p);
+    ASSERT_OK(plan);
+    for (bool direct : {false, true}) {
+      auto issued = receiverAuthority(**plan, **helper, direct, kEcSharedRepairTargetRights);
+      auto renewed = receiverAuthority(**plan, **helper, direct, kEcSharedRepairTargetRights);
+      auto pin = receiverAuthority(**plan, **helper, false, kEcSharedRepairTargetRights, Uuid::random());
+      ASSERT_OK(issued);
+      ASSERT_OK(renewed);
+      ASSERT_OK(pin);
+      for (bool configured : {false, true}) {
+        storage::client::StorageClient::Config config;
+        config.set_ec_helper_clock_handshake(configured);
+        for (auto policy : {Policy::TcpOnly, Policy::RdmaOnly}) {
+          auto sdk = std::make_shared<CapturingStorage>(ClientId::random(), config, *mgmtd);
+          const auto bind = [&](const ReceiverRepairAuthority &a) {
+            return NativeEcRepairTransport::createSharedHelper(*plan, sdk, a.bindings, a.helpers, nullptr,
+                                                                a.direct, policy);
+          };
+          auto native = bind(*issued);
+          ASSERT_OK(native);
+          EXPECT_TRUE((*native)->usesHelperClockHandshake());
+          EXPECT_EQ((*native)->supportsHelperDirect(), direct);
+          EcRepairControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10), {}};
+          control.helperBootDeadlineMicros = storage::client::ecHelperOriginBootDeadline(control.deadline);
+          if (direct) {
+            ASSERT_ERROR(blockingWait((*native)->helperDirectBlock(*plan, 0, control)), StatusCode::kIOError);
+          } else {
+            ASSERT_ERROR(blockingWait((*native)->helperBlock(*plan, 0, control)), StatusCode::kNotImplemented);
+          }
+          ASSERT_EQ(sdk->calls.size(), 1u);
+          EXPECT_EQ(sdk->calls[0].method, direct ? "clocked-direct" : "clocked-helper");
+          EXPECT_EQ(sdk->calls[0].wireMillis, 0u);
+          EXPECT_EQ(sdk->calls[0].deadline, control.deadline);
+          EXPECT_EQ(sdk->calls[0].transport, policy);
+          EXPECT_EQ(sdk->calls[0].helperBootDeadlineMicros, control.helperBootDeadlineMicros);
+          sdk->calls.clear();
+          auto bad = *issued;
+          bad.bindings.sources[3] = pin->bindings.sources[3];
+          EXPECT_FALSE(bind(bad));
+          bad = *issued;
+          bad.bindings.sources[3] = renewed->bindings.sources[3];
+          EXPECT_FALSE(bind(bad));
+          bad = *issued;
+          bad.helpers[7] = renewed->helpers[7];
+          EXPECT_FALSE(bind(bad));
+          bad = *issued;
+          bad.bindings.targets[0].grant.claims.rights = kEcGrantAllRightsV2;
+          EXPECT_FALSE(bind(bad));
+          bad = *issued;
+          bad.helpers[0].claims.blockMask = 0;
+          EXPECT_FALSE(bind(bad));
+          auto legacyClaims = makeEcHelperClaims(**plan, 3, 1, 1000, 30);
+          ASSERT_OK(legacyClaims);
+          auto legacyHelper = signEcHelperGrant(**helper, *legacyClaims, 1000);
+          ASSERT_OK(legacyHelper);
+          bad = *issued;
+          bad.helpers[3] = *legacyHelper;
+          EXPECT_FALSE(bind(bad));
+          if (direct) {
+            bad = *issued;
+            bad.direct = renewed->direct;
+            EXPECT_FALSE(bind(bad));
+            bad = *issued;
+            ++bad.direct->directGrant.claims.receiver.expiresBootMicros;
+            EXPECT_FALSE(bind(bad));
+          }
+          EXPECT_TRUE(sdk->calls.empty());
+        }
+      }
+    }
+  }
 }
 
 TEST(TestEcNativeTransportPolicy, ReceiverPrepareRefusalNeverWaitsForALegacyTickOnAnyHopOrMode) {

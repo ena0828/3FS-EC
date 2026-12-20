@@ -438,6 +438,8 @@ template <class Rsp>
 CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
   const auto owner = ownerOf(req);
   if (config_.readonly()) co_return makeError(StatusCode::kReadOnlyMode);
+  auto control = controlFor(config_);
+  control.cancellation = co_await folly::coro::co_current_cancellation_token;
   const auto &i = req.intent;
   auto inspect = [&](Tx &tx) -> CoTryTask<Rsp> {
     // The inspections before and after issuance each start a new transaction.
@@ -476,14 +478,17 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
   });
   CO_RETURN_ON_ERROR(before);
   if (before->progress.record->state != EcFileRepairState::Planned || before->progress.outputClosing) co_return before;
-  auto issued = co_await ecRmwIssuer_->issueSharedRepair(i.object, owner, i.child, proposals);
+  auto issued = co_await ecRmwIssuer_->issueSharedRepair(i.object, owner, i.child, proposals, control);
   CO_RETURN_ON_ERROR(issued);
+  if (issued->clocks.has_value() == config_.ec_v2_stage_legacy_timing())
+    co_return makeError(StatusCode::kTokenMismatch, "shared repair issuer and receiver policy differ");
   const auto &plan = issued->observed.plan->input();
   if (issued->writes.size() != plan.targetCount || !plan.targetCount || plan.targetCount > 2)
     co_return makeError(StatusCode::kDataCorruption);
   auto result = co_await transaction<Rsp>(*kvEngine_, inspect);
   CO_RETURN_ON_ERROR(result);
   if (result->progress.record->state == EcFileRepairState::Planned && !result->progress.outputClosing) {
+    if (issued->clocks) CO_RETURN_ON_ERROR(issued->clocks->check());
     auto &access = result->access.emplace();
     auto &out = [&]() -> EcSharedFileRepairAccess & {
       if constexpr (std::is_same_v<Rsp, PrepareEcSharedHelperRepairRsp>) {
@@ -498,6 +503,22 @@ CoTryTask<Rsp> MetaOperator::prepareSharedRepair(const EcFileRepairReq &req) {
     if (plan.targetCount == 2) out.secondWrite = std::move(issued->writes[1]);
     if constexpr (std::is_same_v<Rsp, PrepareEcSharedHelperRepairRsp>) {
       const auto &intent = issued->observed.repair.intent;
+      if (issued->clocks) {
+        const bool direct = intent.mode == EcFileRepairMode::HelperChainDirect;
+        if (direct != issued->direct.has_value()) co_return makeError(StatusCode::kDataCorruption);
+        if (direct) {
+          auto delegation = ecV2Coordinator_->issueReceiverDirect(
+              *issued->observed.plan, std::move(issued->direct->appends),
+              std::move(issued->direct->queries), *issued->clocks);
+          CO_RETURN_ON_ERROR(delegation);
+          access.delegation.emplace(std::move(*delegation));
+        }
+        auto helpers = ecV2Coordinator_->issueReceiverHelpers(
+            *issued->observed.plan, out.sourceReads, *issued->clocks, direct ? &*access.delegation : nullptr);
+        CO_RETURN_ON_ERROR(helpers);
+        access.helpers = std::move(*helpers);
+        co_return result;
+      }
       EcV2RepairPlanRecord helper;
       helper.object = intent.object;
       helper.operation = intent.child;

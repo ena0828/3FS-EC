@@ -112,7 +112,7 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f,
 }
 Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f, const EcOwner &owner,
                                                   const Uuid &object, EcGrantScope kind, const Uuid &scope,
-                                                  uint16_t rights, uint64_t now) const {
+                                                  uint16_t rights, uint64_t now, const EcReceiverClocks *clocks) const {
   if (now > UINT64_MAX - config_.ttlSeconds) return makeError(StatusCode::kInvalidArg);
   EcGrantClaimsV2 c;
   c.engineUuid = f.endpoint.engineUuid;
@@ -131,6 +131,15 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f, con
   c.scopeObject = object;
   c.scopeKind = kind;
   c.scopeId = scope;
+  if (clocks) {
+    const auto *sample = clocks->find(c.nodeId);
+    if (!sample) return makeError(StatusCode::kTokenMismatch, "missing committed storage receiver");
+    if (kind == EcGrantScope::ReadPin) {
+      if (rights != uint16_t(EcGrantRightV2::ReadBlock)) return makeError(StatusCode::kTokenMismatch);
+      return signEcFileSourceReadGrant(*data_, *sample, c, scope, config_.ttlSeconds);
+    }
+    return signEcStageGrant(*data_, *sample, c, rights, config_.ttlSeconds);
+  }
   c.rights = rights;
   c.grantId = Uuid::random();
   c.issuedAtSeconds = now;
@@ -138,22 +147,71 @@ Result<EcCapabilityV2> EcRmwPlanIssuer::dataGrant(const EcRepairFragment &f, con
   return signEcGrantV2(*data_, c, now, config_.ttlSeconds);
 }
 CoTryTask<EcSharedRepairObservation> EcRmwPlanIssuer::reserveShared(EcObjectRef object, EcOwner owner, Uuid child,
-    std::array<EcRepairLayoutProposal, 2> proposals) const {
+    std::array<EcRepairLayoutProposal, 2> proposals, storage::client::EcRequestControl control,
+    std::optional<EcReceiverClocks> &clocks, const EcSharedRepairObservation *verification) const {
+  EcSha256 planDigest{}, layoutDigest{};
+  if (config_.sharedClockClient) {
+    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
+    if (std::chrono::steady_clock::now() >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
+    std::set<storage::NodeId> nodes;
+    const auto project = [&](const EcSharedRepairObservation &view) -> Result<Void> {
+      if (!view.plan || view.authority != config_.authority || view.drain ||
+          view.state != EcSharedRepairState::Issued || view.repair.intent.object != object ||
+          view.repair.intent.child != child || view.repair.intent.owner.uid != owner.uid ||
+          view.repair.intent.owner.client != owner.client)
+        return makeError(StatusCode::kTokenMismatch, "unexpected shared repair projection");
+      planDigest = view.plan->digest();
+      layoutDigest = view.layout.digest;
+      const auto &p = view.plan->input();
+      if (!verification) {
+        for (const auto &source : p.sources) nodes.insert(source.endpoint.nodeId);
+      }
+      for (size_t i = 0; i != p.targetCount; ++i) nodes.insert(p.targets[i].endpoint.nodeId);
+      return Void{};
+    };
+    if (verification) {
+      // The verifier already read this exact committed execution. It needs
+      // only the replacement targets, never a new source read grant.
+      CO_RETURN_ON_ERROR(project(*verification));
+    } else {
+      auto preview = db_->createReadWriteTransaction();
+      if (!preview) co_return makeError(StatusCode::kKVStoreNotFound);
+      EcFileTreeTxnBudget tx(*preview, EcFileTreeTxnBudget::Profile::Repair);
+      auto view = co_await EcSharedRepairCatalog::prepareIssuance(
+          tx, owner, object, child, config_.authority, proposals, EcSharedRepairCatalog::Purpose::Inspect);
+      CO_RETURN_ON_ERROR(view);
+      CO_RETURN_ON_ERROR(project(*view));
+      // Read-only. Destroy the view and transaction before any network wait.
+    }
+    auto collected = co_await EcReceiverClocks::collect(
+        *config_.sharedClockClient, *data_, std::move(nodes), config_.ttlSeconds, std::move(control));
+    CO_RETURN_ON_ERROR(collected);
+    clocks.emplace(std::move(*collected));
+  }
   auto inner = db_->createReadWriteTransaction();
   if (!inner) co_return makeError(StatusCode::kKVStoreNotFound);
   EcFileTreeTxnBudget tx(*inner, EcFileTreeTxnBudget::Profile::Repair);
   auto o = co_await EcSharedRepairCatalog::reserveIssuance(tx, owner, object, child, config_.authority, proposals);
   CO_RETURN_ON_ERROR(o);
+  if (clocks) {
+    // The layout digest includes the intent, both entire binding sets and
+    // manifests. The plan additionally fixes source order and participants.
+    if (!o->plan || o->plan->digest() != planDigest || o->layout.digest != layoutDigest)
+      co_return makeError(StatusCode::kTokenMismatch, "shared repair changed during clock collection");
+    CO_RETURN_ON_ERROR(clocks->check());
+  }
   CO_RETURN_ON_ERROR(co_await tx.commit());
+  if (clocks) CO_RETURN_ON_ERROR(clocks->check());
   co_return std::move(*o);
 }
 CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef object, EcOwner owner, Uuid child,
-    std::array<EcRepairLayoutProposal, 2> proposals) const {
-  auto o = co_await reserveShared(object, owner, child, std::move(proposals));
-  CO_RETURN_ON_ERROR(o);
+    std::array<EcRepairLayoutProposal, 2> proposals, storage::client::EcRequestControl control) const {
   EcSharedRepairAccess out;
+  auto o = co_await reserveShared(object, owner, child, std::move(proposals), std::move(control), out.clocks);
+  CO_RETURN_ON_ERROR(o);
   const auto &p = o->plan->input();
-  const auto now = config_.now();
+  const auto *clocks = out.clocks ? &*out.clocks : nullptr;
+  const auto now = clocks ? 0 : config_.now();
   const auto &intent = o->repair.intent;
   const bool helper = intent.version == kEcSharedHelperRepairVersion;
   const auto sourceScope = helper ? EcGrantScope::WriteOperation : EcGrantScope::ReadPin;
@@ -161,48 +219,56 @@ CoTryTask<EcSharedRepairAccess> EcRmwPlanIssuer::issueSharedRepair(EcObjectRef o
   if (helper && intent.mode == EcFileRepairMode::HelperChainDirect) out.direct.emplace();
   for (size_t n = 0; n < p.sources.size(); ++n) {
     auto g = dataGrant(p.sources[n], owner, object.incarnation, sourceScope, sourceId,
-                       uint16_t(EcGrantRightV2::ReadBlock), now);
+                       uint16_t(EcGrantRightV2::ReadBlock), now, clocks);
     CO_RETURN_ON_ERROR(g);
     out.reads[n] = std::move(*g);
   }
   for (size_t n = 0; n < p.targetCount; ++n) {
     auto g = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
-                       kEcSharedRepairTargetRights, now);
+                       kEcSharedRepairTargetRights, now, clocks);
     CO_RETURN_ON_ERROR(g);
     out.writes.push_back(std::move(*g));
     if (out.direct) {
       auto append = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
-                              uint16_t(EcGrantRightV2::Append), now);
+                              uint16_t(EcGrantRightV2::Append), now, clocks);
       CO_RETURN_ON_ERROR(append);
       out.direct->appends[n] = std::move(*append);
       auto query = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
-                             uint16_t(EcGrantRightV2::Query), now);
+                             uint16_t(EcGrantRightV2::Query), now, clocks);
       CO_RETURN_ON_ERROR(query);
       out.direct->queries[n] = std::move(*query);
     }
   }
+  if (clocks) CO_RETURN_ON_ERROR(clocks->check());
   out.observed = std::move(*o);
   co_return out;
 }
 CoTryTask<EcSharedRepairVerificationAccess> EcRmwPlanIssuer::issueSharedRepairVerification(
-    EcObjectRef object, EcOwner owner, Uuid child) const {
+    const EcSharedRepairObservation &current, storage::client::EcRequestControl control) const {
   // Empty proposals cannot create a new execution. Only a committed v2
   // selection can acquire verification authority for its exact targets.
-  auto o = co_await reserveShared(object, owner, child, {});
+  const auto &intent = current.repair.intent;
+  const auto &object = intent.object;
+  const auto &owner = intent.owner;
+  const auto &child = intent.child;
+  std::optional<EcReceiverClocks> samples;
+  auto o = co_await reserveShared(object, owner, child, {}, std::move(control), samples, &current);
   CO_RETURN_ON_ERROR(o);
   EcSharedRepairVerificationAccess out;
   const auto &p = o->plan->input();
-  const auto now = config_.now();
+  const auto *clocks = samples ? &*samples : nullptr;
+  const auto now = clocks ? 0 : config_.now();
   for (size_t n = 0; n < p.targetCount; ++n) {
     auto read = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
-                          uint16_t(EcGrantRightV2::ReadBlock), now);
+                          uint16_t(EcGrantRightV2::ReadBlock), now, clocks);
     CO_RETURN_ON_ERROR(read);
     out.reads.push_back(std::move(*read));
     auto seal = dataGrant(p.targets[n], owner, object.incarnation, EcGrantScope::WriteOperation, child,
-                          uint16_t(EcGrantRightV2::Seal), now);
+                          uint16_t(EcGrantRightV2::Seal), now, clocks);
     CO_RETURN_ON_ERROR(seal);
     out.seals.push_back(std::move(*seal));
   }
+  if (clocks) CO_RETURN_ON_ERROR(clocks->check());
   out.observed = std::move(*o);
   co_return out;
 }

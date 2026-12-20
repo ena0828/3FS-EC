@@ -308,23 +308,11 @@ Result<EcV2ReservationCatalog::PhysicalPool> EcV2Coordinator::pool(uint16_t repl
   return result;
 }
 Result<Void> EcStageClocks::check(const EcOperationRecord &record) const {
-  if (samples_.empty() || record.state != EcOperationState::Preparing ||
+  if (record.state != EcOperationState::Preparing ||
       record.owner.uid != owner_.uid || record.owner.client != owner_.client ||
       !serde::equals(intent_, record.intent))
     return makeError(StatusCode::kTokenMismatch, "stage clock collection differs from the committed write");
-  // An additional issuer-local bound on the collection and transaction.
-  // Only the receiving Storage can decide its actual remaining lifetime.
-  const auto now = storage::ecHelperBootMicros();
-  if (!now || *now < started_ || *now - started_ >= lifetime_ || SteadyClock::now() >= admissionDeadline_)
-    return makeError(MetaCode::kOperationTimeout, "stage clock collection is no longer current");
-  return Void{};
-}
-
-const storage::VerifiedEcStageClock *EcStageClocks::find(storage::NodeId node) const {
-  for (const auto &sample : samples_) {
-    if (sample.node() == node) return &sample;
-  }
-  return nullptr;
+  return clocks_.check();
 }
 
 CoTryTask<EcStageClocks> EcV2Coordinator::sampleStageClocks(const EcV2MutationRsp &snapshot,
@@ -341,54 +329,19 @@ CoTryTask<EcStageClocks> EcV2Coordinator::sampleStageClocks(const EcV2MutationRs
     clocks.intent_ = snapshot.record.intent;
     clocks.owner_ = snapshot.record.owner;
     clocks.required_ = required;
-    const auto started = storage::ecHelperBootMicros();
-    if (!started) co_return makeError(MetaCode::kOperationTimeout, "stage issuer clock unavailable");
-    clocks.started_ = *started;
-    clocks.admissionDeadline_ = admissionDeadline;
-    clocks.lifetime_ = config_.ec_grant_ttl_seconds() * uint64_t{1000000};
     storage::client::EcRequestControl control;
     control.cancellation = co_await folly::coro::co_current_cancellation_token;
-    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
     control.transport = config_.ec_storage_transport() == "rdma"
                             ? storage::client::EcRequestControl::TransportPolicy::RdmaOnly
                             : storage::client::EcRequestControl::TransportPolicy::TcpOnly;
-    const auto now = SteadyClock::now();
-    control.deadline = std::min(now + config_.ec_verify_timeout(), now + std::chrono::microseconds(clocks.lifetime_));
-    control.deadline = std::min(control.deadline, admissionDeadline);
-    if (now >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
+    control.deadline = std::min(SteadyClock::now() + config_.ec_verify_timeout(), admissionDeadline);
     std::set<storage::NodeId> nodes;
     for (size_t i = 0; i != clocks.intent_.placements.size(); ++i)
       if (required & (1u << i)) nodes.insert(clocks.intent_.placements[i].node);
-    // Each receiving process supplies a single sample for all its targets.
-    // No data authority is transferred in either direction.
-    std::vector<storage::EcStageClockReq> requests;
-    for (auto node : nodes) {
-      storage::EcStageClockReq request;
-      request.nodeId = node;
-      request.nonce = Uuid::random();
-      request.lifetimeMicros = clocks.lifetime_;
-      CO_RETURN_ON_ERROR(storage::validateEcStageClockRequest(request));
-      requests.push_back(std::move(request));
-    }
-    std::vector<std::optional<storage::VerifiedEcStageClock>> received(requests.size());
-    auto sample = [&](size_t index) -> CoTryTask<Void> {
-      if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-      auto observed = co_await storage_->sampleEcStageClockControlled(requests[index], control);
-      CO_RETURN_ON_ERROR(observed);
-      auto verified = storage::verifyEcStageClockSample(*dataKey_, *observed, requests[index]);
-      CO_RETURN_ON_ERROR(verified);
-      received[index].emplace(std::move(*verified));
-      co_return Void{};
-    };
-    CO_RETURN_ON_ERROR(co_await forEachPublicationItem(requests.size(), sample));
-    if (control.cancellation.isCancellationRequested()) co_return makeError(StorageClientCode::kRequestCanceled);
-    if (SteadyClock::now() >= control.deadline) co_return makeError(MetaCode::kOperationTimeout);
-    for (auto &verified : received) {
-      if (!verified) co_return makeError(StatusCode::kAuthenticationFail, "missing stage clock observation");
-      const auto &w = verified->window();
-      clocks.lifetime_ = std::min(clocks.lifetime_, w.expiresBootMicros - w.issuedBootMicros);
-      clocks.samples_.push_back(std::move(*verified));
-    }
+    auto samples = co_await EcReceiverClocks::collect(
+        *storage_, *dataKey_, std::move(nodes), config_.ec_grant_ttl_seconds(), control);
+    CO_RETURN_ON_ERROR(samples);
+    clocks.clocks_ = std::move(*samples);
     CO_RETURN_ON_ERROR(clocks.check(snapshot.record));
     co_return clocks;
   } catch (const std::bad_alloc &) {
@@ -522,26 +475,35 @@ Result<std::optional<std::array<storage::EcHelperCapability, 10>>> EcV2Coordinat
     return makeError(StatusCode::kTokenMismatch, "helper delivery differs from committed repair operation");
   RETURN_ON_ERROR(clocks.check(mutation.record));
   CHECK_RESULT(plan, EcV2RepairPlanCatalog::validate(record));
-  const auto blocks = plan->blockCount();
-  if (!blocks || blocks > 16) return makeError(StatusCode::kInvalidArg);
-  const auto mask = static_cast<uint16_t>((uint32_t{1} << blocks) - 1);
-  const auto ttl = std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds());
   std::array<storage::EcCapabilityV2, 10> reads{};
   for (size_t i = 0; i != reads.size(); ++i) {
     const auto &grant = mutation.grants[record.selection.sourceOrder[i]];
     if (!grant) return makeError(StatusCode::kTokenMismatch, "missing committed source grant");
     reads[i] = *grant;
   }
-  CHECK_RESULT(batch, storage::digestEcHelperBatch(*plan, reads, direct));
+  CHECK_RESULT(helpers, issueReceiverHelpers(*plan, reads, clocks.clocks_, direct));
+  return std::optional(std::move(helpers));
+}
+Result<std::array<storage::EcHelperCapability, 10>> EcV2Coordinator::issueReceiverHelpers(
+    const storage::EcRepairPlan &plan, const std::array<storage::EcCapabilityV2, 10> &reads,
+    const EcReceiverClocks &clocks, const storage::EcHelperDirectDelegation *direct) const {
+  RETURN_ON_ERROR(checkEnabled());
+  if (!helperKey_) return makeError(StatusCode::kNotImplemented, "native helper key is unavailable");
+  RETURN_ON_ERROR(clocks.check());
+  const auto blocks = plan.blockCount();
+  if (!blocks || blocks > 16) return makeError(StatusCode::kInvalidArg);
+  const auto mask = static_cast<uint16_t>((uint32_t{1} << blocks) - 1);
+  const auto ttl = std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds());
+  CHECK_RESULT(batch, storage::digestEcHelperBatch(plan, reads, direct));
   std::array<storage::EcHelperCapability, 10> helpers{};
   for (uint8_t i = 0; i != helpers.size(); ++i) {
-    const auto *sample = clocks.find(plan->input().sources[i].endpoint.nodeId);
+    const auto *sample = clocks.find(plan.input().sources[i].endpoint.nodeId);
     if (!sample) return makeError(StatusCode::kTokenMismatch, "missing helper receiver sample");
-    CHECK_RESULT(helper, storage::signEcReceiverHelperGrant(*helperKey_, *plan, i, mask, *sample, ttl, batch));
+    CHECK_RESULT(helper, storage::signEcReceiverHelperGrant(*helperKey_, plan, i, mask, *sample, ttl, batch));
     helpers[i] = std::move(helper);
   }
-  RETURN_ON_ERROR(clocks.check(mutation.record));
-  return std::optional(std::move(helpers));
+  RETURN_ON_ERROR(clocks.check());
+  return helpers;
 }
 Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueFlatRepairDirect(
     const EcV2RepairPlanRecord &record, const EcV2MutationRsp &mutation, const EcStageClocks &clocks) const {
@@ -577,15 +539,23 @@ Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueFlatRepairDirect
     queries[i] = std::move(query);
   }
   if (!receiver) return issueRepairDirect(record, std::move(appends), std::move(queries));
-  const auto *last = clocks.find(plan->input().sources.back().endpoint.nodeId);
+  return issueReceiverDirect(*plan, std::move(appends), std::move(queries), clocks.clocks_);
+}
+Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueReceiverDirect(
+    const storage::EcRepairPlan &plan, std::array<storage::EcCapabilityV2, 2> appends,
+    std::array<storage::EcCapabilityV2, 2> queries, const EcReceiverClocks &clocks) const {
+  RETURN_ON_ERROR(checkEnabled());
+  if (!helperKey_) return makeError(StatusCode::kNotImplemented, "native direct helper key is unavailable");
+  RETURN_ON_ERROR(clocks.check());
+  const auto *last = clocks.find(plan.input().sources.back().endpoint.nodeId);
   if (!last) return makeError(StatusCode::kTokenMismatch, "missing final helper clock");
-  const auto blocks = plan->blockCount();
+  const auto blocks = plan.blockCount();
   if (!blocks || blocks > 16) return makeError(StatusCode::kInvalidArg);
   const auto mask = static_cast<uint16_t>((uint32_t{1} << blocks) - 1);
   const auto ttl = std::min(config_.ec_grant_ttl_seconds(), config_.ec_v2_helper_grant_ttl_seconds());
   CHECK_RESULT(delegation, storage::issueEcReceiverDirectDelegation(
-      *helperKey_, *plan, std::move(appends), std::move(queries), mask, *last, ttl));
-  RETURN_ON_ERROR(clocks.check(mutation.record));
+      *helperKey_, plan, std::move(appends), std::move(queries), mask, *last, ttl));
+  RETURN_ON_ERROR(clocks.check());
   return delegation;
 }
 Result<storage::EcHelperDirectDelegation> EcV2Coordinator::issueRepairDirect(

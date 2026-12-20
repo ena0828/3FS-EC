@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/kv/IKVEngine.h"
+#include "meta/components/EcReceiverClocks.h"
 #include "meta/store/EcFileExecutionCatalog.h"
 #include "meta/store/EcSharedRepairCatalog.h"
 
@@ -25,6 +26,7 @@ struct EcSharedDirectTargetGrants {
 };
 struct EcSharedRepairAccess {
   EcSharedRepairObservation observed;
+  std::optional<EcReceiverClocks> clocks;
   std::array<storage::EcCapabilityV2, 10> reads;
   std::vector<storage::EcCapabilityV2> writes;
   std::optional<EcSharedDirectTargetGrants> direct;
@@ -40,6 +42,9 @@ class EcRmwPlanIssuer final {
     Uuid authority = Uuid::zero();
     uint64_t ttlSeconds = 60;
     std::function<uint64_t()> now;
+    // Set by Meta for shared repair only. A failed RPC never falls back to
+    // wall-clock issuance. Other operations retain their own worker policy.
+    std::shared_ptr<storage::client::StorageClient> sharedClockClient{};
   };
   static Result<std::shared_ptr<EcRmwPlanIssuer>> create(Config,
                                                          std::shared_ptr<kv::IKVEngine>,
@@ -49,7 +54,8 @@ class EcRmwPlanIssuer final {
   // issuance conflict writes. No signing occurs after MaybeCommitted/error.
   CoTryTask<EcRmwIssuedExecution> issue(EcObjectRef, EcOwner, Uuid child) const;
   CoTryTask<EcSharedRepairAccess> issueSharedRepair(EcObjectRef, EcOwner, Uuid child,
-                                                   std::array<EcRepairLayoutProposal, 2>) const;
+                                                   std::array<EcRepairLayoutProposal, 2>,
+                                                   storage::client::EcRequestControl = {}) const;
   // Internal Meta52 worker path: actual RMW Execute MAC AND computed MAC must
   // match the permanent plan; first binding + issuance commit precedes grants.
   CoTryTask<EcRmwIssuedExecution> bind(EcObjectRef,
@@ -60,11 +66,16 @@ class EcRmwPlanIssuer final {
 
  private:
   friend class EcSharedRepairPublicationVerifier;
-  CoTryTask<EcSharedRepairVerificationAccess> issueSharedRepairVerification(EcObjectRef, EcOwner, Uuid child) const;
+  CoTryTask<EcSharedRepairVerificationAccess> issueSharedRepairVerification(
+      const EcSharedRepairObservation &, storage::client::EcRequestControl) const;
   CoTryTask<EcSharedRepairObservation> reserveShared(EcObjectRef, EcOwner, Uuid child,
-                                                    std::array<EcRepairLayoutProposal, 2>) const;
+                                                    std::array<EcRepairLayoutProposal, 2>,
+                                                    storage::client::EcRequestControl,
+                                                    std::optional<EcReceiverClocks> &,
+                                                    const EcSharedRepairObservation *verification = nullptr) const;
   Result<storage::EcCapabilityV2> dataGrant(const storage::EcRepairFragment &, const EcOwner &, const Uuid &object,
-                                            storage::EcGrantScope, const Uuid &scope, uint16_t, uint64_t) const;
+                                            storage::EcGrantScope, const Uuid &scope, uint16_t, uint64_t,
+                                            const EcReceiverClocks * = nullptr) const;
   EcRmwPlanIssuer(Config c,
                   std::shared_ptr<kv::IKVEngine> db,
                   std::shared_ptr<const storage::EcRmwKey> rmw,

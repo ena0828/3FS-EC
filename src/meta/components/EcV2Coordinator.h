@@ -10,6 +10,7 @@
 #include "fbs/storage/EcStageClock.h"
 #include "meta/base/Config.h"
 #include "meta/components/EcDrainExchange.h"
+#include "meta/components/EcReceiverClocks.h"
 #include "meta/components/EcV2RepairIssuer.h"
 #include "meta/store/EcV2DrainCatalog.h"
 
@@ -19,17 +20,14 @@ namespace hf3fs::meta::server {
 class EcStageClocks {
  public:
   Result<Void> check(const EcOperationRecord &) const;
-  const storage::VerifiedEcStageClock *find(storage::NodeId node) const;
+  const storage::VerifiedEcStageClock *find(storage::NodeId node) const { return clocks_.find(node); }
 
  private:
   friend class EcV2Coordinator;
   EcMutationIntent intent_;
   EcOwner owner_;
-  uint64_t started_ = 0;
-  uint64_t lifetime_ = 0;
-  SteadyTime admissionDeadline_ = SteadyTime::max();
   uint16_t required_ = 0;
-  std::vector<storage::VerifiedEcStageClock> samples_;
+  EcReceiverClocks clocks_;
 };
 
 class EcV2Coordinator {
@@ -85,6 +83,14 @@ class EcV2Coordinator {
   // Flat ECRP2, only after its authenticating issuance transaction commits.
   Result<storage::EcHelperDirectDelegation> issueFlatRepairDirect(
       const EcV2RepairPlanRecord &, const EcV2MutationRsp &, const EcStageClocks &) const;
+  // Only for a fixed plan from a committed issuance, with its original
+  // receiver samples and signed data grants in committed plan order.
+  Result<std::array<storage::EcHelperCapability, 10>> issueReceiverHelpers(
+      const storage::EcRepairPlan &, const std::array<storage::EcCapabilityV2, 10> &, const EcReceiverClocks &,
+      const storage::EcHelperDirectDelegation *) const;
+  Result<storage::EcHelperDirectDelegation> issueReceiverDirect(
+      const storage::EcRepairPlan &, std::array<storage::EcCapabilityV2, 2>,
+      std::array<storage::EcCapabilityV2, 2>, const EcReceiverClocks &) const;
   // Internal File mode4 or flat Prepare path, only after committed issuance.
   Result<storage::EcHelperDirectDelegation> issueRepairDirect(
       const EcV2RepairPlanRecord &, std::array<storage::EcCapabilityV2, 2>,

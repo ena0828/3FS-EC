@@ -1016,6 +1016,10 @@ TEST_F(TestEcReplacementReadback, PipelineRechecksBothReplacementsAfterAmbiguous
 
 TEST_F(TestEcFileNativeRepair, SharedFragmentKeepsItsCreatorAcrossTwoRepairsAndRetirements) {
   using namespace hf3fs::client::ec;
+  // Preserve the original durable-T0 regression: a still-live legacy bearer
+  // must reach the restored scope gate, rather than fail a changed v3 runtime.
+  metaConfig_.set_ec_v2_stage_legacy_timing(true);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
   const auto ctl = [] { return EcStripeControl{SteadyClock::now() + std::chrono::seconds(120), {}}; };
   auto metadata = std::shared_ptr<meta::client::MetaClient>(metaClient_.get(), [](auto *) {});
   auto client = EcFileRepairClient::connect(metadata, storageClient_, mgmtd_, user_, metaClientId_.uuid);

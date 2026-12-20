@@ -7,12 +7,14 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <span>
+#include <set>
 #include <sys/stat.h>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/kv/mem/MemKVEngine.h"
+#include "client/storage/StorageClientInMem.h"
 #include "common/kv/mem/MemTransaction.h"
 #include "fbs/meta/EcRequestDigest.h"
 #include "fbs/meta/EcV2Grants.h"
@@ -42,6 +44,7 @@
 #include "storage/ec_scope/EcScopeControlExecutor.h"
 #include "storage/store/StorageTargets.h"
 #include "tests/GtestHelpers.h"
+#include "tests/FakeMgmtdClient.h"
 #include "tests/fdb/SetupFDB.h"
 
 namespace hf3fs::meta::server {

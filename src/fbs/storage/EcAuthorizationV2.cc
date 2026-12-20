@@ -369,14 +369,14 @@ Result<EcCapabilityV2> signEcGrantV2(const EcCapabilityKey &key,
   return grant;
 }
 
-Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &key,
-                                      const VerifiedEcStageClock &sample,
-                                      const EcGrantBindingV2 &binding,
-                                      uint16_t rights,
-                                      uint64_t maxTtlSeconds) {
-  if (sample.keyIdentity() != &key || sample.node() != binding.nodeId ||
-      binding.scopeKind != EcGrantScope::WriteOperation)
-    return makeError(StatusCode::kAuthenticationFail, "different EC data role, node or scope");
+namespace {
+Result<EcCapabilityV2> signReceiverGrant(const EcCapabilityKey &key,
+                                         const VerifiedEcStageClock &sample,
+                                         const EcGrantBindingV2 &binding,
+                                         uint16_t rights,
+                                         uint64_t maxTtlSeconds) {
+  if (sample.keyIdentity() != &key || sample.node() != binding.nodeId)
+    return makeError(StatusCode::kAuthenticationFail, "different EC data role or node");
   // The caller may have reloaded a different key at the same address.
   RETURN_ON_ERROR(verifyEcStageClockSample(key, sample.sample(), sample.sample().request));
   EcCapabilityV2 grant;
@@ -391,6 +391,27 @@ Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &key,
                ec_authorization_detail::Access::authenticate(key, ec_authorization_v2_detail::encodeReceiverClaims(claims)));
   ec_authorization_v2_detail::Access::setSignature(grant, signature);
   return grant;
+}
+}  // namespace
+
+Result<EcCapabilityV2> signEcStageGrant(const EcCapabilityKey &key,
+                                      const VerifiedEcStageClock &sample,
+                                      const EcGrantBindingV2 &binding,
+                                      uint16_t rights,
+                                      uint64_t maxTtlSeconds) {
+  if (binding.scopeKind != EcGrantScope::WriteOperation)
+    return makeError(StatusCode::kAuthenticationFail, "stage issuer requires an EC write-operation scope");
+  return signReceiverGrant(key, sample, binding, rights, maxTtlSeconds);
+}
+
+Result<EcCapabilityV2> signEcFileSourceReadGrant(const EcCapabilityKey &key,
+                                               const VerifiedEcStageClock &sample,
+                                               const EcGrantBindingV2 &binding,
+                                               const Uuid &sourcePin,
+                                               uint64_t maxTtlSeconds) {
+  if (sourcePin.is_nil() || binding.scopeKind != EcGrantScope::ReadPin || binding.scopeId != sourcePin)
+    return makeError(StatusCode::kAuthenticationFail, "file source read differs from its fixed source pin");
+  return signReceiverGrant(key, sample, binding, static_cast<uint16_t>(EcGrantRightV2::ReadBlock), maxTtlSeconds);
 }
 
 Result<Void> VerifiedEcGrantV2::checkLifetime(EcGrantTime time) const {
