@@ -68,7 +68,7 @@ SERDE_SERVICE(StorageSerde, 3) {
   SERDE_SERVICE_METHOD(executeClockedEcHelperDirect, 55, EcClockedHelperDirectReq, EcHelperDirectHopRsp);
   SERDE_SERVICE_METHOD(readbackEcReplacementV2, 56, EcReadbackV2Req, EcReadbackV2Rsp);
   SERDE_SERVICE_METHOD(challengeEcReadPin, 57, EcReadPinChallengeReq, EcReadPinChallengeRsp);
-  SERDE_SERVICE_METHOD(readEcBlockBoundV2, 58, EcReadBlockBoundV2Req, EcReadBlockBoundV2Rsp);
+  SERDE_SERVICE_METHOD(readEcBlockBoundV2, 58, EcReadBlockBoundV2Req, EcReadBlockV2Rsp);
   SERDE_SERVICE_METHOD(challengeEcGcProbe, 59, EcGcProbeRequest, EcGcProbeChallengeRsp);
   SERDE_SERVICE_METHOD(observeEcGcProbe, 60, EcGcProbeConfirmation, EcGcProbeObservationRsp);
   SERDE_SERVICE_METHOD(sampleEcStageClock, 61, EcStageClockReq, EcStageClockRsp);

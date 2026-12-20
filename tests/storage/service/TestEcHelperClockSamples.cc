@@ -32,6 +32,7 @@
 #include "storage/ec_helper/EcHelperClockSamples.h"
 #include "storage/ec_helper/EcHelperForward.h"
 #include "storage/ec_helper/EcHelperProofActivation.h"
+#include "storage/ec_repair/EcHelperAuthorization.h"
 #include "storage/ec_scope/EcReadAuthorizationRuntime.h"
 #include "tests/EcRepairTestData.h"
 #include "tests/GtestHelpers.h"
