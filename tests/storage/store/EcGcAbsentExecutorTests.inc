@@ -188,7 +188,7 @@ TEST_F(TestEcGcAbsentExecutor, PermanentAbsenceRequiresDurableDrainAndIndependen
   ASSERT_OK(scope->first->prepare(close.binding));
   auto admitted = scope->first->tryAdmit(close.binding);
   ASSERT_OK(admitted);
-  auto ticket = std::move(*admitted);
+  std::optional<EcScopeTicket> ticket(std::move(*admitted));
   auto revoked = scope->first->revoke(close);
   ASSERT_OK(revoked);
   EXPECT_EQ(revoked->inflight, 1u);
