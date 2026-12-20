@@ -106,6 +106,26 @@ constexpr std::string_view observationGoldenWire =
 constexpr std::string_view retirementDigestGolden =
     "f19df248d52cd3c0d4a2b8503bc802ecaab4b45d065ad035d912b5f3fb2b0b71";
 
+// Same independent struct/hashlib/hmac oracle as v1; only transport version,
+// domain and canonical time fields change. The persistent retirement does not.
+constexpr std::string_view certificateRequestGoldenWire =
+    "027b33465345545251320002010102030405060708090a0b0c0d0e0f10102030400102030411223344556677881516171819"
+    "1a1b1c1d1e1f2021222324292a2b2c2d2e2f303132333435363738797a7b7c7d7e7f8081828384858687888d8e8f90919293"
+    "9495969798999a9b9c00000000000000000000000000000000208818e49086cb517e493f9e5755c00a8608628135bc0fc1db"
+    "83ba6e9d00e265ae";
+constexpr std::string_view certificateObservationGoldenWire =
+    "026c3346534554524f3200021b5704ab23019f9744c675d8dbe21cffc676ad97a29c8983818ec1a49436327ef19df248d52c"
+    "d3c0d4a2b8503bc802ecaab4b45d065ad035d912b5f3fb2b0b71a1a2a3a4a5a6a7a8a9aaabacadaeafb00201000000000000"
+    "0000000000000000000020beed25cb0f67b293e8b5dcf25a06b15c23716d4bfddeaa3b52653e972300228e";
+constexpr std::string_view mixedCertificateObservationGoldenWire =
+    "026c3346534554524f32000226073b41c0d5f239a393c025f474e3e463bf75c5ed9411e4844408e145f7fedaf19df248d52c"
+    "d3c0d4a2b8503bc802ecaab4b45d065ad035d912b5f3fb2b0b71a1a2a3a4a5a6a7a8a9aaabacadaeafb00201000000000000"
+    "00000000000000000000205ba5fb59829f69e57825ba838bd2e41c0fac003beaefd81804804107dbef617c";
+constexpr std::string_view mixedLegacyObservationGoldenWire =
+    "026c3346534554524f3100011b5704ab23019f9744c675d8dbe21cffc676ad97a29c8983818ec1a49436327ef19df248d52c"
+    "d3c0d4a2b8503bc802ecaab4b45d065ad035d912b5f3fb2b0b71a1a2a3a4a5a6a7a8a9aaabacadaeafb00201000000000000"
+    "0000000000006553f10120592c5c3d74d5a59b3813970f95351dbc7c2d245f1fe3a3771c6ce187f7185a6b";
+
 constexpr std::string_view pendingGoldenWire =
     "026c3346534554524f31000126073b41c0d5f239a393c025f474e3e463bf75c5ed9411e4844408e145f7fedaf19df248d52c"
     "d3c0d4a2b8503bc802ecaab4b45d065ad035d912b5f3fb2b0b71a1a2a3a4a5a6a7a8a9aaabacadaeafb00101000000000000"
@@ -172,6 +192,77 @@ TEST(TestEcTargetRetirementControl, RequestCanonicalMacGoldenAndRedactedSerde) {
   EXPECT_EQ(fmt::format("{}", *decoded), "EcTargetRetirementRequest(REDACTED)");
   EXPECT_EQ(serde::toJsonString(*decoded), "\"EcTargetRetirementRequest(REDACTED)\"");
   ASSERT_FALSE(serde::fromJsonString(*decoded, "\"EcTargetRetirementRequest(REDACTED)\""));
+}
+
+TEST(TestEcTargetRetirementControl, CertificateGoldenKeepsRetirementIdentityAndRejectsMixedVersions) {
+  folly::test::TemporaryDirectory directory;
+  auto key = testKey(directory.path());
+  ASSERT_OK(key);
+  auto c = claims();
+  c.version = kEcTargetRetirementCertificateVersion;
+  c.issuedAtSeconds = c.expiresAtSeconds = 0;
+  auto request = signEcTargetRetirement(**key, c, std::numeric_limits<uint64_t>::max());
+  auto observation = decodeGolden<EcTargetRetirementObservation>(certificateObservationGoldenWire);
+  ASSERT_OK(request);
+  ASSERT_OK(observation);
+  EXPECT_EQ(serde::serialize(*request), unhex(certificateRequestGoldenWire));
+  auto decoded = decodeGolden<EcTargetRetirementRequest>(certificateRequestGoldenWire);
+  ASSERT_OK(decoded);
+  EXPECT_EQ(serde::serialize(*decoded), serde::serialize(*request));
+  EXPECT_EQ(serde::serialize(*observation), unhex(certificateObservationGoldenWire));
+  for (uint64_t now : {uint64_t(0), issued - 1, issued, issued + 60, std::numeric_limits<uint64_t>::max()})
+    ASSERT_OK(verify(**key, *request, now));
+  ASSERT_OK(verifyEcTargetRetirementObservation(**key, *observation, *request));
+  EXPECT_EQ(hex(observation->claims.retirementDigest), retirementDigestGolden);
+  EXPECT_EQ(observation->claims.observedAtSeconds, 0u);
+  auto legacy = decodeGolden<EcTargetRetirementRequest>(requestGoldenWire);
+  auto mixedNew = decodeGolden<EcTargetRetirementObservation>(mixedCertificateObservationGoldenWire);
+  auto mixedOld = decodeGolden<EcTargetRetirementObservation>(mixedLegacyObservationGoldenWire);
+  ASSERT_OK(legacy);
+  ASSERT_OK(mixedNew);
+  ASSERT_OK(mixedOld);
+  // These independent frames have valid MACs and exact request/retirement
+  // digests. Version agreement remains mandatory, including old evidence.
+  ASSERT_ERROR(verifyEcTargetRetirementObservation(**key, *mixedNew, *legacy), StatusCode::kTokenMismatch);
+  ASSERT_ERROR(verifyEcTargetRetirementObservation(**key, *mixedOld, *request), StatusCode::kTokenMismatch);
+  auto changed = *request;
+  changed.claims.nonce = uuid(142);
+  ASSERT_ERROR(verify(**key, changed), StatusCode::kAuthenticationFail);
+}
+
+TEST(TestEcTargetRetirementControl, CertificateTimesAndDomainsMustBeCanonical) {
+  folly::test::TemporaryDirectory directory;
+  auto key = testKey(directory.path());
+  ASSERT_OK(key);
+  auto request = decodeGolden<EcTargetRetirementRequest>(certificateRequestGoldenWire);
+  auto observation = decodeGolden<EcTargetRetirementObservation>(certificateObservationGoldenWire);
+  ASSERT_OK(request);
+  ASSERT_OK(observation);
+  for (unsigned field = 0; field != 3; ++field) {
+    auto changed = request->claims;
+    if (field == 0) changed.issuedAtSeconds = 1;
+    if (field == 1) changed.expiresAtSeconds = 1;
+    if (field == 2) changed.version = 3;
+    ASSERT_ERROR(signEcTargetRetirement(**key, changed, 0), StatusCode::kInvalidArg);
+    const auto bytes = Codec::encode(changed);
+    ASSERT_FALSE(Codec::decodeRequest({reinterpret_cast<const char *>(bytes.data()), bytes.size()}));
+  }
+  auto changed = observation->claims;
+  changed.observedAtSeconds = 1;
+  const auto encoded = Codec::encode(changed);
+  ASSERT_FALSE(Codec::decodeObservation({reinterpret_cast<const char *>(encoded.data()), encoded.size()}));
+  for (auto golden : {requestGoldenWire, observationGoldenWire,
+                      certificateRequestGoldenWire, certificateObservationGoldenWire}) {
+    auto wire = unhex(golden);
+    wire[9] = wire[9] == '1' ? '2' : '1';  // domain only; version remains unchanged
+    if (golden == requestGoldenWire || golden == certificateRequestGoldenWire) {
+      EcTargetRetirementRequest decoded;
+      ASSERT_FALSE(serde::deserialize(decoded, wire));
+    } else {
+      EcTargetRetirementObservation decoded;
+      ASSERT_FALSE(serde::deserialize(decoded, wire));
+    }
+  }
 }
 
 TEST(TestEcTargetRetirementControl, ObservationCanonicalMacGoldenAndExactRequest) {

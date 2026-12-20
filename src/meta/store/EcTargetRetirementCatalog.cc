@@ -115,8 +115,11 @@ Result<storage::EcSha256> checkCompletion(const EcTargetRetirementIntent &intent
       {reinterpret_cast<const char *>(requestBytes.data()), requestBytes.size()}));
   RETURN_ON_ERROR(storage::ec_target_retirement_detail::Codec::decodeObservation(
       {reinterpret_cast<const char *>(observationBytes.data()), observationBytes.size()}));
-  if (observation.claims.observedAtSeconds < q.issuedAtSeconds ||
-      observation.claims.observedAtSeconds >= q.expiresAtSeconds)
+  if (observation.claims.version != q.version)
+    return makeError(StatusCode::kDataCorruption, "retirement request and observation versions differ");
+  if (q.version == storage::kEcTargetRetirementVersion &&
+      (observation.claims.observedAtSeconds < q.issuedAtSeconds ||
+       observation.claims.observedAtSeconds >= q.expiresAtSeconds))
     return makeError(StatusCode::kDataCorruption, "retirement observation is outside its signed request window");
   if (!observation.claims.durable || observation.claims.inflight != 0 ||
       observation.claims.state != storage::EcTargetRetirementState::LocalDataDrained)

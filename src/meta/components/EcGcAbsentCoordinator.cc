@@ -58,7 +58,9 @@ Result<std::unique_ptr<EcGcAbsentCoordinator>> EcGcAbsentCoordinator::create(Con
   if (!engine || !control || !key || !transport || config.authority.is_nil() || config.controlAuthority.is_nil() ||
       !config.requestTtlSeconds ||
       config.requestTtlSeconds > storage::kEcGcMaxTtlSeconds || !config.maxConcurrent || config.maxConcurrent > 64 ||
-      config.targets.empty() || config.targets.size() > 1024)
+      config.targets.empty() || config.targets.size() > 1024 ||
+      (config.authorization != EcGcAuthorization::Certificate &&
+       config.authorization != EcGcAuthorization::LegacyTimed))
     return makeError(StatusCode::kInvalidConfig);
   for (size_t n = 0; n < config.targets.size(); ++n) {
     const auto &t = config.targets[n];
@@ -132,16 +134,18 @@ CoTryTask<EcGcAbsentCompletion> EcGcAbsentCoordinator::executeOwned(std::shared_
       co_return makeError(StatusCode::kTokenMismatch);
     }
     CO_RETURN_ON_ERROR(ready(control));
-    const auto now = s->config.nowSeconds();
-    if (now > std::numeric_limits<uint64_t>::max() - s->config.requestTtlSeconds)
+    const bool legacy = s->config.authorization == EcGcAuthorization::LegacyTimed;
+    const auto now = legacy ? s->config.nowSeconds() : uint64_t{0};
+    if (legacy && now > std::numeric_limits<uint64_t>::max() - s->config.requestTtlSeconds)
       co_return makeError(StatusCode::kInvalidArg);
     storage::EcGcAbsentRequestClaims claims;
+    claims.version = legacy ? storage::kEcGcAbsentProtocol : storage::kEcGcAbsentCertificateVersion;
     claims.action = action;
     claims.keyId = s->key->keyId();
     claims.authority = s->config.authority;
     claims.nonce = Uuid::random();
     claims.issuedAtSeconds = now;
-    claims.expiresAtSeconds = now + s->config.requestTtlSeconds;
+    claims.expiresAtSeconds = legacy ? now + s->config.requestTtlSeconds : 0;
     claims.certificate = *certificate;
     claims.closure = std::move(*closure);
     auto request = storage::ec_gc_absent_detail::RequestSigner::sign(*s->key, claims, s->config.controlAuthority, now);

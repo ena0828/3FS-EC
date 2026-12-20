@@ -195,6 +195,61 @@ TEST_F(TestEcTargetRetirementExecutor, MissingAndMismatchedIntentNeverSigns) {
   ASSERT_OK(scope->tryAdmit(binding));
 }
 
+TEST_F(TestEcTargetRetirementExecutor, CertificatePrepareAndQueryNeverSampleWallClock) {
+  auto intent = original;
+  intent.version = kEcTargetRetirementCertificateVersion;
+  intent.issuedAtSeconds = intent.expiresAtSeconds = 0;
+  std::atomic<unsigned> clockCalls{0};
+  auto isolated = EcTargetRetirementExecutor::create(key, intent.clusterAuthority, intent.nodeId, [&]() -> uint64_t {
+    ++clockCalls;
+    throw std::runtime_error("certificate path sampled wall clock");
+  });
+  ASSERT_OK(isolated);
+  auto prepare = signEcTargetRetirement(*key, intent, 0);
+  ASSERT_OK(prepare);
+  intent.action = EcTargetRetirementAction::Query;
+  auto query = signEcTargetRetirement(*key, intent, 0);
+  ASSERT_OK(query);
+  ASSERT_OK((*isolated)->validateRequest(intent.action, *query));
+  ASSERT_OK(folly::coro::blockingWait((*isolated)->awaitValidRequest(intent.action, *query)));
+  ASSERT_FALSE(folly::coro::blockingWait((*isolated)->execute(intent.action, *query, target)));
+  // Query alone must not retire a target, even for a timeless request.
+  ASSERT_OK(scope->prepare(binding));
+  EcSha256 retirementDigest{};
+  {
+    auto ticket = scope->tryAdmit(binding);
+    ASSERT_OK(ticket);
+    auto pending = folly::coro::blockingWait(
+        (*isolated)->execute(EcTargetRetirementAction::Prepare, *prepare, target));
+    ASSERT_OK(pending);
+    ASSERT_OK(verifyEcTargetRetirementObservation(*key, *pending, *prepare));
+    EXPECT_EQ(pending->claims.version, kEcTargetRetirementCertificateVersion);
+    EXPECT_EQ(pending->claims.observedAtSeconds, 0u);
+    EXPECT_EQ(pending->claims.state, EcTargetRetirementState::Pending);
+    EXPECT_TRUE(pending->claims.durable);
+    EXPECT_EQ(pending->claims.inflight, 1u);
+    retirementDigest = pending->claims.retirementDigest;
+    ASSERT_ERROR(ticket->checkExecution(), StatusCode::kTokenStale);
+    ASSERT_ERROR(scope->tryAdmit(binding), StatusCode::kTokenStale);
+  }
+  auto drained = folly::coro::blockingWait((*isolated)->execute(intent.action, *query, target));
+  ASSERT_OK(drained);
+  ASSERT_OK(verifyEcTargetRetirementObservation(*key, *drained, *query));
+  EXPECT_EQ(drained->claims.state, EcTargetRetirementState::LocalDataDrained);
+  EXPECT_EQ(drained->claims.observedAtSeconds, 0u);
+  EXPECT_EQ(drained->claims.retirementDigest, retirementDigest);
+  auto changed = intent;
+  changed.retirementId = Uuid::random();
+  auto wrong = signEcTargetRetirement(*key, changed, 0);
+  ASSERT_OK(wrong);
+  ASSERT_ERROR(folly::coro::blockingWait((*isolated)->execute(changed.action, *wrong, target)),
+               StatusCode::kTokenMismatch);
+  (*isolated)->stopAndJoin();
+  ASSERT_ERROR(folly::coro::blockingWait((*isolated)->execute(intent.action, *query, target)),
+               StorageClientCode::kResourceBusy);
+  EXPECT_EQ(clockCalls.load(), 0u);
+}
+
 TEST_F(TestEcTargetRetirementExecutor, SameIdReplayCannotResurrectAdmission) {
   auto request = signEcTargetRetirement(*key, original, issued);
   ASSERT_OK(request);
@@ -213,7 +268,7 @@ TEST_F(TestEcTargetRetirementExecutor, SameIdReplayCannotResurrectAdmission) {
   ASSERT_ERROR(scope->prepare(binding), StatusCode::kTokenStale);
 }
 
-TEST_F(TestEcTargetRetirementExecutor, ColdReopenPreservesIdentityAndRetirement) {
+void checkRetirementColdReopen(uint16_t version, uint16_t reopenVersion) {
   folly::test::TemporaryDirectory directory, keys;
   auto loaded = testKey(keys.path());
   ASSERT_OK(loaded);
@@ -225,10 +280,19 @@ TEST_F(TestEcTargetRetirementExecutor, ColdReopenPreservesIdentityAndRetirement)
   config.set_ec_staging_v2(true);
   CPUExecutorGroup cpu(1, "EcControlReopen");
   auto original = claims();
+  original.version = version;
   original.chainId = ChainId(91);
   original.targetId = TargetId(92);
   Uuid priorBoot = Uuid::zero();
+  EcSha256 priorDigest{};
+  std::atomic<unsigned> clockCalls{0};
   for (unsigned reopen = 0; reopen != 2; ++reopen) {
+    const auto wireVersion = reopen ? reopenVersion : version;
+    const bool certificate = wireVersion == kEcTargetRetirementCertificateVersion;
+    original.version = wireVersion;
+    original.issuedAtSeconds = certificate ? 0 : issued;
+    original.expiresAtSeconds = certificate ? 0 : issued + 60;
+    const auto priorClockCalls = clockCalls.load();
     AtomicallyTargetMap map;
     StorageTargets targets(config, map);
     ASSERT_OK(targets.load(cpu));
@@ -253,7 +317,11 @@ TEST_F(TestEcTargetRetirementExecutor, ColdReopenPreservesIdentityAndRetirement)
       original.nonce.data[0] ^= 1;
     }
     auto control =
-        EcTargetRetirementExecutor::create(key, original.clusterAuthority, original.nodeId, [] { return issued + 1; });
+        EcTargetRetirementExecutor::create(key, original.clusterAuthority, original.nodeId, [&]() -> uint64_t {
+          ++clockCalls;
+          if (certificate) throw std::runtime_error("certificate reopen sampled wall clock");
+          return issued + 1;
+        });
     ASSERT_OK(control);
     auto request = signEcTargetRetirement(*key, original, issued);
     ASSERT_OK(request);
@@ -261,11 +329,31 @@ TEST_F(TestEcTargetRetirementExecutor, ColdReopenPreservesIdentityAndRetirement)
     ASSERT_OK(result);
     ASSERT_OK(verifyEcTargetRetirementObservation(*key, *result, *request));
     EXPECT_EQ(result->claims.state, EcTargetRetirementState::LocalDataDrained);
-    if (reopen) EXPECT_NE(result->claims.bootNonce, priorBoot);
+    EXPECT_EQ(result->claims.version, wireVersion);
+    EXPECT_EQ(result->claims.observedAtSeconds, certificate ? 0 : issued + 1);
+    if (reopen) {
+      EXPECT_NE(result->claims.bootNonce, priorBoot);
+      EXPECT_EQ(result->claims.retirementDigest, priorDigest);
+    }
+    priorDigest = result->claims.retirementDigest;
     priorBoot = result->claims.bootNonce;
     control->reset();
+    if (certificate) EXPECT_EQ(clockCalls.load(), priorClockCalls);
     // No ticket or scope handle crosses the physical close/reopen boundary.
   }
+}
+
+TEST_F(TestEcTargetRetirementExecutor, ColdReopenPreservesIdentityAndRetirement) {
+  checkRetirementColdReopen(kEcTargetRetirementVersion, kEcTargetRetirementVersion);
+}
+
+TEST_F(TestEcTargetRetirementExecutor, CertificateColdReopenPreservesIdentityAndRetirement) {
+  checkRetirementColdReopen(kEcTargetRetirementCertificateVersion, kEcTargetRetirementCertificateVersion);
+}
+
+TEST_F(TestEcTargetRetirementExecutor, ColdReopenKeepsRetirementAcrossTransportVersions) {
+  ASSERT_NO_FATAL_FAILURE(checkRetirementColdReopen(kEcTargetRetirementVersion, kEcTargetRetirementCertificateVersion));
+  ASSERT_NO_FATAL_FAILURE(checkRetirementColdReopen(kEcTargetRetirementCertificateVersion, kEcTargetRetirementVersion));
 }
 
 TEST_F(TestEcTargetRetirementExecutor, LegacyTargetCannotIssueObservation) {

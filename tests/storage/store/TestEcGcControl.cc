@@ -12,37 +12,35 @@
 #include <vector>
 
 #include "fbs/storage/EcGcControl.h"
+#include "fbs/storage/EcGcAbsentControl.h"
 #include "tests/GtestHelpers.h"
 #include "tests/data/EcGcControlGolden.h"
+#include "tests/storage/store/EcGcControlTestAccess.h"
 
 namespace hf3fs::storage {
-// Explicit test-only access to the two production-private signing boundaries.
-// All claims/ledger observations in these tests are synthetic, not FDB/Rust proofs.
-class EcGcControlTestAccess {
+class EcGcAbsentTestAccess {
  public:
-  static Result<EcGcRequest> sign(const EcGcKey &key, const EcGcRequestClaims &c, uint64_t now, uint64_t ttl = 300) {
-    return ec_gc_control_detail::RequestSigner::sign(key, c, now, ttl);
+  static Result<EcGcAbsentRequest> sign(const EcGcKey &key,
+                                       const EcGcAbsentRequestClaims &claims,
+                                       const Uuid &controlAuthority,
+                                       uint64_t now) {
+    return ec_gc_absent_detail::RequestSigner::sign(key, claims, controlAuthority, now);
   }
-  static Result<EcGcAck> confirm(const EcGcKey &key,
-                                 const VerifiedEcGcRequest &request,
-                                 Result<EcGcLedgerReceipt> receipt,
-                                 const EcGcLocalTarget &target,
-                                 Uuid boot,
-                                 uint64_t now,
-                                 std::optional<Uuid> configuredAuthority = std::nullopt) {
-    Uuid defaultAuthority;
-    std::fill(std::begin(defaultAuthority.data), std::end(defaultAuthority.data), uint8_t{11});
-    return ec_gc_control_detail::AckSigner::sign(key,
-                                                 request,
-                                                 std::move(receipt),
-                                                 target,
-                                                 configuredAuthority.value_or(defaultAuthority),
-                                                 boot,
-                                                 now);
+  static Result<EcGcAbsentAck> confirm(const EcGcKey &key,
+                                      const VerifiedEcGcAbsentRequest &request,
+                                      Result<EcGcAbsentLedgerReceipt> receipt,
+                                      const EcGcLocalTarget &target,
+                                      const Uuid &authority,
+                                      const Uuid &controlAuthority,
+                                      const Uuid &boot,
+                                      uint64_t now) {
+    return ec_gc_absent_detail::AckSigner::sign(
+        key, request, std::move(receipt), target, authority, controlAuthority, boot, now);
   }
 };
 namespace {
 using Codec = ec_gc_control_detail::Codec;
+using AbsentCodec = ec_gc_absent_detail::Codec;
 namespace golden = gc_test_vectors;
 constexpr uint64_t issued = 1700000000;
 
@@ -166,6 +164,62 @@ class TestEcGcControl : public ::testing::Test {
   Result<VerifiedEcGcRequest> verify(const EcGcRequest &request, uint64_t now = issued + 1) {
     return Codec::verifyRequest(*key_, request, uuid(11), request.claims.action, actual_, now);
   }
+  EcGcAbsentRequestClaims absentClaims(uint16_t controlVersion) const {
+    EcGcAbsentRequestClaims c;
+    c.keyId = claims_.keyId;
+    c.authority = claims_.authority;
+    c.nonce = claims_.nonce;
+    c.issuedAtSeconds = issued;
+    c.expiresAtSeconds = issued + 60;
+    c.certificate = certificate_;
+    c.certificate.version = 2;
+    c.certificate.metaMode = 4;
+    c.certificate.catalogVersion = 2;
+    c.certificate.enrollmentVersion = 2;
+    c.certificate.gcProtocol = 2;
+    auto &w = c.closure;
+    w.scopeId = certificate_.fragmentOperation;
+    w.ownerUid = certificate_.writerUid;
+    w.clientNamespace = certificate_.writerClient;
+    w.objectEpoch = 1;
+    w.generation = certificate_.fragment.generation;
+    w.revision = 19;
+    w.endpointSetDigest = hash("synthetic-original-endpoint-set");
+    w.revocationId = uuid(31);
+    w.originDrainEvidence = certificate_.originDrainEvidence;
+    w.scopeRequest.emplace();
+    w.scopeAck.emplace();
+    auto &r = w.scopeRequest->claims;
+    const auto &e = certificate_.endpoint;
+    r.version = controlVersion;
+    r.clusterAuthority = uuid(30);
+    r.nodeId = e.nodeId;
+    r.chainId = e.chainId;
+    r.targetId = e.targetId;
+    r.engineUuid = e.engineUuid;
+    r.targetIncarnation = e.targetIncarnation;
+    r.object = certificate_.objectIncarnation;
+    r.scopeKind = w.scopeKind;
+    r.scopeId = w.scopeId;
+    r.ownerUid = w.ownerUid;
+    r.clientNamespace = w.clientNamespace;
+    r.endpointSetDigest = w.endpointSetDigest;
+    r.revocationId = w.revocationId;
+    r.nonce = uuid(32);
+    r.issuedAtSeconds = controlVersion == kEcScopeControlVersion ? issued - 10 : 0;
+    r.expiresAtSeconds = controlVersion == kEcScopeControlVersion ? issued + 10 : 0;
+    auto &a = w.scopeAck->claims;
+    a.version = controlVersion;
+    a.requestDigest = hash("synthetic-original-C-request");
+    a.revocationDigest = hash("synthetic-original-C-revocation");
+    a.bootNonce = uuid(33);
+    a.state = EcScopeControlState::Drained;
+    a.durable = true;
+    a.observedAtSeconds = controlVersion == kEcScopeControlVersion ? issued : 0;
+    // Canonical synthetic C envelopes only. Meta's original distributed T2
+    // verification and real Rust ledger execution belong to their own tests.
+    return c;
+  }
   folly::test::TemporaryDirectory directory_;
   std::unique_ptr<EcGcKey> key_;
   EcGcCertificate certificate_;
@@ -254,6 +308,311 @@ TEST_F(TestEcGcControl, G2IsTypedAndBackwardCompatibleButCannotDowngrade) {
   c.metaMode = 4;
   c.enrollmentVersion = 1;
   ASSERT_FALSE(sign());
+}
+
+TEST_F(TestEcGcControl, PermanentExchangeMatchesFrozenProjectionWithoutChangingClaim) {
+  for (bool query : {false, true}) {
+    SCOPED_TRACE(query);
+    auto claims = claims_;
+    claims.version = kEcGcControlCertificateVersion;
+    claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+    if (query) {
+      claims.action = EcGcAction::Query;
+      claims.nonce = uuid(13);
+    }
+    // Construct the new outer frame from the independent, frozen Python v1
+    // projection. No production encoder supplies the expected field bytes.
+    auto expected = unhex(query ? golden::queryHex : golden::collectHex).substr(0, kEcGcRequestBytes);
+    expected.replace(0, 8, "3FSGCQ02");
+    integer(expected, field(golden::requestFields, "schema"), 2);
+    integer(expected, field(golden::requestFields, "issued"), 0);
+    integer(expected, field(golden::requestFields, "expires"), 0);
+    auto request = EcGcControlTestAccess::sign(*key_, claims, std::numeric_limits<uint64_t>::max(), 0);
+    ASSERT_OK(request);
+    EXPECT_EQ(bytes(Codec::frame(*request)), expected + mac(expected));
+    for (uint64_t now : {uint64_t{0}, issued - 1, std::numeric_limits<uint64_t>::max()}) {
+      ASSERT_OK(verify(*request, now));
+    }
+    auto checked = verify(*request, 0);
+    ASSERT_OK(checked);
+    EXPECT_EQ(bytes(checked->claimDigest()), unhex(golden::claimDigestHex));
+    EXPECT_EQ(bytes(Codec::encode(checked->certificate())), unhex(golden::certificateHex));
+    auto ack = EcGcControlTestAccess::confirm(
+        *key_, *checked, receipt_, actual_, uuid(query ? 15 : 14), std::numeric_limits<uint64_t>::max());
+    ASSERT_OK(ack);
+    auto expectedAck = unhex(query ? golden::queryAckHex : golden::collectAckHex).substr(0, kEcGcAckBytes);
+    expectedAck.replace(0, 8, "3FSGCA02");
+    integer(expectedAck, field(golden::ackFields, "schema"), 2);
+    integer(expectedAck, field(golden::ackFields, "observed"), 0);
+    const auto f = field(golden::ackFields, "request_digest");
+    expectedAck.replace(f.offset, f.width, bytes(hash(expected)));
+    EXPECT_EQ(bytes(Codec::frame(*ack)), expectedAck + mac(expectedAck));
+    ASSERT_OK(Codec::verifyAck(*key_, *ack, *request));
+    EcGcRequest decoded;
+    EcGcAck decodedAck;
+    ASSERT_OK(serde::deserialize(decoded, serde::serialize(*request)));
+    ASSERT_OK(serde::deserialize(decodedAck, serde::serialize(*ack)));
+    ASSERT_OK(Codec::verifyAck(*key_, decodedAck, decoded));
+  }
+}
+
+TEST_F(TestEcGcControl, PermanentExchangeRejectsReservedTimesDomainsAndMixedVersions) {
+  auto claims = claims_;
+  claims.version = kEcGcControlCertificateVersion;
+  claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+  auto request = EcGcControlTestAccess::sign(*key_, claims, 0);
+  ASSERT_OK(request);
+  auto checked = verify(*request, 0);
+  ASSERT_OK(checked);
+  auto ack = EcGcControlTestAccess::confirm(*key_, *checked, receipt_, actual_, uuid(14), 0);
+  ASSERT_OK(ack);
+  for (const auto &times : {std::pair<uint64_t, uint64_t>{1, 0}, {0, 1}, {issued, issued + 60}}) {
+    auto bad = claims;
+    bad.issuedAtSeconds = times.first;
+    bad.expiresAtSeconds = times.second;
+    ASSERT_ERROR(EcGcControlTestAccess::sign(*key_, bad, 0), StatusCode::kInvalidArg);
+    const auto body = bytes(Codec::encode(bad));
+    ASSERT_ERROR(Codec::decodeRequest(body, mac(body)), StatusCode::kInvalidArg);
+  }
+  auto wrongDomain = bytes(Codec::encode(claims));
+  wrongDomain.replace(0, 8, "3FSGCQ01");
+  ASSERT_ERROR(Codec::decodeRequest(wrongDomain, mac(wrongDomain)), StatusCode::kInvalidFormat);
+  auto badAck = ack->claims;
+  badAck.observedAtSeconds = 1;
+  auto body = bytes(Codec::encode(badAck));
+  ASSERT_ERROR(Codec::decodeAck(body, mac(body)), StatusCode::kInvalidArg);
+  badAck = ack->claims;
+  badAck.version = kEcGcControlVersion;
+  body = bytes(Codec::encode(badAck));
+  auto mixed = Codec::decodeAck(body, mac(body));
+  ASSERT_OK(mixed);
+  // Every other field, including the exact v2 request digest, still agrees.
+  ASSERT_ERROR(Codec::verifyAck(*key_, *mixed, *request), StatusCode::kTokenMismatch);
+  body = bytes(Codec::encode(ack->claims));
+  body.replace(0, 8, "3FSGCA01");
+  ASSERT_ERROR(Codec::decodeAck(body, mac(body)), StatusCode::kInvalidFormat);
+  auto old = requestFrame(unhex(golden::collectHex));
+  ASSERT_OK(old);
+  ASSERT_ERROR(Codec::verifyAck(*key_, *ack, *old), StatusCode::kTokenMismatch);
+  for (uint16_t version : {uint16_t{0}, uint16_t{3}}) {
+    claims.version = version;
+    ASSERT_ERROR(EcGcControlTestAccess::sign(*key_, claims, 0), StatusCode::kInvalidArg);
+  }
+}
+
+TEST_F(TestEcGcControl, PermanentExchangeAuthenticatesEveryByteAndRetainsG2AndReceiptChecks) {
+  auto claims = claims_;
+  claims.version = kEcGcControlCertificateVersion;
+  claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+  auto &c = claims.certificate;
+  c.version = 2;
+  c.metaMode = 4;
+  c.catalogVersion = 2;
+  c.enrollmentVersion = 2;
+  c.gcProtocol = 2;
+  actual_.gcProtocol = 2;
+  auto request = EcGcControlTestAccess::sign(*key_, claims, 0);
+  ASSERT_OK(request);
+  auto checked = verify(*request, 0);
+  ASSERT_OK(checked);
+  auto ack = EcGcControlTestAccess::confirm(*key_, *checked, receipt_, actual_, uuid(14), 0);
+  ASSERT_OK(ack);
+  const auto requestBytes = bytes(Codec::frame(*request));
+  for (size_t i = 0; i != requestBytes.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto changed = requestBytes;
+    changed[i] ^= 1;
+    auto decoded = requestFrame(changed);
+    if (decoded) EXPECT_FALSE(verify(*decoded, 0));
+  }
+  const auto ackBytes = bytes(Codec::frame(*ack));
+  for (size_t i = 0; i != ackBytes.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto changed = ackBytes;
+    changed[i] ^= 1;
+    auto decoded = ackFrame(changed);
+    if (decoded) EXPECT_FALSE(Codec::verifyAck(*key_, *decoded, *request));
+  }
+  auto target = actual_;
+  target.endpoint.targetIncarnation = uuid(90);
+  ASSERT_ERROR(Codec::verifyRequest(*key_, *request, uuid(11), claims.action, target, 0),
+               StatusCode::kTokenMismatch);
+  target = actual_;
+  target.gcProtocol = 1;
+  ASSERT_ERROR(Codec::verifyRequest(*key_, *request, uuid(11), claims.action, target, 0),
+               StatusCode::kInvalidConfig);
+  ASSERT_ERROR(Codec::verifyRequest(*key_, *request, uuid(99), claims.action, actual_, 0),
+               StatusCode::kTokenMismatch);
+  ASSERT_ERROR(EcGcControlTestAccess::confirm(*key_, *checked, receipt_, target, uuid(14), 0),
+               StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_ERROR(EcGcControlTestAccess::confirm(*key_, *checked, makeError(StorageCode::kChunkMetadataNotFound),
+                                             actual_, uuid(14), 0),
+               StorageCode::kChunkMetadataNotFound);
+  ASSERT_ERROR(EcGcControlTestAccess::confirm(*key_, *checked, makeError(StorageCode::kEcSealOutcomeUnknown),
+                                             actual_, uuid(14), 0),
+               StorageCode::kEcSealOutcomeUnknown);
+}
+
+TEST_F(TestEcGcControl, PermanentAbsenceKeepsOriginalClosureAndLegacyExchangesReadable) {
+  const EcGcLocalTarget target{certificate_.endpoint, 2, 3, 2, true};
+  const EcGcAbsentLedgerReceipt receipt{receipt_.claimId, receipt_.ledgerSha256, 1};
+  for (uint16_t controlVersion : {kEcScopeControlVersion, kEcScopeControlCertificateVersion}) {
+    SCOPED_TRACE(controlVersion);
+    const auto original = absentClaims(controlVersion);
+    const auto originalClosure = serde::serialize(original.closure);
+    const auto originalCertificate = bytes(Codec::encode(original.certificate));
+    auto closureDigest = AbsentCodec::closureDigest(original.closure);
+    auto claimDigest = Codec::claimDigest(original.certificate);
+    ASSERT_OK(closureDigest);
+    ASSERT_OK(claimDigest);
+    for (uint16_t version : {kEcGcAbsentProtocol, kEcGcAbsentCertificateVersion}) {
+      SCOPED_TRACE(version);
+      for (auto action : {EcGcAbsentAction::ConfirmAbsent, EcGcAbsentAction::QueryAbsent}) {
+        SCOPED_TRACE(static_cast<unsigned>(action));
+        auto claims = original;
+        claims.version = version;
+        claims.action = action;
+        const bool permanent = version == kEcGcAbsentCertificateVersion;
+        if (permanent) claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+        const auto now = permanent ? std::numeric_limits<uint64_t>::max() : issued;
+        auto request = EcGcAbsentTestAccess::sign(*key_, claims, uuid(30), now);
+        ASSERT_OK(request);
+        auto checked = AbsentCodec::verifyRequest(*key_, *request, uuid(11), uuid(30), target, now);
+        ASSERT_OK(checked);
+        EXPECT_EQ(checked->claimDigest(), *claimDigest);
+        EXPECT_EQ(checked->closureDigest(), *closureDigest);
+        EXPECT_EQ(bytes(Codec::encode(checked->certificate())), originalCertificate);
+        EXPECT_EQ(serde::serialize(checked->request().claims.closure), originalClosure);
+        EXPECT_EQ(AbsentCodec::encode(claims).substr(0, 8), permanent ? "3FSGABQ2" : "3FSGABQ1");
+        auto ack = EcGcAbsentTestAccess::confirm(
+            *key_, *checked, receipt, target, uuid(11), uuid(30), uuid(14), now);
+        ASSERT_OK(ack);
+        EXPECT_EQ(ack->claims.version, version);
+        EXPECT_EQ(ack->claims.observedAtSeconds, permanent ? uint64_t{0} : issued);
+        EXPECT_EQ(ack->claims.claimDigest, *claimDigest);
+        EXPECT_EQ(ack->claims.closureDigest, *closureDigest);
+        EXPECT_EQ(AbsentCodec::encode(ack->claims).substr(0, 8), permanent ? "3FSGABA2" : "3FSGABA1");
+        ASSERT_OK(AbsentCodec::verifyAck(*key_, *ack, *request));
+        EcGcAbsentRequest decoded;
+        EcGcAbsentAck decodedAck;
+        ASSERT_OK(serde::deserialize(decoded, serde::serialize(*request)));
+        ASSERT_OK(serde::deserialize(decodedAck, serde::serialize(*ack)));
+        ASSERT_OK(AbsentCodec::verifyAck(*key_, decodedAck, decoded));
+        EXPECT_EQ(serde::serialize(decoded.claims.closure), originalClosure);
+        if (permanent) {
+          ASSERT_OK(AbsentCodec::verifyRequest(*key_, decoded, uuid(11), uuid(30), target, 0));
+        } else {
+          ASSERT_ERROR(AbsentCodec::verifyRequest(*key_, decoded, uuid(11), uuid(30), target, issued - 1),
+                       StatusCode::kAuthenticationFail);
+          ASSERT_ERROR(AbsentCodec::verifyRequest(*key_, decoded, uuid(11), uuid(30), target, issued + 60),
+                       StatusCode::kAuthenticationFail);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TestEcGcControl, PermanentAbsenceRejectsReservedTimesMixedVersionsAndWrongRoles) {
+  const EcGcLocalTarget target{certificate_.endpoint, 2, 3, 2, true};
+  const EcGcAbsentLedgerReceipt receipt{receipt_.claimId, receipt_.ledgerSha256, 1};
+  auto claims = absentClaims(kEcScopeControlCertificateVersion);
+  claims.version = kEcGcAbsentCertificateVersion;
+  claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+  auto request = EcGcAbsentTestAccess::sign(*key_, claims, uuid(30), 0);
+  ASSERT_OK(request);
+  auto checked = AbsentCodec::verifyRequest(*key_, *request, uuid(11), uuid(30), target, 0);
+  ASSERT_OK(checked);
+  auto ack = EcGcAbsentTestAccess::confirm(*key_, *checked, receipt, target, uuid(11), uuid(30), uuid(14), 0);
+  ASSERT_OK(ack);
+  for (const auto &times : {std::pair<uint64_t, uint64_t>{1, 0}, {0, 1}, {issued, issued + 60}}) {
+    auto bad = claims;
+    bad.issuedAtSeconds = times.first;
+    bad.expiresAtSeconds = times.second;
+    ASSERT_ERROR(EcGcAbsentTestAccess::sign(*key_, bad, uuid(30), 0), StatusCode::kInvalidArg);
+    const auto body = AbsentCodec::encode(bad);
+    ASSERT_ERROR(AbsentCodec::decodeRequest(body, mac(body)), StatusCode::kInvalidArg);
+  }
+  auto body = AbsentCodec::encode(claims);
+  body.replace(0, 8, "3FSGABQ1");
+  ASSERT_ERROR(AbsentCodec::decodeRequest(body, mac(body)), StatusCode::kInvalidFormat);
+  auto badAck = ack->claims;
+  badAck.observedAtSeconds = 1;
+  body = AbsentCodec::encode(badAck);
+  ASSERT_ERROR(AbsentCodec::decodeAck(body, mac(body)), StatusCode::kInvalidArg);
+  badAck = ack->claims;
+  badAck.version = kEcGcAbsentProtocol;
+  body = AbsentCodec::encode(badAck);
+  auto mixed = AbsentCodec::decodeAck(body, mac(body));
+  ASSERT_OK(mixed);
+  ASSERT_ERROR(AbsentCodec::verifyAck(*key_, *mixed, *request), StatusCode::kAuthenticationFail);
+  body = AbsentCodec::encode(ack->claims);
+  body.replace(0, 8, "3FSGABA1");
+  ASSERT_ERROR(AbsentCodec::decodeAck(body, mac(body)), StatusCode::kInvalidFormat);
+  ASSERT_ERROR(AbsentCodec::verifyRequest(*key_, *request, uuid(99), uuid(30), target, 0),
+               StatusCode::kAuthenticationFail);
+  ASSERT_ERROR(AbsentCodec::verifyRequest(*key_, *request, uuid(11), uuid(99), target, 0),
+               StatusCode::kTokenMismatch);
+  auto changedTarget = target;
+  changedTarget.endpoint.targetIncarnation = uuid(99);
+  ASSERT_ERROR(AbsentCodec::verifyRequest(*key_, *request, uuid(11), uuid(30), changedTarget, 0),
+               StatusCode::kAuthenticationFail);
+  auto badClaim = claims;
+  badClaim.certificate.gcProtocol = 1;
+  ASSERT_ERROR(EcGcAbsentTestAccess::sign(*key_, badClaim, uuid(30), 0), StatusCode::kInvalidArg);
+  for (uint16_t version : {uint16_t{0}, uint16_t{3}}) {
+    claims.version = version;
+    ASSERT_ERROR(EcGcAbsentTestAccess::sign(*key_, claims, uuid(30), 0), StatusCode::kInvalidArg);
+  }
+}
+
+TEST_F(TestEcGcControl, PermanentAbsenceAuthenticatesEveryByteAndRequiresLedgerReceipt) {
+  const EcGcLocalTarget target{certificate_.endpoint, 2, 3, 2, true};
+  const EcGcAbsentLedgerReceipt receipt{receipt_.claimId, receipt_.ledgerSha256, 1};
+  auto claims = absentClaims(kEcScopeControlVersion);
+  claims.version = kEcGcAbsentCertificateVersion;
+  claims.issuedAtSeconds = claims.expiresAtSeconds = 0;
+  auto request = EcGcAbsentTestAccess::sign(*key_, claims, uuid(30), 0);
+  ASSERT_OK(request);
+  auto checked = AbsentCodec::verifyRequest(*key_, *request, uuid(11), uuid(30), target, 0);
+  ASSERT_OK(checked);
+  auto ack = EcGcAbsentTestAccess::confirm(*key_, *checked, receipt, target, uuid(11), uuid(30), uuid(14), 0);
+  ASSERT_OK(ack);
+  const auto requestBody = AbsentCodec::encode(claims);
+  const auto requestMac = mac(requestBody);
+  for (size_t i = 0; i != requestBody.size() + requestMac.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto body = requestBody;
+    auto signature = requestMac;
+    if (i < body.size()) body[i] ^= 1;
+    else signature[i - body.size()] ^= 1;
+    auto decoded = AbsentCodec::decodeRequest(body, signature);
+    if (decoded) EXPECT_FALSE(AbsentCodec::verifyRequest(*key_, *decoded, uuid(11), uuid(30), target, 0));
+  }
+  const auto ackBody = AbsentCodec::encode(ack->claims);
+  const auto ackMac = mac(ackBody);
+  for (size_t i = 0; i != ackBody.size() + ackMac.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto body = ackBody;
+    auto signature = ackMac;
+    if (i < body.size()) body[i] ^= 1;
+    else signature[i - body.size()] ^= 1;
+    auto decoded = AbsentCodec::decodeAck(body, signature);
+    if (decoded) EXPECT_FALSE(AbsentCodec::verifyAck(*key_, *decoded, *request));
+  }
+  auto wrongReceipt = receipt;
+  wrongReceipt.claimId = uuid(99);
+  ASSERT_ERROR(EcGcAbsentTestAccess::confirm(*key_, *checked, wrongReceipt, target,
+                                            uuid(11), uuid(30), uuid(14), 0),
+               StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_ERROR(EcGcAbsentTestAccess::confirm(*key_, *checked, receipt, target,
+                                            uuid(11), uuid(99), uuid(14), 0),
+               StorageCode::kEcSealOutcomeUnknown);
+  ASSERT_ERROR(EcGcAbsentTestAccess::confirm(*key_, *checked, makeError(StorageCode::kChunkMetadataNotFound),
+                                            target, uuid(11), uuid(30), uuid(14), 0),
+               StorageCode::kChunkMetadataNotFound);
+  ASSERT_ERROR(EcGcAbsentTestAccess::confirm(*key_, *checked, makeError(StorageCode::kEcSealOutcomeUnknown),
+                                            target, uuid(11), uuid(30), uuid(14), 0),
+               StorageCode::kEcSealOutcomeUnknown);
 }
 
 TEST_F(TestEcGcControl, EveryRequestAndAckByteIsAuthenticated) {

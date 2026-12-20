@@ -102,6 +102,8 @@ class TestEcGcRpc : public ::testing::Test {
     components->appInfo.nodeId = nodeId;
     auto heldClock = clock;
     StorageEcStageAuthorizationTestAccess::clock(components->storageOperator, [heldClock] {
+      heldClock->samples.fetch_add(1);
+      if (heldClock->throws.load()) throw std::runtime_error("unexpected GC wall-clock sample");
       if (heldClock->pause.exchange(false)) {
         heldClock->entered.store(true);
         heldClock->entered.notify_all();
@@ -179,7 +181,7 @@ class TestEcGcRpc : public ::testing::Test {
       components.reset();
     }
   }
-  void seal() {
+  void seal(EcGcAuthorization authorization = EcGcAuthorization::Certificate) {
     metadata = std::make_shared<kv::MemKVEngine>();
     std::string data(kEcIntegrityBlockBytes + 17, '\0');
     for (size_t i = 0; i != data.size(); ++i) data[i] = static_cast<char>((i * 19 + 31) & 255);
@@ -201,6 +203,7 @@ class TestEcGcRpc : public ::testing::Test {
     transport = *native;
     meta::server::EcGcCoordinator::Config gc;
     gc.authority = authority;
+    gc.authorization = authorization;
     gc.targets = {{claim.allocation.endpoint().controlEndpoint(), 2, 3, 1, true}};
     auto built = meta::server::EcGcCoordinator::create(gc, metadata, key, transport);
     ASSERT_OK(built);
@@ -250,6 +253,8 @@ class TestEcGcRpc : public ::testing::Test {
   client::StorageClient::Config clientConfig;
   struct ClockBarrier {
     std::atomic<bool> pause{false}, entered{false}, released{false};
+    std::atomic<bool> throws{false};
+    std::atomic<size_t> samples{0};
     void release() {
       released.store(true);
       released.notify_all();
@@ -288,6 +293,7 @@ TEST_F(TestEcGcRpc, NativeMetaTransportReachesActualGcLedgerAndCommitsCompletion
   // Force an actual second network exchange, rather than coordinator's local
   // completion fast path. The old ledger is reconfirmed by Rust Query/WAL.
   auto renewed = completed->request.claims;
+  renewed.version = kEcGcControlVersion;
   renewed.action = EcGcAction::Query;
   renewed.nonce = Uuid::random();
   renewed.issuedAtSeconds = now();
@@ -352,7 +358,7 @@ TEST_F(TestEcGcRpcDisabled, DefaultOffServerCannotFallBackToOrdinaryDelete) {
 }
 
 TEST_F(TestEcGcRpc, NativeWaiterTimeoutRetainsUnknownWhileActualServerCanFinishLater) {
-  ASSERT_NO_FATAL_FAILURE(seal());
+  ASSERT_NO_FATAL_FAILURE(seal(EcGcAuthorization::LegacyTimed));
   const auto object = claim.enrollment.object;
   clock->pause.store(true);
   SCOPE_EXIT { clock->release(); };
@@ -427,11 +433,41 @@ TEST_F(TestEcGcRpc, ReadOnlyCollectCannotDeleteAndQueryRemainsUsable) {
   auto renewal = collected->request.claims;
   renewal.action = EcGcAction::Query;
   renewal.nonce = Uuid::random();
-  renewal.issuedAtSeconds = now();
-  renewal.expiresAtSeconds = renewal.issuedAtSeconds + 60;
   auto queried = blockingWait(storageClient->exchangeEcGcControlled(sign(renewal), key, control()));
   ASSERT_OK(queried);
   EXPECT_EQ(queried->claims.ledgerSha256, collected->ack.claims.ledgerSha256);
+  EXPECT_EQ(target->usedSize(), 0);
+}
+
+TEST_F(TestEcGcRpc, CertificateCollectAndQueryNeverSampleTheStorageWallClock) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  const auto object = claim.enrollment.object;
+  const auto before = target->usedSize();
+  ASSERT_GT(before, 0);
+  const auto samples = clock->samples.load();
+  clock->throws.store(true);
+  SCOPE_EXIT { clock->throws.store(false); };
+  ASSERT_ERROR(blockingWait(coordinator->query(object, stage.identity, claim.claimId, control())),
+               StorageCode::kChunkMetadataNotFound);
+  EXPECT_EQ(target->usedSize(), before);
+  auto completed = blockingWait(coordinator->collect(object, stage.identity, claim.claimId, control()));
+  ASSERT_OK(completed);
+  ASSERT_EQ(completed->request.claims.version, kEcGcControlCertificateVersion);
+  ASSERT_EQ(completed->ack.claims.version, kEcGcControlCertificateVersion);
+  EXPECT_EQ(completed->request.claims.issuedAtSeconds, 0);
+  EXPECT_EQ(completed->request.claims.expiresAtSeconds, 0);
+  EXPECT_EQ(completed->ack.claims.observedAtSeconds, 0);
+  EXPECT_EQ(target->usedSize(), 0);
+  auto claims = completed->request.claims;
+  claims.action = EcGcAction::Query;
+  claims.nonce = Uuid::random();
+  const auto request = sign(claims);
+  auto queried = blockingWait(storageClient->exchangeEcGcControlled(request, key, control()));
+  ASSERT_OK(queried);
+  ASSERT_OK(Codec::verifyAck(*key, *queried, request));
+  EXPECT_EQ(queried->claims.ledgerSha256, completed->ack.claims.ledgerSha256);
+  EXPECT_EQ(queried->claims.terminalRevision, completed->ack.claims.terminalRevision);
+  EXPECT_EQ(clock->samples.load(), samples);
   EXPECT_EQ(target->usedSize(), 0);
 }
 

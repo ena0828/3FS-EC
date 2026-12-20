@@ -21,6 +21,9 @@ class AckSigner;
 }  // namespace ec_gc_control_detail
 
 inline constexpr uint16_t kEcGcControlVersion = 1;
+// The outer v2 exchange carries an irreversible, committed claim. Its time
+// fields are reserved zero; the inner G1/G2 certificate projection is unchanged.
+inline constexpr uint16_t kEcGcControlCertificateVersion = 2;
 // Highest supported GC certificate protocol. Runtime2 supports exact G1 and
 // G2, without upgrading a mode3 claim. Discovery is a point observation only.
 inline constexpr uint16_t kEcGcSupportedProtocol = 2;
@@ -213,8 +216,9 @@ class Codec {
                                                    const EcGcLocalTarget &actualTarget,
                                                    uint64_t nowSeconds,
                                                    uint64_t maxTtlSeconds = kEcGcMaxTtlSeconds);
-  // Historical confirmation checks observation time against the exact issued
-  // request. It does not discard an irreversible proof when current time moves.
+  // Confirmations bind the exact issued request and its outer version. Legacy
+  // observation times are checked against that request, never the current time;
+  // v2 observation times are reserved zero.
   static Result<VerifiedEcGcAck> verifyAck(const EcGcKey &, const EcGcAck &, const EcGcRequest &exactIssuedRequest);
 
  private:

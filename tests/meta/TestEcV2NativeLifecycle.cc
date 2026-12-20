@@ -54,6 +54,7 @@
 #include "fuse/EcFileMount.h"
 #include "fuse/EcRingIo.h"
 #include "meta/components/NativeEcGcTransport.h"
+#include "meta/components/NativeEcGcAbsentTransport.h"
 #include "meta/components/EcV2Coordinator.h"
 #include "meta/components/EcDrainExchange.h"
 #include "meta/components/EcMutationSourceDrain.h"
@@ -2290,7 +2291,6 @@ struct ExpectedRepairRpcs {
 #include "EcFileOutputNativeTests.inc"
 #include "EcFileOutputResolutionNativeTests.inc"
 #include "EcFileRepairNativeTests.inc"
-#include "EcGcAbsentNativeTests.inc"
 #include "EcFileHelperDirectNativeTests.inc"
 #include "EcFileSharedRepairNativeTests.inc"
 #include "EcCompetingPublicationNativeTests.inc"
@@ -4952,6 +4952,8 @@ class RangeCountingTransaction : public kv::IReadWriteTransaction {
  private:
   kv::IReadWriteTransaction &inner_;
 };
+
+#include "EcGcAbsentNativeTests.inc"
 
 // One direct invocation of a source or publication drain per fault. No
 // transaction retry in the RPC client can hide a second receipt commit.

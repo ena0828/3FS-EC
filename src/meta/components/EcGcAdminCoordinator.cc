@@ -314,6 +314,8 @@ CoTryTask<EcAbsentAdminRsp> EcGcAdminCoordinator::executeAbsentOwned(std::shared
     config.authority = state->authority;
     config.controlAuthority = state->controlAuthority;
     config.requestTtlSeconds = state->config.ec_gc_request_ttl_seconds();
+    config.authorization = state->config.ec_gc_legacy_timing() ? EcGcAuthorization::LegacyTimed
+                                                             : EcGcAuthorization::Certificate;
     config.maxConcurrent = 1;
     config.targets.push_back({actual.endpoint, actual.dataProtocol, actual.diskFormat, actual.gcProtocol, true});
     auto coordinator = EcGcAbsentCoordinator::create(std::move(config), state->engine, state->controlKey,
@@ -445,6 +447,8 @@ CoTryTask<EcGcAdminRsp> EcGcAdminCoordinator::executeOwned(std::shared_ptr<State
     EcGcCoordinator::Config config;
     config.authority = state->authority;
     config.requestTtlSeconds = state->config.ec_gc_request_ttl_seconds();
+    config.authorization = state->config.ec_gc_legacy_timing() ? EcGcAuthorization::LegacyTimed
+                                                             : EcGcAuthorization::Certificate;
     config.maxConcurrent = 1;
     // This is a point-in-time authenticated observation, never a lease. The
     // subsequent actual Storage handler rechecks instance, authority and policy.

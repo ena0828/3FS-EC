@@ -11,6 +11,8 @@ namespace {
 using Crypto = ec_authorization_detail::Access;
 constexpr std::string_view requestDomain = "3FSGABQ1";
 constexpr std::string_view ackDomain = "3FSGABA1";
+constexpr std::string_view certificateRequestDomain = "3FSGABQ2";
+constexpr std::string_view certificateAckDomain = "3FSGABA2";
 constexpr std::string_view closureDomain = "3FSGABC1";
 struct RequestWire {
   SERDE_STRUCT_FIELD(version, uint16_t{1});
@@ -65,9 +67,13 @@ Result<Void> validate(const EcGcAbsentRequestClaims &v) {
   (void)unused;
   const auto &c = v.certificate;
   const auto &w = v.closure;
-  if (v.version != 1 || (v.action != EcGcAbsentAction::ConfirmAbsent && v.action != EcGcAbsentAction::QueryAbsent) ||
-      v.keyId.is_nil() || v.authority.is_nil() || v.nonce.is_nil() ||
-      v.expiresAtSeconds <= v.issuedAtSeconds || v.expiresAtSeconds - v.issuedAtSeconds > kEcGcMaxTtlSeconds ||
+  const bool certificate = v.version == kEcGcAbsentCertificateVersion;
+  const bool validTime = certificate ? v.issuedAtSeconds == 0 && v.expiresAtSeconds == 0
+                                    : v.expiresAtSeconds > v.issuedAtSeconds &&
+                                          v.expiresAtSeconds - v.issuedAtSeconds <= kEcGcMaxTtlSeconds;
+  if ((v.version != kEcGcAbsentProtocol && !certificate) ||
+      (v.action != EcGcAbsentAction::ConfirmAbsent && v.action != EcGcAbsentAction::QueryAbsent) ||
+      v.keyId.is_nil() || v.authority.is_nil() || v.nonce.is_nil() || !validTime ||
       c.version != 2 || c.metaMode != 4 || c.catalogVersion != 2 || c.enrollmentVersion != 2 ||
       c.bindingVersion != 1 || c.dataProtocol != 2 || c.diskFormat != 3 || c.gcProtocol != 2 ||
       w.version != 1 || w.scopeKind != EcGrantScope::WriteOperation || w.scopeId != c.fragmentOperation ||
@@ -111,7 +117,9 @@ Result<Void> controlAuthorityMatches(const EcGcAbsentRequestClaims &v, const Uui
 }
 Result<Void> validate(const EcGcAbsentAckClaims &v) {
   const auto &e = v.endpoint;
-  if (v.version != 1 || v.state != EcGcAbsentState::AbsentAfterClose || v.keyId.is_nil() || v.authority.is_nil() ||
+  if ((v.version != kEcGcAbsentProtocol && v.version != kEcGcAbsentCertificateVersion) ||
+      (v.version == kEcGcAbsentCertificateVersion && v.observedAtSeconds != 0) ||
+      v.state != EcGcAbsentState::AbsentAfterClose || v.keyId.is_nil() || v.authority.is_nil() ||
       v.claimId.is_nil() || v.bootNonce.is_nil() || v.requestDigest == EcSha256{} || v.claimDigest == EcSha256{} ||
       v.closureDigest == EcSha256{} || v.ledgerSha256 == EcSha256{} || v.recordRevision != 1 ||
       e.nodeId == NodeId{} || e.chainId == ChainId{} || e.targetId == TargetId{} || e.engineUuid.is_nil() ||
@@ -126,7 +134,8 @@ std::string Codec::encode(const EcGcAbsentRequestClaims &v) {
   w.issuedAtSeconds = v.issuedAtSeconds; w.expiresAtSeconds = v.expiresAtSeconds; w.closure = v.closure;
   const auto c = ec_gc_control_detail::Codec::encode(v.certificate);
   w.certificate.assign(reinterpret_cast<const char *>(c.data()), c.size());
-  return std::string(requestDomain) + serde::serialize(w);
+  return std::string(v.version == kEcGcAbsentCertificateVersion ? certificateRequestDomain : requestDomain) +
+         serde::serialize(w);
 }
 std::string Codec::encode(const EcGcAbsentAckClaims &v) {
   AckWire w;
@@ -135,10 +144,12 @@ std::string Codec::encode(const EcGcAbsentAckClaims &v) {
   w.claimId = v.claimId; w.node = v.endpoint.nodeId; w.chain = v.endpoint.chainId; w.target = v.endpoint.targetId;
   w.engine = v.endpoint.engineUuid; w.incarnation = v.endpoint.targetIncarnation; w.ledgerSha256 = v.ledgerSha256;
   w.recordRevision = v.recordRevision; w.observedAtSeconds = v.observedAtSeconds; w.bootNonce = v.bootNonce;
-  return std::string(ackDomain) + serde::serialize(w);
+  return std::string(v.version == kEcGcAbsentCertificateVersion ? certificateAckDomain : ackDomain) +
+         serde::serialize(w);
 }
 Result<EcGcAbsentRequest> Codec::decodeRequest(std::string_view body, std::string_view mac) {
-  if (body.size() > kEcGcAbsentMaxBodyBytes || body.substr(0, 8) != requestDomain || mac.size() != 32)
+  if (body.size() > kEcGcAbsentMaxBodyBytes ||
+      (body.substr(0, 8) != requestDomain && body.substr(0, 8) != certificateRequestDomain) || mac.size() != 32)
     return makeError(StatusCode::kInvalidFormat, "invalid absence request extent or domain");
   RequestWire w;
   RETURN_ON_ERROR(serde::deserialize(w, body.substr(8)));
@@ -151,7 +162,8 @@ Result<EcGcAbsentRequest> Codec::decodeRequest(std::string_view body, std::strin
   return r;
 }
 Result<EcGcAbsentAck> Codec::decodeAck(std::string_view body, std::string_view mac) {
-  if (body.size() > kEcGcAbsentMaxBodyBytes || body.substr(0, 8) != ackDomain || mac.size() != 32)
+  if (body.size() > kEcGcAbsentMaxBodyBytes ||
+      (body.substr(0, 8) != ackDomain && body.substr(0, 8) != certificateAckDomain) || mac.size() != 32)
     return makeError(StatusCode::kInvalidFormat, "invalid absence acknowledgement extent or domain");
   AckWire w;
   RETURN_ON_ERROR(serde::deserialize(w, body.substr(8)));
@@ -173,7 +185,8 @@ Result<EcGcAbsentRequest> Codec::signRequest(const EcGcKey &key, const EcGcAbsen
     const Uuid &controlAuthority, uint64_t now) {
   RETURN_ON_ERROR(validate(v));
   RETURN_ON_ERROR(controlAuthorityMatches(v, controlAuthority));
-  if (v.keyId != key.keyId() || now < v.issuedAtSeconds || now >= v.expiresAtSeconds)
+  if (v.keyId != key.keyId() ||
+      (v.version == kEcGcAbsentProtocol && (now < v.issuedAtSeconds || now >= v.expiresAtSeconds)))
     return makeError(StatusCode::kAuthenticationFail);
   const auto body = encode(v);
   if (body.size() > kEcGcAbsentMaxBodyBytes) return makeError(StatusCode::kInvalidArg);
@@ -186,7 +199,8 @@ Result<VerifiedEcGcAbsentRequest> Codec::verifyRequest(const EcGcKey &key, const
   CHECK_RESULT(mac, Crypto::authenticate(*key.key_, bytes(encode(r.claims))));
   if (!Crypto::constantTimeEqual(mac, r.signature_) || r.claims.keyId != key.keyId() ||
       r.claims.authority != authority || !same(r.claims.certificate.endpoint,t.endpoint) ||
-      now < r.claims.issuedAtSeconds || now >= r.claims.expiresAtSeconds)
+      (r.claims.version == kEcGcAbsentProtocol &&
+       (now < r.claims.issuedAtSeconds || now >= r.claims.expiresAtSeconds)))
     return makeError(StatusCode::kAuthenticationFail);
   if (!t.enabled || t.dataProtocol != 2 || t.diskFormat != 3 || t.gcProtocol != 2)
     return makeError(StatusCode::kInvalidConfig);
@@ -204,10 +218,13 @@ Result<Void> Codec::verifyAck(const EcGcKey &key, const EcGcAbsentAck &a, const 
   CHECK_RESULT(wd, closureDigest(r.claims.closure));
   const auto &v=a.claims;
   if (!Crypto::constantTimeEqual(rmac,r.signature_) || !Crypto::constantTimeEqual(amac,a.signature_) ||
-      v.keyId!=key.keyId() || v.keyId!=r.claims.keyId || v.authority!=r.claims.authority || v.requestDigest!=rd ||
+      v.version!=r.claims.version || v.keyId!=key.keyId() || v.keyId!=r.claims.keyId ||
+      v.authority!=r.claims.authority || v.requestDigest!=rd ||
       v.claimDigest!=cd || v.closureDigest!=wd || v.claimId!=r.claims.certificate.claimId ||
-      !same(v.endpoint,r.claims.certificate.endpoint) || v.observedAtSeconds<r.claims.issuedAtSeconds ||
-      v.observedAtSeconds>=r.claims.expiresAtSeconds) return makeError(StatusCode::kAuthenticationFail);
+      !same(v.endpoint,r.claims.certificate.endpoint) ||
+      (r.claims.version==kEcGcAbsentProtocol &&
+       (v.observedAtSeconds<r.claims.issuedAtSeconds || v.observedAtSeconds>=r.claims.expiresAtSeconds)))
+    return makeError(StatusCode::kAuthenticationFail);
   return Void{};
 }
 Result<EcGcAbsentAck> Codec::signConfirmed(const EcGcKey &key, const VerifiedEcGcAbsentRequest &verified,
@@ -221,11 +238,13 @@ Result<EcGcAbsentAck> Codec::signConfirmed(const EcGcKey &key, const VerifiedEcG
       return makeError(StorageCode::kEcSealOutcomeUnknown);
     EcGcAbsentAck a;
     auto &v=a.claims;
+    v.version=r.claims.version;
     v.keyId=r.claims.keyId; v.authority=authority;
     auto rd=digest(encode(r.claims)); if (!rd) return makeError(StorageCode::kEcSealOutcomeUnknown);
     v.requestDigest=*rd; v.claimDigest=verified.claimDigest(); v.closureDigest=verified.closureDigest();
     v.claimId=receipt->claimId; v.endpoint=t.endpoint; v.ledgerSha256=receipt->ledgerSha256;
-    v.recordRevision=receipt->recordRevision; v.observedAtSeconds=now; v.bootNonce=boot;
+    v.recordRevision=receipt->recordRevision;
+    v.observedAtSeconds=v.version==kEcGcAbsentCertificateVersion ? 0 : now; v.bootNonce=boot;
     auto mac=Crypto::authenticate(*key.key_,bytes(encode(v))); if (!mac) return makeError(StorageCode::kEcSealOutcomeUnknown);
     a.signature_=*mac; return a;
   } catch (...) { return makeError(StorageCode::kEcSealOutcomeUnknown); }

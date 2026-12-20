@@ -14,39 +14,7 @@
 #include "meta/components/EcGcCoordinator.h"
 #include "tests/GtestHelpers.h"
 #include "tests/meta/store/EcGcClaimFixture.h"
-
-namespace hf3fs::storage {
-// Test-only cryptographic observation model. These are not Rust ledger/WAL or
-// Storage TCP receipts. The production coordinator has no ACK signing access.
-class EcGcControlTestAccess {
- public:
-  static Result<EcGcRequest> sign(const EcGcKey &key, const EcGcRequestClaims &claims) {
-    return ec_gc_control_detail::RequestSigner::sign(key, claims, claims.issuedAtSeconds);
-  }
-  static Result<EcGcAck> confirm(const EcGcKey &key,
-                                 const EcGcRequest &request,
-                                 const EcGcLocalTarget &target,
-                                 EcSha256 ledger,
-                                 uint64_t revision,
-                                 Uuid boot) {
-    CHECK_RESULT(verified,
-                 ec_gc_control_detail::Codec::verifyRequest(key,
-                                                            request,
-                                                            request.claims.authority,
-                                                            request.claims.action,
-                                                            target,
-                                                            request.claims.issuedAtSeconds));
-    return ec_gc_control_detail::AckSigner::sign(
-        key,
-        verified,
-        EcGcLedgerReceipt{request.claims.certificate.claimId, ledger, revision},
-        target,
-        request.claims.authority,
-        boot,
-        request.claims.issuedAtSeconds);
-  }
-};
-}  // namespace hf3fs::storage
+#include "tests/storage/store/EcGcControlTestAccess.h"
 
 namespace hf3fs::meta::server {
 namespace {
@@ -71,17 +39,29 @@ Control control() {
 struct CommitFault {
   bool failBefore = false;
   bool loseAfter = false;
+  std::optional<status_code_t> failClaimRead;
+  size_t rejectedClaimReads = 0;
 };
 class CompletionTransaction : public kv::MemTransaction {
  public:
   CompletionTransaction(kv::mem::MemKV &mem, std::shared_ptr<CommitFault> fault)
       : kv::MemTransaction(mem),
         fault_(std::move(fault)) {}
+  CoTryTask<std::optional<String>> get(std::string_view key) override {
+    if (key.starts_with(kv::toStr(kv::KeyPrefix::EcGcClaim))) claimRead_ = true;
+    co_return co_await kv::MemTransaction::get(key);
+  }
   CoTryTask<void> set(std::string_view key, std::string_view value) override {
+    mutated_ = true;
     if (key.starts_with(kv::toStr(kv::KeyPrefix::EcGcCompletion))) completion_ = true;
     co_return co_await kv::MemTransaction::set(key, value);
   }
   CoTryTask<void> commit() override {
+    if (claimRead_ && !mutated_ && fault_->failClaimRead) {
+      const auto code = *std::exchange(fault_->failClaimRead, std::nullopt);
+      ++fault_->rejectedClaimReads;
+      co_return makeError(code, "model rejects the fresh claim-read commit");
+    }
     if (completion_ && std::exchange(fault_->failBefore, false))
       co_return makeError(TransactionCode::kConflict, "model fails before completion commit");
     auto result = co_await kv::MemTransaction::commit();
@@ -94,6 +74,8 @@ class CompletionTransaction : public kv::MemTransaction {
  private:
   std::shared_ptr<CommitFault> fault_;
   bool completion_ = false;
+  bool claimRead_ = false;
+  bool mutated_ = false;
 };
 class CompletionEngine : public kv::MemKVEngine {
  public:
@@ -407,6 +389,53 @@ TEST_F(TestEcGcCompletion, OwnedTaskKeepsDependenciesAndFiniteDeadlineStopsDispa
   coordinator.reset();
   ASSERT_OK(blockingWait(std::move(task)));
   EXPECT_EQ(model->calls, 1);
+}
+
+TEST_F(TestEcGcCompletion, CertificateSigningRequiresCommittedClaimsButNeverSamplesWallTime) {
+  size_t samples = 0;
+  config.nowSeconds = [&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("certificate coordinator sampled the wall clock");
+  };
+  auto rebuilt = EcGcCoordinator::create(config, engine, key, model);
+  ASSERT_OK(rebuilt);
+  coordinator = std::move(*rebuilt);
+  ASSERT_ERROR(blockingWait(coordinator->collect(object, identity(), claim.claimId, control())),
+               StatusCode::kTokenStale);
+  EXPECT_EQ(model->calls, 0);
+  EXPECT_EQ(samples, 0);
+  ASSERT_OK(seedCommitted());
+  for (const auto code : {TransactionCode::kConflict, TransactionCode::kMaybeCommitted}) {
+    engine->fault->failClaimRead = code;
+    ASSERT_ERROR(blockingWait(coordinator->collect(object, identity(), claim.claimId, control())), code);
+    EXPECT_FALSE(engine->fault->failClaimRead);
+    EXPECT_EQ(model->calls, 0);
+    EXPECT_EQ(samples, 0);
+  }
+  EXPECT_EQ(engine->fault->rejectedClaimReads, 2);
+  model->error = StorageCode::kChunkMetadataNotFound;
+  ASSERT_ERROR(blockingWait(coordinator->query(object, identity(), claim.claimId, control())),
+               StorageCode::kChunkMetadataNotFound);
+  ASSERT_TRUE(model->lastRequest);
+  EXPECT_EQ(model->lastRequest->claims.version, storage::kEcGcControlCertificateVersion);
+  model->error.reset();
+  auto completed = blockingWait(coordinator->collect(object, identity(), claim.claimId, control()));
+  ASSERT_OK(completed);
+  EXPECT_EQ(completed->request.claims.version, storage::kEcGcControlCertificateVersion);
+  EXPECT_EQ(completed->ack.claims.version, storage::kEcGcControlCertificateVersion);
+  EXPECT_EQ(completed->request.claims.issuedAtSeconds, 0);
+  EXPECT_EQ(completed->request.claims.expiresAtSeconds, 0);
+  EXPECT_EQ(completed->ack.claims.observedAtSeconds, 0);
+  EXPECT_EQ(samples, 0);
+  EXPECT_EQ(model->calls, 2);
+  const auto first = serde::serialize(*completed);
+  rebuilt = EcGcCoordinator::create(config, engine, key, model);
+  ASSERT_OK(rebuilt);
+  auto restored = blockingWait((*rebuilt)->query(object, identity(), claim.claimId, control()));
+  ASSERT_OK(restored);
+  EXPECT_EQ(serde::serialize(*restored), first);
+  EXPECT_EQ(model->calls, 2);
+  EXPECT_EQ(samples, 0);
 }
 }  // namespace
 }  // namespace hf3fs::meta::server

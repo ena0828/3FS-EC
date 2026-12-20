@@ -37,6 +37,8 @@ class EcConfirmedGcClaim {
   storage::EcGcCertificate certificate_;
 };
 
+enum class EcGcAuthorization { Certificate, LegacyTimed };
+
 class EcGcCoordinator {
  public:
   struct Config {
@@ -47,6 +49,7 @@ class EcGcCoordinator {
     // data protocol2 or current routing. No automatic instance replacement.
     std::vector<storage::EcGcLocalTarget> targets;
     std::function<uint64_t()> nowSeconds;
+    EcGcAuthorization authorization = EcGcAuthorization::Certificate;
   };
   static Result<std::unique_ptr<EcGcCoordinator>> create(Config,
                                                          std::shared_ptr<kv::IKVEngine>,

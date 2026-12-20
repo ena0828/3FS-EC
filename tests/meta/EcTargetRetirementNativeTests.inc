@@ -42,6 +42,102 @@ class DropTargetRetirementMetaService : public MetaSerdeService {
   TargetRetirementReplyDrop &fault_;
 };
 
+struct TargetRetirementDispatchCount {
+  std::atomic<size_t> calls{0};
+  std::atomic<size_t> succeeded{0};
+};
+class CountingTargetRetirementStorageService : public storage::StorageService {
+ public:
+  CountingTargetRetirementStorageService(storage::StorageOperator &op,
+                                        std::shared_ptr<TargetRetirementDispatchCount> count)
+      : StorageService(op), count_(std::move(count)) {}
+  CoTryTask<storage::EcTargetRetirementRsp> prepareEcTargetRetirement(
+      serde::CallContext &ctx, const storage::EcTargetRetirementRequest &req) {
+    ++count_->calls;
+    auto result = co_await StorageService::prepareEcTargetRetirement(ctx, req);
+    if (result && result->result) ++count_->succeeded;
+    co_return result;
+  }
+
+ protected:
+  friend struct ::hf3fs::refl::Helper;
+  template <class U = CountingTargetRetirementStorageService>
+  static auto CollectField(::hf3fs::refl::Rank<>) -> refl::Helper::FieldInfoList<storage::StorageSerde<U>>;
+
+ private:
+  std::shared_ptr<TargetRetirementDispatchCount> count_;
+};
+
+// Only this direct coordinator uses the wrapper. Match the exact initial
+// ETRI record and ETRQ index, including every intent byte, before cutting T0.
+class TargetRetirementAcceptCommitEngine final : public kv::IKVEngine {
+ public:
+  enum class Cut { Discard, LoseReply };
+  TargetRetirementAcceptCommitEngine(kv::IKVEngine &db, const EcTargetRetirementIntent &intent, Cut cut)
+      : targetKey(Serializer::serRawArgs(kv::KeyPrefix::EcTargetRetirement,
+                                        intent.endpoint.placement.node.toUnderType(),
+                                        intent.endpoint.placement.chain.toUnderType(),
+                                        intent.endpoint.placement.target.toUnderType(),
+                                        intent.endpoint.engineUuid, intent.endpoint.targetIncarnation)),
+        indexKey(Serializer::serRawArgs(kv::KeyPrefix::EcTargetRetirementRequest, intent.owner.client, intent.requestId)),
+        indexBytes(serde::serialize(intent)), db_(db), cut_(cut) {
+    EcTargetRetirementRecord record;
+    record.intent = intent;
+    targetBytes = serde::serialize(record);
+  }
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw) return raw;
+    return std::make_unique<Transaction>(*this, std::move(raw));
+  }
+  size_t attempts = 0, committed = 0, setupErrors = 0;
+  const std::string targetKey, indexKey, indexBytes;
+  std::string targetBytes;
+
+ private:
+  class Transaction final : public RangeCountingTransaction {
+   public:
+    Transaction(TargetRetirementAcceptCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : RangeCountingTransaction(*raw), parent_(parent), raw_(std::move(raw)) {}
+    CoTryTask<void> set(std::string_view key, std::string_view value) override {
+      const bool target = key == parent_.targetKey && value == parent_.targetBytes && sets == 0;
+      const bool index = key == parent_.indexKey && value == parent_.indexBytes && sets == 1;
+      if ((!target && !index) || clears || parent_.attempts) return unexpectedMutation();
+      return RangeCountingTransaction::set(key, value);
+    }
+    CoTryTask<void> clear(std::string_view) override { return unexpectedMutation(); }
+    CoTryTask<void> setVersionstampedKey(std::string_view, uint32_t, std::string_view) override {
+      return unexpectedMutation();
+    }
+    CoTryTask<void> setVersionstampedValue(std::string_view, std::string_view, uint32_t) override {
+      return unexpectedMutation();
+    }
+    CoTryTask<void> commit() override {
+      if (sets != 2 || clears || ++parent_.attempts != 1) {
+        ++parent_.setupErrors;
+        co_return makeError(StatusCode::kDataCorruption);
+      }
+      if (parent_.cut_ == Cut::Discard) co_return makeError(TransactionCode::kMaybeCommitted);
+      CO_RETURN_ON_ERROR(co_await RangeCountingTransaction::commit());
+      ++parent_.committed;
+      co_return makeError(TransactionCode::kMaybeCommitted);
+    }
+
+   private:
+    CoTryTask<void> unexpectedMutation() {
+      ++parent_.setupErrors;
+      co_return makeError(StatusCode::kDataCorruption);
+    }
+    TargetRetirementAcceptCommitEngine &parent_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+  };
+  kv::IKVEngine &db_;
+  const Cut cut_;
+};
+
 class TestEcTargetRetirementNative : public TestEcV2NativeLifecycle {
  protected:
   bool enableTargetRetirement() const override { return true; }
@@ -97,8 +193,96 @@ class TestEcTargetRetirementNative : public TestEcV2NativeLifecycle {
     fakeMgmtd_->setRoutingInfo(routing_);
     ASSERT_NO_FATAL_FAILURE(startMetaClient(metaClientId_));
   }
+  void installCountingStorageService(const std::shared_ptr<TargetRetirementDispatchCount> &count) {
+    storageServer_->stopAndJoin();
+    storageServer_.reset();
+    routing_ = std::make_shared<flat::RoutingInfo>(*routing_);
+    ASSERT_NO_FATAL_FAILURE(startServer(storageServerConfig_, storageServer_,
+                                        std::make_unique<CountingTargetRetirementStorageService>(
+                                            components_->storageOperator, count),
+                                        storageNode_, flat::NodeType::STORAGE, "StorageSerde"));
+    routing_->routingInfoVersion = flat::RoutingInfoVersion(routing_->routingInfoVersion.toUnderType() + 1);
+    fakeMgmtd_->setRoutingInfo(routing_);
+  }
   TargetRetirementReplyDrop fault;
 };
+
+TEST_F(TestEcTargetRetirementNative, CertificatePrepareWaitsForUnambiguousAcceptanceCommit) {
+  using Cut = TargetRetirementAcceptCommitEngine::Cut;
+  auto count = std::make_shared<TargetRetirementDispatchCount>();
+  ASSERT_NO_FATAL_FAILURE(installCountingStorageService(count));
+  for (const auto cut : {Cut::Discard, Cut::LoseReply}) {
+    const bool committed = cut == Cut::LoseReply;
+    SCOPED_TRACE(committed ? "accepted-lost-reply" : "accepted-discarded");
+    auto req = retirement(committed ? 1 : 0);
+    ASSERT_OK(req);
+    const auto expected = intent(*req);
+    auto cutEngine = std::make_shared<TargetRetirementAcceptCommitEngine>(*kv_, expected, cut);
+    EcV2Coordinator v2(metaConfig_, mgmtd_, storageClient_);
+    ASSERT_OK(v2.checkEnabled());
+    auto coordinator = std::make_unique<EcTargetRetirementCoordinator>(metaConfig_, cutEngine, storageClient_, v2);
+    ASSERT_OK(coordinator->checkEnabled());
+    const auto priorCalls = count->calls.load();
+    const auto priorSucceeded = count->succeeded.load();
+    ASSERT_ERROR(blockingWait(coordinator->prepare(*req)), TransactionCode::kMaybeCommitted);
+    ASSERT_EQ(cutEngine->attempts, 1u);
+    ASSERT_EQ(cutEngine->committed, committed ? 1u : 0u);
+    ASSERT_EQ(cutEngine->setupErrors, 0u);
+    EXPECT_EQ(count->calls.load(), priorCalls);
+    EXPECT_EQ(count->succeeded.load(), priorSucceeded);
+    auto txn = kv_->createReadWriteTransaction();
+    auto targetBytes = blockingWait(txn->get(cutEngine->targetKey));
+    auto indexBytes = blockingWait(txn->get(cutEngine->indexKey));
+    ASSERT_OK(targetBytes);
+    ASSERT_OK(indexBytes);
+    ASSERT_EQ(targetBytes->has_value(), committed);
+    ASSERT_EQ(indexBytes->has_value(), committed);
+    if (committed) {
+      EXPECT_EQ(**targetBytes, cutEngine->targetBytes);
+      EXPECT_EQ(**indexBytes, cutEngine->indexBytes);
+    }
+    // No retirement was issued in either ambiguous outcome; data admission
+    // is still open on the exact physical target.
+    auto target = components_->targetMap.getByTargetId(req->endpoint.placement.target);
+    ASSERT_OK(target);
+    auto scope = (*target)->storageTarget->ecScopeState();
+    ASSERT_OK(scope);
+    storage::EcScopeBinding binding{};
+    binding.target = scope->second;
+    binding.kind = static_cast<uint8_t>(storage::EcGrantScope::ReadPin);
+    binding.object.fill(17);
+    binding.scope.fill(18);
+    binding.owner_uid = user_.uid.toUnderType();
+    binding.client_namespace.fill(19);
+    ASSERT_OK(scope->first->prepare(binding));
+    {
+      auto live = scope->first->tryAdmit(binding);
+      ASSERT_OK(live);
+    }
+    coordinator.reset();
+    coordinator = std::make_unique<EcTargetRetirementCoordinator>(metaConfig_, kv_, storageClient_, v2);
+    ASSERT_OK(coordinator->checkEnabled());
+    // Query cannot turn the accepted-but-unsent stage into a Prepare.
+    ASSERT_FALSE(blockingWait(coordinator->query(query(*req))));
+    EXPECT_EQ(count->calls.load(), priorCalls);
+    EXPECT_EQ(count->succeeded.load(), priorSucceeded);
+    auto completed = blockingWait(coordinator->prepare(*req));
+    ASSERT_OK(completed);
+    ASSERT_EQ(completed->stage, EcTargetRetirementStage::Completed);
+    EXPECT_EQ(count->calls.load(), priorCalls + 1u);
+    EXPECT_EQ(count->succeeded.load(), priorSucceeded + 1u);
+    txn = kv_->createReadWriteTransaction();
+    auto retained = blockingWait(EcTargetRetirementCatalog::get(*txn, expected));
+    ASSERT_OK(retained);
+    ASSERT_TRUE(retained->completion);
+    EXPECT_EQ(serde::serialize(retained->intent), serde::serialize(expected));
+    EXPECT_EQ(retained->completion->request.claims.version, storage::kEcTargetRetirementCertificateVersion);
+    EXPECT_EQ(retained->completion->observation.claims.version, storage::kEcTargetRetirementCertificateVersion);
+    ASSERT_OK(storage::verifyEcTargetRetirementObservation(
+        v2.controlKey(), retained->completion->observation, retained->completion->request));
+    ASSERT_ERROR(scope->first->tryAdmit(binding), StatusCode::kTokenStale);
+  }
+}
 
 TEST_F(TestEcTargetRetirementNative, LostPrepareReplySameIdQueryAndFirstCompletionSurviveRestart) {
   auto req = retirement();
@@ -154,6 +338,11 @@ TEST_F(TestEcTargetRetirementNative, LostPrepareReplySameIdQueryAndFirstCompleti
   auto first = blockingWait(EcTargetRetirementCatalog::get(*txn, intent(*req)));
   ASSERT_OK(first);
   ASSERT_TRUE(first->completion);
+  ASSERT_EQ(first->completion->request.claims.version, storage::kEcTargetRetirementCertificateVersion);
+  ASSERT_EQ(first->completion->observation.claims.version, storage::kEcTargetRetirementCertificateVersion);
+  ASSERT_EQ(first->completion->request.claims.issuedAtSeconds, 0u);
+  ASSERT_EQ(first->completion->request.claims.expiresAtSeconds, 0u);
+  ASSERT_EQ(first->completion->observation.claims.observedAtSeconds, 0u);
   ASSERT_TRUE(first->completion->observation.claims.durable);
   ASSERT_EQ(first->completion->observation.claims.inflight, 0);
   ASSERT_EQ(first->completion->observation.claims.state, storage::EcTargetRetirementState::LocalDataDrained);
@@ -170,6 +359,9 @@ TEST_F(TestEcTargetRetirementNative, LostPrepareReplySameIdQueryAndFirstCompleti
   // A later, independently signed real Query exchange cannot replace the first
   // immutable completion, even though its nonce and authenticated bytes differ.
   auto laterClaims = first->completion->request.claims;
+  // Explicit legacy transport can observe the same permanent retirement but
+  // cannot replace the certificate exchange already pinned in Meta.
+  laterClaims.version = storage::kEcTargetRetirementVersion;
   laterClaims.action = storage::EcTargetRetirementAction::Query;
   laterClaims.nonce = Uuid::random();
   laterClaims.issuedAtSeconds = std::chrono::duration_cast<std::chrono::seconds>(
@@ -230,6 +422,48 @@ TEST_F(TestEcTargetRetirementNative, LostPrepareReplySameIdQueryAndFirstCompleti
   changed.retirementId = Uuid::random();
   ASSERT_ERROR(blockingWait(metaClient_->prepareEcTargetRetirement(changed)), StatusCode::kTokenMismatch);
   ASSERT_ERROR(blockingWait(metaClient_->queryEcTargetRetirement(query(changed))), StatusCode::kTokenMismatch);
+}
+
+TEST_F(TestEcTargetRetirementNative, LegacyCompletionSurvivesCertificateDefaultAndCoordinatorRestart) {
+  metaConfig_.set_ec_target_retirement_legacy_timing(true);
+  auto req = retirement();
+  auto key = controlKey();
+  ASSERT_OK(req);
+  ASSERT_OK(key);
+  auto completed = blockingWait(metaClient_->prepareEcTargetRetirement(*req));
+  ASSERT_OK(completed);
+  ASSERT_EQ(completed->stage, EcTargetRetirementStage::Completed);
+  auto txn = kv_->createReadWriteTransaction();
+  auto first = blockingWait(EcTargetRetirementCatalog::get(*txn, intent(*req)));
+  ASSERT_OK(first);
+  ASSERT_TRUE(first->completion);
+  EXPECT_EQ(first->completion->request.claims.version, storage::kEcTargetRetirementVersion);
+  EXPECT_EQ(first->completion->observation.claims.version, storage::kEcTargetRetirementVersion);
+  EXPECT_GT(first->completion->request.claims.expiresAtSeconds, first->completion->request.claims.issuedAtSeconds);
+  const EcTargetRetirementRef ref{req->retirementId, completed->completionDigest};
+  metaConfig_.set_ec_target_retirement_legacy_timing(false);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
+  auto replay = blockingWait(metaClient_->queryEcTargetRetirement(query(*req)));
+  ASSERT_OK(replay);
+  EXPECT_EQ(serde::serialize(*replay), serde::serialize(*completed));
+  txn = kv_->createReadWriteTransaction();
+  auto retained = blockingWait(EcTargetRetirementCatalog::get(*txn, intent(*req)));
+  ASSERT_OK(retained);
+  EXPECT_EQ(serde::serialize(*retained), serde::serialize(*first));
+  ASSERT_OK(blockingWait(EcTargetRetirementCatalog::verifyStoredReference(*txn, req->endpoint, authority_, ref)));
+  ASSERT_OK(blockingWait(EcTargetRetirementCatalog::verifyReference(*txn, req->endpoint, authority_, ref, **key)));
+  auto fresh = retirement(1);
+  ASSERT_OK(fresh);
+  ASSERT_OK(blockingWait(metaClient_->prepareEcTargetRetirement(*fresh)));
+  txn = kv_->createReadWriteTransaction();
+  auto certificate = blockingWait(EcTargetRetirementCatalog::get(*txn, intent(*fresh)));
+  ASSERT_OK(certificate);
+  ASSERT_TRUE(certificate->completion);
+  EXPECT_EQ(certificate->completion->request.claims.version, storage::kEcTargetRetirementCertificateVersion);
+  EXPECT_EQ(certificate->completion->observation.claims.version, storage::kEcTargetRetirementCertificateVersion);
+  EXPECT_EQ(certificate->completion->request.claims.issuedAtSeconds, 0u);
+  EXPECT_EQ(certificate->completion->request.claims.expiresAtSeconds, 0u);
+  EXPECT_EQ(certificate->completion->observation.claims.observedAtSeconds, 0u);
 }
 
 TEST_F(TestEcTargetRetirementNative, AcceptedButUnsentIntentQueryCannotPrepareAndRootAuthenticationIsMandatory) {

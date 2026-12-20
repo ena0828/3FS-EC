@@ -25,10 +25,14 @@ class TestEcGcAbsentExecutor : public TestEcGcExecutor {
     r.id.fill(31); r.endpoint_set_digest.fill(32);
     return r;
   }
-  EcGcAbsentRequest token(EcGcAbsentAction action) const {
+  EcGcAbsentRequest token(EcGcAbsentAction action,
+                          uint16_t version = kEcGcAbsentProtocol,
+                          uint16_t scopeVersion = kEcScopeControlVersion) const {
     EcGcAbsentRequestClaims c;
+    c.version = version;
     c.action=action; c.keyId=keyId; c.authority=authority; c.nonce=Uuid::random();
-    c.issuedAtSeconds=1000;c.expiresAtSeconds=1100;
+    c.issuedAtSeconds = version == kEcGcAbsentCertificateVersion ? 0 : 1000;
+    c.expiresAtSeconds = version == kEcGcAbsentCertificateVersion ? 0 : 1100;
     c.certificate=claims(EcGcAction::Collect).certificate;
     c.certificate.version=2;c.certificate.metaMode=4;c.certificate.catalogVersion=2;
     c.certificate.enrollmentVersion=2;c.certificate.gcProtocol=2;
@@ -51,6 +55,12 @@ class TestEcGcAbsentExecutor : public TestEcGcExecutor {
     w.scopeAck->claims.requestDigest.fill(41);w.scopeAck->claims.revocationDigest.fill(42);
     w.scopeAck->claims.bootNonce=Uuid::from(903,904);w.scopeAck->claims.observedAtSeconds=950;
     w.scopeAck->claims.state=EcScopeControlState::Drained;w.scopeAck->claims.durable=true;
+    r.version = scopeVersion;
+    w.scopeAck->claims.version = scopeVersion;
+    if (scopeVersion == kEcScopeControlCertificateVersion) {
+      r.issuedAtSeconds = r.expiresAtSeconds = 0;
+      w.scopeAck->claims.observedAtSeconds = 0;
+    }
     return remac(c);
   }
   // A real fixture G MAC, independent of the verifier under test. C/T2 here
@@ -64,13 +74,205 @@ class TestEcGcAbsentExecutor : public TestEcGcExecutor {
     if (!result) throw std::runtime_error("absence fixture shape");
     return std::move(*result);
   }
+  void startAbsent(EcGcAbsentExecutor::Clock clock,
+                   EcGcAbsentExecutor::ReadOnly policy = {}) {
+    if (absent) ASSERT_OK(absent->stopAndJoin());
+    absent.reset();
+    if (!policy) policy = [this] { return readOnly; };
+    auto started = EcGcAbsentExecutor::create(key, authority, controlAuthority, node, std::move(clock), std::move(policy));
+    ASSERT_OK(started);
+    absent = std::move(*started);
+  }
+  Result<EcGcAbsentAck> runAbsent(EcGcAbsentAction action, EcGcAbsentRequest request) {
+    const bool before = gcTestCaller;
+    gcTestCaller = true;
+    SCOPE_EXIT { gcTestCaller = before; };
+    return folly::coro::blockingWait(absent->execute(action, std::move(request), target));
+  }
   Result<EcGcAbsentAck> exchange(EcGcAbsentAction action) {
-    return folly::coro::blockingWait(absent->execute(action,token(action),target));
+    return runAbsent(action, token(action));
   }
   std::unique_ptr<EcGcAbsentExecutor> absent;
   const Uuid controlAuthority=Uuid::from(801,802);
   bool readOnly=false;
 };
+
+TEST_F(TestEcGcAbsentExecutor, PermanentAndLegacyAbsenceLedgersRetainOriginalWitnessAcrossColdReopen) {
+  std::atomic<unsigned> samples{0};
+  auto forbiddenClock = [&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent absence sampled wall clock");
+  };
+  for (const auto firstVersion : {kEcGcAbsentProtocol, kEcGcAbsentCertificateVersion}) {
+    for (const auto scopeVersion : {kEcScopeControlVersion, kEcScopeControlCertificateVersion}) {
+      SCOPED_TRACE(firstVersion);
+      SCOPED_TRACE(scopeVersion);
+      request.identity.allocation = Uuid::random();
+      request.operationId = Uuid::random();
+      claimId = Uuid::random();
+      auto integrity = computeEcIntegrity(request.identity, data);
+      ASSERT_OK(integrity);
+      request.integrity = *integrity;
+      {
+        auto scope = target->ecScopeState();
+        ASSERT_OK(scope);
+        ASSERT_OK(scope->first->revoke(closure()));
+      }
+      samples = 0;
+      if (firstVersion == kEcGcAbsentCertificateVersion) {
+        ASSERT_NO_FATAL_FAILURE(startAbsent(forbiddenClock));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(startAbsent([&] { ++samples; return uint64_t{1000}; }));
+      }
+      const auto confirm = token(EcGcAbsentAction::ConfirmAbsent, firstVersion, scopeVersion);
+      auto first = runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm);
+      ASSERT_OK(first);
+      ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *first, confirm));
+      EXPECT_EQ(first->claims.version, firstVersion);
+      EXPECT_EQ(first->claims.observedAtSeconds, firstVersion == kEcGcAbsentCertificateVersion ? 0u : 1000u);
+      EXPECT_EQ(samples.load(), firstVersion == kEcGcAbsentCertificateVersion ? 0u : 3u);
+      ASSERT_OK(absent->stopAndJoin());
+      absent.reset();
+      if (executor) ASSERT_OK(executor->stopAndJoin());
+      executor.reset();
+      target.reset();
+      engine.reset();
+      ASSERT_NO_FATAL_FAILURE(open(false));
+      const auto secondVersion = firstVersion == kEcGcAbsentProtocol
+                                     ? kEcGcAbsentCertificateVersion : kEcGcAbsentProtocol;
+      samples = 0;
+      if (secondVersion == kEcGcAbsentCertificateVersion) {
+        ASSERT_NO_FATAL_FAILURE(startAbsent(forbiddenClock));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(startAbsent([&] { ++samples; return uint64_t{1000}; }));
+      }
+      const auto query = token(EcGcAbsentAction::QueryAbsent, secondVersion, scopeVersion);
+      auto reopened = runAbsent(EcGcAbsentAction::QueryAbsent, query);
+      ASSERT_OK(reopened);
+      ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *reopened, query));
+      EXPECT_EQ(reopened->claims.version, secondVersion);
+      EXPECT_EQ(reopened->claims.ledgerSha256, first->claims.ledgerSha256);
+      EXPECT_EQ(reopened->claims.claimDigest, first->claims.claimDigest);
+      EXPECT_EQ(reopened->claims.closureDigest, first->claims.closureDigest);
+      EXPECT_EQ(reopened->claims.recordRevision, first->claims.recordRevision);
+      EXPECT_NE(reopened->claims.bootNonce, first->claims.bootNonce);
+      const auto repeated = token(EcGcAbsentAction::ConfirmAbsent, secondVersion, scopeVersion);
+      auto reconfirmed = runAbsent(EcGcAbsentAction::ConfirmAbsent, repeated);
+      ASSERT_OK(reconfirmed);
+      ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *reconfirmed, repeated));
+      EXPECT_EQ(reconfirmed->claims.ledgerSha256, first->claims.ledgerSha256);
+      EXPECT_EQ(reconfirmed->claims.recordRevision, first->claims.recordRevision);
+      EXPECT_EQ(samples.load(), secondVersion == kEcGcAbsentCertificateVersion ? 0u : 6u);
+      EXPECT_EQ(used(), 0u);
+      ASSERT_ERROR(target->executeEcStage(op(EcStageOperation::Query)), StorageCode::kChunkMetadataNotFound);
+      EXPECT_FALSE(target->executeEcStage(request));
+      auto scope = target->ecScopeState();
+      ASSERT_OK(scope);
+      ASSERT_ERROR(scope->first->tryAdmit(closure().binding), StatusCode::kTokenStale);
+    }
+  }
+}
+
+TEST_F(TestEcGcAbsentExecutor, PermanentAbsenceRequiresDurableDrainAndIndependentAuthoritiesWithoutClock) {
+  std::atomic<unsigned> samples{0};
+  ASSERT_NO_FATAL_FAILURE(startAbsent([&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent absence sampled wall clock");
+  }));
+  const auto confirm = token(EcGcAbsentAction::ConfirmAbsent, kEcGcAbsentCertificateVersion);
+  const auto query = token(EcGcAbsentAction::QueryAbsent, kEcGcAbsentCertificateVersion);
+  EXPECT_FALSE(runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm));
+  auto scope = target->ecScopeState();
+  ASSERT_OK(scope);
+  const auto close = closure();
+  ASSERT_OK(scope->first->prepare(close.binding));
+  auto admitted = scope->first->tryAdmit(close.binding);
+  ASSERT_OK(admitted);
+  auto ticket = std::move(*admitted);
+  auto revoked = scope->first->revoke(close);
+  ASSERT_OK(revoked);
+  EXPECT_EQ(revoked->inflight, 1u);
+  EXPECT_FALSE(revoked->drained);
+  EXPECT_FALSE(runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm));
+  EXPECT_FALSE(runAbsent(EcGcAbsentAction::QueryAbsent, query));
+  ticket.reset();
+  ASSERT_ERROR(runAbsent(EcGcAbsentAction::QueryAbsent, query), StorageCode::kChunkMetadataNotFound);
+  for (const auto field : {0, 1, 2, 3}) {
+    auto changed = confirm.claims;
+    if (field == 0) changed.authority = Uuid::random();
+    if (field == 1) changed.closure.scopeRequest->claims.clusterAuthority = Uuid::random();
+    if (field == 2) changed.certificate.endpoint.engineUuid = Uuid::random();
+    if (field == 3) changed.certificate.endpoint.targetIncarnation = Uuid::random();
+    // Update the corresponding synthetic C endpoint so shape is still valid;
+    // the real loaded target, rather than malformed wire data, must reject it.
+    changed.closure.scopeRequest->claims.engineUuid = changed.certificate.endpoint.engineUuid;
+    changed.closure.scopeRequest->claims.targetIncarnation = changed.certificate.endpoint.targetIncarnation;
+    EXPECT_FALSE(runAbsent(EcGcAbsentAction::ConfirmAbsent, remac(changed)));
+  }
+  readOnly = true;
+  ASSERT_ERROR(runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm), StatusCode::kReadOnlyMode);
+  readOnly = false;
+  auto confirmed = runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm);
+  ASSERT_OK(confirmed);
+  readOnly = true;
+  auto observed = runAbsent(EcGcAbsentAction::QueryAbsent, query);
+  ASSERT_OK(observed);
+  ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *observed, query));
+  EXPECT_EQ(observed->claims.ledgerSha256, confirmed->claims.ledgerSha256);
+  ASSERT_ERROR(runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm), StatusCode::kReadOnlyMode);
+  EXPECT_EQ(samples.load(), 0u);
+  EXPECT_EQ(absent->activeRequests(), 0u);
+  EXPECT_EQ(used(), 0u);
+}
+
+TEST_F(TestEcGcAbsentExecutor, PermanentQueuedAbsencePreservesCancellationOwnershipAndReadOnly) {
+  {
+    auto scope = target->ecScopeState();
+    ASSERT_OK(scope);
+    ASSERT_OK(scope->first->revoke(closure()));
+  }
+  ClockBarrier barrier;
+  std::atomic<unsigned> samples{0};
+  std::atomic<bool> policy{false};
+  ASSERT_NO_FATAL_FAILURE(startAbsent([&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent absence sampled wall clock");
+  }, [&] {
+    barrier.clock();
+    return policy.load();
+  }));
+  const auto confirm = token(EcGcAbsentAction::ConfirmAbsent, kEcGcAbsentCertificateVersion);
+  folly::CancellationSource cancellation;
+  auto pending = std::async(std::launch::async, [&, owned = std::shared_ptr<StorageTarget>(target)]() mutable {
+    gcTestCaller = true;
+    return folly::coro::blockingWait(folly::coro::co_withCancellation(
+        cancellation.getToken(), absent->execute(EcGcAbsentAction::ConfirmAbsent, confirm, std::move(owned))));
+  });
+  auto release = folly::makeGuard([&] { barrier.release(); });
+  ASSERT_EQ(barrier.entered.get_future().wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(absent->activeRequests(), 1u);
+  cancellation.requestCancellation();
+  EXPECT_EQ(pending.wait_for(20ms), std::future_status::timeout);
+  auto stopping = std::async(std::launch::async, [&] { return absent->stopAndJoin(); });
+  auto releaseForStop = folly::makeGuard([&] { barrier.release(); });
+  EXPECT_EQ(stopping.wait_for(20ms), std::future_status::timeout);
+  policy = true;
+  barrier.release();
+  ASSERT_ERROR(pending.get(), StatusCode::kReadOnlyMode);
+  ASSERT_OK(stopping.get());
+  EXPECT_EQ(absent->activeRequests(), 0u);
+  ASSERT_NO_FATAL_FAILURE(startAbsent([&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent absence sampled wall clock");
+  }));
+  const auto query = token(EcGcAbsentAction::QueryAbsent, kEcGcAbsentCertificateVersion);
+  ASSERT_ERROR(runAbsent(EcGcAbsentAction::QueryAbsent, query), StorageCode::kChunkMetadataNotFound);
+  auto confirmed = runAbsent(EcGcAbsentAction::ConfirmAbsent, confirm);
+  ASSERT_OK(confirmed);
+  ASSERT_OK(ec_gc_absent_detail::Codec::verifyAck(*key, *confirmed, confirm));
+  EXPECT_EQ(samples.load(), 0u);
+  EXPECT_EQ(used(), 0u);
+}
 
 TEST_F(TestEcGcAbsentExecutor, AdjacentSecondAbsenceWaitsBeforeConfirmAndQuery) {
   const auto before = used();

@@ -17,6 +17,8 @@ using Crypto = ec_authorization_detail::Access;
 constexpr std::string_view certificateDomain = "3FSGCC01";
 constexpr std::string_view requestDomain = "3FSGCQ01";
 constexpr std::string_view ackDomain = "3FSGCA01";
+constexpr std::string_view certificateRequestDomain = "3FSGCQ02";
+constexpr std::string_view certificateAckDomain = "3FSGCA02";
 constexpr size_t blockCountOffset = 260;
 
 template <size_t N>
@@ -111,16 +113,22 @@ Result<Void> validate(const EcGcCertificate &value) {
   return Void{};
 }
 Result<Void> validate(const EcGcRequestClaims &value, uint64_t ttl) {
-  if (value.version != 1 || (value.action != EcGcAction::Collect && value.action != EcGcAction::Query) ||
-      value.keyId.is_nil() || value.authority.is_nil() || value.nonce.is_nil() || ttl == 0 ||
-      ttl > kEcGcMaxTtlSeconds || value.expiresAtSeconds <= value.issuedAtSeconds ||
-      value.expiresAtSeconds - value.issuedAtSeconds > ttl) {
-    return makeError(StatusCode::kInvalidArg, "invalid GC action, key, authority, nonce or bounded lifetime");
+  const bool certificate = value.version == kEcGcControlCertificateVersion;
+  const bool validTime = certificate ? value.issuedAtSeconds == 0 && value.expiresAtSeconds == 0
+                                    : ttl > 0 && ttl <= kEcGcMaxTtlSeconds &&
+                                          value.expiresAtSeconds > value.issuedAtSeconds &&
+                                          value.expiresAtSeconds - value.issuedAtSeconds <= ttl;
+  if ((value.version != kEcGcControlVersion && !certificate) ||
+      (value.action != EcGcAction::Collect && value.action != EcGcAction::Query) ||
+      value.keyId.is_nil() || value.authority.is_nil() || value.nonce.is_nil() || !validTime) {
+    return makeError(StatusCode::kInvalidArg, "invalid GC action, key, authority, nonce, version or time fields");
   }
   return validate(value.certificate);
 }
 Result<Void> validate(const EcGcAckClaims &value) {
-  if (value.version != 1 || value.state != EcGcConfirmedState::Collected || value.keyId.is_nil() ||
+  if ((value.version != kEcGcControlVersion && value.version != kEcGcControlCertificateVersion) ||
+      (value.version == kEcGcControlCertificateVersion && value.observedAtSeconds != 0) ||
+      value.state != EcGcConfirmedState::Collected || value.keyId.is_nil() ||
       value.authority.is_nil() || zero(value.requestDigest) || zero(value.claimDigest) || value.claimId.is_nil() ||
       zero(value.eligibilityDigest) || zero(value.ledgerSha256) || value.terminalRevision < 2 ||
       value.bootNonce.is_nil()) {
@@ -129,6 +137,7 @@ Result<Void> validate(const EcGcAckClaims &value) {
   return validate(value.endpoint);
 }
 Result<Void> checkTime(const EcGcRequestClaims &value, uint64_t now) {
+  if (value.version == kEcGcControlCertificateVersion) return Void{};
   if (now < value.issuedAtSeconds || now >= value.expiresAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "GC request is not currently valid");
   }
@@ -266,7 +275,7 @@ std::array<uint8_t, kEcGcCertificateBytes> Codec::encode(const EcGcCertificate &
 }
 std::array<uint8_t, kEcGcRequestBytes> Codec::encode(const EcGcRequestClaims &value) {
   Writer<kEcGcRequestBytes> out;
-  out.domain(requestDomain);
+  out.domain(value.version == kEcGcControlCertificateVersion ? certificateRequestDomain : requestDomain);
   out.integer(value.version, 2);
   out.integer(static_cast<uint8_t>(value.action), 1);
   out.integer(0, 1);
@@ -280,7 +289,7 @@ std::array<uint8_t, kEcGcRequestBytes> Codec::encode(const EcGcRequestClaims &va
 }
 std::array<uint8_t, kEcGcAckBytes> Codec::encode(const EcGcAckClaims &value) {
   Writer<kEcGcAckBytes> out;
-  out.domain(ackDomain);
+  out.domain(value.version == kEcGcControlCertificateVersion ? certificateAckDomain : ackDomain);
   out.integer(value.version, 2);
   out.integer(static_cast<uint8_t>(value.state), 1);
   out.integer(0, 1);
@@ -359,12 +368,17 @@ Result<EcGcCertificate> Codec::decodeCertificate(std::string_view bytes) {
   return value;
 }
 Result<EcGcRequestClaims> Codec::decodeRequestClaims(std::string_view bytes) {
-  if (bytes.size() != kEcGcRequestBytes || bytes.substr(0, 8) != requestDomain) {
+  if (bytes.size() != kEcGcRequestBytes ||
+      (bytes.substr(0, 8) != requestDomain && bytes.substr(0, 8) != certificateRequestDomain)) {
     return makeError(StatusCode::kInvalidFormat, "invalid GC request fixed extent or domain");
   }
   Reader in{bytes};
   EcGcRequestClaims value;
   value.version = in.integer(2);
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcGcControlCertificateVersion ? certificateRequestDomain : requestDomain)) {
+    return makeError(StatusCode::kInvalidFormat, "GC request version and domain disagree");
+  }
   value.action = static_cast<EcGcAction>(in.integer(1));
   if (in.integer(1) != 0) return makeError(StatusCode::kInvalidFormat, "GC request reserved byte is not zero");
   value.keyId = in.uuid();
@@ -378,12 +392,17 @@ Result<EcGcRequestClaims> Codec::decodeRequestClaims(std::string_view bytes) {
   return value;
 }
 Result<EcGcAckClaims> Codec::decodeAckClaims(std::string_view bytes) {
-  if (bytes.size() != kEcGcAckBytes || bytes.substr(0, 8) != ackDomain) {
+  if (bytes.size() != kEcGcAckBytes ||
+      (bytes.substr(0, 8) != ackDomain && bytes.substr(0, 8) != certificateAckDomain)) {
     return makeError(StatusCode::kInvalidFormat, "invalid GC acknowledgement fixed extent or domain");
   }
   Reader in{bytes};
   EcGcAckClaims value;
   value.version = in.integer(2);
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcGcControlCertificateVersion ? certificateAckDomain : ackDomain)) {
+    return makeError(StatusCode::kInvalidFormat, "GC acknowledgement version and domain disagree");
+  }
   value.state = static_cast<EcGcConfirmedState>(in.integer(1));
   if (in.integer(1) != 0) return makeError(StatusCode::kInvalidFormat, "GC acknowledgement reserved byte is not zero");
   value.keyId = in.uuid();
@@ -484,11 +503,12 @@ Result<VerifiedEcGcAck> Codec::verifyAck(const EcGcKey &key, const EcGcAck &ack,
   const auto &a = ack.claims;
   const auto &r = request.claims;
   const auto &c = r.certificate;
-  if (r.keyId != key.keyId_ || a.keyId != r.keyId || a.authority != r.authority ||
+  if (a.version != r.version || r.keyId != key.keyId_ || a.keyId != r.keyId || a.authority != r.authority ||
       !Crypto::constantTimeEqual(a.requestDigest, requestHash) ||
       !Crypto::constantTimeEqual(a.claimDigest, claimHash) || a.claimId != c.claimId ||
       !Crypto::constantTimeEqual(a.eligibilityDigest, c.eligibilityDigest) || !same(a.endpoint, c.endpoint) ||
-      a.observedAtSeconds < r.issuedAtSeconds || a.observedAtSeconds >= r.expiresAtSeconds) {
+      (r.version == kEcGcControlVersion &&
+       (a.observedAtSeconds < r.issuedAtSeconds || a.observedAtSeconds >= r.expiresAtSeconds))) {
     return makeError(StatusCode::kTokenMismatch, "GC acknowledgement does not bind the exact issued exchange");
   }
   return VerifiedEcGcAck(ack);
@@ -512,6 +532,7 @@ Result<EcGcAck> Codec::signConfirmed(const EcGcKey &key,
     }
     EcGcAck result;
     auto &a = result.claims;
+    a.version = request.claims.version;
     a.keyId = request.claims.keyId;
     a.authority = request.claims.authority;
     auto requestHash = digest(encode(request.claims));
@@ -523,7 +544,7 @@ Result<EcGcAck> Codec::signConfirmed(const EcGcKey &key,
     a.endpoint = verified.certificate().endpoint;
     a.ledgerSha256 = receipt->ledgerSha256;
     a.terminalRevision = receipt->terminalRevision;
-    a.observedAtSeconds = now;
+    a.observedAtSeconds = a.version == kEcGcControlCertificateVersion ? 0 : now;
     a.bootNonce = bootNonce;
     auto signature = Crypto::authenticate(*key.key_, encode(a));
     if (!signature) return makeError(StorageCode::kEcSealOutcomeUnknown);

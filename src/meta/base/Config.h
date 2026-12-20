@@ -80,6 +80,8 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(enable_ec_exact_gc, false);
   CONFIG_ITEM(enable_ec_revision_retirement, false);
   CONFIG_ITEM(enable_ec_target_retirement, false);
+  // Explicit compatibility for older Storage control protocols; no fallback.
+  CONFIG_ITEM(ec_target_retirement_legacy_timing, false);
   CONFIG_ITEM(enable_ec_host_fence, false);
   CONFIG_ITEM(ec_host_fence_provider_id, std::string{});
   CONFIG_ITEM(ec_host_fence_public_key_file, Path{});
@@ -108,6 +110,7 @@ struct Config : ConfigBase<Config> {
   CONFIG_ITEM(ec_gc_key_id, std::string{});
   CONFIG_ITEM(ec_gc_authority, std::string{});
   CONFIG_ITEM(ec_gc_request_ttl_seconds, uint64_t{60});
+  CONFIG_ITEM(ec_gc_legacy_timing, false);
   CONFIG_ITEM(ec_gc_timeout, 60_s);
   CONFIG_ITEM(ec_gc_max_concurrent, uint32_t{8});
   CONFIG_ITEM(ec_v2_helper_key_file, Path{});

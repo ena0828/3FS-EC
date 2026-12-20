@@ -67,10 +67,13 @@ EcTargetRetirementExecutor::create(std::shared_ptr<const EcScopeControlKey> key,
 EcTargetRetirementExecutor::~EcTargetRetirementExecutor() { stopAndJoin(); }
 Result<Void> EcTargetRetirementExecutor::validateRequest(EcTargetRetirementAction action,
                                                          const EcTargetRetirementRequest &request) const {
-  return verifyEcTargetRetirement(*key_, request, authority_, node_, action, clock_());
+  const auto now = request.claims.version == kEcTargetRetirementCertificateVersion ? 0 : clock_();
+  return verifyEcTargetRetirement(*key_, request, authority_, node_, action, now);
 }
 CoTryTask<Void> EcTargetRetirementExecutor::awaitValidRequest(EcTargetRetirementAction action,
                                                               const EcTargetRetirementRequest &request) {
+  if (request.claims.version == kEcTargetRetirementCertificateVersion)
+    co_return validateRequest(action, request);
   auto verify = [this, action, &request](uint64_t sampled) {
     return verifyEcTargetRetirement(*key_, request, authority_, node_, action, sampled);
   };
@@ -127,7 +130,7 @@ CoTryTask<EcTargetRetirementObservation> EcTargetRetirementExecutor::executeImpl
   co_return std::move(job.result);
 }
 Result<EcTargetRetirementObservation> EcTargetRetirementExecutor::process(const Job &job) {
-  RETURN_ON_ERROR(verifyEcTargetRetirement(*key_, job.request, authority_, node_, job.action, clock_()));
+  RETURN_ON_ERROR(validateRequest(job.action, job.request));
   if (!job.target->usesEcStagingEngine()) {
     return makeError(StorageCode::kTargetStateInvalid, "EC control target is not a V2-only instance");
   }
@@ -146,7 +149,7 @@ Result<EcTargetRetirementObservation> EcTargetRetirementExecutor::process(const 
   // evidence of rollback; keep the original intent for authenticated Query.
   if (!job.target->checkEcScopeTarget(retirement.target))
     return makeError(StorageCode::kEcSealOutcomeUnknown);
-  const auto now = clock_();
+  const auto now = job.request.claims.version == kEcTargetRetirementCertificateVersion ? 0 : clock_();
   if (!verifyEcTargetRetirement(*key_, job.request, authority_, node_, job.action, now))
     return makeError(StorageCode::kEcSealOutcomeUnknown);
   auto signedObservation = ec_target_retirement_detail::Codec::signObserved(*key_,

@@ -6,6 +6,9 @@ namespace hf3fs::storage {
 class EcTargetRetirementExecutor;
 
 inline constexpr uint16_t kEcTargetRetirementVersion = 1;
+// Exact, irreversible target retirement. The durable identity cannot reopen;
+// certificate requests and observations carry canonical zero time fields.
+inline constexpr uint16_t kEcTargetRetirementCertificateVersion = 2;
 inline constexpr size_t kEcTargetRetirementRequestBytes = 123;
 inline constexpr size_t kEcTargetRetirementObservationBytes = 108;
 inline constexpr uint64_t kEcTargetRetirementMaxTtlSeconds = 300;

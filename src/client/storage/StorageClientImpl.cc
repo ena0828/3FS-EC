@@ -3611,10 +3611,12 @@ CoTryTask<EcGcAbsentAck> StorageClientImpl::exchangeEcGcAbsentControlled(EcGcAbs
         control.deadline - std::chrono::steady_clock::now() > std::chrono::seconds(kEcGcMaxTtlSeconds))
       co_return makeError(StatusCode::kInvalidArg, "GC requires an explicit transport and a finite deadline within 300 seconds");
     const auto &claims = request.claims;
-    if (claims.version != kEcGcAbsentProtocol || (!collect && claims.action != EcGcAbsentAction::QueryAbsent) ||
-        claims.keyId != key->keyId() || claims.authority.is_nil() || claims.nonce.is_nil() ||
-        claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-        claims.expiresAtSeconds - claims.issuedAtSeconds > kEcGcMaxTtlSeconds)
+    const bool validTiming = claims.version == kEcGcAbsentProtocol
+        ? claims.expiresAtSeconds > claims.issuedAtSeconds &&
+          claims.expiresAtSeconds - claims.issuedAtSeconds <= kEcGcMaxTtlSeconds
+        : claims.version == kEcGcAbsentCertificateVersion && !claims.issuedAtSeconds && !claims.expiresAtSeconds;
+    if (!validTiming || (!collect && claims.action != EcGcAbsentAction::QueryAbsent) ||
+        claims.keyId != key->keyId() || claims.authority.is_nil() || claims.nonce.is_nil())
       co_return makeError(StatusCode::kInvalidArg, "invalid fixed GC request shape");
     CO_RETURN_ON_ERROR(ec_gc_control_detail::Codec::claimDigest(claims.certificate));
     // Structural checking here is not a fabricated actual-target observation.
@@ -3753,10 +3755,12 @@ CoTryTask<EcGcAck> StorageClientImpl::exchangeEcGcControlled(EcGcRequest request
         control.deadline - std::chrono::steady_clock::now() > std::chrono::seconds(kEcGcMaxTtlSeconds))
       co_return makeError(StatusCode::kInvalidArg, "GC requires an explicit transport and a finite deadline within 300 seconds");
     const auto &claims = request.claims;
-    if (claims.version != kEcGcControlVersion || (!collect && claims.action != EcGcAction::Query) ||
-        claims.keyId != key->keyId() || claims.authority.is_nil() || claims.nonce.is_nil() ||
-        claims.expiresAtSeconds <= claims.issuedAtSeconds ||
-        claims.expiresAtSeconds - claims.issuedAtSeconds > kEcGcMaxTtlSeconds)
+    const bool validTiming = claims.version == kEcGcControlVersion
+        ? claims.expiresAtSeconds > claims.issuedAtSeconds &&
+          claims.expiresAtSeconds - claims.issuedAtSeconds <= kEcGcMaxTtlSeconds
+        : claims.version == kEcGcControlCertificateVersion && !claims.issuedAtSeconds && !claims.expiresAtSeconds;
+    if (!validTiming || (!collect && claims.action != EcGcAction::Query) ||
+        claims.keyId != key->keyId() || claims.authority.is_nil() || claims.nonce.is_nil())
       co_return makeError(StatusCode::kInvalidArg, "invalid fixed GC request shape");
     CO_RETURN_ON_ERROR(ec_gc_control_detail::Codec::claimDigest(claims.certificate));
     // Structural checking here is not a fabricated actual-target observation.
@@ -3834,7 +3838,9 @@ CoTryTask<EcTargetRetirementObservation> StorageClientImpl::controlEcTargetRetir
       control.deadline - std::chrono::steady_clock::now() > std::chrono::seconds(kEcTargetRetirementMaxTtlSeconds))
     co_return makeError(StatusCode::kInvalidArg, "target retirement requires finite control with an explicit transport");
   CO_RETURN_ON_ERROR(verifyEcTargetRetirement(*key, request, request.claims.clusterAuthority,
-                                            request.claims.nodeId, action, wall()));
+                                            request.claims.nodeId, action,
+                                            request.claims.version == kEcTargetRetirementCertificateVersion
+                                                ? uint64_t{0} : wall()));
   if (!ecControlConcurrency_.try_wait()) co_return makeError(StorageClientCode::kResourceBusy);
   auto release = folly::makeGuard([this] { ecControlConcurrency_.signal(); });
   auto routing = getCurrentRoutingInfo();

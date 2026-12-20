@@ -10,6 +10,9 @@ class EcGcAbsentTestAccess;
 namespace ec_gc_absent_detail { class Codec; }
 
 inline constexpr uint16_t kEcGcAbsentProtocol = 1;
+// Outer certificate exchanges reserve all time fields as zero. The original
+// G2 claim, C witness and durable absence-ledger identities remain unchanged.
+inline constexpr uint16_t kEcGcAbsentCertificateVersion = 2;
 inline constexpr size_t kEcGcAbsentMaxBodyBytes = 4096;
 enum class EcGcAbsentAction : uint8_t { ConfirmAbsent = 1, QueryAbsent = 2 };
 enum class EcGcAbsentState : uint8_t { AbsentAfterClose = 1 };

@@ -12,7 +12,8 @@ std::string retirementRecordKey(const EcV2PhysicalEndpoint &ep) {
 }
 Result<EcTargetRetirementRecord> retireTestTarget(Fixture &f,
                                                   SourcePinTargetFixture &physical,
-                                                  const EcV2PhysicalEndpoint &ep) {
+                                                  const EcV2PhysicalEndpoint &ep,
+                                                  uint16_t version = storage::kEcTargetRetirementVersion) {
   EcTargetRetirementIntent intent;
   intent.endpoint = ep;
   intent.authority = physical.authority;
@@ -23,6 +24,7 @@ Result<EcTargetRetirementRecord> retireTestTarget(Fixture &f,
   CHECK_RESULT(executor, storage::EcTargetRetirementExecutor::create(
       physical.key, physical.authority, ep.placement.node, [] { return uint64_t{1700000001}; }));
   storage::EcTargetRetirementClaims claims;
+  claims.version = version;
   claims.clusterAuthority = physical.authority;
   claims.nodeId = ep.placement.node;
   claims.chainId = ep.placement.chain;
@@ -31,8 +33,9 @@ Result<EcTargetRetirementRecord> retireTestTarget(Fixture &f,
   claims.targetIncarnation = ep.targetIncarnation;
   claims.retirementId = intent.retirementId;
   claims.nonce = Uuid::random();
-  claims.issuedAtSeconds = 1700000000;
-  claims.expiresAtSeconds = 1700000060;
+  const bool legacy = version == storage::kEcTargetRetirementVersion;
+  claims.issuedAtSeconds = legacy ? 1700000000 : 0;
+  claims.expiresAtSeconds = legacy ? 1700000060 : 0;
   CHECK_RESULT(request, storage::signEcTargetRetirement(*physical.key, claims, 1700000000));
   CHECK_RESULT(found, physical.map.getByTargetId(ep.placement.target));
   CHECK_RESULT(observed, blockingWait(executor->execute(claims.action, request, found->storageTarget)));
@@ -46,6 +49,55 @@ Result<EcTargetRetirementRecord> retireTestTarget(Fixture &f,
     co_return Void{};
   }));
   return record;
+}
+
+TEST_F(TestEcFileTree, RealFdbRetirementCertificateAndLegacyReferencesRemainImmutable) {
+  if (!std::getenv("EC_CATALOG_TEST_CLUSTER")) GTEST_SKIP() << "private FDB is required";
+  Fixture f;
+  uniqueTreeReadInode(f);
+  ASSERT_OK(f.initialize(true));
+  auto metadata = f.metadata();
+  ASSERT_OK(metadata);
+  SourcePinTargetFixture target;
+  ASSERT_NO_FATAL_FAILURE(target.initialize(*metadata));
+  for (uint16_t version : {storage::kEcTargetRetirementVersion, storage::kEcTargetRetirementCertificateVersion}) {
+    SCOPED_TRACE(version);
+    const auto ep = metadata->allocations[version - 1].endpoint();
+    auto retired = retireTestTarget(f, target, ep, version);
+    ASSERT_OK(retired);
+    ASSERT_TRUE(retired->completion);
+    const auto &completion = *retired->completion;
+    EXPECT_EQ(completion.request.claims.version, version);
+    EXPECT_EQ(completion.observation.claims.version, version);
+    const EcTargetRetirementRef ref{retired->intent.retirementId, completion.digest};
+    auto stored = [&](Tx &t) { return Retirements::verifyStoredReference(t, ep, target.authority, ref); };
+    auto authenticated = [&](Tx &t) { return Retirements::verifyReference(t, ep, target.authority, ref, *target.key); };
+    ASSERT_OK(f.run(stored));
+    ASSERT_OK(f.run(authenticated));
+    const auto key = retirementRecordKey(ep);
+    for (unsigned fault = 0; fault != 3; ++fault) {
+      auto damaged = *retired;
+      if (fault == 0) {
+        // Each frame retains a valid shape, but the pair disagrees on version.
+        auto &q = damaged.completion->request.claims;
+        q.version = version == storage::kEcTargetRetirementVersion
+                        ? storage::kEcTargetRetirementCertificateVersion : storage::kEcTargetRetirementVersion;
+        q.issuedAtSeconds = q.version == storage::kEcTargetRetirementVersion ? 1700000000 : 0;
+        q.expiresAtSeconds = q.version == storage::kEcTargetRetirementVersion ? 1700000060 : 0;
+      } else if (fault == 1) {
+        damaged.completion->observation.claims.observedAtSeconds =
+            version == storage::kEcTargetRetirementVersion ? 1700000060 : 1;
+      } else {
+        damaged.completion->digest[0] ^= 1;
+      }
+      ASSERT_OK(f.run([&](Tx &t) { return store(t, key, damaged); }));
+      ASSERT_ERROR(f.run(stored), StatusCode::kDataCorruption);
+      ASSERT_FALSE(f.run(authenticated));
+      ASSERT_OK(f.run([&](Tx &t) { return store(t, key, *retired); }));
+      ASSERT_OK(f.run(stored));
+      ASSERT_OK(f.run(authenticated));
+    }
+  }
 }
 
 // Use a different executor on the same target instances. The authority,

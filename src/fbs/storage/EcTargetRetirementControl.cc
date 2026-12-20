@@ -11,6 +11,8 @@ namespace hf3fs::storage {
 namespace {
 constexpr std::string_view requestDomain = "3FSETRQ1";
 constexpr std::string_view observationDomain = "3FSETRO1";
+constexpr std::string_view certificateRequestDomain = "3FSETRQ2";
+constexpr std::string_view certificateObservationDomain = "3FSETRO2";
 constexpr std::string_view retirementDomain = "3FSETRD1";
 using Crypto = ec_authorization_detail::Access;
 
@@ -59,18 +61,26 @@ bool zero(const EcSha256 &value) {
   return std::all_of(value.begin(), value.end(), [](auto b) { return b == 0; });
 }
 Result<Void> validate(const EcTargetRetirementClaims &value) {
-  if (value.version != kEcTargetRetirementVersion ||
+  if ((value.version != kEcTargetRetirementVersion && value.version != kEcTargetRetirementCertificateVersion) ||
       (value.action != EcTargetRetirementAction::Prepare && value.action != EcTargetRetirementAction::Query) ||
       value.clusterAuthority.is_nil() || value.nodeId == NodeId{} || value.chainId == ChainId{} ||
       value.targetId == TargetId{} || value.engineUuid.is_nil() || value.targetIncarnation.is_nil() ||
-      value.retirementId.is_nil() || value.nonce.is_nil() || value.expiresAtSeconds <= value.issuedAtSeconds ||
-      value.expiresAtSeconds - value.issuedAtSeconds > kEcTargetRetirementMaxTtlSeconds) {
-    return makeError(StatusCode::kInvalidArg, "invalid EC target retirement identity, version or bounded lifetime");
+      value.retirementId.is_nil() || value.nonce.is_nil()) {
+    return makeError(StatusCode::kInvalidArg, "invalid EC target retirement identity or version");
+  }
+  if (value.version == kEcTargetRetirementCertificateVersion) {
+    if (value.issuedAtSeconds || value.expiresAtSeconds)
+      return makeError(StatusCode::kInvalidArg, "EC target retirement certificate requires zero time fields");
+  } else if (value.expiresAtSeconds <= value.issuedAtSeconds ||
+             value.expiresAtSeconds - value.issuedAtSeconds > kEcTargetRetirementMaxTtlSeconds) {
+    return makeError(StatusCode::kInvalidArg, "invalid EC target retirement bounded lifetime");
   }
   return Void{};
 }
 Result<Void> validate(const EcTargetRetirementObservationClaims &value) {
-  if (value.version != kEcTargetRetirementVersion || zero(value.requestDigest) || zero(value.retirementDigest) ||
+  if ((value.version != kEcTargetRetirementVersion && value.version != kEcTargetRetirementCertificateVersion) ||
+      (value.version == kEcTargetRetirementCertificateVersion && value.observedAtSeconds != 0) ||
+      zero(value.requestDigest) || zero(value.retirementDigest) ||
       value.bootNonce.is_nil() ||
       (value.state != EcTargetRetirementState::Pending && value.state != EcTargetRetirementState::LocalDataDrained) ||
       ((value.state == EcTargetRetirementState::LocalDataDrained) != (value.durable && value.inflight == 0))) {
@@ -79,6 +89,7 @@ Result<Void> validate(const EcTargetRetirementObservationClaims &value) {
   return Void{};
 }
 Result<Void> checkTime(const EcTargetRetirementClaims &value, uint64_t now) {
+  if (value.version == kEcTargetRetirementCertificateVersion) return Void{};
   if (now < value.issuedAtSeconds || now >= value.expiresAtSeconds) {
     return makeError(StatusCode::kAuthenticationFail, "EC target retirement request is not currently valid");
   }
@@ -112,7 +123,7 @@ Result<EcSha256> retirementDigest(const EcTargetRetirementClaims &value) {
 namespace ec_target_retirement_detail {
 std::array<uint8_t, kEcTargetRetirementRequestBytes> Codec::encode(const EcTargetRetirementClaims &value) {
   Writer<kEcTargetRetirementRequestBytes> out;
-  out.domain(requestDomain);
+  out.domain(value.version == kEcTargetRetirementCertificateVersion ? certificateRequestDomain : requestDomain);
   out.integer(value.version, 2);
   out.integer(static_cast<uint8_t>(value.action), 1);
   out.uuid(value.clusterAuthority);
@@ -128,7 +139,8 @@ std::array<uint8_t, kEcTargetRetirementRequestBytes> Codec::encode(const EcTarge
   return out.finish();
 }
 Result<EcTargetRetirementClaims> Codec::decodeRequest(std::string_view bytes) {
-  if (bytes.size() != kEcTargetRetirementRequestBytes || bytes.substr(0, 8) != requestDomain) {
+  if (bytes.size() != kEcTargetRetirementRequestBytes ||
+      (bytes.substr(0, 8) != requestDomain && bytes.substr(0, 8) != certificateRequestDomain)) {
     return makeError(StatusCode::kInvalidFormat, "EC target retirement request has invalid extent or domain");
   }
   Reader in{bytes};
@@ -147,11 +159,14 @@ Result<EcTargetRetirementClaims> Codec::decodeRequest(std::string_view bytes) {
   value.expiresAtSeconds = in.integer(8);
   assert(in.offset == bytes.size());
   RETURN_ON_ERROR(validate(value));
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcTargetRetirementCertificateVersion ? certificateRequestDomain : requestDomain))
+    return makeError(StatusCode::kInvalidFormat, "EC target retirement request domain/version mismatch");
   return value;
 }
 std::array<uint8_t, kEcTargetRetirementObservationBytes> Codec::encode(const EcTargetRetirementObservationClaims &value) {
   Writer<kEcTargetRetirementObservationBytes> out;
-  out.domain(observationDomain);
+  out.domain(value.version == kEcTargetRetirementCertificateVersion ? certificateObservationDomain : observationDomain);
   out.integer(value.version, 2);
   out.raw(value.requestDigest);
   out.raw(value.retirementDigest);
@@ -163,7 +178,8 @@ std::array<uint8_t, kEcTargetRetirementObservationBytes> Codec::encode(const EcT
   return out.finish();
 }
 Result<EcTargetRetirementObservationClaims> Codec::decodeObservation(std::string_view bytes) {
-  if (bytes.size() != kEcTargetRetirementObservationBytes || bytes.substr(0, 8) != observationDomain) {
+  if (bytes.size() != kEcTargetRetirementObservationBytes ||
+      (bytes.substr(0, 8) != observationDomain && bytes.substr(0, 8) != certificateObservationDomain)) {
     return makeError(StatusCode::kInvalidFormat, "EC target retirement observation has invalid extent or domain");
   }
   Reader in{bytes};
@@ -180,6 +196,9 @@ Result<EcTargetRetirementObservationClaims> Codec::decodeObservation(std::string
   value.observedAtSeconds = in.integer(8);
   assert(in.offset == bytes.size());
   RETURN_ON_ERROR(validate(value));
+  if (bytes.substr(0, 8) !=
+      (value.version == kEcTargetRetirementCertificateVersion ? certificateObservationDomain : observationDomain))
+    return makeError(StatusCode::kInvalidFormat, "EC target retirement observation domain/version mismatch");
   return value;
 }
 Result<EcTargetRetirementRequest> Codec::signRequest(const EcScopeControlKey &key,
@@ -223,6 +242,7 @@ Result<EcTargetRetirementObservation> Codec::signObserved(const EcScopeControlKe
                                 request.claims.action,
                                 now));
   EcTargetRetirementObservation result;
+  result.claims.version = request.claims.version;
   CHECK_RESULT(requestHash, digest(encode(request.claims)));
   result.claims.requestDigest = requestHash;
   CHECK_RESULT(retirementHash, retirementDigest(request.claims));
@@ -232,7 +252,7 @@ Result<EcTargetRetirementObservation> Codec::signObserved(const EcScopeControlKe
   result.claims.inflight = inflight;
   result.claims.state =
       durable && inflight == 0 ? EcTargetRetirementState::LocalDataDrained : EcTargetRetirementState::Pending;
-  result.claims.observedAtSeconds = now;
+  result.claims.observedAtSeconds = request.claims.version == kEcTargetRetirementCertificateVersion ? 0 : now;
   RETURN_ON_ERROR(validate(result.claims));
   CHECK_RESULT(signature, Crypto::authenticate(*key.key_, encode(result.claims)));
   result.signature_ = signature;
@@ -251,10 +271,12 @@ Result<Void> Codec::verifyObservation(const EcScopeControlKey &key,
   }
   CHECK_RESULT(requestHash, digest(encode(request.claims)));
   CHECK_RESULT(retirementHash, retirementDigest(request.claims));
-  if (!Crypto::constantTimeEqual(requestHash, observation.claims.requestDigest) ||
+  if (observation.claims.version != request.claims.version ||
+      !Crypto::constantTimeEqual(requestHash, observation.claims.requestDigest) ||
       !Crypto::constantTimeEqual(retirementHash, observation.claims.retirementDigest) ||
-      observation.claims.observedAtSeconds < request.claims.issuedAtSeconds ||
-      observation.claims.observedAtSeconds >= request.claims.expiresAtSeconds) {
+      (request.claims.version == kEcTargetRetirementVersion &&
+       (observation.claims.observedAtSeconds < request.claims.issuedAtSeconds ||
+        observation.claims.observedAtSeconds >= request.claims.expiresAtSeconds))) {
     return makeError(StatusCode::kTokenMismatch,
                      "EC target retirement observation does not describe the exact issued control request");
   }

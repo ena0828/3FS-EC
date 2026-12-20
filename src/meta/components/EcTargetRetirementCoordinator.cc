@@ -192,10 +192,13 @@ CoTryTask<EcTargetRetirementRsp> EcTargetRetirementCoordinator::executeOwned(
       accepted = std::move(*record);
     }
     CO_RETURN_ON_ERROR(state->ready(deadline));
-    const auto now = wallSeconds();
+    const bool legacyTiming = state->config.ec_target_retirement_legacy_timing();
+    const auto now = legacyTiming ? wallSeconds() : 0;
     if (now > std::numeric_limits<uint64_t>::max() - 60)
       co_return makeError(StatusCode::kInvalidArg);
     storage::EcTargetRetirementClaims claims;
+    claims.version = legacyTiming ? storage::kEcTargetRetirementVersion
+                                  : storage::kEcTargetRetirementCertificateVersion;
     claims.action = action;
     claims.clusterAuthority = intent.authority;
     claims.nodeId = intent.endpoint.placement.node;
@@ -207,7 +210,7 @@ CoTryTask<EcTargetRetirementRsp> EcTargetRetirementCoordinator::executeOwned(
     // Fresh signed transport request, fixed durable retirement identity.
     claims.nonce = Uuid::random();
     claims.issuedAtSeconds = now;
-    claims.expiresAtSeconds = now + 60;
+    claims.expiresAtSeconds = legacyTiming ? now + 60 : 0;
     auto request = storage::signEcTargetRetirement(*state->key, claims, now);
     CO_RETURN_ON_ERROR(request);
     storage::client::EcRequestControl control;

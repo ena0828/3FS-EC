@@ -137,6 +137,221 @@ class TestEcFileNativeAbsent : public TestEcFileNativeRepair {
   }
 };
 
+// A fault only at the fresh, read-only transaction that read this exact full
+// G2 claim. No write, erase or versionstamp is permitted through this wrapper.
+// Conflict is an injected commit status; MaybeCommitted follows an actual
+// successful read-only FDB commit and models loss of its acknowledgement.
+class AbsentClosureReadCommitEngine final : public kv::IKVEngine {
+ public:
+  AbsentClosureReadCommitEngine(kv::IKVEngine &db, std::string key, std::string claim, status_code_t fault)
+      : db_(db), claimKey_(std::move(key)), claimBytes_(std::move(claim)), fault_(fault) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    auto raw = db_.createReadWriteTransaction();
+    if (!raw) return raw;
+    ++transactions;
+    return std::make_unique<ReadTransaction>(*this, std::move(raw));
+  }
+  size_t transactions = 0, matchingReads = 0, commits = 0, actualCommits = 0, rejectedWrites = 0;
+
+ private:
+  class ReadTransaction final : public RangeCountingTransaction {
+   public:
+    ReadTransaction(AbsentClosureReadCommitEngine &parent, std::unique_ptr<kv::IReadWriteTransaction> raw)
+        : RangeCountingTransaction(*raw), parent_(parent), raw_(std::move(raw)) {}
+    CoTryTask<std::optional<String>> get(std::string_view key) override {
+      auto value = co_await RangeCountingTransaction::get(key);
+      CO_RETURN_ON_ERROR(value);
+      if (key == parent_.claimKey_) {
+        if (!*value || **value != parent_.claimBytes_) co_return makeError(StatusCode::kDataCorruption);
+        claimRead_ = true;
+        ++parent_.matchingReads;
+      }
+      co_return std::move(*value);
+    }
+    CoTryTask<void> set(std::string_view, std::string_view) override { return rejectWrite(); }
+    CoTryTask<void> clear(std::string_view) override { return rejectWrite(); }
+    CoTryTask<void> setVersionstampedKey(std::string_view, uint32_t, std::string_view) override {
+      return rejectWrite();
+    }
+    CoTryTask<void> setVersionstampedValue(std::string_view, std::string_view, uint32_t) override {
+      return rejectWrite();
+    }
+    CoTryTask<void> commit() override {
+      if (!claimRead_ || parent_.transactions != 1 || parent_.rejectedWrites || ++parent_.commits != 1)
+        co_return makeError(StatusCode::kDataCorruption, "fault did not select the exact fresh closure read");
+      if (parent_.fault_ == TransactionCode::kConflict)
+        co_return makeError(TransactionCode::kConflict, "injected read-only closure commit failure");
+      if (parent_.fault_ != TransactionCode::kMaybeCommitted) co_return makeError(StatusCode::kInvalidArg);
+      CO_RETURN_ON_ERROR(co_await RangeCountingTransaction::commit());
+      ++parent_.actualCommits;
+      co_return makeError(TransactionCode::kMaybeCommitted, "read-only closure commit reply lost");
+    }
+
+   private:
+    CoTryTask<void> rejectWrite() {
+      ++parent_.rejectedWrites;
+      co_return makeError(StatusCode::kDataCorruption, "closure admission unexpectedly mutated metadata");
+    }
+    AbsentClosureReadCommitEngine &parent_;
+    std::unique_ptr<kv::IReadWriteTransaction> raw_;
+    bool claimRead_ = false;
+  };
+  kv::IKVEngine &db_;
+  const std::string claimKey_, claimBytes_;
+  const status_code_t fault_;
+};
+
+class CountingNativeAbsentTransport final : public EcGcAbsentTransport {
+ public:
+  explicit CountingNativeAbsentTransport(std::shared_ptr<NativeEcGcAbsentTransport> native)
+      : native_(std::move(native)) {}
+  CoTryTask<storage::EcGcAbsentAck> exchange(storage::EcGcAbsentRequest request,
+                                           storage::client::EcRequestControl control) override {
+    if (request.claims.action == storage::EcGcAbsentAction::ConfirmAbsent) ++confirms;
+    else ++queries;
+    co_return co_await native_->exchange(std::move(request), std::move(control));
+  }
+  size_t confirms = 0, queries = 0;
+
+ private:
+  std::shared_ptr<NativeEcGcAbsentTransport> native_;
+};
+
+TEST_F(TestEcFileNativeAbsent, UncommittedClaimAndFailedFreshClosureCommitNeverAuthorizeAbsence) {
+  CandidateRun run;
+  ASSERT_NO_FATAL_FAILURE(prepareCandidates(run, 0, "absence-admission-commit"));
+  ASSERT_NO_FATAL_FAILURE(closeCandidates(run));
+  auto data = storage::EcCapabilityKey::loadFile(std::filesystem::path(keyPath_.string()));
+  auto loadedControl = storage::EcScopeControlKey::loadFile(std::filesystem::path(controlKeyPath_.string()));
+  ASSERT_OK(data);
+  ASSERT_OK(loadedControl);
+  ASSERT_TRUE((*data)->fileIdentity());
+  ASSERT_TRUE((*loadedControl)->fileIdentity());
+  const auto &dataIdentity = *(*data)->fileIdentity();
+  const auto &controlIdentity = *(*loadedControl)->fileIdentity();
+  const std::array<storage::EcGcRoleFileIdentity, 2> roles{
+      {{dataIdentity.device, dataIdentity.inode}, {controlIdentity.device, controlIdentity.inode}}};
+  auto loadedGc = storage::EcGcKey::loadFile(std::filesystem::path(gcKeyPath_.string()), gcKeyId_, roles);
+  ASSERT_OK(loadedGc);
+  auto controlKey = std::shared_ptr<const storage::EcScopeControlKey>(std::move(*loadedControl));
+  auto gcKey = std::shared_ptr<const storage::EcGcKey>(std::move(*loadedGc));
+  auto native = NativeEcGcAbsentTransport::create(storageClient_, gcKey);
+  ASSERT_OK(native);
+  auto transport = std::make_shared<CountingNativeAbsentTransport>(*native);
+  std::atomic<unsigned> clockCalls{0};
+  EcGcAbsentCoordinator::Config config;
+  config.authority = gcAuthority();
+  config.controlAuthority = authority_;
+  ASSERT_EQ(config.authorization, EcGcAuthorization::Certificate);
+  config.nowSeconds = [&]() -> uint64_t {
+    ++clockCalls;
+    throw std::runtime_error("permanent absence issuer sampled wall clock");
+  };
+  for (const auto &allocation : run.access.targets) {
+    const auto expected = allocation.endpoint().controlEndpoint();
+    auto found = components_->targetMap.getByTargetId(expected.targetId);
+    ASSERT_OK(found);
+    auto actual = (*found)->storageTarget->gcLocalTarget(storageNode_);
+    ASSERT_OK(actual);
+    ASSERT_EQ(actual->endpoint.nodeId, expected.nodeId);
+    ASSERT_EQ(actual->endpoint.chainId, expected.chainId);
+    ASSERT_EQ(actual->endpoint.targetId, expected.targetId);
+    ASSERT_EQ(actual->endpoint.engineUuid, expected.engineUuid);
+    ASSERT_EQ(actual->endpoint.targetIncarnation, expected.targetIncarnation);
+    config.targets.push_back(*actual);
+  }
+  ASSERT_EQ(config.targets.size(), 12u);
+  const auto object = run.run.intent.object;
+  const auto identity = run.access.targets[0].fragment.identity;
+  const auto claimId = Uuid::random();
+  auto claimKey = ec_tree_detail::allocationKey(kv::KeyPrefix::EcGcClaim, identity);
+  auto completionKey = ec_tree_detail::allocationKey(kv::KeyPrefix::EcGcAbsentCompletion, identity);
+  ASSERT_OK(claimKey);
+  ASSERT_OK(completionKey);
+  auto original = EcGcAbsentCoordinator::create(config, kv_, controlKey, gcKey, transport);
+  ASSERT_OK(original);
+  auto pending = kv_->createReadWriteTransaction();
+  ASSERT_TRUE(pending);
+  auto claim = blockingWait(EcTreeGcCatalog::claim(*pending, object, identity, claimId, *controlKey));
+  ASSERT_OK(claim);
+  ASSERT_ERROR(blockingWait((*original)->confirm(object, identity, claimId, control())), StatusCode::kTokenStale);
+  EXPECT_EQ(transport->confirms, 0u);
+  EXPECT_EQ(transport->queries, 0u);
+  EXPECT_EQ(clockCalls.load(), 0u);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 0u);
+    EXPECT_EQ(controlFault_.actualAbsentQueries, 0u);
+  }
+  ASSERT_OK(blockingWait(pending->commit()));
+  pending.reset();
+  original->reset();
+  const auto originalClaimBytes = serde::serialize(*claim);
+  for (const auto fault : {TransactionCode::kConflict, TransactionCode::kMaybeCommitted}) {
+    for (const auto action : {storage::EcGcAbsentAction::ConfirmAbsent, storage::EcGcAbsentAction::QueryAbsent}) {
+      SCOPED_TRACE(fault);
+      SCOPED_TRACE(static_cast<unsigned>(action));
+      auto faultEngine = std::make_shared<AbsentClosureReadCommitEngine>(*kv_, *claimKey, originalClaimBytes, fault);
+      auto isolated = EcGcAbsentCoordinator::create(config, faultEngine, controlKey, gcKey, transport);
+      ASSERT_OK(isolated);
+      auto rejected = blockingWait(action == storage::EcGcAbsentAction::ConfirmAbsent
+          ? (*isolated)->confirm(object, identity, claimId, control())
+          : (*isolated)->query(object, identity, claimId, control()));
+      ASSERT_ERROR(rejected, fault);
+      EXPECT_EQ(faultEngine->transactions, 1u);
+      EXPECT_GT(faultEngine->matchingReads, 0u);
+      EXPECT_EQ(faultEngine->commits, 1u);
+      EXPECT_EQ(faultEngine->actualCommits, fault == TransactionCode::kMaybeCommitted ? 1u : 0u);
+      EXPECT_EQ(faultEngine->rejectedWrites, 0u);
+      EXPECT_EQ(transport->confirms, 0u);
+      EXPECT_EQ(transport->queries, 0u);
+      EXPECT_EQ(clockCalls.load(), 0u);
+      {
+        std::lock_guard lock(controlFault_.mutex);
+        EXPECT_EQ(controlFault_.actualAbsentConfirms, 0u);
+        EXPECT_EQ(controlFault_.actualAbsentQueries, 0u);
+      }
+      auto tx = kv_->createReadWriteTransaction();
+      auto saved = blockingWait(tx->get(*completionKey));
+      auto unchanged = blockingWait(tx->get(*claimKey));
+      ASSERT_OK(saved);
+      ASSERT_FALSE(*saved);
+      ASSERT_OK(unchanged);
+      ASSERT_TRUE(*unchanged);
+      EXPECT_EQ(**unchanged, originalClaimBytes);
+    }
+  }
+  auto recovered = EcGcAbsentCoordinator::create(config, kv_, controlKey, gcKey, transport);
+  ASSERT_OK(recovered);
+  auto completed = blockingWait((*recovered)->confirm(object, identity, claimId, control()));
+  ASSERT_OK(completed);
+  ASSERT_EQ(completed->request.claims.version, storage::kEcGcAbsentCertificateVersion);
+  ASSERT_EQ(completed->ack.claims.version, storage::kEcGcAbsentCertificateVersion);
+  EXPECT_EQ(completed->request.claims.issuedAtSeconds, 0u);
+  EXPECT_EQ(completed->request.claims.expiresAtSeconds, 0u);
+  EXPECT_EQ(completed->ack.claims.observedAtSeconds, 0u);
+  ASSERT_OK(storage::ec_gc_absent_detail::Codec::verifyAck(*gcKey, completed->ack, completed->request));
+  auto tx = kv_->createReadWriteTransaction();
+  auto saved = blockingWait(EcGcAbsentCompletionCatalog::get(
+      *tx, object, identity, claimId, *controlKey, *gcKey, gcAuthority(), authority_));
+  ASSERT_OK(saved);
+  ASSERT_TRUE(*saved);
+  EXPECT_EQ(serde::serialize(**saved), serde::serialize(*completed));
+  EXPECT_EQ(transport->confirms, 1u);
+  EXPECT_EQ(transport->queries, 0u);
+  EXPECT_EQ(clockCalls.load(), 0u);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    EXPECT_EQ(controlFault_.actualAbsentConfirms, 1u);
+    EXPECT_EQ(controlFault_.actualAbsentQueries, 0u);
+  }
+  RecordProperty("admission_faults", "exact committed G2 claim read; read-only Conflict injected before commit; MaybeCommitted after actual FDB read-only commit; both Confirm and Query remain undispatched");
+  RecordProperty("recovery", "new real coordinator confirms one absent fragment and commits its v2 zero-time receipt; independent G/C keys and 12 actual target instances");
+}
+
 TEST_F(TestEcFileNativeAbsent, MixedBoundCandidatesRequireDistinctCollectedOrAbsentFacts) {
   constexpr uint16_t present = (1u << 0) | (1u << 3) | (1u << 7) | (1u << 11);
   CandidateRun run;
@@ -195,6 +410,23 @@ TEST_F(TestEcFileNativeAbsent, MixedBoundCandidatesRequireDistinctCollectedOrAbs
     ASSERT_OK(fresh);
     EXPECT_NE(bool(*old), bool(*fresh));
     EXPECT_EQ(bool(*old), bool(present & (uint16_t{1} << n)));
+    if (*old) {
+      EcGcCompletion completion;
+      ASSERT_TRUE(serde::deserialize(completion, **old));
+      EXPECT_EQ(completion.request.claims.version, storage::kEcGcControlCertificateVersion);
+      EXPECT_EQ(completion.ack.claims.version, storage::kEcGcControlCertificateVersion);
+      EXPECT_EQ(completion.request.claims.issuedAtSeconds, 0);
+      EXPECT_EQ(completion.request.claims.expiresAtSeconds, 0);
+      EXPECT_EQ(completion.ack.claims.observedAtSeconds, 0);
+    } else {
+      EcGcAbsentCompletion completion;
+      ASSERT_TRUE(serde::deserialize(completion, **fresh));
+      EXPECT_EQ(completion.request.claims.version, storage::kEcGcAbsentCertificateVersion);
+      EXPECT_EQ(completion.ack.claims.version, storage::kEcGcAbsentCertificateVersion);
+      EXPECT_EQ(completion.request.claims.issuedAtSeconds, 0);
+      EXPECT_EQ(completion.request.claims.expiresAtSeconds, 0);
+      EXPECT_EQ(completion.ack.claims.observedAtSeconds, 0);
+    }
   }
   EXPECT_EQ(absent, 8);
   EXPECT_EQ(collected, 4);
@@ -207,6 +439,8 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
   CandidateRun run;
   ASSERT_NO_FATAL_FAILURE(prepareCandidates(run, 0, "lost-absence-reply"));
   ASSERT_NO_FATAL_FAILURE(closeCandidates(run));
+  metaConfig_.set_ec_gc_legacy_timing(true);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
   const auto claim = Uuid::random();
   auto confirm = adminRequest<ConfirmEcFragmentAbsentReq>(run, 0, claim);
   auto query = adminRequest<QueryEcFragmentAbsentReq>(run, 0, claim);
@@ -227,6 +461,7 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
     ASSERT_TRUE(controlFault_.observedAbsent);
     acknowledged = *controlFault_.observedAbsent;
   }
+  ASSERT_EQ(acknowledged.claims.version, storage::kEcGcAbsentProtocol);
   auto key = ec_tree_detail::allocationKey(kv::KeyPrefix::EcGcAbsentCompletion, confirm.identity);
   ASSERT_OK(key);
   {
@@ -237,6 +472,8 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
   }
   ASSERT_NO_FATAL_FAILURE(reopenStorageKeepingMeta());
   ASSERT_NO_FATAL_FAILURE(lateBeginIsClosed(run, 0));
+  metaConfig_.set_ec_gc_legacy_timing(false);
+  ASSERT_NO_FATAL_FAILURE(restartCoordinator());
   auto recovered = blockingWait(metaClient_->queryEcFragmentAbsent(query));
   ASSERT_OK(recovered);
   ASSERT_OK(recovered->valid());
@@ -253,6 +490,8 @@ TEST_F(TestEcFileNativeAbsent, LostAbsentReplyReopensAndQueryRecordsTheOriginalF
   auto saved = blockingWait(ec_tree_detail::load<EcGcAbsentCompletion>(*tx, *key));
   ASSERT_OK(saved);
   ASSERT_TRUE(*saved);
+  EXPECT_EQ((**saved).request.claims.version, storage::kEcGcAbsentCertificateVersion);
+  EXPECT_EQ((**saved).ack.claims.version, storage::kEcGcAbsentCertificateVersion);
   EXPECT_EQ((**saved).request.claims.action, storage::EcGcAbsentAction::QueryAbsent);
   EXPECT_EQ((**saved).request.claims.authority, gcAuthority());
   ASSERT_TRUE((**saved).request.claims.closure.scopeRequest);

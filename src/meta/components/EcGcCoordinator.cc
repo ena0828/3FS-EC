@@ -70,7 +70,9 @@ Result<std::unique_ptr<EcGcCoordinator>> EcGcCoordinator::create(Config config,
                                                                  std::shared_ptr<EcGcTransport> transport) {
   if (!engine || !key || !transport || config.authority.is_nil() || !config.requestTtlSeconds ||
       config.requestTtlSeconds > storage::kEcGcMaxTtlSeconds || !config.maxConcurrent || config.maxConcurrent > 64 ||
-      config.targets.empty() || config.targets.size() > 1024)
+      config.targets.empty() || config.targets.size() > 1024 ||
+      (config.authorization != EcGcAuthorization::Certificate &&
+       config.authorization != EcGcAuthorization::LegacyTimed))
     return makeError(StatusCode::kInvalidConfig, "invalid internal GC coordinator configuration");
   for (size_t i = 0; i < config.targets.size(); ++i) {
     const auto &target = config.targets[i];
@@ -157,16 +159,18 @@ CoTryTask<EcGcCompletion> EcGcCoordinator::executeOwned(std::shared_ptr<State> s
     if (target == state->config.targets.end())
       co_return makeError(StatusCode::kNotImplemented, "exact claimed instance is not configured for GC");
     CO_RETURN_ON_ERROR(ready(control));
-    const auto now = state->config.nowSeconds();
-    if (now > std::numeric_limits<uint64_t>::max() - state->config.requestTtlSeconds)
+    const bool legacy = state->config.authorization == EcGcAuthorization::LegacyTimed;
+    const auto now = legacy ? state->config.nowSeconds() : uint64_t{0};
+    if (legacy && now > std::numeric_limits<uint64_t>::max() - state->config.requestTtlSeconds)
       co_return makeError(StatusCode::kInvalidArg, "GC request time overflows");
     storage::EcGcRequestClaims claims;
+    claims.version = legacy ? storage::kEcGcControlVersion : storage::kEcGcControlCertificateVersion;
     claims.action = action;
     claims.keyId = state->key->keyId();
     claims.authority = state->config.authority;
     claims.nonce = Uuid::random();
     claims.issuedAtSeconds = now;
-    claims.expiresAtSeconds = now + state->config.requestTtlSeconds;
+    claims.expiresAtSeconds = legacy ? now + state->config.requestTtlSeconds : 0;
     claims.certificate = certificate;
     // Only this friend may reach RequestSigner. Its input came from a new
     // committed DB read, not a caller-supplied certificate or receipt.

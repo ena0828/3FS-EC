@@ -171,9 +171,10 @@ CoTryTask<EcGcAck> EcGcExecutor::execute(EcGcAction action,
   auto verify = [&](uint64_t sampled) {
     return ec_gc_control_detail::Codec::verifyRequest(*key_, request, authority_, action, *local, sampled);
   };
-  auto now = clock_();
+  const bool permanent = request.claims.version == kEcGcControlCertificateVersion;
+  auto now = permanent ? uint64_t{0} : clock_();
   const auto issued = request.claims.issuedAtSeconds;
-  const bool deferred = ecIssuedNextSecond(issued, now);
+  const bool deferred = !permanent && ecIssuedNextSecond(issued, now);
   if (deferred) {
     // Meta signs this operation separately from discovery. Only a valid
     // prospective request may use this slot to wait, never to dispatch.
@@ -214,8 +215,10 @@ CoTryTask<EcGcAck> EcGcExecutor::execute(EcGcAction action,
 
 Result<EcGcAck> EcGcExecutor::process(const Job &job) {
   CHECK_RESULT(local, job.target->gcLocalTarget(node_));
+  const bool permanent = job.request.claims.version == kEcGcControlCertificateVersion;
   CHECK_RESULT(verified,
-               ec_gc_control_detail::Codec::verifyRequest(*key_, job.request, authority_, job.action, local, clock_()));
+               ec_gc_control_detail::Codec::verifyRequest(
+                   *key_, job.request, authority_, job.action, local, permanent ? uint64_t{0} : clock_()));
   // No independent key, allocator position, bool "authorized", or synthetic
   // receipt crosses this boundary. Query selects the dedicated WAL-confirming
   // Rust query; it cannot execute Collect as a fallback when a ledger is absent.
@@ -226,15 +229,16 @@ Result<EcGcAck> EcGcExecutor::process(const Job &job) {
   if (!receipt) return makeError(std::move(receipt.error()));
   auto after = job.target->gcLocalTarget(node_);
   if (!after) return unknown();
-  // signConfirmed repeats auth/expiry/actual-instance checks. Anything failing
-  // after the durable operation, including clock/sign allocation, is unknown.
+  // Repeat authentication and actual-instance checks, and expiry for v1.
+  // Permanent certificates never sample the wall clock, including here after
+  // mutation. Any failure after the durable operation remains unknown.
   return ec_gc_control_detail::AckSigner::sign(*key_,
                                                verified,
                                                std::move(receipt),
                                                *after,
                                                authority_,
                                                bootNonce_,
-                                               clock_());
+                                               permanent ? uint64_t{0} : clock_());
 }
 
 void EcGcExecutor::run() noexcept {

@@ -170,14 +170,15 @@ class TestEcGcExecutor : public ::testing::Test {
     }
     ASSERT_OK(target->executeEcStage(op(EcStageOperation::Seal)));
   }
-  EcGcRequestClaims claims(EcGcAction action) const {
+  EcGcRequestClaims claims(EcGcAction action, uint16_t version = kEcGcControlVersion) const {
     EcGcRequestClaims claims;
+    claims.version = version;
     claims.action = action;
     claims.keyId = keyId;
     claims.authority = authority;
     claims.nonce = Uuid::random();
-    claims.issuedAtSeconds = 1000;
-    claims.expiresAtSeconds = 1100;
+    claims.issuedAtSeconds = version == kEcGcControlCertificateVersion ? 0 : 1000;
+    claims.expiresAtSeconds = version == kEcGcControlCertificateVersion ? 0 : 1100;
     auto &c = claims.certificate;
     c.claimId = claimId;
     c.objectInode = 9;
@@ -241,6 +242,177 @@ class TestEcGcExecutor : public ::testing::Test {
 };
 
 #include "EcGcAbsentExecutorTests.inc"
+
+TEST_F(TestEcGcExecutor, PermanentAndLegacyRequestsShareG1G2LedgersAcrossColdReopen) {
+  std::atomic<unsigned> samples{0};
+  auto forbiddenClock = [&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent GC sampled wall clock");
+  };
+  for (const auto firstVersion : {kEcGcControlVersion, kEcGcControlCertificateVersion}) {
+    for (const auto tree : {false, true}) {
+      SCOPED_TRACE(firstVersion);
+      SCOPED_TRACE(tree);
+      request.identity.allocation = Uuid::random();
+      request.operationId = Uuid::random();
+      claimId = Uuid::random();
+      auto integrity = computeEcIntegrity(request.identity, data);
+      ASSERT_OK(integrity);
+      request.integrity = *integrity;
+      ASSERT_NO_FATAL_FAILURE(seal());
+      ASSERT_GT(used(), 0u);
+      const auto make = [&](EcGcAction action, uint16_t version) {
+        auto c = claims(action, version);
+        if (tree) {
+          c.certificate.version = 2;
+          c.certificate.metaMode = 4;
+          c.certificate.catalogVersion = c.certificate.enrollmentVersion = c.certificate.gcProtocol = 2;
+        }
+        return sign(c);
+      };
+      samples = 0;
+      if (firstVersion == kEcGcControlCertificateVersion) {
+        ASSERT_NO_FATAL_FAILURE(start(forbiddenClock));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(start([&] { ++samples; return uint64_t{1000}; }));
+      }
+      const auto collect = make(EcGcAction::Collect, firstVersion);
+      auto first = run(EcGcAction::Collect, collect);
+      ASSERT_OK(first);
+      ASSERT_OK(Codec::verifyAck(*key, *first, collect));
+      EXPECT_EQ(first->claims.version, firstVersion);
+      EXPECT_EQ(first->claims.observedAtSeconds, firstVersion == kEcGcControlCertificateVersion ? 0u : 1000u);
+      EXPECT_EQ(samples.load(), firstVersion == kEcGcControlCertificateVersion ? 0u : 3u);
+      EXPECT_EQ(used(), 0u);
+      ASSERT_OK(executor->stopAndJoin());
+      executor.reset();
+      target.reset();
+      engine.reset();
+      ASSERT_NO_FATAL_FAILURE(open(false));
+      const auto secondVersion = firstVersion == kEcGcControlVersion
+                                     ? kEcGcControlCertificateVersion : kEcGcControlVersion;
+      samples = 0;
+      if (secondVersion == kEcGcControlCertificateVersion) {
+        ASSERT_NO_FATAL_FAILURE(start(forbiddenClock));
+      } else {
+        ASSERT_NO_FATAL_FAILURE(start([&] { ++samples; return uint64_t{1000}; }));
+      }
+      const auto query = make(EcGcAction::Query, secondVersion);
+      auto reopened = run(EcGcAction::Query, query);
+      ASSERT_OK(reopened);
+      ASSERT_OK(Codec::verifyAck(*key, *reopened, query));
+      EXPECT_EQ(reopened->claims.version, secondVersion);
+      EXPECT_EQ(reopened->claims.ledgerSha256, first->claims.ledgerSha256);
+      EXPECT_EQ(reopened->claims.claimDigest, first->claims.claimDigest);
+      EXPECT_EQ(reopened->claims.terminalRevision, first->claims.terminalRevision);
+      EXPECT_NE(reopened->claims.bootNonce, first->claims.bootNonce);
+      const auto repeated = make(EcGcAction::Collect, secondVersion);
+      auto reconfirmed = run(EcGcAction::Collect, repeated);
+      ASSERT_OK(reconfirmed);
+      ASSERT_OK(Codec::verifyAck(*key, *reconfirmed, repeated));
+      EXPECT_EQ(reconfirmed->claims.ledgerSha256, first->claims.ledgerSha256);
+      EXPECT_EQ(reconfirmed->claims.terminalRevision, first->claims.terminalRevision);
+      EXPECT_EQ(samples.load(), secondVersion == kEcGcControlCertificateVersion ? 0u : 6u);
+      EXPECT_EQ(used(), 0u);
+    }
+  }
+}
+
+TEST_F(TestEcGcExecutor, PermanentRequestRetainsMissingIdentityAndReadOnlyChecksWithoutClock) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  const auto before = used();
+  std::atomic<unsigned> samples{0};
+  bool readOnly = true;
+  ASSERT_NO_FATAL_FAILURE(start([&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent GC sampled wall clock");
+  }, [&] { return readOnly; }));
+  const auto collect = sign(claims(EcGcAction::Collect, kEcGcControlCertificateVersion));
+  const auto query = sign(claims(EcGcAction::Query, kEcGcControlCertificateVersion));
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StatusCode::kReadOnlyMode);
+  ASSERT_ERROR(run(EcGcAction::Query, query), StorageCode::kChunkMetadataNotFound);
+  readOnly = false;
+  for (const auto field : {0, 1, 2, 3}) {
+    auto changed = collect.claims;
+    if (field == 0) changed.certificate.endpoint.engineUuid = Uuid::random();
+    if (field == 1) changed.certificate.endpoint.targetIncarnation = Uuid::random();
+    if (field == 2) changed.certificate.writerClient = Uuid::random();
+    if (field == 3) changed.certificate.fragmentOperation = Uuid::random();
+    EXPECT_FALSE(run(EcGcAction::Collect, sign(changed)));
+    EXPECT_EQ(used(), before);
+  }
+  auto malformed = collect;
+  malformed.claims.issuedAtSeconds = 1;
+  EXPECT_FALSE(run(EcGcAction::Collect, malformed));
+  ASSERT_OK(target->executeEcStage(op(EcStageOperation::ReadBlock)));
+  auto collected = run(EcGcAction::Collect, collect);
+  ASSERT_OK(collected);
+  readOnly = true;
+  auto observed = run(EcGcAction::Query, query);
+  ASSERT_OK(observed);
+  ASSERT_OK(Codec::verifyAck(*key, *observed, query));
+  EXPECT_EQ(observed->claims.ledgerSha256, collected->claims.ledgerSha256);
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StatusCode::kReadOnlyMode);
+  EXPECT_EQ(used(), 0u);
+  EXPECT_EQ(samples.load(), 0u);
+  EXPECT_EQ(executor->activeRequests(), 0u);
+}
+
+TEST_F(TestEcGcExecutor, PermanentQueueRetainsCancellationOwnershipAndHotReadOnlyCheck) {
+  ASSERT_NO_FATAL_FAILURE(seal());
+  const auto before = used();
+  ClockBarrier barrier;
+  std::atomic<unsigned> samples{0};
+  std::atomic<bool> readOnly{false};
+  ASSERT_NO_FATAL_FAILURE(start([&]() -> uint64_t {
+    ++samples;
+    throw std::runtime_error("permanent GC sampled wall clock");
+  }, [&] {
+    barrier.clock();  // Only the real worker blocks; this is the policy hook.
+    return readOnly.load();
+  }));
+  const auto collect = sign(claims(EcGcAction::Collect, kEcGcControlCertificateVersion));
+  std::weak_ptr<StorageTarget> weakTarget = target;
+  std::weak_ptr<EcStagingEngine> weakEngine = engine;
+  folly::CancellationSource cancellation;
+  std::vector<std::future<Result<EcGcAck>>> pending;
+  auto release = folly::makeGuard([&] { barrier.release(); });
+  for (size_t i = 0; i != EcGcExecutor::kCapacity; ++i) {
+    pending.push_back(std::async(std::launch::async, [&, owned = std::shared_ptr<StorageTarget>(target)]() mutable {
+      gcTestCaller = true;
+      return folly::coro::blockingWait(folly::coro::co_withCancellation(
+          cancellation.getToken(), executor->execute(EcGcAction::Collect, collect, std::move(owned))));
+    }));
+  }
+  ASSERT_EQ(barrier.entered.get_future().wait_for(5s), std::future_status::ready);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (executor->activeRequests() != EcGcExecutor::kCapacity && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  ASSERT_EQ(executor->activeRequests(), EcGcExecutor::kCapacity);
+  ASSERT_ERROR(run(EcGcAction::Collect, collect), StorageClientCode::kResourceBusy);
+  target.reset();
+  engine.reset();
+  EXPECT_FALSE(weakTarget.expired());
+  EXPECT_FALSE(weakEngine.expired());
+  cancellation.requestCancellation();
+  EXPECT_EQ(pending.front().wait_for(20ms), std::future_status::timeout);
+  auto stopping = std::async(std::launch::async, [&] { return executor->stopAndJoin(); });
+  // This guard precedes stopping's destructor even on an assertion failure.
+  auto releaseForStop = folly::makeGuard([&] { barrier.release(); });
+  EXPECT_EQ(stopping.wait_for(20ms), std::future_status::timeout);
+  readOnly = true;
+  barrier.release();
+  for (auto &future : pending) ASSERT_ERROR(future.get(), StatusCode::kReadOnlyMode);
+  ASSERT_OK(stopping.get());
+  EXPECT_EQ(executor->activeRequests(), 0u);
+  EXPECT_EQ(samples.load(), 0u);
+  EXPECT_TRUE(weakTarget.expired());
+  EXPECT_TRUE(weakEngine.expired());
+  executor.reset();
+  ASSERT_NO_FATAL_FAILURE(open(false));
+  EXPECT_EQ(used(), before);
+  ASSERT_OK(target->executeEcStage(op(EcStageOperation::ReadBlock)));
+}
 
 TEST_F(TestEcGcExecutor, AdjacentSecondCollectAndQueryUseOriginalLedger) {
   ASSERT_NO_FATAL_FAILURE(seal());
