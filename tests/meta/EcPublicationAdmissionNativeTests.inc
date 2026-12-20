@@ -389,7 +389,7 @@ class RmwClosingCommitEngine final : public kv::IKVEngine {
           before.state != EcFileExecutionState::Bound || before.drain ||
           record.version != kEcFileMutationVersion || record.state != EcFileExecutionState::Closing ||
           !record.drain || !record.drain->verifiedManifest ||
-          !serde::equals(record.child, before.child) || record.ownerKind != before.ownerKind ||
+          !ec_v2_lifecycle::same(record.child, before.child) || record.ownerKind != before.ownerKind ||
           record.planDigest != before.planDigest || record.contentSha256 != before.contentSha256 ||
           !ec_v2_lifecycle::same(record.allocations, before.allocations) ||
           !ec_v2_lifecycle::same(record.candidates, before.candidates)) {
@@ -400,7 +400,7 @@ class RmwClosingCommitEngine final : public kv::IKVEngine {
       if (!ec_v2_lifecycle::drainValid(drain) || drain.state != EcV2DrainState::Closing ||
           drain.identity.object != before.child.intent.object || drain.identity.scopeId != before.child.intent.child ||
           drain.identity.kind != storage::EcGrantScope::WriteOperation ||
-          !serde::equals(drain.identity.owner, before.child.owner) ||
+          !ec_v2_lifecycle::same(drain.identity.owner, before.child.owner) ||
           drain.identity.endpoints.count != 12 || drain.verifiedContentSha256 != before.contentSha256 ||
           std::any_of(drain.observations.begin(), drain.observations.end(), [](const auto &ack) { return bool(ack); }) ||
           std::any_of(drain.retirements.begin(), drain.retirements.end(), [](const auto &ref) { return bool(ref); })) {
@@ -513,7 +513,7 @@ TEST_F(TestEcPublicationAdmission, CertificatePublicationDoesNotRevokeAcrossAnUn
     ASSERT_OK(stopped);
     ASSERT_EQ(stopped->record.state, committed ? EcFileExecutionState::Closing : EcFileExecutionState::Bound);
     ASSERT_EQ(stopped->record.drain.has_value(), committed);
-    if (committed) ASSERT_TRUE(serde::equals(*stopped->record.drain, *cutEngine->closing));
+    if (committed) ASSERT_TRUE(ec_v2_lifecycle::same(*stopped->record.drain, *cutEngine->closing));
     auto unchanged = blockingWait(metaClient_->openEcFileSession(open));
     ASSERT_OK(unchanged);
     ASSERT_EQ(unchanged->root.sequence, created->root.sequence);
@@ -532,7 +532,7 @@ TEST_F(TestEcPublicationAdmission, CertificatePublicationDoesNotRevokeAcrossAnUn
     ASSERT_EQ(drained->record.state, EcFileExecutionState::Drained);
     ASSERT_TRUE(drained->record.drain);
     const auto &d = *drained->record.drain;
-    if (committed) ASSERT_TRUE(serde::equals(d.identity, cutEngine->closing->identity));
+    if (committed) ASSERT_TRUE(ec_v2_lifecycle::same(d.identity, cutEngine->closing->identity));
     for (size_t i = 0; i != d.identity.endpoints.count; ++i) {
       ASSERT_TRUE(d.observations[i]);
       const auto &ack = *d.observations[i];
@@ -546,7 +546,7 @@ TEST_F(TestEcPublicationAdmission, CertificatePublicationDoesNotRevokeAcrossAnUn
     ASSERT_OK(published);
     ASSERT_EQ(published->record.state, EcFileExecutionState::Published);
     ASSERT_TRUE(published->record.drain);
-    ASSERT_TRUE(serde::equals(published->record.drain->identity, d.identity));
+    ASSERT_TRUE(ec_v2_lifecycle::same(published->record.drain->identity, d.identity));
     publish.action = EcFileAdvanceAction::CleanupChild;
     publish.outputRevocation = Uuid::random();
     publish.sourceRevocation = Uuid::random();
