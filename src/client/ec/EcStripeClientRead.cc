@@ -378,12 +378,8 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
       CO_RETURN_ON_ERROR(result);
       receiver = std::move(*result);
     }
-    CO_RETURN_ON_ERROR(meta::validateEcReceiverReadDescriptor(receiver->descriptor));
-    if (!receiver->maxLifetimeMicros || receiver->maxLifetimeMicros > storage::kEcReceiverReadMaxLifetimeMicros ||
-        receiver->descriptor.origin != (state->externalRange ? storage::EcReadOrigin::TreeRange
-                                                            : storage::EcReadOrigin::FlatPin) ||
-        std::any_of(receiver->grants.begin(), receiver->grants.end(), [](const auto &grant) { return grant.has_value(); }))
-      co_return makeError(StatusCode::kDataCorruption, "Describe returned authority or an invalid receiver policy");
+    CO_RETURN_ON_ERROR(core->validateReceiverDescription(*receiver, state->pin,
+        state->externalRange ? storage::EcReadOrigin::TreeRange : storage::EcReadOrigin::FlatPin));
     fixed = receiver->descriptor;
   } else {
     if (state->externalRange) {
@@ -403,12 +399,11 @@ CoTryTask<EcStripeReadOutput> readReady(std::shared_ptr<EcStripeClientCore> core
     fixed.manifest = legacy->manifest;
     fixed.snapshot = legacy->snapshot;
     fixed.contentSha256 = legacy->contentSha256;
-  }
-  CO_RETURN_ON_ERROR(core->validOwner(fixed.snapshot.owner));
-  if (fixed.manifest.object != state->pin.object || fixed.manifest.stripe != state->pin.stripe ||
-      fixed.snapshot.pin != state->pin.pin || !fixed.manifest.logicalLength ||
-      fixed.manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10) {
-    co_return makeError(StatusCode::kDataCorruption, "Acquire differs from fixed read pin or bounded stripe shape");
+    CO_RETURN_ON_ERROR(core->validOwner(fixed.snapshot.owner));
+    if (fixed.manifest.object != state->pin.object || fixed.manifest.stripe != state->pin.stripe ||
+        fixed.snapshot.pin != state->pin.pin || !fixed.manifest.logicalLength ||
+        fixed.manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10)
+      co_return makeError(StatusCode::kDataCorruption, "Acquire differs from fixed read pin or bounded stripe shape");
   }
   if (state->range && !state->externalRange) {
     const auto &rangeFixed = state->range->flat;

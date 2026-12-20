@@ -594,9 +594,32 @@ CoTask<EcStripeMutationOutcome> EcStripeClientCore::repairOwned(EcStripeRepair i
     acquire.stripe = input.baseRead.stripe;
     acquire.pin = input.baseRead.pin;
     if (auto activeNow = active(control); !activeNow) co_return fail(activeNow.error());
+    // Repair needs the fixed base description, not twelve ordinary read
+    // capabilities. Its ten source rights are issued with the repair plan.
+    // Keep the caller's original pin/request IDs across a lost Describe reply.
+    const auto acquireBase = [&]() -> CoTryTask<meta::EcReceiverReadDescriptor> {
+      if (control.receiverRead) {
+        meta::AcquireEcReadBoundV2Req describe;
+        static_cast<meta::AcquireEcReadReq &>(describe) = acquire;
+        describe.phase = meta::EcReceiverReadPhase::Describe;
+        storage::client::EcRequestControl options{control.deadline, control.cancellation, control.transport};
+        auto result = co_await meta->acquireEcReadBoundV2(std::move(describe), options);
+        CO_RETURN_ON_ERROR(result);
+        CO_RETURN_ON_ERROR(validateReceiverDescription(*result, input.baseRead, storage::EcReadOrigin::FlatPin));
+        co_return std::move(result->descriptor);
+      }
+      // The old protocol remains an explicit caller-selected comparison path.
+      auto result = co_await meta->acquireEcReadV2(std::move(acquire));
+      CO_RETURN_ON_ERROR(result);
+      meta::EcReceiverReadDescriptor description;
+      description.manifest = std::move(result->manifest);
+      description.snapshot = std::move(result->snapshot);
+      description.contentSha256 = result->contentSha256;
+      co_return description;
+    };
     EcRepairObservation::Scope acquired(metrics, EcRepairPoint::Prepare);
     acquired.noteInvocation();
-    auto base = co_await meta->acquireEcReadV2(std::move(acquire));
+    auto base = co_await acquireBase();
     if (base) acquired.success();
     acquired.finish();
     if (!base) co_return fail(base.error());

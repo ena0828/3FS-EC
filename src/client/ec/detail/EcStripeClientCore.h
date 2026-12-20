@@ -73,6 +73,8 @@ struct EcStripeClientCore : std::enable_shared_from_this<EcStripeClientCore> {
                                                 RouteUse);
   Result<storage::VersionedChainId> route(const storage::EcScopeEndpoint &) const;
   Result<Void> validOwner(const meta::EcOwner &) const;
+  Result<Void> validateReceiverDescription(const meta::AcquireEcReadBoundV2Rsp &,
+                                          const EcStripePinIds &, storage::EcReadOrigin) const;
   Result<Void> validPin(const EcStripePinIds &) const;
   Result<Void> validIds(const EcStripeMutationIds &) const;
   void request(meta::ReqBase &base, const Uuid &requestId) const;

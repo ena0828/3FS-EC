@@ -4,6 +4,7 @@
 
 #include "client/mgmtd/EcStorageRoute.h"
 #include "fbs/meta/EcRequestDigest.h"
+#include "storage/ec_codec/EcCodec.h"
 
 namespace hf3fs::client::ec::detail {
 Result<Void> EcStripeClientCore::validControl(const EcStripeControl &control) const {
@@ -23,6 +24,21 @@ Result<Void> EcStripeClientCore::active(const EcStripeControl &control) const {
 Result<Void> EcStripeClientCore::validOwner(const meta::EcOwner &value) const {
   if (value.uid != owner.uid || value.client != owner.client)
     return makeError(StatusCode::kInvalidArg, "EC response owner differs from authenticated UID and fixed namespace");
+  return Void{};
+}
+Result<Void> EcStripeClientCore::validateReceiverDescription(const meta::AcquireEcReadBoundV2Rsp &response,
+                                                            const EcStripePinIds &pin,
+                                                            storage::EcReadOrigin origin) const {
+  const auto &fixed = response.descriptor;
+  RETURN_ON_ERROR(meta::validateEcReceiverReadDescriptor(fixed));
+  if (!response.maxLifetimeMicros || response.maxLifetimeMicros > storage::kEcReceiverReadMaxLifetimeMicros ||
+      fixed.origin != origin ||
+      std::any_of(response.grants.begin(), response.grants.end(), [](const auto &grant) { return grant.has_value(); }))
+    return makeError(StatusCode::kDataCorruption, "Describe returned authority or an invalid receiver policy");
+  RETURN_ON_ERROR(validOwner(fixed.snapshot.owner));
+  if (fixed.manifest.object != pin.object || fixed.manifest.stripe != pin.stripe || fixed.snapshot.pin != pin.pin ||
+      !fixed.manifest.logicalLength || fixed.manifest.logicalLength > uint64_t(storage::EcCodec::kMaxShardBytes) * 10)
+    return makeError(StatusCode::kDataCorruption, "Describe differs from fixed read pin or bounded stripe shape");
   return Void{};
 }
 Result<Void> EcStripeClientCore::validPin(const EcStripePinIds &value) const {

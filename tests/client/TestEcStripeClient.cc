@@ -3,12 +3,14 @@
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/coro/BlockingWait.h>
 #include <folly/experimental/coro/Collect.h>
+#include <functional>
 #include <gtest/gtest.h>
 #include <thread>
 
 #include "client/ec/detail/EcStripeClientCore.h"
 #include "client/ec/detail/EcStripeReadAssembly.h"
 #include "client/storage/StorageClientInMem.h"
+#include "fbs/meta/EcRequestDigest.h"
 #include "tests/FakeMgmtdClient.h"
 #include "tests/GtestHelpers.h"
 
@@ -848,5 +850,7 @@ TEST_F(TestEcStripeFragmentRecovery, InvalidPositiveSealReplyCannotProveNoMutati
             std::string_view::npos);
   EXPECT_EQ(storage_->calls, (std::vector<std::string>{"begin", "append", "seal"}));
 }
+#include "EcStripeRepairDescriptionTests.inc"
+
 }  // namespace
 }  // namespace hf3fs::client::ec::test
