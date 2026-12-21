@@ -15,7 +15,7 @@ import sys
 import uuid
 
 
-FILE_DRIVER_SHA = "48dbfa57316c3e44dd0e748f7ff748dd9fe9186ed6f9bf2754d80e2eba93f2ec"
+FILE_DRIVER_SHA = "c65a514ce9dcf35ab94fc26c67f927357a7221515d2994c1b850459c32945a7c"
 PROFILE = "native-gc-local-14-storage-14-targets"
 BUNDLE_SCRIPTS = {
     "native_managed_domain.py": "b23e2319dacfa40469f5e9cdb0592df2c38ee958e575b983dfa47a765a75883b",

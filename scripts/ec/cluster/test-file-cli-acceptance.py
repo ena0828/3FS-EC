@@ -232,6 +232,108 @@ class FileCliAcceptanceTests(unittest.TestCase):
             a.truncate('cut', a.runs / 'session', 101)
         self.assertEqual(len(transport.actions), 2)
 
+    def full_case(self, strategy='pipeline', count=1):
+        # Model two already validated, released snapshot exports. The second
+        # stripe and the logical contents must survive the entire repair.
+        session = dict(client_namespace='client', session='session', inode_decimal='9', incarnation='file')
+        before = dict(cluster='cluster', owner={'client_namespace': 'client'},
+                      root=dict(node='old-root', sequence_decimal='3', epoch_decimal='2'),
+                      revisions=[dict(stripe_decimal=str(stripe), generation_decimal='1', revision_decimal='2',
+                                      logical_length_decimal='1310720' if stripe == 0 else '257',
+                                      content_sha256='a' * 64,
+                                      allocations=[dict(shard=i, allocation=f'old-{stripe}-{i}') for i in range(12)],
+                                      endpoints=[dict(shard=i, origin_operation='write', node_decimal='1')
+                                                 for i in range(12)]) for stripe in range(2)])
+        after = copy.deepcopy(before)
+        after['root'].update(node='new-root', sequence_decimal='4')
+        row = after['revisions'][0]
+        row['revision_decimal'] = '5'
+        for i in range(12):
+            row['allocations'][i]['allocation'] = f'new-{i}'
+            row['endpoints'][i]['origin_operation'] = 'child'
+        value = dict(**session, schema=1, cluster='cluster', operation=OP, child='child', plan='plan',
+                     source_pin='pin', captured_root='old-root', captured_sequence_decimal='3', captured_epoch_decimal='2',
+                     stripe_decimal='0', replacement_mask_decimal='1' if count == 1 else '3', strategy=strategy,
+                     repair_layout='full', delivery='return', window=2, source_order=list(range(count, count + 10)),
+                     observed=True, revalidated=True, published=True, state='Published', failure=None,
+                     output_drained=True, output_closing=False, source_released=False, all_cleanup_complete=False)
+        replies = [(0, dict(value, command='mode4-' + action))
+                   for action in ('repair', 'resume-repair', 'query-repair', 'close-repair-debt')]
+        replies[2][1]['journal_data_complete'] = True
+        replies[3][1].update(source_released=True, all_cleanup_complete=True)
+        a, transport, runner = self.harness(replies)
+
+        def execute():
+            with patch.object(a, 'repair_snapshot', return_value=after):
+                return a.repair_full(a.runs / 'session', session, 131072, b'payload', before, strategy, count)
+
+        return execute, transport.replies, before, after, runner
+
+    def test_default_full_repair_verifies_all_bindings_for_every_strategy_and_mask(self):
+        for strategy in ('central', 'pipeline', 'helper'):
+            for count in (1, 2):
+                with self.subTest(strategy=strategy, count=count):
+                    execute, _, before, after, runner = self.full_case(strategy, count)
+                    self.assertEqual(execute(), after)
+                    self.assertEqual([item['argv'][-1] for item in runner.commands],
+                                     ['mode4-repair', 'mode4-resume-repair', 'mode4-query-repair',
+                                      'mode4-close-repair-debt'])
+                    args = runner.commands[0]['argv']
+                    self.assertNotIn('--layout', args)
+                    self.assertEqual(args[args.index('--targets') + 1], '0' if count == 1 else '0,1')
+                    self.assertEqual(args[args.index('--sources') + 1], ','.join(map(str, range(count, count + 10))))
+                    saved = json.loads((runner.report / f'{strategy}-repair-{count}-binding-check.json').read_text())
+                    self.assertEqual((saved['before'], saved['after']), (before, after))
+                    self.assertEqual(saved['replacement_shards'], list(range(12)))
+                    self.assertEqual(saved['inherited_shards'], [])
+                    self.assertFalse(saved['physical_fragment_readback_performed'])
+
+    def test_default_full_repair_checks_selection_and_identity_through_cleanup(self):
+        mutations = [(step, 'repair_layout', 'shared') for step in range(4)] + [
+            (0, 'session', 'other'), (0, 'captured_root', 'other'), (0, 'captured_sequence_decimal', '1'),
+            (0, 'captured_epoch_decimal', '1'), (0, 'cluster', 'other'), (0, 'replacement_mask_decimal', '3'),
+            (1, 'command', 'mode4-repair'), (1, 'strategy', 'central'), (1, 'plan', 'other'),
+            (2, 'journal_data_complete', False), (2, 'source_order', [True, *range(2, 11)]),
+            (3, 'window', 1), (3, 'delivery', 'direct'), (3, 'child', 'other'), (3, 'stripe_decimal', '1')]
+        for step, key, wrong in mutations:
+            with self.subTest(step=step, key=key):
+                execute, replies, _, _, runner = self.full_case()
+                replies[step][1][key] = wrong
+                with self.assertRaises(RuntimeError):
+                    execute()
+                self.assertEqual(len(runner.commands), step + 1)
+                self.assertFalse(list(runner.report.glob('*-binding-check.json')))
+
+    def test_default_full_repair_rejects_wrong_root_content_or_physical_bindings(self):
+        for path, wrong in [
+                (('root', 'sequence_decimal'), '5'), (('root', 'epoch_decimal'), '3'), (('root', 'node'), 'old-root'),
+                (('revisions', 0, 'generation_decimal'), '2'), (('revisions', 0, 'revision_decimal'), '2'),
+                (('revisions', 0, 'content_sha256'), 'b' * 64), (('revisions', 1, 'revision_decimal'), '6'),
+                (('revisions', 0, 'allocations', 11, 'allocation'), 'old-0-11'),
+                (('revisions', 0, 'allocations', 0, 'allocation'), 'old-0-7'),
+                (('revisions', 0, 'endpoints', 10, 'origin_operation'), 'other')]:
+            with self.subTest(path=path):
+                execute, _, _, after, runner = self.full_case()
+                target = after
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = wrong
+                with self.assertRaises(RuntimeError):
+                    execute()
+                self.assertFalse(list(runner.report.glob('*-binding-check.json')))
+
+    def test_shared_repair_still_requires_unchanged_healthy_endpoints(self):
+        _, _, before, after, _ = self.full_case()
+        for key in ('allocations', 'endpoints'):
+            after['revisions'][0][key][1:11] = copy.deepcopy(before['revisions'][0][key][1:11])
+        check = driver.Acceptance.repair_bindings
+        self.assertEqual(check(before, after, 'child', (0, 11)), (list(range(1, 11)), [0, 11]))
+        with self.assertRaises(RuntimeError):
+            check(before, after, 'child', range(12))
+        after['revisions'][0]['endpoints'][7]['node_decimal'] = '2'
+        with self.assertRaises(RuntimeError):
+            check(before, after, 'child', (0, 11))
+
     def test_packaging_explicit_opt_in_and_missing_helper_fail_preflight(self):
         path = HERE.parent / 'package-services.py'
         main = next(node for node in ast.parse(path.read_text()).body

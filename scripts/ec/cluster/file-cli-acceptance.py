@@ -358,6 +358,55 @@ class Acceptance:
                      output_sha256=self.hash(output), physical_fragment_readback_claimed=False)
         return value
 
+    def repair_snapshot(self, session, session_id, shard, payload, name):
+        run, fixed_range = self.readback(session, payload, name)
+        return self.export_read_bindings(run, fixed_range, session_id, shard, len(payload))
+
+    @staticmethod
+    def repair_source(value, session_id, before):
+        fixed = identity(value, REPAIR)
+        require(all(fixed[key] == session_id[key] for key in
+                    ("client_namespace", "inode_decimal", "incarnation", "session")),
+                "Repair changed its accepted session")
+        require(fixed["cluster"] == before["cluster"] and fixed["captured_root"] == before["root"]["node"]
+                and fixed["captured_sequence_decimal"] == before["root"]["sequence_decimal"]
+                and fixed["captured_epoch_decimal"] == before["root"]["epoch_decimal"],
+                "Repair did not capture the verified source root")
+        return fixed
+
+    @staticmethod
+    def repair_bindings(before, after, child, replaced):
+        # The fixture has one writer. Repair, resume and query together must
+        # publish exactly one new root, without changing the file epoch.
+        require(before["cluster"] == after["cluster"] and before["owner"] == after["owner"]
+                and before["root"]["node"] != after["root"]["node"]
+                and before["root"]["epoch_decimal"] == after["root"]["epoch_decimal"]
+                and decimal(after["root"], "sequence_decimal") == decimal(before["root"], "sequence_decimal") + 1,
+                "Expected a single new root for the same owner and epoch")
+        require(before["revisions"][1:] == after["revisions"][1:], "Repair changed another stripe")
+        old, new = before["revisions"][0], after["revisions"][0]
+        require(all(old[key] == new[key] for key in ("stripe_decimal", "generation_decimal",
+                                                     "logical_length_decimal", "content_sha256"))
+                and decimal(new, "revision_decimal") > decimal(old, "revision_decimal"),
+                "Repair changed logical content or failed to advance the revision")
+        old_allocations = {item["allocation"] for row in before["revisions"] for item in row["allocations"]}
+        inherited, replacements = [], []
+        for index in range(12):
+            old_id, new_id = old["allocations"][index], new["allocations"][index]
+            old_endpoint, new_endpoint = old["endpoints"][index], new["endpoints"][index]
+            if index in replaced:
+                require(new_id["allocation"] not in old_allocations
+                        and {k: v for k, v in new_id.items() if k != "allocation"} ==
+                            {k: v for k, v in old_id.items() if k != "allocation"}
+                        and new_endpoint["origin_operation"] == child,
+                        "Replacement did not receive a fresh allocation owned by the original repair child")
+                replacements.append(index)
+            else:
+                require(new_id == old_id and new_endpoint == old_endpoint,
+                        "Healthy allocation or its complete physical endpoint changed")
+                inherited.append(index)
+        return inherited, replacements
+
     @staticmethod
     def missing_repair_metrics(value):
         eq(value, "telemetry_unavailable", False)
@@ -408,8 +457,7 @@ class Acceptance:
                 "counter_scope": "observed client calls/frames; not network retry or helper downstream counts"}
 
     def repair_missing_shared(self, session, session_id, shard, payload):
-        before_run, before_range = self.readback(session, payload, "missing-direct-before")
-        before = self.export_read_bindings(before_run, before_range, session_id, shard, len(payload))
+        before = self.repair_snapshot(session, session_id, shard, payload, "missing-direct-before")
         run = self.runs / "missing-direct-0-11"
         sources = tuple(range(1, 11))
         # The upper-level missing-only entry chooses its default. Do not pass a
@@ -423,14 +471,7 @@ class Acceptance:
         for key in ("observed", "published", "revalidated", "output_drained", "source_released",
                     "output_closing", "all_cleanup_complete"):
             eq(prepared, key, False)
-        fixed = identity(prepared, REPAIR)
-        require(all(prepared[key] == session_id[key] for key in
-                    ("client_namespace", "inode_decimal", "incarnation", "session")),
-                "Prepare changed its accepted session")
-        require(prepared["cluster"] == before["cluster"] and prepared["captured_root"] == before["root"]["node"]
-                and prepared["captured_sequence_decimal"] == before["root"]["sequence_decimal"]
-                and prepared["captured_epoch_decimal"] == before["root"]["epoch_decimal"],
-                "Prepare did not capture the verified source root")
+        fixed = self.repair_source(prepared, session_id, before)
         frozen_record = dict(self.steps[-1]["journal_sha256"])
         prepare_index = len(self.runner.commands) - 1
 
@@ -469,33 +510,8 @@ class Acceptance:
                 eq(value, "source_released", True)
                 eq(value, "all_cleanup_complete", True)
             self.checked(repair_identity=fixed, remote_source_released=value["source_released"])
-        after_run, after_range = self.readback(session, payload, "missing-direct-after")
-        after = self.export_read_bindings(after_run, after_range, session_id, shard, len(payload))
-        require(before["cluster"] == after["cluster"] and before["owner"] == after["owner"]
-                and decimal(after["root"], "sequence_decimal") > decimal(before["root"], "sequence_decimal"),
-                "Repair did not publish a new root for the same owner")
-        require(before["revisions"][1:] == after["revisions"][1:], "Repair changed another stripe")
-        old, new = before["revisions"][0], after["revisions"][0]
-        require(all(old[key] == new[key] for key in ("stripe_decimal", "generation_decimal",
-                                                     "logical_length_decimal", "content_sha256"))
-                and decimal(new, "revision_decimal") > decimal(old, "revision_decimal"),
-                "Repair changed logical content or failed to advance the revision")
-        old_allocations = {item["allocation"] for row in before["revisions"] for item in row["allocations"]}
-        inherited, replacements = [], []
-        for index in range(12):
-            old_id, new_id = old["allocations"][index], new["allocations"][index]
-            old_endpoint, new_endpoint = old["endpoints"][index], new["endpoints"][index]
-            if index in (0, 11):
-                require(new_id["allocation"] not in old_allocations
-                        and {k: v for k, v in new_id.items() if k != "allocation"} ==
-                            {k: v for k, v in old_id.items() if k != "allocation"}
-                        and new_endpoint["origin_operation"] == fixed["child"],
-                        "Replacement did not receive a fresh allocation owned by the original repair child")
-                replacements.append(index)
-            else:
-                require(new_id == old_id and new_endpoint == old_endpoint,
-                        "Healthy allocation or its complete physical endpoint changed")
-                inherited.append(index)
+        after = self.repair_snapshot(session, session_id, shard, payload, "missing-direct-after")
+        inherited, replacements = self.repair_bindings(before, after, fixed["child"], (0, 11))
         require(inherited == list(range(1, 11)) and replacements == [0, 11], "Unexpected binding delta")
         self.save("missing-direct-binding-check.json", {
             "repair_identity": fixed, "layout": "shared", "inherited_shards": inherited,
@@ -592,38 +608,63 @@ class Acceptance:
         self.readback(session, expected, "append-replay-once")
         self.close(session, fixed)
 
+    def repair_full(self, session, session_id, shard, payload, before, strategy, count):
+        # Exercise the general command with no layout override. The erasure
+        # mask selects the reconstruction work, not the number of new bindings.
+        name = f"{strategy}-repair-{count}"
+        run = self.runs / name
+        sources = list(range(count, count + 10))
+        completed = self.one("repair", run, "--session", session, "--stripe", 0,
+                             "--targets", "0" if count == 1 else "0,1", "--sources", ",".join(map(str, sources)),
+                             "--strategy", strategy, "--window", 2)
+        require(not any(arg.split("=", 1)[0] == "--config.repair_layout" for arg in self.steps[-1]["argv"]),
+                "Default repair unexpectedly supplied a layout override")
+        fixed = self.repair_source(completed, session_id, before)
+        frozen_record = dict(self.steps[-1]["journal_sha256"])
+
+        def check(action, value):
+            self.repair_state(value)
+            eq(value, "command", "mode4-" + action)
+            eq(value, "repair_layout", "full")
+            eq(value, "delivery", "return")
+            eq(value, "strategy", strategy)
+            eq(value, "window", 2)
+            eq(value, "source_order", sources)
+            require(all(type(item) is int for item in value["source_order"]), "Non-integer repair source")
+            require(decimal(value, "stripe_decimal") == 0 and
+                    decimal(value, "replacement_mask_decimal") == (1 << count) - 1, "Repair selection differs")
+            require(identity(value, REPAIR) == fixed, "Repair replay changed accepted identity")
+            require(self.steps[-1]["journal_sha256"] == frozen_record, "Immutable repair journal changed")
+            if action == "query-repair":
+                eq(value, "journal_data_complete", True)
+            if action == "close-repair-debt":
+                eq(value, "source_released", True)
+                eq(value, "all_cleanup_complete", True)
+            self.checked(repair_identity=fixed, default_layout="full", physical_fault_injected=False,
+                         remote_source_released=value["source_released"])
+
+        check("repair", completed)
+        for action in ("resume-repair", "query-repair"):
+            check(action, self.one(action, run))
+        after = self.repair_snapshot(session, session_id, shard, payload, f"{strategy}-after-{count}")
+        inherited, replacements = self.repair_bindings(before, after, fixed["child"], range(12))
+        check("close-repair-debt", self.one("close-repair-debt", run))
+        self.save(name + "-binding-check.json", {
+            "repair_identity": fixed, "layout": "full", "inherited_shards": inherited,
+            "replacement_shards": replacements, "before": before, "after": after,
+            "file_readback_byte_equal": True, "physical_fault_injected": False,
+            "physical_fragment_readback_performed": False})
+        return after
+
     def repair(self):
         shard = 131072  # Two 64 KiB blocks per shard exercise a nontrivial window.
         path, payload = self.input("repair-shared", 10 * shard + 257)
         for strategy in ("central", "pipeline", "helper"):
             session, session_id = self.session("repair-" + strategy, shard)
             self.write(strategy + "-initial", session, 0, path, payload)
-            self.readback(session, payload, strategy + "-initial")
-            for count, targets, sources in ((1, "0", tuple(range(1, 11))), (2, "0,1", tuple(range(2, 12)))):
-                run = self.runs / f"{strategy}-repair-{count}"
-                fixed = None
-                actions = (("repair", ("--session", session, "--stripe", 0, "--targets", targets,
-                                       "--sources", ",".join(map(str, sources)), "--strategy", strategy, "--window", 2)),
-                           ("resume-repair", ()), ("query-repair", ()))
-                for action, options in actions:
-                    value = self.one(action, run, *options)
-                    self.repair_state(value)
-                    eq(value, "strategy", strategy)
-                    eq(value, "window", 2)
-                    eq(value, "source_order", list(sources))
-                    require(decimal(value, "stripe_decimal") == 0 and
-                            decimal(value, "replacement_mask_decimal") == (1 if count == 1 else 3), "Repair selection differs")
-                    current = identity(value, REPAIR)
-                    require(fixed is None or current == fixed, "Repair replay changed accepted identity")
-                    fixed = current
-                    self.checked(repair_identity=fixed, physical_fault_injected=False)
-                self.readback(session, payload, f"{strategy}-after-{count}")
-                value = self.one("close-repair-debt", run)
-                self.repair_state(value)
-                require(identity(value, REPAIR) == fixed, "Repair cleanup changed operation")
-                eq(value, "source_released", True)
-                eq(value, "all_cleanup_complete", True)
-                self.checked(repair_identity=fixed, remote_source_released=True)
+            before = self.repair_snapshot(session, session_id, shard, payload, strategy + "-initial")
+            for count in (1, 2):
+                before = self.repair_full(session, session_id, shard, payload, before, strategy, count)
             if strategy == "helper":
                 self.repair_missing_shared(session, session_id, shard, payload)
             self.close(session, session_id)
