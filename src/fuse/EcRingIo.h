@@ -44,6 +44,18 @@ class EcRingReadBatch {
   explicit EcRingReadBatch(bool mergeOverlaps = false, bool mergeBlockGaps = false, Holes holes = Holes::ZeroFill)
       : mergeOverlaps_(mergeOverlaps), mergeBlockGaps_(mergeBlockGaps), holes_(holes) {}
 
+  // Production selection uses a fresh batch and stops at the first different
+  // range or lookup boundary. Do not let a later SQE invalidate an otherwise
+  // shareable prefix, or skip it to join nonconsecutive requests.
+  template <class Lookup>
+  void collectIdenticalPrefix(uint32_t shard, size_t limit, Lookup lookup) {
+    collect(shard, limit, false, [&](size_t i) -> std::optional<Item> {
+      auto item = lookup(i);
+      if (item && count_ && (item->pos != start_ || item->out.size() != bytes())) return std::nullopt;
+      return item;
+    });
+  }
+
   // Look only at a claimed same-file prefix. A missing entry is a hard
   // boundary. A later SQE may fill a temporary gap, e.g. pages 0, 2, 1.
   template <class Lookup>

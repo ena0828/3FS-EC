@@ -47,16 +47,13 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // Consecutive reads in one claimed job may share a permission check,
   // snapshot and failure result. One retains independent SQE admission.
   CONFIG_ITEM(ec_usrbio_read_batch, 1u, [](auto n) { return n >= 1 && n <= 16; });
-  // Within an enabled batch, allow overlapping and backward-adjacent ranges.
+  // Within an enabled batch, allow consecutive identical ranges to share a read.
   CONFIG_ITEM(ec_usrbio_merge_overlaps, false);
-  // Bridge disjoint reads within one integrity block. Backward reads still
-  // require merge_overlaps. The batch shares one snapshot and failure result.
+  // Legacy range-expansion settings remain accepted for configuration
+  // compatibility. Production batches require identical ranges, so these
+  // three settings no longer expand the selected prefix.
   CONFIG_ITEM(ec_usrbio_merge_block_gaps, false);
-  // With merge_overlaps, allow a later SQE to fill an earlier gap if the
-  // selected submission prefix covers its entire file interval.
   CONFIG_ITEM(ec_usrbio_merge_covered, false);
-  // With merge_block_gaps, join complete groups without adding integrity
-  // blocks to healthy range reads. Bound added span by one block per batch.
   CONFIG_ITEM(ec_usrbio_merge_read_groups, false);
   // Permit FORBID_READ_HOLES reads in one stripe to share a snapshot.
   // Each completion stops at the end of its own intersection with data.

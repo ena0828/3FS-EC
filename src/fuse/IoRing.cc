@@ -172,11 +172,10 @@ CoTask<void> IoRing::process(
           }
           const bool forbidHoles = flags_ & HF3FS_IOR_FORBID_READ_HOLES;
           using Holes = EcRingReadBatch::Holes;
-          EcRingReadBatch group(clients.config->ec_usrbio_merge_overlaps(),
-                                clients.config->ec_usrbio_merge_block_gaps(),
-                                forbidHoles ? Holes::Stop : Holes::ZeroFill);
+          const bool shareReads = clients.config->ec_usrbio_merge_overlaps();
+          EcRingReadBatch group(shareReads, false, forbidHoles ? Holes::Stop : Holes::ZeroFill);
           const auto limit = clients.config->ec_usrbio_read_batch();
-          if (forRead_ && limit > 1 && (!forbidHoles || clients.config->ec_usrbio_batch_prefix_reads())) {
+          if (forRead_ && shareReads && limit > 1 && (!forbidHoles || clients.config->ec_usrbio_batch_prefix_reads())) {
             const auto *layout = inodes[i]->inode.asFile().layout.ecLayout();
             if (layout) {
               const auto lookup = [&](size_t n) -> std::optional<EcRingReadBatch::Item> {
@@ -186,11 +185,7 @@ CoTask<void> IoRing::process(
                   return std::nullopt;
                 return EcRingReadBatch::Item{next.fileOff, {bufs[j]->ptr(), next.ioLen}};
               };
-              const auto covered = clients.config->ec_usrbio_merge_covered();
-              if (clients.config->ec_usrbio_merge_read_groups())
-                group.collectGroups(layout->shardBytes, limit, toProc - i, covered, lookup);
-              else
-                group.collect(layout->shardBytes, std::min<size_t>(limit, toProc - i), covered, lookup);
+              group.collectIdenticalPrefix(layout->shardBytes, std::min<size_t>(limit, toProc - i), lookup);
             }
           }
           const auto *batch = group.shouldBatch() ? &group : nullptr;
