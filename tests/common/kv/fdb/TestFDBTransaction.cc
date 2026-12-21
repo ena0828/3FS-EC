@@ -221,24 +221,44 @@ TEST_F(TestFDBTransaction, CancellationSafety) {
 }
 
 TEST_F(TestFDBTransaction, TestErrorcode) {
-  for (int errCode = 1; errCode < 10000; errCode++) {
-    if (errCode == 1039) continue;
-    auto status = convertError(errCode, false);
-    ASSERT_EQ(TransactionHelper::isRetryable(status, false),
-              fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, errCode))
-        << status.describe();
-    ASSERT_EQ(TransactionHelper::isRetryable(status, true), fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE, errCode))
-        << status.describe();
-  }
+  constexpr int grvProxyMemoryLimitExceeded = 1078;
+  constexpr int legacyUnknownTenant = 2137;
+  constexpr int clusterVersionChanged = 1039;
 
-  for (int errCode = 1; errCode < 10000; errCode++) {
-    auto status = convertError(errCode, true);
-    if (errCode == 1039) continue;
-    ASSERT_EQ(TransactionHelper::isRetryable(status, false),
-              fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, errCode))
-        << status.describe();
-    ASSERT_EQ(TransactionHelper::isRetryable(status, true), fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE, errCode))
-        << status.describe();
+  ASSERT_FALSE(fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, clusterVersionChanged));
+  ASSERT_TRUE(fdb_error_predicate(FDB_ERROR_PREDICATE_MAYBE_COMMITTED, clusterVersionChanged));
+
+  for (const bool commit : {false, true}) {
+    SCOPED_TRACE(fmt::format("commit={}", commit));
+    // These codes expose drift between the bundled table and newer clients.
+    // Older providers may classify them differently, so use their predicates.
+    for (const int errCode : {grvProxyMemoryLimitExceeded, legacyUnknownTenant}) {
+      const auto expected = fdb_error_predicate(FDB_ERROR_PREDICATE_MAYBE_COMMITTED, errCode)
+                                ? TransactionCode::kMaybeCommitted
+                                : fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, errCode)
+                                      ? TransactionCode::kRetryable
+                                      : TransactionCode::kFailed;
+      ASSERT_EQ(convertError(errCode, commit).code(), expected) << "FDB error " << errCode;
+    }
+    ASSERT_EQ(convertError(clusterVersionChanged, commit).code(),
+              commit ? TransactionCode::kMaybeCommitted : TransactionCode::kRetryable);
+
+    for (int errCode = 1; errCode < 10000; errCode++) {
+      const auto status = convertError(errCode, commit);
+      // Before commit, a cluster version change is safe to retry. All other
+      // cases, including a version change during commit, follow the C API.
+      const bool versionChangeBeforeCommit = errCode == clusterVersionChanged && !commit;
+      ASSERT_EQ(TransactionHelper::isRetryable(status, false),
+                versionChangeBeforeCommit ||
+                    fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, errCode))
+          << "FDB error " << errCode << ": " << status.describe();
+      ASSERT_EQ(TransactionHelper::isRetryable(status, true),
+                versionChangeBeforeCommit || fdb_error_predicate(FDB_ERROR_PREDICATE_RETRYABLE, errCode))
+          << "FDB error " << errCode << ": " << status.describe();
+      ASSERT_EQ(status.code() == TransactionCode::kMaybeCommitted,
+                !versionChangeBeforeCommit && fdb_error_predicate(FDB_ERROR_PREDICATE_MAYBE_COMMITTED, errCode))
+          << "FDB error " << errCode << ": " << status.describe();
+    }
   }
 }
 

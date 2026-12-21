@@ -77,7 +77,7 @@ FDBContext::FDBContext(const FDBConfig &config)
 
   networkThread = std::thread([] {
     pthread_setname_np(pthread_self(), "fdb_net");
-    DB::runNetwork();
+    CHECK_FDB_OP(DB::runNetwork(), "FoundationDB network loop failed.");
   });
 }
 

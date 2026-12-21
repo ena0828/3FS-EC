@@ -162,45 +162,51 @@ FOLLY_POP_WARNING
 #undef ERROR
 
 uint32_t convertError(fdb_error_t code, Op op) {
-  // see: Transaction::onError (foundationdb/fdbclient/NativeAPI.actor.cpp:7036)
-  // see: fdb_error_predicate (foundationdb/bindings/c/fdb_c.cpp:71)
   assert(code != 0);
+  // A version change before commit cannot have committed this operation.
+  // During commit it retains the C API's maybe-committed classification.
+  if (code == error_code_cluster_version_changed) {
+    return op == Op::Commit ? TransactionCode::kMaybeCommitted : TransactionCode::kRetryable;
+  }
+
+  // The bundled error definitions can lag the loaded client. Let its public
+  // predicates decide retry safety, then preserve known diagnostic categories.
+  if (fdb::DB::evaluatePredicate(FDB_ERROR_PREDICATE_MAYBE_COMMITTED, code)) {
+    return TransactionCode::kMaybeCommitted;
+  }
+  if (fdb::DB::evaluatePredicate(FDB_ERROR_PREDICATE_RETRYABLE_NOT_COMMITTED, code)) {
+    switch (code) {
+      case error_code_not_committed:
+        return TransactionCode::kConflict;
+
+      case error_code_proxy_memory_limit_exceeded:
+        return TransactionCode::kResourceConstrained;
+
+      case error_code_process_behind:
+        return TransactionCode::kProcessBehind;
+
+      case error_code_batch_transaction_throttled:
+      case error_code_tag_throttled:
+        return TransactionCode::kThrottled;
+
+      case error_code_transaction_too_old:
+        return TransactionCode::kTooOld;
+
+      case error_code_future_version:
+        return TransactionCode::kFutureVersion;
+
+      default:
+        return TransactionCode::kRetryable;
+    }
+  }
+
   switch (code) {
-    case error_code_not_committed:
-      return TransactionCode::kConflict;
-
-    case error_code_commit_unknown_result:
-      return TransactionCode::kMaybeCommitted;
-
-    case error_code_proxy_memory_limit_exceeded:
-      return TransactionCode::kResourceConstrained;
-
-    case error_code_process_behind:
-      return TransactionCode::kProcessBehind;
-
-    case error_code_batch_transaction_throttled:
-    case error_code_tag_throttled:
-      return TransactionCode::kThrottled;
-
-    case error_code_transaction_too_old:
-      return TransactionCode::kTooOld;
-
-    case error_code_future_version:
-      return TransactionCode::kFutureVersion;
-
     case error_code_connection_failed:
     case error_code_blocked_from_network_thread:
       return TransactionCode::kNetworkError;
 
     case error_code_transaction_cancelled:
       return TransactionCode::kCanceled;
-
-    case error_code_database_locked:
-    case error_code_unknown_tenant:
-      return TransactionCode::kRetryable;
-
-    case error_code_cluster_version_changed:
-      return op == Op::Commit ? TransactionCode::kMaybeCommitted : TransactionCode::kRetryable;
   }
   return TransactionCode::kFailed;
 }
