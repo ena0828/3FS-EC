@@ -303,6 +303,42 @@ class TestEcReceiverTreeReadNative : public TestEcFileNativeWrite {
     req.revocations[0] = Uuid::random();
     return req;
   }
+  void closeWithReadHeld(const Read &read) {
+    auto close = request<CloseEcFileSessionReq>();
+    close.object = read.opened.object.object;
+    close.session = read.open.session;
+    auto closing = blockingWait(metaClient_->closeEcFileSession(close));
+    ASSERT_OK(closing);
+    ASSERT_EQ(closing->session.state, EcFileSessionState::Closing);
+    ASSERT_EQ(closing->session.activeReadRanges, 1u);
+  }
+  void releaseAndCheck(const Read &read, const ReleaseEcTreeReadReq &release) {
+    auto released = blockingWait(metaClient_->releaseEcTreeRead(release));
+    ASSERT_OK(released);
+    ASSERT_EQ(released->record.state, EcTreeReadState::Released);
+    ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeReadBound(read.acquire, control())), StatusCode::kTokenStale);
+
+    // Check the same committed snapshot before any second close could mask
+    // a missed session transition in the final range release transaction.
+    auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+    ASSERT_OK(key);
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    EcFileTreeReadCatalog::Tx tx(*raw, EcFileTreeReadCatalog::transactionProfile());
+    const auto &intent = read.acquire.intent;
+    auto range = blockingWait(EcFileTreeReadCatalog::observe(tx, intent, key->get()));
+    ASSERT_OK(range);
+    ASSERT_EQ(range->state, EcTreeReadState::Released);
+    EXPECT_EQ(range->revocations, release.revocations);
+    auto session = blockingWait(EcFileSessionCatalog::get(tx, intent.selection.object, intent.session, intent.owner));
+    ASSERT_OK(session);
+    EXPECT_EQ(session->state, EcFileSessionState::Closed);
+    EXPECT_EQ(session->activeReadRanges, 0u);
+    const auto &slot = range->stripes[0].slot;
+    auto manifest = blockingWait(EcCatalog::getManifest(tx, intent.selection.object, slot.stripe, slot.revision));
+    ASSERT_OK(manifest);
+    EXPECT_EQ(manifest->pins, 0u);
+  }
   void uncertainCommit(ReceiverReadCommitEngine::Cut cut);
 };
 
@@ -325,13 +361,7 @@ TEST_F(TestEcReceiverTreeReadNative, AcceptedOpenSurvivesChmodUnlinkAndSessionCl
   remove.path = read.open.path;
   remove.inodeId = read.opened.object.object.inode;
   ASSERT_OK(blockingWait(metaClient_->unlinkWithIdentity(remove)));
-  auto close = request<CloseEcFileSessionReq>();
-  close.object = read.opened.object.object;
-  close.session = read.open.session;
-  auto closing = blockingWait(metaClient_->closeEcFileSession(close));
-  ASSERT_OK(closing);
-  ASSERT_EQ(closing->session.state, EcFileSessionState::Closing);
-  ASSERT_EQ(closing->session.activeReadRanges, 1u);
+  ASSERT_NO_FATAL_FAILURE(closeWithReadHeld(read));
   auto approved = blockingWait(metaClient_->acquireEcTreeReadBound(read.acquire, control()));
   ASSERT_OK(approved);
   ASSERT_TRUE(approved->read);
@@ -339,10 +369,7 @@ TEST_F(TestEcReceiverTreeReadNative, AcceptedOpenSurvivesChmodUnlinkAndSessionCl
   auto block = nativeReceiverRead(*storageClient_, *approved->read, 0, control());
   ASSERT_OK(block);
   EXPECT_EQ(block->payload.data, read.payload.substr(0, kShardBytes));
-  auto released = blockingWait(metaClient_->releaseEcTreeRead(releaseRequest(read)));
-  ASSERT_OK(released);
-  ASSERT_EQ(released->record.state, EcTreeReadState::Released);
-  ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeReadBound(read.acquire, control())), StatusCode::kTokenStale);
+  ASSERT_NO_FATAL_FAILURE(releaseAndCheck(read, releaseRequest(read)));
   ASSERT_ERROR(nativeReceiverRead(*storageClient_, *approved->read, 0, control()), StatusCode::kTokenStale);
 }
 
@@ -382,6 +409,8 @@ TEST_F(TestEcReceiverTreeReadNative, TenConcurrentEndpointApprovalsRetainIndepen
   ASSERT_OK(after);
   EXPECT_EQ(after->issuanceSequence, before->issuanceSequence + challenges.size());
   EXPECT_EQ(after->state, EcTreeSourcePinState::Active);
+  ASSERT_NO_FATAL_FAILURE(closeWithReadHeld(read));
+  ASSERT_NO_FATAL_FAILURE(releaseAndCheck(read, releaseRequest(read)));
   RecordProperty("receiver_subset", "ten independently approved systematic fragments; no challenge for slots 10 or 11");
 }
 
@@ -434,6 +463,9 @@ void TestEcReceiverTreeReadNative::uncertainCommit(ReceiverReadCommitEngine::Cut
   auto final = source(read);
   ASSERT_OK(final);
   EXPECT_EQ(final->issuanceSequence, before->issuanceSequence + committed + 1);
+  ASSERT_NO_FATAL_FAILURE(closeWithReadHeld(read));
+  ASSERT_NO_FATAL_FAILURE(releaseAndCheck(read, releaseRequest(read)));
+  ASSERT_ERROR(nativeReceiverRead(*storageClient_, *retry->read, 0, control()), StatusCode::kTokenStale);
 }
 
 TEST_F(TestEcReceiverTreeReadNative, ActualFdbConflictWithCommittedRangeClosingReturnsNoCapability) {
@@ -490,9 +522,9 @@ TEST_F(TestEcReceiverTreeReadNative, ActualFdbConflictWithCommittedRangeClosingR
   EXPECT_EQ(after->state, EcTreeSourcePinState::Closing);
   EXPECT_EQ(after->issuanceSequence, before->issuanceSequence);
   ASSERT_ERROR(blockingWait(metaClient_->acquireEcTreeReadBound(read.acquire, control())), StatusCode::kTokenStale);
-  auto released = blockingWait(metaClient_->releaseEcTreeRead(release));
-  ASSERT_OK(released);
-  EXPECT_EQ(released->record.state, EcTreeReadState::Released);
+  ASSERT_NO_FATAL_FAILURE(closeWithReadHeld(read));
+  // Resume the independently committed T0 using its original revocations.
+  ASSERT_NO_FATAL_FAILURE(releaseAndCheck(read, release));
 }
 
 TEST_F(TestEcReceiverTreeReadNative, ActualFdbConflictRetriesTheSameRangeAndReceiverChallengeBeforeApproval) {
@@ -545,6 +577,9 @@ TEST_F(TestEcReceiverTreeReadNative, ActualFdbConflictRetriesTheSameRangeAndRece
   auto block = nativeReceiverRead(*storageClient_, *approved->read, 0, control());
   ASSERT_OK(block);
   EXPECT_EQ(block->payload.data, read.payload.substr(0, kShardBytes));
+  ASSERT_NO_FATAL_FAILURE(closeWithReadHeld(read));
+  ASSERT_NO_FATAL_FAILURE(releaseAndCheck(read, releaseRequest(read)));
+  ASSERT_ERROR(nativeReceiverRead(*storageClient_, *approved->read, 0, control()), StatusCode::kTokenStale);
 }
 
 class TestEcReceiverFileClientNative : public file_client_native::TestEcFileClientNative {};

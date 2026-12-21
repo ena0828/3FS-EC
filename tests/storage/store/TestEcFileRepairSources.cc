@@ -230,17 +230,29 @@ TEST_F(TestEcFileRepairSources, EmptySlotsMustNotDiscardHiddenSignaturesOrUnenco
   ASSERT_NE(serde::serialize(hiddenSignature[11]), serde::serialize(EcCapabilityV2{}));
   expectRejected(hiddenSignature);
 
-  auto omittedField = partial;
-  omittedField[11].claims.receiver.runtime = uuid(80);
-  // The legacy scalar encoder omits this field, so byte equality alone is
-  // insufficient to decide that an in-memory capability is an empty slot.
-  ASSERT_EQ(serde::serialize(omittedField[11]), serde::serialize(EcCapabilityV2{}));
-  expectRejected(omittedField);
+  // Legacy claims have no receiver fields. Any residual clock field sets
+  // the reserved trailer to 1, making the scalar invalid even on its own.
+  auto marked = ec_authorization_v2_detail::encodeClaims(EcGrantClaimsV2{});
+  ASSERT_EQ(marked.back(), 0u);
+  marked.back() = 1;
+  EcReadSources decoded;
+  for (const auto &window : {EcDataWindow{uuid(80), 0, 0},
+                             EcDataWindow{Uuid::zero(), 1, 0},
+                             EcDataWindow{Uuid::zero(), 0, 1}}) {
+    auto mixed = partial;
+    mixed[11].claims.receiver = window;
+    ASSERT_EQ(ec_authorization_v2_detail::encodeClaims(mixed[11].claims), marked);
+    const auto wire = serde::serialize(mixed[11]);
+    ASSERT_NE(wire, serde::serialize(EcCapabilityV2{}));
+    EcCapabilityV2 scalar;
+    ASSERT_ERROR(serde::deserialize(scalar, wire), StatusCode::kInvalidFormat);
+    expectRejected(mixed);
+    ASSERT_ERROR(serde::deserialize(decoded, optionalWire(mixed, 0x0bff)), StatusCode::kInvalidFormat);
+  }
   auto nondefault = partial;
   nondefault[11].claims.ownerUid = flat::Uid(1);
   expectRejected(nondefault);
 
-  EcReadSources decoded;
   // A present scalar default is invalid, even though an absent slot is valid.
   ASSERT_FALSE(serde::deserialize(decoded, optionalWire(partial, 0x07ff)));
   // Wire-level decoding must also preserve and reject the residual signature.

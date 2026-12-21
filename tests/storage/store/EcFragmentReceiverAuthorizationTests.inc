@@ -130,19 +130,31 @@ TEST(TestEcAuthorization, ReceiverFragmentRejectsMixedMemoryFieldsFrameExtentsAn
   auto grant = signEcReceiverFragmentGrant(key, *clock, binding, 7, 1);
   ASSERT_OK(grant);
   const auto wire = serde::serialize(*grant);
+  const auto expectMixedFrameRejected = [&](const EcCapability &mixed, std::string_view original) {
+    const auto encoded = serde::serialize(mixed);
+    ASSERT_EQ(encoded, tokenFrame("", original.substr(original.size() - 32)));
+    ASSERT_EQ(serde::serializeLength(mixed), encoded.size());
+    // Three one-byte varints (field count, zero claims, signature length).
+    std::array<uint8_t, 3 + 32> buffer{};
+    ASSERT_EQ(encoded.size(), buffer.size());
+    serde::serializeToUserBuffer(mixed, buffer.data(), buffer.size());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(buffer.data()), buffer.size()), encoded);
+    EcCapability decoded = *grant;
+    ASSERT_ERROR(serde::deserialize(decoded, encoded), StatusCode::kInvalidFormat);
+    EXPECT_EQ(serde::serialize(decoded), wire);
+  };
   auto changed = *grant;
   for (bool start : {false, true}) {
     changed = *grant;
     (start ? changed.claims.issuedAtSeconds : changed.claims.expiresAtSeconds) = 1;
     EXPECT_FALSE(verifyEcGrant(key, changed, binding, EcGrantRight::Read, EcGrantTime::receiver(clock->window().runtime, 1000)));
-    EcCapability decoded;
-    EXPECT_FALSE(serde::deserialize(decoded, serde::serialize(changed)));
+    expectMixedFrameRejected(changed, wire);
   }
   auto legacy = signEcGrant(key, binding, kIssued);
   ASSERT_OK(legacy);
+  const auto legacyWire = serde::serialize(*legacy);
   legacy->claims.receiver = clock->window();
-  EcCapability decoded;
-  EXPECT_FALSE(serde::deserialize(decoded, serde::serialize(*legacy)));
+  expectMixedFrameRejected(*legacy, legacyWire);
   for (int field = 0; field < 9; ++field) {
     SCOPED_TRACE(field);
     changed = *grant;
@@ -162,6 +174,7 @@ TEST(TestEcAuthorization, ReceiverFragmentRejectsMixedMemoryFieldsFrameExtentsAn
   }
   auto corrupt = wire;
   corrupt.back() ^= 1;
+  EcCapability decoded;
   ASSERT_OK(serde::deserialize(decoded, corrupt));
   EXPECT_FALSE(verifyEcGrant(key, decoded, binding, EcGrantRight::Read,
                             EcGrantTime::receiver(clock->window().runtime, 1000)));

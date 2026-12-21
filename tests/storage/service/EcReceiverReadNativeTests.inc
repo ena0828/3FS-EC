@@ -136,14 +136,39 @@ TEST_F(TestEcReceiverReadService, WrongInstanceAndRestartAreRejectedWhileReadonl
   wire = approved(*stored);
   ASSERT_OK(wire);
   ASSERT_TRUE(config_.storage().set_read_only(true));
+  ASSERT_OK(approved(*stored));
   auto read = blockingWait(components_->storageOperator.readEcBlockBoundV2(*wire));
   ASSERT_OK(read);
   ASSERT_OK(read->result);
   EXPECT_EQ(read->result->payload.data, stored->data);
-  ASSERT_NO_FATAL_FAILURE(publishRouting(true));
+
+  // Keep the fixed chain routable so the operator checks the target's serving state.
+  auto syncing = std::make_shared<flat::RoutingInfo>(*routing_);
+  syncing->routingInfoVersion = flat::RoutingInfoVersion{++routingVersion_};
+  syncing->targets.at(targetId_).publicState = flat::PublicTargetState::SYNCING;
+  syncing->chains.at(chainId_).targets.front().publicState = flat::PublicTargetState::SYNCING;
+  routing_ = std::move(syncing);
+  mgmtd_->setRoutingInfo(routing_);
+  ASSERT_OK(components_->targetMap.updateRouting(mgmtd_->getRoutingInfo()));
+  ASSERT_OK(components_->targetMap.getByChainId(wire->request.vChainId));
+  ASSERT_ERROR(approved(*stored), StorageCode::kTargetStateInvalid);
   auto changed = blockingWait(components_->storageOperator.readEcBlockBoundV2(*wire));
   ASSERT_OK(changed);
   ASSERT_ERROR(changed->result, StorageCode::kTargetStateInvalid);
+
+  // A second member invalidates the route itself, before the serving-state check.
+  ASSERT_NO_FATAL_FAILURE(publishRouting(true));
+  ASSERT_ERROR(approved(*stored), StorageClientCode::kRoutingError);
+  auto unroutable = blockingWait(components_->storageOperator.readEcBlockBoundV2(*wire));
+  ASSERT_OK(unroutable);
+  ASSERT_ERROR(unroutable->result, StorageClientCode::kRoutingError);
+
+  ASSERT_NO_FATAL_FAILURE(publishRouting(false));
+  auto restored = blockingWait(components_->storageOperator.readEcBlockBoundV2(*wire));
+  ASSERT_OK(restored);
+  ASSERT_OK(restored->result);
+  ASSERT_OK(validateEcReceiverReadBlock(*restored->result, wire->request, wire->blockIndex, stored->binding));
+  EXPECT_EQ(restored->result->payload.data, stored->data);
 }
 
 TEST_F(TestEcReceiverReadService, DeadlineFailureAndRollbackAreRecheckedAtEveryActualWorkerBoundary) {

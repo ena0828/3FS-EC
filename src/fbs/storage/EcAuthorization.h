@@ -164,8 +164,11 @@ struct hf3fs::serde::SerdeMethod<hf3fs::storage::EcCapability> {
         emit(storage::ec_authorization_detail::encodeReceiverClaims(c));
       else if (c.version == storage::kEcGrantVersion && c.receiver == storage::EcDataWindow{})
         emit(storage::ec_authorization_detail::encodeClaims(c));
-      else
-        serde::serialize(std::string_view{}, out);
+      else {
+        // Emit an invalid zero-length claims field. DownwardBytes calls
+        // memcpy even for zero bytes, so the view must have non-null data.
+        serde::serialize(std::string_view(""), out);
+      }
       out.arrayEnd(2);
     } else {
       serde::serialize(grant.serdeToReadable(), out);
