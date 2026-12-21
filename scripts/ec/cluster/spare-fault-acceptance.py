@@ -21,7 +21,7 @@ BUNDLE_SCRIPTS = {
     "native_managed_domain.py": "b23e2319dacfa40469f5e9cdb0592df2c38ee958e575b983dfa47a765a75883b",
     "experiment-runner.py": "c2e06a5cd0dcacdd5187d679c9b3f7ce64e1af43a0f945fd8687a2043beaed6f",
     "ack-service-acceptance.py": "6a894c5da58733dc03a2486ea737c5cb709211335b5b7e31b882e02ca8b15480",
-    "file-command.py": "b8b919cf909a66773ea9a99c1aa0b36c13674d4cb56bd6526fc2340be7269ab5",
+    "file-command.py": "e767d662915d7abd1013b5cc1199a9cf098f52d1a63e0e1ffd2ee796b5b5006d",
     "native-v2.py": "facd989833b438ecd1daf1bc7a5a50eeef80091831d35a89ef40f960bad8cd4c",
     "native_v2_config.py": "05a926a94ffa5260d1cc572aff545b1ad56fc18367885874f1158a6baf1fa956",
     "native_fault_control.py": "92bdf2f417bf6b20c0d6c1f8bc608df473de33cdd839c923e06c9de11251d168",

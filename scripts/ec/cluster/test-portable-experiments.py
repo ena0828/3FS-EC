@@ -200,6 +200,48 @@ class PortableExperiments(unittest.TestCase):
                 with self.subTest(rejected=action), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     file_command.parser().parse_args(["--root", str(root), action, "--run-dir", str(run), "--metrics"])
 
+    def test_pipeline_scheduling_preserves_repair_intent(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent).resolve()
+            (root / "cluster.json").write_text(json.dumps({"root": str(root), "file_api": True}))
+            parser = file_command.parser()
+            fresh = ["--session", str(root / "session"), "--stripe", "3", "--targets", "0,11",
+                     "--sources", "10,9,8,7,6,5,4,3,2,1", "--window", "4", "--strategy"]
+
+            def command(action, *args):
+                return file_command.command(parser.parse_args(
+                    ["--root", str(root), action, "--run-dir", str(root / "run"), *args]))
+
+            for action in ("repair", "repair-missing", "resume-repair"):
+                base = [] if action == "resume-repair" else [*fresh, "pipeline"]
+                unchanged = command(action, *base)
+                self.assertFalse(any(arg.startswith("--config.repair_client_") for arg in unchanged))
+                for order in (None, "plan", "staggered", "block-first"):
+                    for policy in (None, "sequential", "write-first"):
+                        flags, overrides = [], []
+                        if order:
+                            flags.extend(["--client-read-order", order])
+                            overrides.append("--config.repair_client_read_order=" + order)
+                        if policy:
+                            flags.extend(["--client-append-policy", policy])
+                            overrides.append("--config.repair_client_append_policy=" + policy)
+                        with self.subTest(action=action, order=order, policy=policy):
+                            if policy == "write-first" and order != "block-first":
+                                with self.assertRaisesRegex(ValueError, "block-first"):
+                                    command(action, *base, *flags)
+                            else:
+                                self.assertEqual(command(action, *base, *flags),
+                                                 [*unchanged[:-1], *overrides, unchanged[-1]])
+            for flag in (["--client-read-order", "plan"], ["--client-append-policy", "sequential"]):
+                for strategy in ("central", "helper"):
+                    with self.assertRaisesRegex(ValueError, "pipeline"):
+                        command("repair-missing", *fresh, strategy, *flag)
+                for action in ("prepare-repair", "prepare-repair-missing", "query-repair", "close-repair-debt"):
+                    base = [*fresh, "pipeline"] if action.startswith("prepare-") else []
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        command(action, *base, *flag)
+            self.assertFalse((root / "run").exists())
+
     def test_helper_auto_sources_only_for_new_repairs(self):
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent).resolve()

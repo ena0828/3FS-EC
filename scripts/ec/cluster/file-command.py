@@ -54,6 +54,11 @@ def parser():
         if action in ("repair", "resume-repair", "query-repair", "close-repair-debt"):
             item.add_argument("--metrics", action=argparse.BooleanOptionalAction, default=None,
                               help="显式开启/关闭本次原生修复计量；默认沿用配置（默认关闭），开启有计量开销")
+        if action in ("repair", "resume-repair"):
+            item.add_argument("--client-read-order", choices=("plan", "staggered", "block-first"),
+                              help="仅用于客户端流水线。按计划读、错开起始源或优先并行读取同一块的源分片")
+            item.add_argument("--client-append-policy", choices=("sequential", "write-first"),
+                              help="仅用于客户端流水线。write-first 优先写入已完成的块，须同时指定 block-first")
         if action in ("pwrite", "read", "truncate", "append", "fsync", "repair", "prepare-repair", "unlink"):
             item.add_argument("--session", type=Path, required=True, help="已接受会话的原日志目录")
         if name in ("pwrite", "read"):
@@ -149,6 +154,18 @@ def command(args):
             options["repair_delivery"] = args.delivery
         if layout is not None:
             options["repair_layout"] = layout
+    read_order = getattr(args, "client_read_order", None)
+    append_policy = getattr(args, "client_append_policy", None)
+    if read_order is not None or append_policy is not None:
+        # On resume only the native journal knows the immutable strategy.
+        if action != "resume-repair" and (action != "repair" or args.strategy != "pipeline"):
+            raise ValueError("客户端读写调度只适用于 pipeline 修复或续传")
+        if append_policy == "write-first" and read_order != "block-first":
+            raise ValueError("write-first 须同时指定 --client-read-order block-first")
+        if read_order is not None:
+            options["repair_client_read_order"] = read_order
+        if append_policy is not None:
+            options["repair_client_append_policy"] = append_policy
     if hasattr(args, "rights"):
         options["session_rights"] = RIGHTS[args.rights]
     if getattr(args, "metrics", None) is not None:
