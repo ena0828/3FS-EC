@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "upstream": {
+    "version": "7.3.77",
+    "git_commit": "3ea44ce1d9003ad095e408039e1f755c319c4dfb"
+  },
+  "patch": {
+    "path": "foundationdb-7.3.77-client-shutdown.patch",
+    "sha256": "3fa63d81a8feec02960d3b5e2173fea9e24a3334e20f6b04f3ddff088d3e00d2"
+  },
+  "files": {
+    "fdbrpc/FlowTransport.actor.cpp": {
+      "before_sha256": "7de7725efb5e45a585710901a20cb63f90b3a6477212d611574be4668bc7d800",
+      "after_sha256": "1fda4d5341f026caae61c0a54a2de01ea0104a28ec601a5efc8f3bce14df7749"
+    },
+    "fdbrpc/include/fdbrpc/FlowTransport.h": {
+      "before_sha256": "2fedc122979291f317d909e6a27cd428dd524ffcb3b86e5569c0b84afb3c0118",
+      "after_sha256": "6948af3f106e76f396427c359980b6c2d55c635a485b45d73157ec06fe1193ac"
+    },
+    "fdbclient/NativeAPI.actor.cpp": {
+      "before_sha256": "389df9ccf9de6996f8841cbe55440ced0119ed2dd7a33f8cd8920a74d384d53b",
+      "after_sha256": "84c1d9c81213a0f276a89609b808e1b4a94a4b90641a442f4efe3b34d80a07b9"
+    }
+  }
+}

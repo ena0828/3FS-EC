@@ -1,0 +1,225 @@
+--- a/fdbrpc/FlowTransport.actor.cpp
++++ b/fdbrpc/FlowTransport.actor.cpp
+@@ -25,6 +25,7 @@
+ #include "flow/NetworkAddress.h"
+ #include "flow/network.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <fstream>
+ #include <string>
+@@ -49,6 +50,7 @@
+ #include "flow/flow.h"
+ #include "flow/Net2Packet.h"
+ #include "flow/TDMetric.actor.h"
++#include "flow/ThreadHelper.actor.h"
+ #include "flow/ObjectSerializer.h"
+ #include "flow/Platform.h"
+ #include "flow/ProtocolVersion.h"
+@@ -307,6 +309,12 @@
+ 	TransportData(uint64_t transportId, int maxWellKnownEndpoints, IPAllowList const* allowList);
+ 
+ 	~TransportData();
++
++	// stopState is coordinated atomically across threads; stopping is network-thread only.
++	enum : uint8_t { StopIdle = 0, StopQueued = 1, StopRunning = 2 };
++	std::atomic<uint8_t> stopState{ StopIdle };
++	bool stopping = false;
++	Promise<Void> clientNetworkStop;
+ 
+ 	void initMetrics() {
+ 		bytesSent.init("Net2.BytesSent"_sr);
+@@ -1093,6 +1101,11 @@
+ }
+ 
+ void Peer::onIncomingConnection(Reference<Peer> self, Reference<IConnection> conn, Future<Void> reader) {
++	if (transport->stopping) {
++		reader.cancel();
++		conn->close();
++		return;
++	}
+ 	// In case two processes are trying to connect to each other simultaneously, the process with the larger canonical
+ 	// NetworkAddress gets to keep its outgoing connection.
+ 	++self->connectIncomingCount;
+@@ -1717,7 +1730,7 @@
+ 	auto peer = getPeer(address);
+ 	if (!peer) {
+ 		peer = makeReference<Peer>(this, address);
+-		if (startConnectionKeeper && !isLocalAddress(address)) {
++		if (startConnectionKeeper && !stopping && !isLocalAddress(address)) {
+ 			peer->connect = connectionKeeper(peer);
+ 		}
+ 		peers[address] = peer;
+@@ -1797,6 +1810,64 @@
+ 
+ FlowTransport::~FlowTransport() {
+ 	delete self;
++}
++
++Future<Void> FlowTransport::onClientNetworkStop() const {
++	return self->clientNetworkStop.getFuture();
++}
++
++void FlowTransport::stopNetwork() {
++	uint8_t expected = TransportData::StopIdle;
++	if (!self->stopState.compare_exchange_strong(expected, TransportData::StopQueued)) {
++		return;
++	}
++	try {
++		onMainThreadVoid([this] {
++			// Always run from a queued network-thread task so any active actor stack
++			// unwinds first. At most one task executes transport cancellation and stop.
++			if (self->stopState.exchange(TransportData::StopRunning) == TransportData::StopRunning) {
++				return;
++			}
++			self->stopping = true;
++			// Finish pending client state holders while the network queue can still run.
++			// StopRunning ensures this one-shot promise is sent exactly once.
++			self->clientNetworkStop.send(Void());
++			for (auto& listener : self->listeners) {
++				listener.cancel();
++			}
++			self->listeners.clear();
++			self->multiVersionCleanup.cancel();
++			self->multiVersionCleanup = Future<Void>();
++			self->pingLogger.cancel();
++			self->pingLogger = Future<Void>();
++			self->publicKeyFileWatch.cancel();
++			self->publicKeyFileWatch = Future<Void>();
++
++			// Disconnect notifications run synchronously and can mutate self->peers.
++			// Snapshot existing Peers via an intrusive strong-reference chain without heap allocation.
++			Reference<Peer> pending;
++			for (auto const& entry : self->peers) {
++				const auto& peer = entry.second;
++				if (peer->shutdownListed) {
++					continue;
++				}
++				peer->shutdownListed = true;
++				peer->shutdownNext = std::move(pending);
++				pending = peer;
++			}
++			while (pending) {
++				auto peer = std::move(pending);
++				pending = std::move(peer->shutdownNext);
++				peer->connect.cancel();
++				peer->connect = Future<Void>();
++			}
++			g_network->stop();
++		});
++	} catch (...) {
++		uint8_t queued = TransportData::StopQueued;
++		self->stopState.compare_exchange_strong(queued, TransportData::StopIdle);
++		throw;
++	}
+ }
+ 
+ void FlowTransport::initMetrics() {
+--- a/fdbrpc/include/fdbrpc/FlowTransport.h
++++ b/fdbrpc/include/fdbrpc/FlowTransport.h
+@@ -178,6 +178,10 @@
+ 	DDSketch<double> connectLatencies;
+ 	Promise<Void> disconnect;
+ 
++	// Network-thread-only scratch ownership for the one shutdown walk.
++	Reference<Peer> shutdownNext;
++	bool shutdownListed = false;
++
+ 	explicit Peer(TransportData* transport, NetworkAddress const& destination);
+ 
+ 	void send(PacketBuffer* pb, ReliablePacket* rp, bool firstUnsent);
+@@ -195,6 +199,14 @@
+ public:
+ 	FlowTransport(uint64_t transportId, int maxWellKnownEndpoints, IPAllowList const* allowList);
+ 	~FlowTransport();
++
++	// Client network shutdown: cancel peer connections on the network thread
++	// before stopping its queue. May be requested from any thread; idempotent.
++	void stopNetwork();
++
++	// Network-thread-only signal, ready when client shutdown begins on this transport.
++	// Pending client operations can release their state before the queue is stopped.
++	Future<Void> onClientNetworkStop() const;
+ 
+ 	// Creates a new FlowTransport and makes FlowTransport::transport() return it.  This uses g_network->global()
+ 	// variables, so it will be private to a simulation.
+--- a/fdbclient/NativeAPI.actor.cpp
++++ b/fdbclient/NativeAPI.actor.cpp
+@@ -2740,7 +2740,11 @@
+ 		stopRunLoopProfiler();
+ 	}
+ 
+-	g_network->stop();
++	if (auto* transport = static_cast<FlowTransport*>(g_network->global(INetwork::enFlowTransport))) {
++		transport->stopNetwork();
++	} else {
++		g_network->stop();
++	}
+ }
+ 
+ void DatabaseContext::updateProxies() {
+@@ -3586,6 +3590,24 @@
+ 	return tenant_.present();
+ }
+ 
++// The cached GRV/start futures retain TransactionState through their actors.
++// End those waits at client shutdown without changing the lifetime of operations
++// when a Transaction is destroyed or reset while its futures are still in use.
++// The inner future is private to this wrapper, so cancelling it does not cancel
++// an independently owned operation. Keep the whole inner actor under this guard.
++ACTOR template <class T>
++Future<T> abortOnClientNetworkStop(Future<T> work) {
++	choose {
++		when(wait(FlowTransport::transport().onClientNetworkStop())) {
++			work.cancel();
++			throw operation_cancelled();
++		}
++		when(T result = wait(work)) {
++			return result;
++		}
++	}
++}
++
+ ACTOR Future<Void> startTransaction(Reference<TransactionState> trState) {
+ 	wait(success(trState->readVersionFuture));
+ 	if (trState->tenant().present()) {
+@@ -3596,6 +3618,9 @@
+ }
+ 
+ Future<Void> TransactionState::startTransaction(uint32_t readVersionFlags) {
++	if (FlowTransport::transport().onClientNetworkStop().isReady()) {
++		return operation_cancelled();
++	}
+ 	if (!startFuture.isValid()) {
+ 		if (!readVersionFuture.isValid()) {
+ 			readVersionFuture = getReadVersion(readVersionFlags);
+@@ -3603,7 +3628,7 @@
+ 		if (readVersionFuture.isReady() && (!tenant().present() || tenant().get()->ready().isReady())) {
+ 			startFuture = Void();
+ 		} else {
+-			startFuture = ::startTransaction(Reference<TransactionState>::addRef(this));
++			startFuture = abortOnClientNetworkStop(::startTransaction(Reference<TransactionState>::addRef(this)));
+ 		}
+ 	}
+ 
+@@ -7499,6 +7524,9 @@
+ }
+ 
+ Future<Version> TransactionState::getReadVersion(uint32_t flags) {
++	if (FlowTransport::transport().onClientNetworkStop().isReady()) {
++		return operation_cancelled();
++	}
+ 	ASSERT(!readVersionFuture.isValid());
+ 
+ 	if (!CLIENT_KNOBS->FORCE_GRV_CACHE_OFF && !options.skipGrvCache &&
+@@ -7579,8 +7607,8 @@
+ 	auto const req = DatabaseContext::VersionRequest(derivedSpanContext, options.tags, versionDebugID);
+ 	batcher.stream.send(req);
+ 	startTime = now();
+-	return extractReadVersion(
+-	    Reference<TransactionState>::addRef(this), location, spanContext, req.reply.getFuture(), metadataVersion);
++	return abortOnClientNetworkStop(extractReadVersion(
++	    Reference<TransactionState>::addRef(this), location, spanContext, req.reply.getFuture(), metadataVersion));
+ }
+ 
+ Optional<Version> Transaction::getCachedReadVersion() const {
