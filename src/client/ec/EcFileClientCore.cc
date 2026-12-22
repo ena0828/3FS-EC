@@ -63,6 +63,9 @@ Result<meta::EcRangeSnapshot> EcFileClientCore::rememberRange(EcFileRunJournal &
       return makeError(StatusCode::kDataCorruption, "terminal range pin regressed");
     if (s.stripes[i].state == meta::EcRangePinState::Released) p.releasedMask |= uint16_t(1u << i);
   }
+  // The immutable snapshot and every previously released bit were checked
+  // against this reply. Only a new terminal bit changes the saved evidence.
+  if (j.latest() && j.latest()->snapshotObserved && p.releasedMask == j.latest()->releasedMask) return s;
   RETURN_ON_ERROR(j.append(std::move(p)));
   return s;
 }
@@ -88,12 +91,13 @@ CoTryTask<meta::EcRangeSnapshot> EcFileClientCore::range(std::shared_ptr<EcFileR
     // Missing is not proof that a previous Acquire failed. Only a same-ID
     // Acquire can recover/create that exact permanent transaction identity.
   }
-  check = active(c);
-  if (!check) co_return makeError(std::move(check.error()));
-  auto p = j->latest().value_or(EcFileRunProgress{});
-  p.acquisitionIssued = true;
-  auto persisted = j->append(std::move(p));
-  if (!persisted) co_return makeError(std::move(persisted.error()));
+  if (!issued) {
+    auto p = j->latest().value_or(EcFileRunProgress{});
+    p.acquisitionIssued = true;
+    CO_RETURN_ON_ERROR(j->append(std::move(p)));
+  }
+  // Either the durable issue or the preceding query can exhaust the budget.
+  CO_RETURN_ON_ERROR(active(c));
   meta::AcquireEcRangeV2Req req;
   request(req, r.rangeRequest);
   req.rangeId = r.rangeId;

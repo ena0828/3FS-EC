@@ -453,7 +453,9 @@ TEST_F(TestEcFileClient, IssuedBeforeReplyReopensWithQueryAndPersistsNewReleased
   issued.acquisitionIssued = true;
   ASSERT_OK(journal_->append(issued));
   ASSERT_NO_FATAL_FAILURE(reopenRead());
-  ASSERT_FALSE(blockingWait(client_->read(journal_, control())));  // Controlled first stripe failure.
+  ASSERT_ERROR(blockingWait(client_->read(journal_, control())), StatusCode::kIOError);
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_EQ(journal_->latest()->errorCode, StatusCode::kIOError);
   EXPECT_EQ(calls_->acquire.load(), 0);
   EXPECT_EQ(calls_->query.load(), 1);
   EXPECT_EQ(calls_->reads.load(), 1);

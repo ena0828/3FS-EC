@@ -11,9 +11,11 @@
 #include <unistd.h>
 #include <utility>
 
+#include "detail/EcReadJournalBudget.h"
+
 namespace hf3fs::client::ec {
 namespace {
-constexpr uint64_t kMaximumStates = 4096;
+constexpr uint64_t kMaximumStates = detail::kReadJournalMaxStates;
 constexpr size_t kMaximumFileBytes = 160u << 10;
 struct Fd {
   int value = -1;

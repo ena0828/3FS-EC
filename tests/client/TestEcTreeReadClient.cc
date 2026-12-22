@@ -3163,6 +3163,7 @@ TEST_F(TestEcTreeReadDurability, LegacyDeadlineDuringCompletionSyncWithholdsPayl
 }
 TEST_F(TestEcTreeReadDurability, CancellationDuringReleaseIntentRequiresExplicitRetry) {
   ASSERT_OK(blockingWait(client_->readTree(journal_, control())));
+  const auto releaseSequence = journal_->latest()->sequence + 2;
   CancellationSource cancel;
   auto selected = control();
   selected.cancellation = cancel.getToken();
@@ -3175,6 +3176,13 @@ TEST_F(TestEcTreeReadDurability, CancellationDuringReleaseIntentRequiresExplicit
     EXPECT_TRUE(probe.valid());
     EXPECT_EQ(probe.count(), 3u);
   }
+  auto issued = decodeEcTreeReadProgress(fileBytes(path_ / fmt::format("state-{:020}.data", releaseSequence)));
+  ASSERT_OK(issued);
+  EXPECT_TRUE(issued->releaseIssued);
+  EXPECT_FALSE(issued->localComplete);
+  EXPECT_EQ(issued->errorCode, 0u);
+  ASSERT_TRUE(issued->snapshot);
+  EXPECT_TRUE(sameBytes(*issued->snapshot, calls_->record));
   EXPECT_EQ(calls_->release.load(), 0u);
   EXPECT_TRUE(journal_->latest()->releaseIssued);
   EXPECT_TRUE(journal_->latest()->localComplete);
@@ -3182,6 +3190,97 @@ TEST_F(TestEcTreeReadDurability, CancellationDuringReleaseIntentRequiresExplicit
   ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
   EXPECT_EQ(calls_->release.load(), 1u);
   EXPECT_EQ(calls_->query.load(), 2u);
+  EXPECT_EQ(journal_->latest()->snapshot->state, meta::EcTreeReadState::Released);
+}
+
+TEST_F(TestEcFlatReadDurability, FailedLateErrorSaveWithholdsBytesAndRequiresReopen) {
+  CancellationSource cancel;
+  auto selected = receiver();
+  selected.cancellation = cancel.getToken();
+  const auto conflict = path_ / fmt::format("state-{:020}.json", 3);
+  std::atomic<bool> injected{false};
+  {
+    EcReadSyncProbe probe(path_, [&](size_t n) {
+      if (n != 3) return;
+      injected = std::filesystem::create_directory(conflict);
+      cancel.requestCancellation();
+    });
+    ASSERT_TRUE(probe.valid());
+    ASSERT_ERROR(blockingWait(client_->read(run_, selected)), StorageClientCode::kRequestCanceled);
+    ASSERT_TRUE(probe.valid());
+    EXPECT_EQ(probe.count(), 3u);
+  }
+  ASSERT_TRUE(injected.load());
+  ASSERT_TRUE(run_->poisoned());
+  EXPECT_EQ(client_->payloadBytes(), 0u);
+  ASSERT_TRUE(std::filesystem::remove(conflict));
+  ASSERT_ERROR(blockingWait(client_->read(run_, receiver())), StatusCode::kIOError);
+  run_.reset();
+  auto reopened = EcFileRunJournal::resume(path_);
+  ASSERT_OK(reopened);
+  run_ = std::shared_ptr<EcFileRunJournal>(std::move(*reopened));
+  ASSERT_TRUE(run_->latest());
+  EXPECT_TRUE(run_->latest()->dataReady && run_->latest()->localComplete);
+  EXPECT_EQ(run_->latest()->errorCode, 0u);  // Only the historical completion survived.
+  ASSERT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+  EXPECT_EQ(calls_->query.load(), 1u);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  EXPECT_EQ(calls_->oldRelease.load(), 1u);
+}
+
+// Materialize a valid old prefix without 4,000 synchronous append calls.
+// resume() must still verify and sync every file before admitting a retry.
+void writeUnissuedPrefix(const std::filesystem::path &path, uint64_t count, bool tree) {
+  for (uint64_t i = 0; i < count; ++i) {
+    EcFileRunProgress flat;
+    EcTreeReadProgress branch;
+    flat.sequence = flat.localAttempt = branch.sequence = branch.attempt = i;
+    auto encoded = tree ? encodeEcTreeReadProgress(branch) : encodeEcFileRunProgress(flat);
+    ASSERT_OK(encoded);
+    const auto name = path / fmt::format("state-{:020}.{}", i, tree ? "data" : "json");
+    std::ofstream out(name, std::ios::binary);
+    out.write(encoded->data(), encoded->size());
+    out.close();
+    ASSERT_TRUE(out.good());
+    std::filesystem::permissions(name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+  }
+}
+
+TEST_F(TestEcFlatReadDurability, LastAdmissibleReadLeavesSpaceForRelease) {
+  ASSERT_EQ(run_->record().count, 1u);
+  run_.reset();
+  ASSERT_NO_FATAL_FAILURE(writeUnissuedPrefix(path_, 4096 - 5 - 4, false));
+  auto reopened = EcFileRunJournal::resume(path_);
+  ASSERT_OK(reopened);
+  run_ = std::shared_ptr<EcFileRunJournal>(std::move(*reopened));
+  ASSERT_OK(blockingWait(client_->read(run_, receiver())));
+  const auto sequence = run_->latest()->sequence;
+  ASSERT_ERROR(blockingWait(client_->read(run_, receiver())), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(run_->latest()->sequence, sequence);
+  EXPECT_EQ(calls_->query.load(), 0u);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  EXPECT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+  EXPECT_EQ(calls_->oldRelease.load(), 1u);
+}
+
+TEST_F(TestEcTreeReadDurability, LastAdmissibleReadLeavesSpaceForRetirement) {
+  journal_.reset();
+  ASSERT_NO_FATAL_FAILURE(writeUnissuedPrefix(path_, 4096 - 5 - 6, true));
+  auto reopened = EcTreeReadJournal::resume(path_);
+  ASSERT_OK(reopened);
+  journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*reopened));
+  ASSERT_OK(blockingWait(client_->readTree(journal_, control())));
+  const auto sequence = journal_->latest()->sequence;
+  ASSERT_ERROR(blockingWait(client_->readTree(journal_, control())), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(journal_->latest()->sequence, sequence);
+  EXPECT_EQ(calls_->query.load(), 0u);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  journal_.reset();
+  auto retiring = EcTreeReadJournal::resumeRetirement(path_);
+  ASSERT_OK(retiring);
+  journal_ = std::shared_ptr<EcTreeReadJournal>(std::move(*retiring));
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(calls_->release.load(), 1u);
   EXPECT_EQ(journal_->latest()->snapshot->state, meta::EcTreeReadState::Released);
 }
 }  // namespace

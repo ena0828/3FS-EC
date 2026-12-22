@@ -3,6 +3,7 @@
 
 #include "detail/EcFileClientCore.h"
 #include "detail/EcPinnedReadRange.h"
+#include "detail/EcReadJournalBudget.h"
 
 namespace hf3fs::client::ec::detail {
 namespace {
@@ -96,6 +97,7 @@ CoTryTask<meta::EcTreeReadRecord> EcFileClientCore::treeRange(std::shared_ptr<Ec
   auto p = j->latest().value_or(EcTreeReadProgress{});
   p.acquisitionIssued = true;
   CO_RETURN_ON_ERROR(j->append(std::move(p)));
+  CO_RETURN_ON_ERROR(active(control));
   if (control.receiverRead) {
     meta::AcquireEcTreeReadBoundReq request;
     this->request(request, run.intent.request);
@@ -123,7 +125,11 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   if (j->retiring()) co_return makeError(StatusCode::kInvalidArg, "retirement cannot acquire a read");
   // A fresh run starts with the durable acquisition intent in treeRange.
   // Replays still open a new attempt before querying the original identity.
-  if (j->latest()) CO_RETURN_ON_ERROR(beginTreeAttempt(*j));
+  if (j->latest()) {
+    if (!hasReadJournalSpace(j->latest()->sequence, kTreeRetirementStates))
+      co_return makeError(StorageClientCode::kResourceBusy, "tree read journal needs space for retirement");
+    CO_RETURN_ON_ERROR(beginTreeAttempt(*j));
+  }
   CancellationSource combined;
   folly::CancellationCallback managerStop(stop.getToken(), [&] { combined.requestCancellation(); });
   folly::CancellationCallback callerStop(control.cancellation, [&] { combined.requestCancellation(); });
@@ -205,6 +211,7 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
         check = makeError(StatusCode::kTokenMismatch, "receiver description changed fixed tree context");
     }
     if (check && legacyRead) check = validateRead(*fixed, i, *legacyRead);
+    if (check) check = active(control);
     if (!check) {
       error = std::move(check.error());
       break;
@@ -277,8 +284,15 @@ CoTryTask<EcFileTreeReadOutput> EcFileClientCore::readTreeOwned(std::shared_ptr<
   // The data cannot escape until every local stripe has joined and this
   // single observation of data readiness and completion is durable.
   auto saved = finishTreeAttempt(*j, error, /*dataReady=*/true);
-  if (!error && !saved) error = std::move(saved.error());
   if (error) co_return makeError(std::move(*error));
+  CO_RETURN_ON_ERROR(saved);
+  auto check = active(control);
+  if (!check) {
+    // A successful fsync proves local readiness, not timely delivery.
+    error = std::move(check.error());
+    (void)finishTreeAttempt(*j, error);
+    co_return makeError(std::move(*error));
+  }
   co_return output;
 }
 
@@ -297,9 +311,18 @@ CoTryTask<meta::EcTreeReadRecord> EcFileClientCore::releaseTreeOwned(std::shared
     CO_RETURN_ON_ERROR(finishTreeAttempt(*j, std::nullopt));
     co_return *fixed;
   }
-  auto p = *j->latest();
-  p.releaseIssued = true;
-  CO_RETURN_ON_ERROR(j->append(std::move(p)));
+  auto check = active(control);
+  if (check) {
+    auto p = *j->latest();
+    p.releaseIssued = true;
+    CO_RETURN_ON_ERROR(j->append(std::move(p)));
+    check = active(control);
+  }
+  if (!check) {
+    std::optional<Status> error = std::move(check.error());
+    (void)finishTreeAttempt(*j, error);
+    co_return makeError(std::move(*error));
+  }
   meta::ReleaseEcTreeReadReq req;
   request(req, j->record().releaseRequest);
   req.intent = j->record().intent;

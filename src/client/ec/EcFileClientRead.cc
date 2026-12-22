@@ -3,6 +3,7 @@
 #include <folly/CancellationToken.h>
 
 #include "detail/EcFileClientCore.h"
+#include "detail/EcReadJournalBudget.h"
 namespace hf3fs::client::ec::detail {
 CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRunJournal> j, EcStripeControl c) {
   auto check = validateRun(*j, EcFileRunKind::RangeRead);
@@ -11,8 +12,12 @@ CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRu
   if (!check) co_return makeError(std::move(check.error()));
   if (dataClosed)
     co_return makeError(StorageClientCode::kNotInitialized, "file data manager closed after prior exception");
-  check = beginAttempt(*j);
-  if (!check) co_return makeError(std::move(check.error()));
+  // For a fresh run the issue marker itself starts attempt zero.
+  if (j->latest()) {
+    if (!hasReadJournalSpace(j->latest()->sequence, flatReleaseStates(j->record().count)))
+      co_return makeError(StorageClientCode::kResourceBusy, "read journal needs space for pin release");
+    CO_RETURN_ON_ERROR(beginAttempt(*j));
+  }
   CancellationSource combined;
   folly::CancellationCallback managerStop(stop.getToken(), [&] { combined.requestCancellation(); });
   folly::CancellationCallback callerStop(c.cancellation, [&] { combined.requestCancellation(); });
@@ -100,14 +105,21 @@ CoTryTask<EcFileReadOutput> EcFileClientCore::readOwned(std::shared_ptr<EcFileRu
     if (!check) error = std::move(check.error());
   }
   if (!error) {
+    // Every local stripe has joined. Neither observation can be acted on
+    // before this append succeeds, so they share one V1 record.
     auto progress = *j->latest();
     progress.dataReady = true;
-    check = j->append(std::move(progress));
+    progress.localComplete = true;
+    progress.errorCode = 0;
+    CO_RETURN_ON_ERROR(j->append(std::move(progress)));
+    check = active(c);
     if (!check) error = std::move(check.error());
   }
-  auto saved = finishAttempt(*j, error);
-  if (!error && !saved) error = std::move(saved.error());
-  if (error) co_return makeError(std::move(*error));
+  if (error) {
+    // dataReady is historical. A late cancellation still withholds the bytes.
+    (void)finishAttempt(*j, error);
+    co_return makeError(std::move(*error));
+  }
   // All local decoders/late requests are joined; zero remote pins were
   // automatically released. A complete output is not a ReadReleased proof.
   co_return output;
@@ -119,7 +131,8 @@ CoTask<EcFileReleaseOutcome> EcFileClientCore::releaseOwned(std::shared_ptr<EcFi
     out.failure = std::move(check.error());
     co_return out;
   }
-  check = beginAttempt(*j);
+  check = active(c);
+  if (check) check = beginAttempt(*j);
   if (!check) {
     out.failure = std::move(check.error());
     co_return out;
