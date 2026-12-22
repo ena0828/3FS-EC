@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fbs/meta/Service.h"
+#include "fbs/storage/EcScopeControl.h"
 #include "meta/store/EcFileAccess.h"
 
 namespace hf3fs::meta::server {
@@ -11,6 +12,9 @@ namespace hf3fs::meta::server {
 class EcRangeCatalog {
  public:
   static CoTryTask<EcRangeRsp> acquire(kv::IReadWriteTransaction &, const EcRangeReq &);
-  static CoTryTask<EcRangeRsp> query(kv::IReadWriteTransaction &, const EcRangeReq &);
+  // Only reporting a completed release requires a control key.
+  static CoTryTask<EcRangeRsp> query(kv::IReadWriteTransaction &,
+                                    const EcRangeReq &,
+                                    Result<const storage::EcScopeControlKey *> observationKey);
 };
 }  // namespace hf3fs::meta::server

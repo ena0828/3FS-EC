@@ -147,6 +147,11 @@ Result<Void> dataIndex(const EcTreeReadRecord &r, size_t n) {
 CoTryTask<Void> checkReadSession(Tx &txn, const EcTreeReadRecord &r) {
   const auto &intent = r.intent;
   auto session = co_await EcFileSessionCatalog::get(txn, intent.selection.object, intent.session, intent.owner);
+  // We already found the range and its request alias. Neither a missing
+  // session nor a missing object can establish absence of the range.
+  if (!session && (session.error().code() == MetaCode::kNotFound ||
+                   session.error().code() == StatusCode::kKVStoreNotFound))
+    co_return makeError(StatusCode::kDataCorruption, "retained tree range lost its session or object");
   CO_RETURN_ON_ERROR(session);
   if (!(session->intent.rights & kEcSessionRead) || session->intent.birth != r.root.birth ||
       (r.state != State::Released && (!session->activeReadRanges || session->state == EcFileSessionState::Closed)))

@@ -25,7 +25,7 @@ class SourceEvidenceTransaction {
     try {
       for (;;) {
         auto raw = engine_.createReadWriteTransaction();
-        if (!raw) co_return makeError(StatusCode::kKVStoreNotFound);
+        if (!raw) co_return makeError(StatusCode::kIOError, "could not create EC source evidence transaction");
         Tx tx(*raw, profile_, reads_);
         auto result = co_await work(tx);
         if (!result && reads_ == Tx::SourceAccountReads::BoundedSpan && tx.exceededBudget()) {

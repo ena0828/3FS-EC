@@ -19,7 +19,7 @@ CoTryTask<R> treeReadTransaction(std::shared_ptr<kv::IKVEngine> engine, Fn fn, b
   bool commitStarted = false;
   try {
     auto inner = engine->createReadWriteTransaction();
-    if (!inner) co_return makeError(StatusCode::kKVStoreNotFound);
+    if (!inner) co_return makeError(StatusCode::kIOError, "could not create EC tree read transaction");
     Catalog::Tx txn(*inner, Catalog::transactionProfile());
     auto value = co_await fn(txn);
     CO_RETURN_ON_ERROR(value);
@@ -42,7 +42,7 @@ CoTryTask<R> receiverReadTransaction(std::shared_ptr<kv::IKVEngine> engine,
   bool commitStarted = false;
   try {
     auto inner = engine->createReadWriteTransaction();
-    if (!inner) co_return makeError(StatusCode::kKVStoreNotFound);
+    if (!inner) co_return makeError(StatusCode::kIOError, "could not create EC receiver read transaction");
     // Leave an unknown commit visible to the caller. Only transaction errors
     // known not to have committed may be retried inside this approval call.
     config.retryMaybeCommitted = false;

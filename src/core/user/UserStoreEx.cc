@@ -64,8 +64,10 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUser(flat::Uid uid) {
   }
   auto strategy = kv::FDBRetryStrategy(
       {transactionRetry_.max_backoff(), transactionRetry_.max_retry_count(), /*retryMaybeCommitted=*/true});
+  auto transaction = kvEngine_.createReadonlyTransaction();
+  if (!transaction) co_return makeError(StatusCode::kIOError, "could not create user authentication transaction");
   auto result = co_await kv::WithTransaction(strategy).run(
-      kvEngine_.createReadonlyTransaction(),
+      std::move(transaction),
       [&](kv::IReadOnlyTransaction &txn) -> CoTryTask<std::optional<UserAttr>> {
         co_return co_await userStore_.getUser(txn, uid);
       });

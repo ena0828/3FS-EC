@@ -4,6 +4,7 @@
 
 #include "common/kv/KeyPrefix.h"
 #include "common/utils/SerDeser.h"
+#include "meta/store/EcTerminalEvidence.h"
 #include "meta/store/EcV2GcCatalog.h"
 #include "meta/store/EcV2PublishedCatalog.h"
 
@@ -99,7 +100,11 @@ CoTryTask<std::optional<EcRangeSnapshot>> previous(Tx &txn, const EcRangeReq &re
   co_return *result;
 }
 
-CoTryTask<EcRangePinState> observePin(Tx &txn, const EcRangeSnapshot &range, const EcRangeStripe &entry) {
+using ObservationKey = Result<const storage::EcScopeControlKey *>;
+CoTryTask<EcRangePinState> observePin(Tx &txn,
+                                     const EcRangeSnapshot &range,
+                                     const EcRangeStripe &entry,
+                                     const ObservationKey *observationKey) {
   const auto &snapshot = entry.snapshot;
   auto pin = co_await EcCatalog::getPin(txn, snapshot.object, snapshot.pin);
   CO_RETURN_ON_ERROR(pin);
@@ -139,8 +144,16 @@ CoTryTask<EcRangePinState> observePin(Tx &txn, const EcRangeSnapshot &range, con
       co_return makeError(StatusCode::kDataCorruption, "range drain identity differs");
   }
   if (pin->released) {
-    if (!*drain || (**drain).state != EcV2DrainState::ReadReleased)
-      co_return makeError(StatusCode::kDataCorruption, "released range pin has no terminal drain");
+    if (!*drain || (**drain).state != EcV2DrainState::ReadReleased || !ecAllTerminal(**drain))
+      co_return makeError(StatusCode::kDataCorruption, "released range pin lacks complete drain evidence");
+    // A query can settle a lost Release reply without another Storage RPC.
+    // An Acquire replay rejects every non-active pin and cannot certify release.
+    if (observationKey) {
+      CO_RETURN_ON_ERROR(*observationKey);
+      const auto *key = **observationKey;
+      if (!key) co_return makeError(StatusCode::kInvalidConfig, "missing range observation key");
+      CO_RETURN_ON_ERROR(co_await verifyEcTerminalEvidence(txn, **drain, *key, EcTerminalPurpose::ReadRelease));
+    }
     co_return EcRangePinState::Released;
   }
   if (!historical->pins || historical->referencesReleased)
@@ -158,12 +171,15 @@ CoTryTask<EcRangePinState> observePin(Tx &txn, const EcRangeSnapshot &range, con
   co_return EcRangePinState::Active;
 }
 
-CoTryTask<EcRangeRsp> observed(Tx &txn, EcRangeSnapshot value, bool acquire) {
-  CO_RETURN_ON_ERROR(co_await requireTrackedEcFile(txn, value.selection.object));
+CoTryTask<EcRangeRsp> observed(Tx &txn, EcRangeSnapshot value, const ObservationKey *observationKey) {
+  // Both callers checked the tracked object and found the range and its alias.
+  // Its pins and historical publication records must still exist after release.
   for (size_t i = 0; i != value.stripeCount; ++i) {
-    auto state = co_await observePin(txn, value, value.stripes[i]);
+    auto state = co_await observePin(txn, value, value.stripes[i], observationKey);
+    if (!state && state.error().code() == StatusCode::kKVStoreNotFound)
+      co_return makeError(StatusCode::kDataCorruption, "EC range lost its pin or historical publication records");
     CO_RETURN_ON_ERROR(state);
-    if (acquire && *state != EcRangePinState::Active)
+    if (!observationKey && *state != EcRangePinState::Active)
       co_return makeError(StatusCode::kTokenStale, "range pin is closing or released; it cannot be revived");
     value.stripes[i].state = *state;
   }
@@ -178,10 +194,12 @@ CoTryTask<EcRangeRsp> EcRangeCatalog::acquire(Tx &txn, const EcRangeReq &req) {
   auto old = co_await previous(txn, req);
   CO_RETURN_ON_ERROR(old);
   auto file = co_await loadV2File(txn, req.user, req.selection.object, AccessType::READ);
+  if (!file && file.error().code() == StatusCode::kKVStoreNotFound)
+    co_return makeError(StatusCode::kDataCorruption, "EC file mode lost its permanent object record");
   CO_RETURN_ON_ERROR(file);
   CO_RETURN_ON_ERROR(co_await requireTrackedEcFile(txn, req.selection.object));
   CO_RETURN_ON_ERROR(req.selection.matchesLayout(*file->inode.asFile().layout.ecLayout()));
-  if (*old) co_return co_await observed(txn, std::move(**old), true);
+  if (*old) co_return co_await observed(txn, std::move(**old), nullptr);
 
   EcRangeSnapshot value;
   value.owner = ownerOf(req);
@@ -249,14 +267,17 @@ CoTryTask<EcRangeRsp> EcRangeCatalog::acquire(Tx &txn, const EcRangeReq &req) {
   co_return rsp;
 }
 
-CoTryTask<EcRangeRsp> EcRangeCatalog::query(Tx &txn, const EcRangeReq &req) {
+CoTryTask<EcRangeRsp> EcRangeCatalog::query(Tx &txn, const EcRangeReq &req, ObservationKey observationKey) {
   CO_RETURN_ON_ERROR(req.valid());
   auto old = co_await previous(txn, req);
   CO_RETURN_ON_ERROR(old);
   // Cleanup recovery intentionally bypasses inode liveness and current ACL.
   // It still checks immutable object birth and the exact authenticated owner.
-  CO_RETURN_ON_ERROR(co_await requireTrackedEcFile(txn, req.selection.object));
+  auto tracked = co_await requireTrackedEcFile(txn, req.selection.object);
+  if (!tracked && tracked.error().code() == StatusCode::kKVStoreNotFound)
+    co_return makeError(StatusCode::kDataCorruption, "EC file mode lost its permanent object record");
+  CO_RETURN_ON_ERROR(tracked);
   if (!*old) co_return makeError(StatusCode::kKVStoreNotFound, "no range acquisition observed for this fixed identity");
-  co_return co_await observed(txn, std::move(**old), false);
+  co_return co_await observed(txn, std::move(**old), &observationKey);
 }
 }  // namespace hf3fs::meta::server

@@ -5,12 +5,16 @@
 
 namespace hf3fs::meta::server {
 namespace {
-CoTryTask<EcRangeRsp> executeRange(std::shared_ptr<kv::IKVEngine> engine, EcRangeReq req, bool query) {
+CoTryTask<EcRangeRsp> executeRange(std::shared_ptr<kv::IKVEngine> engine,
+                                   EcRangeReq req,
+                                   const EcV2Coordinator &coordinator,
+                                   bool query) {
   bool commitStarted = false;
   try {
     auto txn = engine->createReadWriteTransaction();
-    if (!txn) co_return makeError(StatusCode::kKVStoreNotFound);
-    if (query) co_return co_await EcRangeCatalog::query(*txn, req);
+    // A missing range permits a same-ID acquisition. No lookup ran here.
+    if (!txn) co_return makeError(StatusCode::kIOError, "could not create EC range transaction");
+    if (query) co_return co_await EcRangeCatalog::query(*txn, req, coordinator.controlKeyForObservation());
     auto result = co_await EcRangeCatalog::acquire(*txn, req);
     CO_RETURN_ON_ERROR(result);
     // Reference maintenance follows existing Acquire/Release readonly-mode
@@ -43,7 +47,7 @@ CoTryTask<DescribeEcFileV2Rsp> MetaOperator::describeEcFileV2(DescribeEcFileV2Re
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
   auto txn = kvEngine_->createReadWriteTransaction();
-  if (!txn) co_return makeError(StatusCode::kKVStoreNotFound);
+  if (!txn) co_return makeError(StatusCode::kIOError, "could not create EC file description transaction");
   auto file = co_await loadV2File(*txn, req.user, req.object, req.access);
   CO_RETURN_ON_ERROR(file);
   CO_RETURN_ON_ERROR(co_await requireTrackedEcFile(*txn, req.object));
@@ -55,12 +59,12 @@ CoTryTask<DescribeEcFileV2Rsp> MetaOperator::describeEcFileV2(DescribeEcFileV2Re
 CoTryTask<EcRangeRsp> MetaOperator::acquireEcRangeV2(AcquireEcRangeV2Req req) {
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
-  co_return co_await folly::coro::co_withCancellation({}, executeRange(kvEngine_, std::move(req), false));
+  co_return co_await folly::coro::co_withCancellation({}, executeRange(kvEngine_, std::move(req), *ecV2Coordinator_, false));
 }
 
 CoTryTask<EcRangeRsp> MetaOperator::queryEcRangeV2(QueryEcRangeV2Req req) {
   CO_RETURN_ON_ERROR(req.valid());
   CO_RETURN_ON_ERROR(co_await authenticateEcFileRange(req));
-  co_return co_await folly::coro::co_withCancellation({}, executeRange(kvEngine_, std::move(req), true));
+  co_return co_await folly::coro::co_withCancellation({}, executeRange(kvEngine_, std::move(req), *ecV2Coordinator_, true));
 }
 }  // namespace hf3fs::meta::server

@@ -5492,6 +5492,142 @@ TEST_F(TestEcFileNativeRepair, SourceBatchUnknownCommitRecoversOnlyDurableAcks) 
 
 #include "EcTreeReadBatchNativeTests.inc"
 
+// Fail authentication or range transactions independently, before their
+// first catalog lookup. The range fault can also skip earlier release phases.
+class RangeTransactionFault final : public kv::IKVEngine {
+ public:
+  explicit RangeTransactionFault(kv::IKVEngine &db) : db_(db) {}
+  std::unique_ptr<kv::IReadOnlyTransaction> createReadonlyTransaction() override {
+    if (failReadonly) {
+      ++readonlyFailures;
+      return nullptr;
+    }
+    return db_.createReadonlyTransaction();
+  }
+  std::unique_ptr<kv::IReadWriteTransaction> createReadWriteTransaction() override {
+    if (!armed) return db_.createReadWriteTransaction();
+    if (skip > 0) {
+      --skip;
+      return db_.createReadWriteTransaction();
+    }
+    ++failures;
+    return nullptr;
+  }
+  std::atomic_bool armed{false};
+  std::atomic_bool failReadonly{false};
+  std::atomic<size_t> skip{0};
+  std::atomic<size_t> failures{0};
+  std::atomic<size_t> readonlyFailures{0};
+
+ private:
+  kv::IKVEngine &db_;
+};
+
+TEST_F(TestEcTreeReadBatch, TransactionCreationFailureCannotReportMissingRange) {
+  auto open = request<OpenEcFileSessionReq>();
+  open.createNew = true;
+  open.path = PathAt(parent_, "tree-read-transaction");
+  open.session = Uuid::random();
+  open.shardBytes = kShardBytes;
+  open.rights = kEcSessionRead | kEcSessionWrite;
+  open.perm = Permission{0600};
+  auto opened = blockingWait(metaClient_->openEcFileSession(open));
+  ASSERT_OK(opened);
+  AdvanceEcFilePwriteReq written;
+  ASSERT_NO_FATAL_FAILURE(writePatch(*opened, 0, bytes(kShardBytes + 31, 86), false, written));
+  auto acquire = request<AcquireEcTreeReadReq>();
+  auto &intent = acquire.intent;
+  intent.owner = EcOwner{user_.uid, metaClientId_.uuid};
+  intent.session = open.session;
+  intent.request = Uuid::random();
+  intent.range = Uuid::random();
+  intent.selection.object = opened->object.object;
+  intent.selection.length = 1;
+  intent.selection.pinCount = 1;
+  intent.selection.pins[0].pin = Uuid::random();
+  auto query = request<QueryEcTreeReadReq>();
+  query.intent = intent;
+  auto bound = request<AcquireEcTreeReadBoundReq>();
+  bound.intent = intent;
+  auto release = request<ReleaseEcTreeReadReq>();
+  release.intent = intent;
+  release.revocations[0] = Uuid::random();
+
+  auto engine = std::make_shared<RangeTransactionFault>(*kv_);
+  auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, engine, mgmtd_, storageClient_, nullptr);
+  ASSERT_OK(blockingWait(peer->init(std::nullopt)));
+  auto stop = folly::makeGuard([&] {
+    engine->armed = false;
+    peer->beforeStop();
+    peer->afterStop();
+  });
+  ASSERT_ERROR(blockingWait(peer->queryEcTreeRead(query)), MetaCode::kNotFound);
+  engine->armed = true;
+  EXPECT_EQ(replyCode(blockingWait(peer->queryEcTreeRead(query))), StatusCode::kIOError);
+  EXPECT_EQ(replyCode(blockingWait(peer->acquireEcTreeRead(acquire))), StatusCode::kIOError);
+  EXPECT_EQ(replyCode(blockingWait(peer->acquireEcTreeReadBound(bound))), StatusCode::kIOError);
+  engine->armed = false;
+  ASSERT_EQ(engine->failures.load(), 3u);
+  ASSERT_ERROR(blockingWait(peer->queryEcTreeRead(query)), MetaCode::kNotFound);
+  auto active = blockingWait(metaClient_->acquireEcTreeRead(acquire));
+  ASSERT_OK(active);
+  ASSERT_EQ(active->record.state, EcTreeReadState::Active);
+  ASSERT_TRUE(active->record.stripes[0].snapshot);
+  engine->armed = true;
+  EXPECT_EQ(replyCode(blockingWait(peer->queryEcTreeRead(query))), StatusCode::kIOError);
+  EXPECT_EQ(replyCode(blockingWait(peer->releaseEcTreeRead(release))), StatusCode::kIOError);
+  engine->armed = false;
+  ASSERT_EQ(engine->failures.load(), 5u);
+  auto observed = blockingWait(peer->queryEcTreeRead(query));
+  ASSERT_OK(observed);
+  ASSERT_TRUE(ec_tree_detail::same(observed->record, active->record));
+  using Catalog = EcFileTreeReadCatalog;
+  const auto object = intent.selection.object;
+  auto key = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(key);
+  for (const auto &missing : {ec_tree_detail::idKey(kv::KeyPrefix::EcFileSession, object, open.session),
+                              ec_tree_detail::objectKey(kv::KeyPrefix::EcObject, object)}) {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    ASSERT_OK(blockingWait(raw->clear(missing)));
+    Catalog::Tx txn(*raw, Catalog::transactionProfile());
+    ASSERT_ERROR(blockingWait(Catalog::observe(txn, intent, key->get())), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(Catalog::acquire(txn, intent, key->get())), StatusCode::kDataCorruption);
+    ASSERT_EQ(txn.usage().mutationBytes, 0u);
+  }
+  // Fail after Closing commits, then after the retirement scan but before
+  // recording the first batch of acknowledgements. Neither releases a pin.
+  for (size_t skip : {1u, 2u}) {
+    SCOPED_TRACE(skip);
+    engine->skip = skip;
+    engine->armed = true;
+    ASSERT_ERROR(blockingWait(peer->releaseEcTreeRead(release)), StatusCode::kIOError);
+    engine->armed = false;
+    ASSERT_EQ(engine->skip.load(), 0u);
+    ASSERT_EQ(engine->failures.load(), 5u + skip);
+    auto closing = blockingWait(peer->queryEcTreeRead(query));
+    ASSERT_OK(closing);
+    ASSERT_EQ(closing->record.state, EcTreeReadState::Closing);
+    ASSERT_EQ(closing->record.revocations, release.revocations);
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    Catalog::Tx txn(*raw, Catalog::transactionProfile());
+    auto held = blockingWait(EcFileSessionCatalog::get(txn, object, open.session, intent.owner));
+    ASSERT_OK(held);
+    ASSERT_EQ(held->activeReadRanges, 1u);
+  }
+  auto released = blockingWait(metaClient_->releaseEcTreeRead(release));
+  ASSERT_OK(released);
+  ASSERT_EQ(released->record.state, EcTreeReadState::Released);
+  auto close = request<CloseEcFileSessionReq>();
+  close.object = intent.selection.object;
+  close.session = open.session;
+  auto closed = blockingWait(metaClient_->closeEcFileSession(close));
+  ASSERT_OK(closed);
+  ASSERT_EQ(closed->session.state, EcFileSessionState::Closed);
+  ASSERT_EQ(closed->session.activeReadRanges, 0u);
+}
+
 class TestEcV2NativeFileRange : public TestEcV2NativeRetirement {
  protected:
   static constexpr uint64_t kStripeBytes = uint64_t{kShardBytes} * 10;
@@ -5551,6 +5687,165 @@ class TestEcV2NativeFileRange : public TestEcV2NativeRetirement {
                    StatusCode::kKVStoreNotFound);
   }
 };
+
+TEST_F(TestEcV2NativeFileRange, TransactionCreationFailureCannotReportMissingRange) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "range-transaction"));
+  auto req = range(object, 0, 1);
+  auto describe = request<DescribeEcFileV2Req>();
+  describe.object = object;
+  auto engine = std::make_shared<RangeTransactionFault>(*kv_);
+  auto peer = std::make_unique<MetaOperator>(metaConfig_, flat::NodeId{63}, engine, mgmtd_, storageClient_, nullptr);
+  ASSERT_OK(blockingWait(peer->init(std::nullopt)));
+  auto stop = folly::makeGuard([&] {
+    engine->armed = false;
+    engine->failReadonly = false;
+    peer->beforeStop();
+    peer->afterStop();
+  });
+  // The fresh peer has not cached this user. A failed lookup must not install
+  // a negative cache entry or return the range's missing-record sentinel.
+  engine->failReadonly = true;
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kIOError);
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kIOError);
+  ASSERT_EQ(engine->readonlyFailures.load(), 2u);
+  ASSERT_EQ(engine->failures.load(), 0u);
+  engine->failReadonly = false;
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kKVStoreNotFound);
+  engine->armed = true;
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kIOError);
+  ASSERT_ERROR(blockingWait(peer->acquireEcRangeV2(req)), StatusCode::kIOError);
+  ASSERT_ERROR(blockingWait(peer->describeEcFileV2(describe)), StatusCode::kIOError);
+  engine->armed = false;
+  ASSERT_EQ(engine->failures.load(), 3u);
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kKVStoreNotFound);
+  auto acquired = blockingWait(peer->acquireEcRangeV2(req));
+  ASSERT_OK(acquired);
+  ASSERT_EQ(acquired->snapshot.stripeCount, 0u);
+  ASSERT_EQ(acquired->snapshot.owner.uid, req.user.uid);
+  ASSERT_EQ(acquired->snapshot.owner.client, req.client.uuid);
+  engine->armed = true;
+  ASSERT_ERROR(blockingWait(peer->queryEcRangeV2(rangeQuery(req))), StatusCode::kIOError);
+  engine->armed = false;
+  ASSERT_EQ(engine->failures.load(), 4u);
+  auto observed = blockingWait(peer->queryEcRangeV2(rangeQuery(req)));
+  ASSERT_OK(observed);
+  ASSERT_TRUE(serde::equals(observed->snapshot, acquired->snapshot));
+}
+
+TEST_F(TestEcV2NativeFileRange, RetainedRangeRequiresPinAndPublicationHistory) {
+  EcObjectRef object;
+  ASSERT_NO_FATAL_FAILURE(createFile(object, "range-required-records"));
+  Mutation first;
+  ASSERT_NO_FATAL_FAILURE(appendStripe(object, 0, first));
+  auto req = range(object, 0, 19);
+  ASSERT_ERROR(blockingWait(metaClient_->queryEcRangeV2(rangeQuery(req))), StatusCode::kKVStoreNotFound);
+  auto acquired = blockingWait(metaClient_->acquireEcRangeV2(req));
+  ASSERT_OK(acquired);
+  ASSERT_EQ(acquired->snapshot.stripeCount, 1u);
+  const auto &pin = acquired->snapshot.stripes[0].snapshot;
+  using kv::KeyPrefix;
+  const auto pinKey = ec_tree_detail::idKey(KeyPrefix::EcPin, object, pin.pin);
+  const auto objectKey = ec_tree_detail::objectKey(KeyPrefix::EcObject, object);
+  const auto manifestKey = ec_tree_detail::manifestKey(KeyPrefix::EcManifest, object, pin.stripe, pin.revision);
+  const auto operationKey = ec_tree_detail::idKey(KeyPrefix::EcOperation, object, first.publish.operation);
+  auto control = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(control);
+  auto wrong = storage::EcScopeControlKey::loadFile(keyPath_.string());
+  ASSERT_OK(wrong);
+  auto checkObservationKeys = [&](kv::IReadWriteTransaction &raw, EcRangePinState state) {
+    RangeCountingTransaction txn(raw);
+    using ObservationKey = Result<const storage::EcScopeControlKey *>;
+    std::array<ObservationKey, 4> keys{
+        makeError(StatusCode::kInvalidConfig, "fixture observation key unavailable"),
+        static_cast<const storage::EcScopeControlKey *>(nullptr),
+        wrong->get(),
+        control->get()};
+    const std::array<uint32_t, 3> releasedErrors{
+        StatusCode::kInvalidConfig, StatusCode::kInvalidConfig, StatusCode::kAuthenticationFail};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      SCOPED_TRACE(i);
+      auto result = blockingWait(EcRangeCatalog::query(txn, req, std::move(keys[i])));
+      if (state == EcRangePinState::Released && i < releasedErrors.size()) {
+        ASSERT_ERROR(result, releasedErrors[i]);
+      } else {
+        ASSERT_OK(result);
+        auto expected = acquired->snapshot;
+        expected.stripes[0].state = state;
+        ASSERT_TRUE(serde::equals(result->snapshot, expected));
+      }
+    }
+    ASSERT_EQ(txn.sets, 0u);
+    ASSERT_EQ(txn.clears, 0u);
+  };
+  {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    ASSERT_NO_FATAL_FAILURE(checkObservationKeys(*raw, EcRangePinState::Active));
+    // Keep Closing private to this transaction so the later release exercises
+    // the ordinary service path with its own durable revocation identity.
+    auto closing = blockingWait(
+        EcV2DrainCatalog::startRead(*raw, object, pin.pin, pin.owner, authority_, Uuid::random()));
+    ASSERT_OK(closing);
+    ASSERT_EQ(closing->state, EcV2DrainState::Closing);
+    ASSERT_NO_FATAL_FAILURE(checkObservationKeys(*raw, EcRangePinState::Closing));
+  }
+  // Each clear is visible only to this private FDB transaction. Check both
+  // query and exact replay, then discard the entire fault without committing.
+  auto reject = [&](const std::string &key) {
+    SCOPED_TRACE(key.substr(0, 4));
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    auto before = blockingWait(raw->get(key));
+    ASSERT_OK(before);
+    ASSERT_TRUE(*before);
+    ASSERT_OK(blockingWait(raw->clear(key)));
+    RangeCountingTransaction txn(*raw);
+    ASSERT_ERROR(blockingWait(EcRangeCatalog::query(txn, req, control->get())), StatusCode::kDataCorruption);
+    ASSERT_ERROR(blockingWait(EcRangeCatalog::acquire(txn, req)), StatusCode::kDataCorruption);
+    ASSERT_EQ(txn.sets, 0u);
+    ASSERT_EQ(txn.clears, 0u);
+  };
+  ASSERT_NO_FATAL_FAILURE(reject(pinKey));
+  ASSERT_NO_FATAL_FAILURE(reject(manifestKey));
+  ASSERT_NO_FATAL_FAILURE(reject(operationKey));
+  ASSERT_NO_FATAL_FAILURE(reject(objectKey));
+  auto intact = blockingWait(metaClient_->queryEcRangeV2(rangeQuery(req)));
+  ASSERT_OK(intact);
+  ASSERT_TRUE(serde::equals(intact->snapshot, acquired->snapshot));
+  ASSERT_NO_FATAL_FAILURE(releaseRange(*acquired));
+  {
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    ASSERT_NO_FATAL_FAILURE(checkObservationKeys(*raw, EcRangePinState::Released));
+  }
+  ASSERT_NO_FATAL_FAILURE(reject(pinKey));
+  const auto drainKey = ec_v2_lifecycle::drainKey(object, storage::EcGrantScope::ReadPin, pin.pin);
+  for (bool missing : {true, false}) {
+    SCOPED_TRACE(missing);
+    auto raw = kv_->createReadWriteTransaction();
+    ASSERT_TRUE(raw);
+    auto stored = blockingWait(ec_v2_lifecycle::load<EcV2DrainRecord>(*raw, drainKey));
+    ASSERT_OK(stored);
+    ASSERT_TRUE(*stored);
+    auto &record = **stored;
+    ASSERT_EQ(record.state, EcV2DrainState::ReadReleased);
+    ASSERT_TRUE(record.observations[0]);
+    if (missing)
+      record.observations[0].reset();
+    else
+      record.observations[0]->ack.claims.bootNonce = Uuid::random();
+    ASSERT_OK(blockingWait(ec_v2_lifecycle::save(*raw, drainKey, record)));
+    RangeCountingTransaction txn(*raw);
+    const auto expected = missing ? StatusCode::kDataCorruption : StatusCode::kAuthenticationFail;
+    ASSERT_ERROR(blockingWait(EcRangeCatalog::query(txn, req, control->get())), expected);
+    ASSERT_EQ(txn.sets, 0u);
+    ASSERT_EQ(txn.clears, 0u);
+  }
+  auto released = blockingWait(metaClient_->queryEcRangeV2(rangeQuery(req)));
+  ASSERT_OK(released);
+  ASSERT_EQ(released->snapshot.stripes[0].state, EcRangePinState::Released);
+}
 
 TEST_F(TestEcV2NativeFileRange, DescribeRequiresActualCredentialsGateAclAndTrackedBirth) {
   EcObjectRef object;
@@ -5860,7 +6155,9 @@ TEST_F(TestEcV2NativeFileRange, ClosingReleasedAndRevokedAclRemainObservableWith
   ASSERT_ERROR(blockingWait(metaClient_->acquireEcRangeV2(req)), StatusCode::kTokenStale);
   auto observeTxn = kv_->createReadWriteTransaction();
   RangeCountingTransaction observer(*observeTxn);
-  ASSERT_OK(blockingWait(EcRangeCatalog::query(observer, req)));
+  auto observationKey = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(observationKey);
+  ASSERT_OK(blockingWait(EcRangeCatalog::query(observer, req, observationKey->get())));
   ASSERT_EQ(observer.sets, 0);
   ASSERT_EQ(observer.clears, 0);
 }
@@ -5982,7 +6279,9 @@ TEST_F(TestEcV2NativeFileRange, EightStripeActualFdbTransactionAndWireSizeRemain
   ASSERT_TRUE(serde::equals(decoded, result->snapshot));
   auto queryTxn = kv_->createReadWriteTransaction();
   RangeCountingTransaction queryCounted(*queryTxn);
-  ASSERT_OK(blockingWait(EcRangeCatalog::query(queryCounted, req)));
+  auto observationKey = storage::EcScopeControlKey::loadFile(controlKeyPath_.string());
+  ASSERT_OK(observationKey);
+  ASSERT_OK(blockingWait(EcRangeCatalog::query(queryCounted, req, observationKey->get())));
   ASSERT_EQ(queryCounted.sets, 0);
   ASSERT_EQ(queryCounted.clears, 0);
   // Fixed eight-slot decoder rejects the wire count before decoding elements.
