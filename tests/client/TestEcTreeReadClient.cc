@@ -541,6 +541,12 @@ class TreeStorage final : public storage::client::StorageClientInMem {
   status_code_t receiverFailure = StorageCode::kEcReadReceiverExpired;
   uint16_t receiverFailureMask = 0;
   std::shared_ptr<folly::coro::Baton> boundHold;
+  struct DelayedReply {
+    std::chrono::steady_clock::time_point callerDeadline;
+    folly::coro::Baton release;
+    std::atomic<unsigned> preparedInTime{0}, deliveredLate{0};
+  };
+  std::unique_ptr<DelayedReply> delayedReply;
   bool waitForHeldApprovalBeforeData = false;
   CoTryTask<storage::EcReadReceiverChallenge> challengeEcReadPinControlled(storage::EcReadPinChallengeReq req,
       storage::client::EcRequestControl control) override {
@@ -610,6 +616,12 @@ class TreeStorage final : public storage::client::StorageClientInMem {
     const auto &rows = flatShards.empty() ? shards : std::as_const(flatShards).at(request.identity.stripe);
     result.payload.data = rows[index].substr(size_t(wire.blockIndex) * storage::kEcIntegrityBlockBytes,
                                             request.integrity.blocks[wire.blockIndex].validLength);
+    if (delayedReply) {
+      // Model a valid response already in flight, past the server's last check.
+      if (std::chrono::steady_clock::now() < control.deadline) ++delayedReply->preparedInTime;
+      co_await delayedReply->release;
+      if (std::chrono::steady_clock::now() >= delayedReply->callerDeadline) ++delayedReply->deliveredLate;
+    }
     co_return result;
   }
   CoTryTask<storage::EcReadBlockResultV2> readEcBlockV2Controlled(storage::EcReadBlockV2Req wire,
@@ -931,6 +943,34 @@ class TestEcFlatReadClient : public TestEcTreeReadClient {
     auto c = control();
     c.flatRangeRead = true;
     return c;
+  }
+  void checkReceiverDeadline(folly::coro::Baton &release) {
+    auto selected = direct();
+    selected.receiverRead = true;
+    SCOPE_EXIT { release.post(); };
+    selected.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    if (storage_->delayedReply) storage_->delayedReply->callerDeadline = selected.deadline;
+    // read() starts the operation on the client's executor. Neither starting
+    // another thread nor waiting for a probe is part of the fault schedule.
+    auto pending = client_->read(run_, selected);
+    std::this_thread::sleep_until(selected.deadline);
+    release.post();
+    auto result = blockingWait(std::move(pending));
+    RecordProperty("receiver_challenges", storage_->challengeCalls.load());
+    RecordProperty("receiver_approvals", calls_->approvalsByShard[0].load());
+    RecordProperty("receiver_bound_reads", storage_->boundCalls.load());
+    if (storage_->delayedReply) {
+      RecordProperty("prepared_before_block_deadline", storage_->delayedReply->preparedInTime.load());
+      RecordProperty("delivered_after_caller_deadline", storage_->delayedReply->deliveredLate.load());
+    }
+    EXPECT_EQ(storage_->boundCalls.load(), 1u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+    EXPECT_EQ(client_->payloadBytes(), 0u);
+    ASSERT_ERROR(result, StorageClientCode::kTimeout);
+    ASSERT_TRUE(run_->latest());
+    EXPECT_FALSE(run_->latest()->dataReady);
+    EXPECT_TRUE(run_->latest()->localComplete);
+    EXPECT_EQ(run_->latest()->errorCode, StorageClientCode::kTimeout);
   }
   static std::string_view bytes(const EcFileReadOutput &result) {
     return {reinterpret_cast<const char *>(result.data.bytes().data()), result.data.size()};
@@ -2885,21 +2925,17 @@ TEST_F(TestEcFlatReadClient, ReceiverCancellationJoinsAnAlreadyStartedBlock) {
 }
 
 TEST_F(TestEcFlatReadClient, ReceiverDeadlineNeverPublishesAResponseAfterItsOriginalBudget) {
-  prepare(std::string(800, 't'), 80, 4, 3);
-  auto selected = direct();
-  selected.receiverRead = true;
-  selected.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  ASSERT_NO_FATAL_FAILURE(prepare(std::string(800, 't'), 80, 4, 3));
   storage_->boundHold = std::make_shared<folly::coro::Baton>();
-  auto future = std::async(std::launch::async, [&] { return blockingWait(client_->read(run_, selected)); });
-  SCOPE_EXIT { storage_->boundHold->post(); if (future.valid()) future.wait(); };
-  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!storage_->boundCalls.load() && std::chrono::steady_clock::now() < limit)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  EXPECT_GT(storage_->boundCalls.load(), 0u);
-  std::this_thread::sleep_until(selected.deadline);
-  storage_->boundHold->post();
-  ASSERT_ERROR(future.get(), StorageClientCode::kTimeout);
-  EXPECT_EQ(storage_->active.load(), 0u);
+  ASSERT_NO_FATAL_FAILURE(checkReceiverDeadline(*storage_->boundHold));
+}
+
+TEST_F(TestEcFlatReadClient, ReceiverRejectsSuccessfulBlockDeliveredAfterCallerDeadline) {
+  ASSERT_NO_FATAL_FAILURE(prepare(std::string(800, 't'), 80, 4, 3));
+  storage_->delayedReply = std::make_unique<TreeStorage::DelayedReply>();
+  ASSERT_NO_FATAL_FAILURE(checkReceiverDeadline(storage_->delayedReply->release));
+  EXPECT_EQ(storage_->delayedReply->preparedInTime.load(), 1u);
+  EXPECT_EQ(storage_->delayedReply->deliveredLate.load(), 1u);
 }
 
 TEST_F(TestEcFlatReadClient, ReceiverUnselectedLateMetaRejectionIsCleanupDiagnostic) {
