@@ -108,7 +108,7 @@ CoTask<EcDispatchCleanupOutcome> EcReadDispatcherCore::cleanupOwned(EcReadReceip
   auto run = spool->resume(receipt);
   if (!run) co_return failure(std::move(run.error()));
   activeReceipt = receipt;
-  auto reserved = spool->reserveAttempt(*run);
+  auto reserved = spool->reserveCleanup(*run);
   if (!reserved) co_return failure(std::move(reserved.error()));
   auto connected = co_await manager(*authenticated, c);
   if (!connected) co_return failure(std::move(connected.error()));

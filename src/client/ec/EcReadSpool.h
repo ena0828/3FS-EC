@@ -89,10 +89,11 @@ class EcReadSpool {
                                                    bool create,
                                                    OwnershipHook = nullptr,
                                                    void *hookContext = nullptr);
-  Result<EcReadSpoolSnapshot> inspect(const Run *active = nullptr);
+  Result<EcReadSpoolSnapshot> inspect(const Run *active = nullptr, uint64_t *otherCleanupBytes = nullptr);
   Result<Run> prepare(EcFileRunRecord);
   Result<Run> resume(const EcReadReceipt &);
   Result<Void> reserveAttempt(const Run &);
+  Result<Void> reserveCleanup(const Run &);
   Result<uint64_t> reserveSequence();
   Result<storage::EcSha256> retire(const Run &, const std::filesystem::path &archive);
   Result<storage::EcSha256> finishRetirement(const EcReadReceipt &, const std::filesystem::path &archive);

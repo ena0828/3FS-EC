@@ -1,10 +1,36 @@
 #include "EcReadSpool.h"
+
+#include <bit>
+
+#include "detail/EcReadJournalBudget.h"
 #include "detail/EcReadSpoolScan.h"
 
 namespace hf3fs::client::ec {
 using namespace detail;
-Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
+namespace {
+constexpr auto kReadAttemptSlots = kReadSpoolAttemptBytes / kReadSpoolEntryBytes;
+static_assert(kReadSpoolMaximumStates == kReadJournalMaxStates);
+// A data attempt can trigger immediate release, then one explicit retry.
+// During linkat both names of the newest file may be visible to inspect().
+static_assert(kReadAttemptSlots >= kReadAttemptStates + 2 * flatReleaseStates(kEcFileMaxStripes) + 1);
+
+uint64_t cleanupSlots(const EcFileRunJournal &journal) {
+  const auto &p = journal.latest();
+  if (!p || !p->snapshotObserved) return flatReleaseStates(journal.record().count);
+  // Begin and finish. Each additional observation, including a changed
+  // Query44, must set at least one previously clear bit. Use planned slots
+  // as an upper bound even before the recovered snapshot is revalidated.
+  return 2 + journal.record().count - std::popcount(p->releasedMask);
+}
+
+bool fits(uint64_t used, uint64_t limit, uint64_t extra) {
+  return used <= limit && extra <= limit - used;
+}
+}  // namespace
+
+Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active, uint64_t *otherCleanupBytes) {
   try {
+    if (otherCleanupBytes) *otherCleanupBytes = 0;
     struct Group {
       std::string directory;
       std::string marker;
@@ -79,6 +105,9 @@ Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
         if (active && active->receipt.sequence == sequence && !sameReadReceipt(active->receipt, receipt))
           return makeError(StatusCode::kTokenMismatch);
         debt = spoolDebt(receipt, journal->record(), journal->latest(), bytes);
+        if (otherCleanupBytes && (!active || active->receipt.sequence != sequence) && debt.acquisitionIssued &&
+            (!debt.allPinsReleased || debt.lastErrorCode))
+          *otherCleanupBytes += cleanupSlots(*journal) * kReadSpoolEntryBytes;
       }
       result.logicalFileBytes += bytes;
       ++result.retainedRuns;
@@ -97,10 +126,17 @@ Result<EcReadSpoolSnapshot> EcReadSpool::inspect(const Run *active) {
 Result<EcReadSpool::Run> EcReadSpool::prepare(EcFileRunRecord record) {
   if (poisoned_) return makeError(StatusCode::kIOError, "reopen poisoned spool");
   RETURN_ON_ERROR(spoolOwnedRecord(record, cluster_, namespace_));
-  CHECK_RESULT(snapshot, inspect());
+  if (nextSequence_ == UINT64_MAX) return makeError(StatusCode::kInvalidArg, "spool sequence exhausted");
+  uint64_t otherCleanupBytes;
+  CHECK_RESULT(snapshot, inspect(nullptr, &otherCleanupBytes));
+  CHECK_RESULT(description, encodeEcFileRunRecord(record));
+  // Charge both persistent changes before allocating an identity. An
+  // exclusive dispatcher owns the spool until readRun completes.
+  const auto counterGrowth = std::to_string(nextSequence_ + 1).size() - std::to_string(nextSequence_).size();
+  const auto required = kReadSpoolAttemptBytes + otherCleanupBytes + description.size() + counterGrowth;
   if (snapshot.retainedRuns >= limits_.maximumRetainedRuns ||
       snapshot.outstandingRuns >= limits_.maximumOutstandingRuns ||
-      snapshot.logicalFileBytes > limits_.maximumLogicalFileBytes - kReadSpoolAttemptBytes)
+      !fits(snapshot.logicalFileBytes, limits_.maximumLogicalFileBytes, required))
     return makeError(StorageClientCode::kResourceBusy,
                      "read spool quota requires explicit confirmed retirement/cleanup");
   CHECK_RESULT(sequence, reserveSequence());
@@ -135,12 +171,27 @@ Result<EcReadSpool::Run> EcReadSpool::resume(const EcReadReceipt &receipt) {
 Result<Void> EcReadSpool::reserveAttempt(const Run &run) {
   if (poisoned_ || run.journal->poisoned())
     return makeError(StatusCode::kIOError, "reopen after uncertain local persistence");
-  if (run.journal->latest() && run.journal->latest()->sequence >= kReadSpoolMaximumStates - 32)
+  if (run.journal->latest() && run.journal->latest()->sequence >= kReadSpoolMaximumStates - kReadAttemptSlots)
     return makeError(StorageClientCode::kResourceBusy,
                      "read journal lacks bounded attempt capacity; preserve remote identity");
-  CHECK_RESULT(snapshot, inspect(&run));
-  if (snapshot.logicalFileBytes > limits_.maximumLogicalFileBytes - kReadSpoolAttemptBytes)
+  uint64_t otherCleanupBytes;
+  CHECK_RESULT(snapshot, inspect(&run, &otherCleanupBytes));
+  if (!fits(snapshot.logicalFileBytes, limits_.maximumLogicalFileBytes, kReadSpoolAttemptBytes + otherCleanupBytes))
     return makeError(StorageClientCode::kResourceBusy, "read spool lacks bounded attempt quota");
+  return Void{};
+}
+Result<Void> EcReadSpool::reserveCleanup(const Run &run) {
+  if (poisoned_ || run.journal->poisoned())
+    return makeError(StatusCode::kIOError, "reopen after uncertain local persistence");
+  const auto &p = run.journal->latest();
+  const auto slots = cleanupSlots(*run.journal);
+  if (!fits(p ? p->sequence + 1 : 0, kReadSpoolMaximumStates, slots))
+    return makeError(StorageClientCode::kResourceBusy, "read journal lacks space for pin cleanup");
+  CHECK_RESULT(snapshot, inspect(&run));
+  // A quota reduction may invalidate earlier reservations. Permit the
+  // selected cleanup whenever it still fits, including a temporary link.
+  if (!fits(snapshot.logicalFileBytes, limits_.maximumLogicalFileBytes, (slots + 1) * kReadSpoolEntryBytes))
+    return makeError(StorageClientCode::kResourceBusy, "read spool lacks space for pin cleanup");
   return Void{};
 }
 }  // namespace hf3fs::client::ec

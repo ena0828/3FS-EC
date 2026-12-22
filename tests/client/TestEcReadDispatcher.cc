@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
+#include <fmt/core.h>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
 #include <folly/experimental/coro/Baton.h>
@@ -198,6 +199,44 @@ class TestEcReadDispatcher : public ::testing::Test {
     auto connected = EcReadDispatcher::connect(spool_, meta_, storage_, mgmtd_, pool_, {});
     ASSERT_OK(connected);
     dispatcher_ = std::move(*connected);
+  }
+  void reopenWithBytes(uint64_t bytes, size_t outstandingLimit = 1) {
+    if (dispatcher_) {
+      ASSERT_TRUE(blockingWait(dispatcher_->stop()).inventoryVerified);
+      dispatcher_.reset();
+    }
+    spool_.reset();
+    auto reopened = EcReadSpool::open(path("spool"), "dispatch-test", {2, outstandingLimit, bytes});
+    ASSERT_OK(reopened);
+    spool_ = std::move(*reopened);
+    ASSERT_NO_FATAL_FAILURE(connect());
+  }
+  // Extend a genuine, unconfirmed V1 acquisition with interrupted attempts.
+  // The next open validates and syncs the whole prefix before any RPC.
+  void extendUnconfirmedRun(const EcReadReceipt &receipt, uint64_t states) {
+    ASSERT_TRUE(blockingWait(dispatcher_->stop()).inventoryVerified);
+    dispatcher_.reset();
+    const auto dir = spool_->directory() / detail::spoolRunName(receipt.sequence);
+    auto journal = EcFileRunJournal::resume(dir);
+    ASSERT_OK(journal);
+    ASSERT_TRUE((*journal)->latest());
+    auto p = *(*journal)->latest();
+    ASSERT_TRUE(p.acquisitionIssued);
+    ASSERT_FALSE(p.snapshotObserved);
+    ASSERT_LT(p.sequence, states);
+    p.errorCode = 0;
+    p.localComplete = false;
+    while (++p.sequence < states) {
+      ++p.localAttempt;
+      auto bytes = encodeEcFileRunProgress(p);
+      ASSERT_OK(bytes);
+      const auto file = dir / fmt::format("state-{:020}.json", p.sequence);
+      std::ofstream out(file, std::ios::binary);
+      out << *bytes;
+      out.close();
+      ASSERT_TRUE(out.good());
+      std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    }
   }
   static EcStripeControl control() {
     EcStripeControl value{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
@@ -504,6 +543,281 @@ TEST_F(TestEcReadDispatcher, DurableRetirementMarkerResumesPartialLocalDeletionW
   ASSERT_OK(observed);
   EXPECT_EQ(observed->evidence, EcReadLocalEvidence::NotRetained);
 }
+TEST_F(TestEcReadDispatcher, InsufficientDescriptorSpaceDoesNotAllocateAReceipt) {
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(detail::kReadSpoolAttemptBytes + 1024));
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto before = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(before);
+  ASSERT_LE(before->logicalFileBytes, 1024u);
+  ASSERT_ERROR(blockingWait(dispatcher_->read(*handle, user_, 0, 1, control())), StorageClientCode::kResourceBusy);
+  auto after = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(after);
+  EXPECT_EQ(after->logicalFileBytes, before->logicalFileBytes);
+  EXPECT_EQ(after->retainedRuns, 0u);
+  EXPECT_EQ(after->outstandingRuns, 0u);
+  EXPECT_EQ(calls_->acquire.load(), 0u);
+  EXPECT_EQ(calls_->query.load(), 0u);
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(6u << 20));
+  handle = open();
+  ASSERT_OK(handle);
+  auto read = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(read);
+  EXPECT_EQ(read->receipt.sequence, 1u);
+  EXPECT_TRUE(read->cleanup.allReleased);
+}
+
+TEST_F(TestEcReadDispatcher, CounterDigitGrowthIsChargedBeforeAllocatingTheNinthReceipt) {
+  auto handle = open();
+  ASSERT_OK(handle);
+  for (unsigned i = 1; i <= 8; ++i) {
+    auto read = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+    ASSERT_OK(read);
+    ASSERT_EQ(read->receipt.sequence, i);
+    read->data.reset();
+    ASSERT_OK(blockingWait(dispatcher_->retire(read->receipt, user_, path("retired-" + std::to_string(i)), control())));
+  }
+  auto current = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(current);
+  ASSERT_EQ(current->retainedRuns, 0u);
+  // All UUIDs have a fixed encoded length, including the description request.
+  auto record = prepareEcFileRead(calls_->file, {user_.uid, spool_->clientNamespace()}, spool_->cluster(),
+                                  0, 1, Uuid::random());
+  ASSERT_OK(record);
+  auto text = encodeEcFileRunRecord(*record);
+  ASSERT_OK(text);
+  const auto limit = detail::kReadSpoolAttemptBytes + current->logicalFileBytes + text->size();
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(limit));
+  handle = open();
+  ASSERT_OK(handle);
+  ASSERT_ERROR(blockingWait(dispatcher_->read(*handle, user_, 0, 1, control())), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->acquire.load(), 8u);
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(limit + 1));
+  handle = open();
+  ASSERT_OK(handle);
+  auto ninth = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(ninth);
+  EXPECT_EQ(ninth->receipt.sequence, 9u);
+  EXPECT_TRUE(ninth->cleanup.allReleased);
+}
+
+TEST_F(TestEcReadDispatcher, ReducedByteQuotaAllowsOnlyBoundedCleanupAcrossMissingAndClosingReplies) {
+  calls_->file.length = 80;
+  calls_->closingRelease = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto read = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(read);
+  ASSERT_FALSE(read->cleanup.allReleased);
+  const auto receipt = read->receipt;
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(detail::kReadSpoolAttemptBytes));
+  const auto queries = calls_->query.load();
+  auto denied = blockingWait(dispatcher_->resumeRead(receipt, user_, control()));
+  ASSERT_OK(denied);
+  ASSERT_TRUE(denied->readFailure);
+  EXPECT_EQ(denied->readFailure->code(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->query.load(), queries);
+  calls_->denyQueries = true;
+  auto missing = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  ASSERT_TRUE(missing.failure);
+  EXPECT_EQ(missing.failure->code(), StatusCode::kDataCorruption);
+  EXPECT_FALSE(missing.allReleased);
+  calls_->denyQueries = false;
+  auto pending = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  EXPECT_FALSE(pending.allReleased);
+  EXPECT_FALSE(pending.failure);
+  EXPECT_EQ(pending.releasedMask, 0u);
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(detail::kReadSpoolAttemptBytes));
+  calls_->closingRelease = false;
+  auto cleanup = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  ASSERT_TRUE(cleanup.localJoined);
+  ASSERT_TRUE(cleanup.allReleased);
+  EXPECT_EQ(cleanup.releasedMask, 1u);
+  EXPECT_EQ(calls_->query.load(), queries + 3);
+  EXPECT_EQ(calls_->release.load(), 3u);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  auto final = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(final);
+  EXPECT_LE(final->logicalFileBytes, detail::kReadSpoolAttemptBytes);
+  EXPECT_EQ(final->outstandingRuns, 0u);
+  ASSERT_OK(blockingWait(dispatcher_->retire(receipt, user_, path("cleaned"), control())));
+}
+
+TEST_F(TestEcReadDispatcher, NewReceiptPreservesOtherPendingCleanupSpace) {
+  calls_->file.length = 80;
+  calls_->closingRelease = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto first = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(first);
+  ASSERT_FALSE(first->cleanup.allReleased);
+  auto current = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(current);
+  ASSERT_EQ(current->outstandingRuns, 1u);
+  // More than enough for a fresh description and a full data attempt.
+  // The old one-pin cleanup still needs three record slots of its own.
+  const auto limit = current->logicalFileBytes + detail::kReadSpoolAttemptBytes + detail::kReadSpoolEntryBytes;
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(limit, 2));
+  handle = open();
+  ASSERT_OK(handle);
+  ASSERT_ERROR(blockingWait(dispatcher_->read(*handle, user_, 80, 1, control())), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+  calls_->closingRelease = false;
+  ASSERT_TRUE(blockingWait(dispatcher_->retryCleanup(first->receipt, user_, control())).allReleased);
+  ASSERT_OK(blockingWait(dispatcher_->retire(first->receipt, user_, path("old"), control())));
+  auto next = blockingWait(dispatcher_->read(*handle, user_, 80, 1, control()));
+  ASSERT_OK(next);
+  EXPECT_EQ(next->receipt.sequence, first->receipt.sequence + 1);
+  EXPECT_TRUE(next->cleanup.allReleased);
+}
+
+TEST_F(TestEcReadDispatcher, ResumedReadPreservesOtherPendingCleanupSpace) {
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(16u << 20, 2));
+  calls_->file.length = 80;
+  calls_->closingRelease = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto first = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(first);
+  ASSERT_FALSE(first->cleanup.allReleased);
+  auto second = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(second);
+  ASSERT_FALSE(second->cleanup.allReleased);
+  auto current = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(current);
+  ASSERT_EQ(current->retainedRuns, 2u);
+  ASSERT_EQ(current->outstandingRuns, 2u);
+  const auto queries = calls_->query.load();
+  const auto releases = calls_->release.load();
+  // Resuming the second receipt must preserve begin, one terminal proof,
+  // and finish for the first receipt's still-pending pin.
+  const auto limit = current->logicalFileBytes + detail::kReadSpoolAttemptBytes +
+                     3 * detail::kReadSpoolEntryBytes;
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(limit - 1, 2));
+  auto denied = blockingWait(dispatcher_->resumeRead(second->receipt, user_, control()));
+  ASSERT_OK(denied);
+  ASSERT_TRUE(denied->readFailure);
+  EXPECT_EQ(denied->readFailure->code(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->query.load(), queries);
+  EXPECT_EQ(calls_->release.load(), releases);
+  auto unchanged = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(unchanged);
+  EXPECT_EQ(unchanged->logicalFileBytes, current->logicalFileBytes);
+  EXPECT_EQ(unchanged->outstandingRuns, 2u);
+
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(limit, 2));
+  calls_->closingRelease = false;
+  auto resumed = blockingWait(dispatcher_->resumeRead(second->receipt, user_, control()));
+  ASSERT_OK(resumed);
+  ASSERT_TRUE(resumed->readFailure);
+  EXPECT_EQ(resumed->readFailure->code(), StatusCode::kTokenStale);
+  EXPECT_FALSE(resumed->data);
+  EXPECT_TRUE(resumed->cleanup.allReleased);
+  EXPECT_EQ(calls_->query.load(), queries + 2);
+  EXPECT_EQ(calls_->release.load(), releases + 1);
+  auto cleaned = blockingWait(dispatcher_->retryCleanup(first->receipt, user_, control()));
+  EXPECT_TRUE(cleaned.allReleased);
+  EXPECT_EQ(calls_->query.load(), queries + 3);
+  EXPECT_EQ(calls_->release.load(), releases + 2);
+  EXPECT_EQ(calls_->acquire.load(), 2u);
+  auto final = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(final);
+  EXPECT_EQ(final->outstandingRuns, 0u);
+  EXPECT_LE(final->logicalFileBytes, limit);
+}
+
+TEST_F(TestEcReadDispatcher, SmallerQuotaNeverAllowsCleanupToOverrunRemainingBytes) {
+  calls_->file.length = 80;
+  calls_->closingRelease = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto read = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(read);
+  ASSERT_FALSE(read->cleanup.allReleased);
+  const auto receipt = read->receipt;
+  ASSERT_TRUE(blockingWait(dispatcher_->stop()).inventoryVerified);
+  dispatcher_.reset();
+  // Retained temporary files from interrupted appends also count as bytes.
+  // Construct this offline fixture without fabricating any release proofs.
+  const auto dir = spool_->directory() / detail::spoolRunName(receipt.sequence);
+  for (size_t i = 0; i != 32; ++i) {
+    const auto pending = dir / (".pending-" + Uuid::random().toHexString());
+    ASSERT_OK(saveEcFileReadOutput(pending, {}));
+    std::filesystem::resize_file(pending, detail::kReadSpoolEntryBytes);
+  }
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(detail::kReadSpoolAttemptBytes));
+  auto before = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(before);
+  ASSERT_GT(before->logicalFileBytes, detail::kReadSpoolAttemptBytes);
+  const auto queries = calls_->query.load();
+  calls_->closingRelease = false;
+  auto refused = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  ASSERT_TRUE(refused.failure);
+  EXPECT_EQ(refused.failure->code(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->query.load(), queries);
+  auto after = blockingWait(dispatcher_->inspect());
+  ASSERT_OK(after);
+  EXPECT_EQ(after->logicalFileBytes, before->logicalFileBytes);
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(before->logicalFileBytes + 4 * detail::kReadSpoolEntryBytes - 1));
+  refused = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  ASSERT_TRUE(refused.failure);
+  EXPECT_EQ(refused.failure->code(), StorageClientCode::kResourceBusy);
+  EXPECT_EQ(calls_->query.load(), queries);
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(before->logicalFileBytes + 4 * detail::kReadSpoolEntryBytes));
+  ASSERT_TRUE(blockingWait(dispatcher_->retryCleanup(receipt, user_, control())).allReleased);
+  EXPECT_EQ(calls_->query.load(), queries + 1);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+}
+
+TEST_F(TestEcReadDispatcher, LastDispatcherReadStillAllowsRetryAfterClosing) {
+  calls_->file.length = 80;
+  calls_->uncertainFirst = calls_->closingRelease = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto first = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(first);
+  ASSERT_TRUE(first->readFailure);
+  ASSERT_EQ(first->readFailure->code(), TransactionCode::kMaybeCommitted);
+  const auto receipt = first->receipt;
+  ASSERT_NO_FATAL_FAILURE(extendUnconfirmedRun(receipt, detail::kReadSpoolMaximumStates - 32));
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(16u << 20));
+  auto resumed = blockingWait(dispatcher_->resumeRead(receipt, user_, control()));
+  ASSERT_OK(resumed);
+  ASSERT_TRUE(resumed->readFailure);
+  ASSERT_EQ(resumed->cleanup.expectedPins, 1u);
+  ASSERT_FALSE(resumed->cleanup.allReleased);
+  ASSERT_EQ(calls_->release.load(), 1u);
+  const auto queries = calls_->query.load();
+  calls_->closingRelease = false;
+  auto cleanup = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  EXPECT_TRUE(cleanup.allReleased);
+  EXPECT_EQ(cleanup.releasedMask, 1u);
+  EXPECT_EQ(calls_->query.load(), queries + 1);
+  EXPECT_EQ(calls_->release.load(), 2u);
+  ASSERT_EQ(calls_->acquisitions.size(), 2u);
+  EXPECT_TRUE(serde::equals(calls_->acquisitions.front(), calls_->acquisitions.back()));
+}
+
+TEST_F(TestEcReadDispatcher, CleanupWithoutEnoughStatesRefusesBeforeQuery) {
+  calls_->uncertainFirst = true;
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto first = blockingWait(dispatcher_->read(*handle, user_, 0, 1, control()));
+  ASSERT_OK(first);
+  const auto receipt = first->receipt;
+  // One planned pin and no snapshot require four records. Three remain.
+  ASSERT_NO_FATAL_FAILURE(extendUnconfirmedRun(receipt, detail::kReadSpoolMaximumStates - 3));
+  ASSERT_NO_FATAL_FAILURE(reopenWithBytes(16u << 20));
+  const auto queries = calls_->query.load();
+  auto cleanup = blockingWait(dispatcher_->retryCleanup(receipt, user_, control()));
+  ASSERT_TRUE(cleanup.failure);
+  EXPECT_EQ(cleanup.failure->code(), StorageClientCode::kResourceBusy);
+  EXPECT_FALSE(cleanup.allReleased);
+  EXPECT_EQ(calls_->query.load(), queries);
+  EXPECT_EQ(calls_->release.load(), 0u);
+  EXPECT_EQ(calls_->acquire.load(), 1u);
+}
+
 TEST_F(TestEcReadDispatcher, ClosingAndIncompleteTerminalAckNeverAuthorizeRetirement) {
   calls_->file.length = 80;
   calls_->closingRelease = true;
