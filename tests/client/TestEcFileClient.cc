@@ -1,9 +1,12 @@
 #include <atomic>
 #include <filesystem>
+#include <fmt/core.h>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
 #include <folly/experimental/coro/BlockingWait.h>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <stdexcept>
 
 #include "client/ec/EcFileRunFactory.h"
@@ -27,6 +30,8 @@ struct Calls {
   std::vector<meta::QueryEcOwnedMutationV2Req> observations;
   unsigned observationFault = 0;
   std::vector<meta::AcquireEcRangeV2Req> acquisitions;
+  std::vector<meta::QueryEcRangeV2Req> queries;
+  size_t queryCountAtAcquire = 0;
   std::vector<Uuid> releaseIds;
   meta::EcRangeSnapshot range;
   std::array<meta::EcV2MutationRsp, 2> published;
@@ -44,6 +49,7 @@ class FileService : public meta::MockMetaService {
   }
   CoTryTask<meta::EcRangeRsp> acquireEcRangeV2(serde::CallContext &, const meta::AcquireEcRangeV2Req &r) override {
     ++c_->acquire;
+    c_->queryCountAtAcquire = c_->query.load();
     c_->acquisitions.push_back(r);
     if (c_->unknownFirst && c_->acquire == 1) co_return makeError(TransactionCode::kMaybeCommitted);
     meta::EcRangeRsp rsp;
@@ -52,6 +58,7 @@ class FileService : public meta::MockMetaService {
   }
   CoTryTask<meta::EcRangeRsp> queryEcRangeV2(serde::CallContext &, const meta::QueryEcRangeV2Req &r) override {
     ++c_->query;
+    c_->queries.push_back(r);
     if (r.uuid != c_->range.requestId || r.client.uuid != c_->range.owner.client)
       co_return makeError(StatusCode::kTokenMismatch);
     if (c_->missingFirstQuery && c_->query == 1) co_return makeError(StatusCode::kKVStoreNotFound);
@@ -184,6 +191,21 @@ class TestEcFileClient : public ::testing::Test {
     EcStripeControl value{std::chrono::steady_clock::now() + std::chrono::seconds(30), {}};
     value.receiverRead = false;  // This fixture's original methods exercise timed-grant compatibility.
     return value;
+  }
+  void reopenRead() {
+    blockingWait(client_->close());
+    client_.reset();
+    journal_.reset();
+    auto reopened = EcFileRunJournal::resume(path_);
+    ASSERT_OK(reopened);
+    journal_ = std::shared_ptr<EcFileRunJournal>(std::move(*reopened));
+    open();
+  }
+  Result<EcFileRunProgress> readProgress(uint64_t sequence) const {
+    std::ifstream input(path_ / fmt::format("state-{:020}.json", sequence), std::ios::binary);
+    if (!input) return makeError(StatusCode::kIOError);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    return decodeEcFileRunProgress(bytes);
   }
   void createRead(uint64_t offset, uint64_t length) {
     auto r = prepareEcFileRead(file_, owner_, "file-client-test", offset, length, Uuid::random());
@@ -318,6 +340,190 @@ class TestEcFileClient : public ::testing::Test {
   meta::EcOwner owner_;
   meta::EcFileState file_;
 };
+TEST_F(TestEcFileClient, FlatReadPersistsThreeV1StatesAndTwoOnUnchangedRetry) {
+  createRead(file_.length, 80);  // The requested slot is clipped at EOF.
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  EXPECT_EQ(calls_->query.load(), 0);
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  EXPECT_EQ(journal_->record().version, 1);
+  auto issued = readProgress(0);
+  ASSERT_OK(issued);
+  EXPECT_EQ(issued->version, 1);
+  EXPECT_EQ(issued->localAttempt, 0);
+  EXPECT_TRUE(issued->acquisitionIssued);
+  EXPECT_FALSE(issued->snapshotObserved);
+  EXPECT_FALSE(issued->localComplete);
+  auto observed = readProgress(1);
+  ASSERT_OK(observed);
+  EXPECT_TRUE(observed->snapshotObserved);
+  EXPECT_EQ(observed->snapshotBytes, serde::serialize(calls_->range));
+  EXPECT_FALSE(observed->dataReady);
+  EXPECT_FALSE(observed->localComplete);
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_EQ(journal_->latest()->sequence, 2);
+  EXPECT_EQ(journal_->latest()->localAttempt, 0);
+  EXPECT_TRUE(journal_->latest()->dataReady);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(journal_->latest()->errorCode, 0);
+
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  EXPECT_EQ(calls_->query.load(), 1);
+  auto retry = readProgress(3);
+  ASSERT_OK(retry);
+  EXPECT_EQ(retry->localAttempt, 1);
+  EXPECT_FALSE(retry->localComplete);
+  EXPECT_TRUE(retry->dataReady);
+  EXPECT_EQ(journal_->latest()->sequence, 4);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(journal_->latest()->snapshotBytes, observed->snapshotBytes);
+}
+TEST_F(TestEcFileClient, LegacyUnissuedAttemptReopensBeforeFirstAcquire) {
+  createRead(file_.length, 80);
+  ASSERT_OK(journal_->append(EcFileRunProgress{}));  // Old V1 begin before the first issue record.
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  EXPECT_EQ(calls_->query.load(), 0);
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  auto begin = readProgress(1);
+  ASSERT_OK(begin);
+  EXPECT_EQ(begin->localAttempt, 1);
+  EXPECT_FALSE(begin->acquisitionIssued);
+  auto issued = readProgress(2);
+  ASSERT_OK(issued);
+  EXPECT_EQ(issued->localAttempt, 1);
+  EXPECT_TRUE(issued->acquisitionIssued);
+  EXPECT_FALSE(issued->snapshotObserved);
+  EXPECT_EQ(journal_->latest()->sequence, 4);
+  EXPECT_TRUE(journal_->latest()->dataReady);
+}
+TEST_F(TestEcFileClient, LegacyDataReadyBeforeCompletionStillChecksCurrentPins) {
+  createRead(0, 80);
+  EcFileRunProgress p;
+  ASSERT_OK(journal_->append(p));
+  p.acquisitionIssued = true;
+  ASSERT_OK(journal_->append(p));
+  p.snapshotObserved = true;
+  p.actualPins = 1;
+  p.snapshotBytes = serde::serialize(calls_->range);
+  ASSERT_OK(journal_->append(p));
+  p.dataReady = true;
+  ASSERT_OK(journal_->append(p));  // Old V1 could stop here before finishAttempt.
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  calls_->range.stripes[0].state = meta::EcRangePinState::Closing;
+  ASSERT_ERROR(blockingWait(client_->read(journal_, control())), StatusCode::kTokenStale);
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(calls_->acquire.load(), 0);
+  EXPECT_EQ(calls_->reads.load(), 0);
+  EXPECT_EQ(journal_->latest()->sequence, 5);
+  EXPECT_EQ(journal_->latest()->snapshotBytes, p.snapshotBytes);
+  EXPECT_TRUE(journal_->latest()->dataReady);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(journal_->latest()->errorCode, StatusCode::kTokenStale);
+}
+TEST_F(TestEcFileClient, IssuedBeforeDispatchReopensAndReplaysOnlyAfterMissingQuery) {
+  createRead(file_.length, 80);
+  const auto original = journal_->record();
+  EcFileRunProgress issued;
+  issued.acquisitionIssued = true;
+  ASSERT_OK(journal_->append(issued));
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  calls_->missingFirstQuery = true;
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  ASSERT_EQ(calls_->queries.size(), 1);
+  ASSERT_EQ(calls_->acquisitions.size(), 1);
+  EXPECT_EQ(calls_->queryCountAtAcquire, 1);
+  const auto &query = calls_->queries.front();
+  const auto &acquire = calls_->acquisitions.front();
+  EXPECT_EQ(query.uuid, original.rangeRequest);
+  EXPECT_EQ(query.rangeId, original.rangeId);
+  EXPECT_TRUE(serde::equals(query.selection, detail::fileSelection(original)));
+  EXPECT_EQ(acquire.uuid, query.uuid);
+  EXPECT_EQ(acquire.rangeId, query.rangeId);
+  EXPECT_EQ(acquire.client.uuid, query.client.uuid);
+  EXPECT_TRUE(serde::equals(acquire.selection, query.selection));
+  EXPECT_EQ(journal_->latest()->sequence, 3);  // Begin, first snapshot and completion, no second issue.
+  EXPECT_EQ(journal_->latest()->localAttempt, 1);
+  EXPECT_TRUE(journal_->latest()->allPinsReleased());
+}
+TEST_F(TestEcFileClient, IssuedBeforeReplyReopensWithQueryAndPersistsNewReleasedBits) {
+  createRead(0, 160);
+  EcFileRunProgress issued;
+  issued.acquisitionIssued = true;
+  ASSERT_OK(journal_->append(issued));
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  ASSERT_FALSE(blockingWait(client_->read(journal_, control())));  // Controlled first stripe failure.
+  EXPECT_EQ(calls_->acquire.load(), 0);
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(calls_->reads.load(), 1);
+  ASSERT_EQ(journal_->latest()->sequence, 3);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  const auto original = journal_->latest()->snapshotBytes;
+  calls_->range.stripes[0].state = meta::EcRangePinState::Released;
+  auto released = blockingWait(client_->releaseRead(journal_, control()));
+  ASSERT_TRUE(released.allReleased);
+  ASSERT_EQ(calls_->releaseIds.size(), 1);
+  EXPECT_EQ(calls_->releaseIds[0], journal_->record().slots[1].pin);
+  auto observed = readProgress(5);
+  ASSERT_OK(observed);
+  EXPECT_EQ(observed->releasedMask, 1);
+  EXPECT_EQ(observed->snapshotBytes, original);
+  EXPECT_EQ(journal_->latest()->sequence, 7);
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  auto again = blockingWait(client_->releaseRead(journal_, control()));
+  EXPECT_TRUE(again.allReleased);
+  EXPECT_EQ(again.releasedMask, 3);
+  EXPECT_EQ(calls_->query.load(), 3);
+  EXPECT_EQ(calls_->acquire.load(), 0);
+  EXPECT_EQ(calls_->releases.load(), 1);
+  EXPECT_EQ(journal_->latest()->sequence, 9);
+  EXPECT_EQ(journal_->latest()->snapshotBytes, original);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+
+  calls_->range.stripes[0].state = meta::EcRangePinState::Active;
+  auto regression = blockingWait(client_->releaseRead(journal_, control()));
+  ASSERT_TRUE(regression.failure);
+  EXPECT_EQ(regression.failure->code(), StatusCode::kDataCorruption);
+  EXPECT_FALSE(regression.allReleased);
+  EXPECT_EQ(calls_->releases.load(), 1);
+}
+TEST_F(TestEcFileClient, MissingObservedRangeAfterRestartCannotBeReacquired) {
+  createRead(file_.length, 80);
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  const auto original = journal_->latest()->snapshotBytes;
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  calls_->missingFirstQuery = true;
+  ASSERT_ERROR(blockingWait(client_->read(journal_, control())), StatusCode::kDataCorruption);
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  EXPECT_EQ(journal_->latest()->sequence, 4);
+  EXPECT_EQ(journal_->latest()->snapshotBytes, original);
+  EXPECT_EQ(journal_->latest()->errorCode, StatusCode::kDataCorruption);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+}
+TEST_F(TestEcFileClient, ReleaseBeforeFirstReadCannotIssueAnAcquire) {
+  createRead(file_.length, 80);
+  calls_->missingFirstQuery = true;
+  auto release = blockingWait(client_->releaseRead(journal_, control()));
+  ASSERT_TRUE(release.failure);
+  EXPECT_EQ(release.failure->code(), StatusCode::kKVStoreNotFound);
+  EXPECT_FALSE(release.allReleased);
+  EXPECT_EQ(calls_->acquire.load(), 0);
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(calls_->releases.load(), 0);
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_EQ(journal_->latest()->sequence, 1);
+  EXPECT_FALSE(journal_->latest()->acquisitionIssued);
+  EXPECT_FALSE(journal_->latest()->snapshotObserved);
+  EXPECT_FALSE(journal_->latest()->dataReady);
+  ASSERT_OK(blockingWait(client_->read(journal_, control())));
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  EXPECT_EQ(journal_->latest()->localAttempt, 1);
+  EXPECT_EQ(journal_->latest()->errorCode, 0);
+}
 TEST_F(TestEcFileClient, UnknownAcquireMissingQueryAndRestartKeepEveryOriginalIdentity) {
   createRead(UINT64_MAX, 0);
   calls_->unknownFirst = true;
@@ -326,18 +532,15 @@ TEST_F(TestEcFileClient, UnknownAcquireMissingQueryAndRestartKeepEveryOriginalId
   ASSERT_ERROR(first, TransactionCode::kMaybeCommitted);
   EXPECT_TRUE(journal_->latest()->acquisitionIssued);
   EXPECT_FALSE(journal_->latest()->snapshotObserved);
+  EXPECT_EQ(journal_->latest()->sequence, 1);
   const auto original = journal_->record().rangeId;
-  blockingWait(client_->close());
-  client_.reset();
-  journal_.reset();
-  auto reopened = EcFileRunJournal::resume(path_);
-  ASSERT_OK(reopened);
-  journal_ = std::shared_ptr<EcFileRunJournal>(std::move(*reopened));
-  open();
+  ASSERT_NO_FATAL_FAILURE(reopenRead());
   auto second = blockingWait(client_->read(journal_, control()));
   ASSERT_OK(second);
   EXPECT_EQ(second->data.size(), 0);
   ASSERT_EQ(calls_->acquisitions.size(), 2);
+  EXPECT_EQ(calls_->query.load(), 1);
+  EXPECT_EQ(journal_->latest()->sequence, 4);
   EXPECT_EQ(calls_->acquisitions[0].uuid, calls_->acquisitions[1].uuid);
   EXPECT_EQ(calls_->acquisitions[1].rangeId, original);
   EXPECT_EQ(calls_->acquisitions[1].client.uuid, owner_.client);

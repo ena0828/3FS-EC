@@ -1,10 +1,12 @@
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <filesystem>
 #include <folly/experimental/TestUtil.h>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <thread>
 #include <utility>
@@ -15,10 +17,76 @@
 #include "fbs/meta/MockService.h"
 #include "tests/FakeMgmtdClient.h"
 #include "tests/GtestHelpers.h"
+#include "tests/client/EcReadSyncProbe.h"
 
 extern "C" int __real_fsync(int);
 
 namespace hf3fs::client::ec {
+namespace {
+std::mutex readSyncMutex;
+std::condition_variable readSyncIdle;
+EcReadSyncProbe *readSyncProbe = nullptr;
+}  // namespace
+
+EcReadSyncProbe::EcReadSyncProbe(const std::filesystem::path &directory,
+                                 std::function<void(size_t)> callback) noexcept
+    : callback_(std::move(callback)) {
+  struct stat info {};
+  if (::stat(directory.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) return;
+  std::lock_guard lock(readSyncMutex);
+  if (readSyncProbe) return;
+  device_ = info.st_dev;
+  inode_ = info.st_ino;
+  valid_ = true;
+  readSyncProbe = this;
+}
+
+EcReadSyncProbe::~EcReadSyncProbe() {
+  std::unique_lock lock(readSyncMutex);
+  if (readSyncProbe != this) return;
+  readSyncIdle.wait(lock, [this] { return !inCallback_; });
+  readSyncProbe = nullptr;
+}
+
+size_t EcReadSyncProbe::count() const noexcept {
+  std::lock_guard lock(readSyncMutex);
+  return count_;
+}
+
+bool EcReadSyncProbe::valid() const noexcept {
+  std::lock_guard lock(readSyncMutex);
+  return valid_;
+}
+
+void observeReadSync(int fd) noexcept {
+  std::unique_lock lock(readSyncMutex);
+  auto *probe = readSyncProbe;
+  if (!probe) return;
+  struct stat info {};
+  if (::fstat(fd, &info) != 0) {
+    probe->valid_ = false;
+    return;
+  }
+  if (!S_ISDIR(info.st_mode) || info.st_dev != probe->device_ || info.st_ino != probe->inode_) return;
+  const auto count = ++probe->count_;
+  if (!probe->callback_ || probe->inCallback_) return;
+
+  // Keep the probe alive while allowing
+  // cancellation callbacks to re-enter fsync or inspect the probe.
+  probe->inCallback_ = true;
+  lock.unlock();
+  bool failed = false;
+  try {
+    probe->callback_(count);
+  } catch (...) {
+    failed = true;
+  }
+  lock.lock();
+  if (failed) probe->valid_ = false;
+  probe->inCallback_ = false;
+  readSyncIdle.notify_one();
+}
+
 namespace {
 // Test-executable-only interception, armed after creating the journal.
 // The synchronous append runs on the arming thread. Other threads pass through.
@@ -60,6 +128,7 @@ int syncJournalAndCancel(int fd) noexcept {
       }
     }
   }
+  if (result == 0) observeReadSync(fd);
   errno = saved;
   return result;
 }

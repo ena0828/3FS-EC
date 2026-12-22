@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <climits>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <folly/ScopeGuard.h>
 #include <folly/experimental/TestUtil.h>
@@ -20,6 +22,7 @@
 #include <folly/json.h>
 #include <gtest/gtest.h>
 
+#include "EcReadSyncProbe.h"
 #include "client/ec/EcFileClient.h"
 #include "client/ec/EcAllocationExport.h"
 #include "client/ec/EcFileRunFactory.h"
@@ -2974,6 +2977,212 @@ TEST_F(TestEcFlatReadClient, ReceiverUnselectedLateMetaRejectionIsCleanupDiagnos
   EXPECT_EQ(late->code(), MetaCode::kNoPermission);
   EXPECT_EQ(output->logicalData, contents);
   EXPECT_EQ(storage_->active.load(), 0u);
+}
+
+// The journal publishes the immutable state and syncs the directory before
+// updating latest(). Interrupt that last stretch of append on the worker.
+void checkInterruptedRead(const std::filesystem::path &path,
+                          EcStripeControl selected,
+                          size_t sync,
+                          status_code_t expected,
+                          const auto &journal,
+                          auto read) {
+  CancellationSource cancel;
+  selected.cancellation = cancel.getToken();
+  const bool expire = expected == StorageClientCode::kTimeout;
+  if (expire) selected.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  std::atomic<bool> reachedInTime{false};
+  std::atomic<size_t> interrupted{0};
+  EcReadSyncProbe probe(path, [&](size_t n) {
+    if (interrupted.load() || n < sync) return;
+    // Select the actual state, even when a V1 writer uses separate
+    // begin, dataReady and localComplete records.
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(journal)>, EcFileRunJournal>) {
+      auto p = decodeEcFileRunProgress(fileBytes(path / fmt::format("state-{:020}.json", n - 1)));
+      if (!p || !p->acquisitionIssued || (sync == 3 && !(p->dataReady && p->localComplete))) return;
+    }
+    interrupted = n;
+    reachedInTime = std::chrono::steady_clock::now() < selected.deadline;
+    if (expire)
+      std::this_thread::sleep_until(selected.deadline);
+    else
+      cancel.requestCancellation();
+  });
+  ASSERT_TRUE(probe.valid());
+  auto result = blockingWait(read(selected));
+  EXPECT_TRUE(probe.valid());
+  EXPECT_TRUE(reachedInTime.load());
+  EXPECT_EQ(interrupted.load(), sync);
+  if (expire) EXPECT_GE(std::chrono::steady_clock::now(), selected.deadline);
+  EXPECT_EQ(probe.count(), sync + 1);  // One more durable observation records the error.
+  ASSERT_ERROR(result, expected);
+  ASSERT_TRUE(journal.latest());
+  const auto &last = *journal.latest();
+  EXPECT_EQ(last.sequence, sync);
+  EXPECT_TRUE(last.acquisitionIssued);
+  EXPECT_TRUE(last.localComplete);
+  EXPECT_EQ(last.dataReady, sync == 3);
+  EXPECT_EQ(last.errorCode, expected);
+}
+
+class TestEcFlatReadDurability : public TestEcFlatReadClient {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(TestEcFlatReadClient::SetUp());
+    ASSERT_NO_FATAL_FAILURE(prepare(std::string(800, 'r'), 80, 4, 3));
+  }
+  EcStripeControl receiver() {
+    auto selected = direct();
+    selected.receiverRead = true;
+    return selected;
+  }
+  void checkStopped(size_t sync, status_code_t expected) {
+    ASSERT_NO_FATAL_FAILURE(checkInterruptedRead(path_, receiver(), sync, expected, *run_,
+                                                [&](const auto &c) { return client_->read(run_, c); }));
+    const bool ready = sync == 3;
+    auto saved = decodeEcFileRunProgress(fileBytes(path_ / fmt::format("state-{:020}.json", sync - 1)));
+    ASSERT_OK(saved);
+    EXPECT_TRUE(saved->acquisitionIssued);
+    EXPECT_EQ(saved->snapshotObserved, ready);
+    EXPECT_EQ(saved->dataReady, ready);
+    EXPECT_EQ(saved->localComplete, ready);
+    EXPECT_EQ(saved->errorCode, 0u);
+    EXPECT_EQ(run_->latest()->snapshotObserved, ready);
+    EXPECT_EQ(calls_->acquire.load(), ready ? 1u : 0u);
+    EXPECT_EQ(calls_->query.load(), 0u);
+    EXPECT_EQ(calls_->oldAcquire.load(), 0u);
+    EXPECT_EQ(calls_->receiverDescriptions.load(), ready ? 1u : 0u);
+    EXPECT_EQ(calls_->receiverApprovals.load(), ready ? 1u : 0u);
+    EXPECT_EQ(storage_->challengeCalls.load(), ready ? 1u : 0u);
+    EXPECT_EQ(storage_->boundCalls.load(), ready ? 1u : 0u);
+    EXPECT_EQ(storage_->calls.load(), 0u);
+    EXPECT_EQ(storage_->activeChallenges.load(), 0u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+    EXPECT_EQ(client_->payloadBytes(), 0u);
+    EXPECT_EQ(calls_->oldRelease.load(), 0u);
+    if (!ready) return;
+
+    ASSERT_TRUE(blockingWait(client_->releaseRead(run_, control())).allReleased);
+    EXPECT_EQ(calls_->oldRelease.load(), 1u);
+    EXPECT_EQ(calls_->acquire.load(), 1u);
+    EXPECT_TRUE(run_->latest()->allPinsReleased());
+    EXPECT_TRUE(run_->latest()->dataReady);
+    EXPECT_EQ(run_->latest()->errorCode, 0u);
+  }
+};
+
+TEST_F(TestEcFlatReadDurability, ReceiverReadSyncsIntentSnapshotAndCompletion) {
+  EcReadSyncProbe probe(path_);
+  ASSERT_TRUE(probe.valid());
+  auto result = blockingWait(client_->read(run_, receiver()));
+  ASSERT_OK(result);
+  EXPECT_EQ(bytes(*result), "rrr");
+  EXPECT_TRUE(probe.valid());
+  EXPECT_EQ(probe.count(), 3u);
+  ASSERT_TRUE(run_->latest());
+  EXPECT_EQ(run_->latest()->sequence, 2u);
+  EXPECT_TRUE(run_->latest()->dataReady && run_->latest()->localComplete);
+}
+
+TEST_F(TestEcFlatReadDurability, ReceiverCancellationDuringIntentSyncPreventsAcquire) {
+  checkStopped(1, StorageClientCode::kRequestCanceled);
+}
+
+TEST_F(TestEcFlatReadDurability, ReceiverCancellationDuringCompletionSyncWithholdsPayload) {
+  checkStopped(3, StorageClientCode::kRequestCanceled);
+}
+
+TEST_F(TestEcFlatReadDurability, ReceiverDeadlineDuringCompletionSyncWithholdsPayload) {
+  checkStopped(3, StorageClientCode::kTimeout);
+}
+
+class TestEcTreeReadDurability : public TestEcTreeReadClient {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(TestEcTreeReadClient::SetUp());
+    ASSERT_NO_FATAL_FAILURE(create(9, 3, 19));
+    ASSERT_NO_FATAL_FAILURE(installData());
+    storage_->missingMask = 0;
+  }
+  void checkStopped(size_t sync, status_code_t expected) {
+    ASSERT_NO_FATAL_FAILURE(checkInterruptedRead(path_, control(), sync, expected, *journal_,
+                                                [&](const auto &c) { return client_->readTree(journal_, c); }));
+    const bool ready = sync == 3;
+    auto saved = decodeEcTreeReadProgress(fileBytes(path_ / fmt::format("state-{:020}.data", sync - 1)));
+    ASSERT_OK(saved);
+    EXPECT_TRUE(saved->acquisitionIssued);
+    EXPECT_EQ(saved->snapshot.has_value(), ready);
+    EXPECT_EQ(saved->dataReady, ready);
+    EXPECT_EQ(saved->localComplete, ready);
+    EXPECT_EQ(saved->errorCode, 0u);
+    EXPECT_EQ(journal_->latest()->snapshot.has_value(), ready);
+    EXPECT_EQ(calls_->acquire.load(), ready ? 1u : 0u);
+    EXPECT_EQ(calls_->query.load(), 0u);
+    EXPECT_EQ(calls_->refresh.load(), ready ? 1u : 0u);
+    EXPECT_EQ(calls_->receiverDescriptions.load(), 0u);
+    EXPECT_EQ(storage_->boundCalls.load(), 0u);
+    EXPECT_EQ(storage_->calls.load(), ready ? 1u : 0u);
+    EXPECT_EQ(storage_->active.load(), 0u);
+    EXPECT_EQ(client_->payloadBytes(), 0u);
+    EXPECT_EQ(calls_->release.load(), 0u);
+    if (!ready) return;
+
+    ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+    EXPECT_EQ(calls_->release.load(), 1u);
+    EXPECT_EQ(calls_->acquire.load(), 1u);
+    ASSERT_TRUE(journal_->latest()->snapshot);
+    EXPECT_EQ(journal_->latest()->snapshot->state, meta::EcTreeReadState::Released);
+    EXPECT_TRUE(journal_->latest()->dataReady && journal_->latest()->localComplete);
+    EXPECT_EQ(journal_->latest()->errorCode, 0u);
+  }
+};
+
+TEST_F(TestEcTreeReadDurability, LegacyReadSyncsIntentSnapshotAndCompletion) {
+  EcReadSyncProbe probe(path_);
+  ASSERT_TRUE(probe.valid());
+  auto result = blockingWait(client_->readTree(journal_, control()));
+  ASSERT_OK(result);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(result->data.bytes().data()), result->data.size()), "9ab");
+  EXPECT_TRUE(probe.valid());
+  EXPECT_EQ(probe.count(), 3u);
+  ASSERT_TRUE(journal_->latest());
+  EXPECT_EQ(journal_->latest()->sequence, 2u);
+  EXPECT_TRUE(journal_->latest()->dataReady && journal_->latest()->localComplete);
+}
+
+TEST_F(TestEcTreeReadDurability, LegacyCancellationDuringIntentSyncPreventsAcquire) {
+  checkStopped(1, StorageClientCode::kRequestCanceled);
+}
+
+TEST_F(TestEcTreeReadDurability, LegacyCancellationDuringCompletionSyncWithholdsPayload) {
+  checkStopped(3, StorageClientCode::kRequestCanceled);
+}
+
+TEST_F(TestEcTreeReadDurability, LegacyDeadlineDuringCompletionSyncWithholdsPayload) {
+  checkStopped(3, StorageClientCode::kTimeout);
+}
+TEST_F(TestEcTreeReadDurability, CancellationDuringReleaseIntentRequiresExplicitRetry) {
+  ASSERT_OK(blockingWait(client_->readTree(journal_, control())));
+  CancellationSource cancel;
+  auto selected = control();
+  selected.cancellation = cancel.getToken();
+  {
+    EcReadSyncProbe probe(path_, [&](size_t n) {
+      if (n == 2) cancel.requestCancellation();
+    });
+    ASSERT_TRUE(probe.valid());
+    ASSERT_ERROR(blockingWait(client_->releaseTree(journal_, selected)), StorageClientCode::kRequestCanceled);
+    EXPECT_TRUE(probe.valid());
+    EXPECT_EQ(probe.count(), 3u);
+  }
+  EXPECT_EQ(calls_->release.load(), 0u);
+  EXPECT_TRUE(journal_->latest()->releaseIssued);
+  EXPECT_TRUE(journal_->latest()->localComplete);
+  EXPECT_EQ(journal_->latest()->errorCode, StorageClientCode::kRequestCanceled);
+  ASSERT_OK(blockingWait(client_->releaseTree(journal_, control())));
+  EXPECT_EQ(calls_->release.load(), 1u);
+  EXPECT_EQ(calls_->query.load(), 2u);
+  EXPECT_EQ(journal_->latest()->snapshot->state, meta::EcTreeReadState::Released);
 }
 }  // namespace
 }  // namespace hf3fs::client::ec
