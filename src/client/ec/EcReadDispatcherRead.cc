@@ -80,6 +80,13 @@ CoTryTask<EcDispatchReadOutcome> EcReadDispatcherCore::readRun(EcReadSpool::Run 
   }
   out.localJoined = true;
   if (read) {
+    // The release runs on a separate deadline. Preserve its outcome and the
+    // receipt, but never grant an output lease after the caller's budget.
+    auto check = active(c);
+    if (!check) {
+      out.readFailure = std::move(check.error());
+      co_return out;
+    }
     EcDispatchedRead output;
     output.lease_ = std::make_shared<EcReadOutputLease>(shared_from_this());
     output.output_ = std::move(*read);

@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <new>
+#include <optional>
 
 #include "client/ec/EcFileRunFactory.h"
 #include "client/ec/EcReadDispatcher.h"
@@ -52,6 +53,7 @@ struct DispatchCalls {
   std::vector<meta::AcquireEcRangeV2Req> acquisitions;
   std::map<Uuid, meta::EcRangeSnapshot> ranges;
   std::shared_ptr<folly::coro::Baton> describeEntered, describeContinue;
+  std::optional<CancellationSource> cancelOnQuery;
 };
 class DispatchService : public meta::MockMetaService {
  public:
@@ -132,6 +134,7 @@ class DispatchService : public meta::MockMetaService {
     if (s.requestId != req.uuid || s.owner.client != req.client.uuid || s.owner.uid != req.user.uid ||
         !serde::equals(s.selection, req.selection))
       co_return makeError(StatusCode::kTokenMismatch);
+    if (calls_->cancelOnQuery) calls_->cancelOnQuery->requestCancellation();
     meta::EcRangeRsp rsp;
     rsp.snapshot = s;
     co_return rsp;
@@ -329,6 +332,44 @@ TEST_F(TestEcReadDispatcher, UnknownAcquireMissingQueryRestartKeepOriginalIdsAnd
   const auto issued = calls_->acquire.load();
   ASSERT_ERROR(blockingWait(dispatcher_->resumeRead(receipt, user_, control())), StatusCode::kKVStoreNotFound);
   EXPECT_EQ(calls_->acquire.load(), issued);
+}
+TEST_F(TestEcReadDispatcher, CallerCancellationDuringCleanupQueryKeepsReceiptAndProofWithoutOutputLease) {
+  auto handle = open();
+  ASSERT_OK(handle);
+  auto c = control();
+  c.cancellation = calls_->cancelOnQuery.emplace().getToken();
+  // A fresh read clipped at EOF succeeds without pins. Its first Query is the independent cleanup.
+  auto read = blockingWait(dispatcher_->read(*handle, user_, 0, 1, c));
+  ASSERT_OK(read);
+  ASSERT_EQ(calls_->query.load(), 1);
+  ASSERT_TRUE(c.cancellation.isCancellationRequested());
+  calls_->cancelOnQuery.reset();
+  ASSERT_EQ(calls_->acquisitions.size(), 1);
+  EXPECT_EQ(read->receipt.rangeId, calls_->acquisitions.front().rangeId);
+  EXPECT_TRUE(read->localJoined);
+  EXPECT_TRUE(read->cleanup.localJoined);
+  EXPECT_TRUE(read->cleanup.allReleased);
+  EXPECT_FALSE(read->cleanup.failure);
+  EXPECT_EQ(read->cleanup.expectedPins, 0);
+  ASSERT_TRUE(read->readFailure);
+  EXPECT_EQ(read->readFailure->code(), StorageClientCode::kRequestCanceled);
+  EXPECT_FALSE(read->data);
+  EXPECT_EQ(detail::EcReadDispatcherTestAccess::core(dispatcher_)->heldOutputs(), 0u);
+
+  const auto target = path("canceled.json");
+  calls_->denyQueries = true;
+  ASSERT_ERROR(blockingWait(dispatcher_->retire(read->receipt, user_, target, control())),
+               StatusCode::kKVStoreNotFound);
+  EXPECT_FALSE(std::filesystem::exists(target));
+  calls_->denyQueries = false;
+  auto retired = blockingWait(dispatcher_->retire(read->receipt, user_, target, control()));
+  ASSERT_OK(retired);
+  EXPECT_TRUE(retired->localFilesRemoved);
+  auto archive = detail::loadReadArchive({read->receipt, target, retired->archiveSha256});
+  ASSERT_OK(archive);
+  EXPECT_TRUE(archive->progress.dataReady);
+  EXPECT_EQ(calls_->acquire.load(), 1);
+  EXPECT_EQ(calls_->release.load(), 0);
 }
 TEST_F(TestEcReadDispatcher, ExplicitRetirementReclaimsQuotaWithoutReusingReceiptOrOutputBudget) {
   auto handle = open();
