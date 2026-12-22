@@ -5,6 +5,7 @@ class TestEcMountedTruncateRecovery : public TestEcFileNativeWrite {
   using Fault = detail::EcMountedTruncateFault;
   using Method = Fault::Method;
   bool enableMountedTruncateFault() const override { return true; }
+  void verifyFailedTailRetirement(Fault::Schedule schedule);
 
   void TearDown() override {
     // All assertions use pre-cleanup snapshots. Ordinary stop may attempt the
@@ -338,13 +339,30 @@ TEST_F(TestEcMountedTruncateRecovery, PublishedConflictAfterDataTailReplaysOrigi
 }
 
 TEST_F(TestEcMountedTruncateRecovery, DrainedTailCannotPublishDuringFailedTruncateRetirement) {
+  ASSERT_NO_FATAL_FAILURE(verifyFailedTailRetirement(Fault::Schedule::SelectedState));
+}
+
+TEST_F(TestEcMountedTruncateRecovery, IssuanceAndPublicationConflictsShareTheRetirementBudget) {
+  ASSERT_NO_FATAL_FAILURE(verifyFailedTailRetirement(Fault::Schedule::IssuanceThenPublication));
+}
+
+void TestEcMountedTruncateRecovery::verifyFailedTailRetirement(Fault::Schedule schedule) {
   ASSERT_NO_FATAL_FAILURE(startMount());
   const auto original = bytes(2 * kShardBytes + 7, 113);
   auto written = blockingWait(mount_->write(handle_, user_, 0,
       std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(original.data()), original.size())));
   ASSERT_OK(written);
   ASSERT_EQ(*written, original.size());
-  replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Published, 8);
+  {
+    // A new Advance can race the worker's Bind on the issuance records.
+    // Return the real Queued reply after completion so this race cannot
+    // consume one of the eight selected conflicts.
+    std::lock_guard lock(controlFault_.mutex);
+    controlFault_.rmwActions = RmwActionTrace{RmwActionTrace::Mode::Observe};
+    controlFault_.rmwActions->delaySubmitReply = true;
+  }
+  replyDrop_.mountedTruncate->arm(handle_.object, EcFileTruncateState::Published, 8,
+                                  std::chrono::milliseconds{0}, schedule);
   auto result = blockingWait(mount_->truncate(handle_, user_, kShardBytes + 7));
   ASSERT_ERROR(result, TransactionCode::kConflict);
   const auto trace = replyDrop_.mountedTruncate->snapshot();
@@ -352,6 +370,24 @@ TEST_F(TestEcMountedTruncateRecovery, DrainedTailCannotPublishDuringFailedTrunca
   ASSERT_OK(saved);
   ASSERT_NO_FATAL_FAILURE(checkTrace(trace, **saved));
   ASSERT_EQ(trace.conflicts, 8u);
+  {
+    std::lock_guard lock(controlFault_.mutex);
+    ASSERT_TRUE(controlFault_.rmwActions);
+    EXPECT_EQ(controlFault_.rmwActions->delayed, 1u);
+    EXPECT_EQ(controlFault_.rmwActions->injected, 0u);
+  }
+  size_t conflicts = 0;
+  for (size_t i = 0; i < trace.count; ++i) {
+    if (trace.events[i].status != TransactionCode::kConflict) continue;
+    EXPECT_EQ(trace.events[i].method, Method::Advance);
+    ++conflicts;
+  }
+  EXPECT_EQ(conflicts, 8u);
+  ASSERT_GE(trace.count, 3u);
+  EXPECT_EQ(trace.events[2].method, Method::Advance);
+  const bool issuanceFirst = schedule == Fault::Schedule::IssuanceThenPublication;
+  EXPECT_EQ(trace.events[2].status, issuanceFirst ? TransactionCode::kConflict : StatusCode::kOK);
+  EXPECT_EQ(trace.events[trace.count - 1].status, TransactionCode::kConflict);
   // Every attempt still polls before advancing. The persistent log has
   // two boundaries per attempt, four states for the initial missing
   // Query, Begin intent, accepted plan and first Advance intent, and at

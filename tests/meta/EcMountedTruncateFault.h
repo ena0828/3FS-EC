@@ -59,6 +59,7 @@ namespace hf3fs::meta::server::detail {
 class EcMountedTruncateFault {
  public:
   enum class Method : uint8_t { Query, Begin, Advance, Close };
+  enum class Schedule : uint8_t { SelectedState, IssuanceThenPublication };
   // Bounded above the RPC count admitted by the 4096-state journal, including
   // slow successful Planned polling. Overflow still invalidates the trace.
   static constexpr size_t kCapacity = 2048;
@@ -101,8 +102,10 @@ class EcMountedTruncateFault {
   void arm(const EcObjectRef &object,
            EcFileTruncateState state,
            size_t count,
-           std::chrono::milliseconds delay = std::chrono::milliseconds{0}) {
+           std::chrono::milliseconds delay = std::chrono::milliseconds{0},
+           Schedule schedule = Schedule::SelectedState) {
     if ((state != EcFileTruncateState::Planned && state != EcFileTruncateState::Published) ||
+        (schedule == Schedule::IssuanceThenPublication && (state != EcFileTruncateState::Published || count < 2)) ||
         count > 64 || delay.count() < 0 || delay > std::chrono::seconds(5))
       throw std::invalid_argument("invalid bounded truncate fault");
     std::lock_guard lock(mutex_);
@@ -111,12 +114,14 @@ class EcMountedTruncateFault {
     ++generation_;
     objectBytes_ = bytes(object);
     state_ = state;
+    schedule_ = schedule;
     remaining_ = count;
     delay_ = delay;
     snapshot_ = {};
     snapshot_.requests.fill(Uuid::zero());
     intentBytes_.clear();
     key_.clear();
+    issuanceKey_.clear();
     // The random suffix is test-private and never a production record key.
     sentinel_ = "test/ec-mounted-truncate-conflict/";
     sentinel_.append(Uuid::random().asStringView());
@@ -152,6 +157,8 @@ class EcMountedTruncateFault {
       snapshot_.intent = intent;
       intentBytes_ = bytes(intent);
       key_ = ec_tree_detail::idKey(kv::KeyPrefix::EcFileTruncate, intent.object, intent.operation);
+      if (schedule_ == Schedule::IssuanceThenPublication)
+        issuanceKey_ = ec_tree_detail::idKey(kv::KeyPrefix::EcFileExecution, intent.object, intent.child);
     } else if (bytes(intent) != intentBytes_) {
       snapshot_.changed = true;
     }
@@ -190,7 +197,20 @@ class EcMountedTruncateFault {
   // exact selected key replaces it, including clearing an ineligible state.
   std::optional<uint64_t> selectSet(std::string_view key, std::string_view value) const {
     std::lock_guard lock(mutex_);
-    if (!armed_ || key_.empty() || key_ != key) return std::nullopt;
+    if (!armed_ || key_.empty()) return std::nullopt;
+    // The reservation itself has sequence zero. Conflict the first issuance
+    // before Submit, then select only publication of this same truncate.
+    if (schedule_ == Schedule::IssuanceThenPublication && snapshot_.injections == 0) {
+      if (key != issuanceKey_) return std::nullopt;
+      EcFileExecutionRecord exec;
+      if (!snapshot_.intent || snapshot_.changed || !serde::deserialize(exec, value) ||
+          exec.ownerKind != EcFileExecutionOwner::TruncateTail || exec.state != EcFileExecutionState::Reserved ||
+          exec.issuanceSequence != 1 || exec.child.intent.child != snapshot_.intent->child ||
+          bytes(exec.child.intent.object) != objectBytes_)
+        return 0;
+      return generation_;
+    }
+    if (key_ != key) return std::nullopt;
     if (!remaining_ || snapshot_.changed) return 0;
     if (writePublication_) {
       EcFileExecutionRecord exec;
@@ -277,6 +297,7 @@ class EcMountedTruncateFault {
   size_t remaining_ = 0, activeFrames_ = 0, activeInjections_ = 0;
   uint64_t generation_ = 0;
   std::chrono::milliseconds delay_{0};
-  std::string objectBytes_, intentBytes_, key_, sentinel_;
+  Schedule schedule_ = Schedule::SelectedState;
+  std::string objectBytes_, intentBytes_, key_, issuanceKey_, sentinel_;
 };
 }  // namespace hf3fs::meta::server::detail
