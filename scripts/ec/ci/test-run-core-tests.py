@@ -74,8 +74,8 @@ class TestCoreAcceptanceContract(unittest.TestCase):
 
     def test_target_meta_profile_requires_all_cases_and_exact_commands(self):
         cases, test_filter, fuse = RUNNER.selection("target-meta")
-        self.assertEqual(len(cases), 20)
-        self.assertEqual(len(set(cases)), 20)
+        self.assertEqual(len(cases), 23)
+        self.assertEqual(len(set(cases)), 23)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
         binary, output = Path("/build/tests/test_meta"), Path("/work/meta")
@@ -274,7 +274,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             "TestEcV2NativeLifecycle.ManagerReadReplacementKeepsOnlyTheIncomingAllocation",
         ))
         cases, test_filter, fuse = RUNNER.selection("recovery")
-        self.assertEqual(len(cases), 85)
+        self.assertEqual(len(cases), 88)
         RUNNER.exact_names(cases, expected)
         self.assertEqual(test_filter, ":".join(cases))
         self.assertEqual(fuse, ())
@@ -413,7 +413,7 @@ class TestCoreAcceptanceContract(unittest.TestCase):
             next(case for case in failed["cases"] if case["name"] == name)["failed"] = True
             with self.assertRaises(ValueError):
                 RUNNER.check_xml(failed, RUNNER.META_CASES)
-        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 50)
+        self.assertEqual(len(set(RUNNER.FUSE_CASES)), 59)
         import re
         fuse = Path(__file__).resolve().parents[3] / "tests/fuse_ec"
         declared = [suite + "." + name for file in fuse.rglob("*.cc")

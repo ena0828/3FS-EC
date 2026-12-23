@@ -258,6 +258,23 @@ CLIENT_MANDATORY |= {
         'ExistingArchiveInvalidIdentityAndNamespaceMismatchDoNotDispatch',
     )
 }
+CLIENT_MANDATORY |= {
+    "TestEcFlatReadClient." + name for name in (
+        "ReceiverCancellationJoinsAnAlreadyStartedBlock",
+        "ReceiverClockFailureRejectsOnlyThatCandidateWithoutRefresh",
+        "ReceiverConcurrentBlocksShareTheSamePendingApproval",
+        "ReceiverDeadlineNeverPublishesAResponseAfterItsOriginalBudget",
+        "ReceiverDirectChallengeTimeoutRetainsRecoveryBudgetAndJoins",
+        "ReceiverExpiryAndRestartRefreshAtMostOnceWithinOriginalDeadline",
+        "ReceiverMetaFailuresKeepTheirSourceAndNeverBecomeQuorumFailure",
+        "ReceiverPartialReadOnlyChallengesItsCandidate",
+        "ReceiverRejectsSuccessfulBlockDeliveredAfterCallerDeadline",
+        "ReceiverRepeatedExpiryDoesNotKeepRenewing",
+        "ReceiverUnselectedLateMetaRejectionIsCleanupDiagnostic",
+        "ReceiverWholeReadJoinsOneAndTwoUnansweredChallengesBeforeItsDeadline",
+        "ReceiverWholeReadSurvivesTwoUnreachableChallenges",
+    )
+}
 
 SERVICE_MANDATORY = {
     "TestEcGcDiscoveryService.AdjacentSecondsRequireRealTimeAtBothEnds",
@@ -533,8 +550,11 @@ def require(value, message):
 
 
 def digest(path):
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def module(path, name):
