@@ -251,6 +251,9 @@ class OpBase {
   /// When set, selectRoutingTargetForOps will route this op to the specified target
   /// instead of using the TargetSelectionStrategy. The target must be in servingTargets.
   std::optional<TargetId> preferredTargetId;
+
+  /// Observed per-node RPC round-trip latency (microseconds), populated passively by StorageClientImpl.
+  double lastRpcLatencyUs = 0.0;
 };
 
 template <typename ResultType>

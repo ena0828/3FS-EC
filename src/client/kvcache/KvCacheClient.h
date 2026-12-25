@@ -22,6 +22,7 @@
 #include "client/kvcache/KvCacheBlobMeta.h"
 #include "client/kvcache/KvCacheChainMapping.h"
 #include "client/kvcache/KvCacheKey.h"
+#include "client/kvcache/KvRepairAgent.h"
 #include "client/kvcache/Metrics.h"
 #include "client/storage/StorageClient.h"
 #include "client/storage/StorageClientTxn.h"
@@ -1146,6 +1147,14 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// Reconstruct write bandwidth limit (bytes/sec). 0 = unlimited.
   CONFIG_HOT_UPDATED_ITEM(reconstruct_write_bandwidth_limit, 500_MB);
 
+  /// Enable zero-probe passive sensing, straggler-avoiding fragment selection, and
+  /// autonomous Primal-Dual SLO + Contextual Bandit control agent. Default false preserves upstream behavior.
+  CONFIG_HOT_UPDATED_ITEM(enable_repair_agent, false);
+  CONFIG_HOT_UPDATED_ITEM(agent_target_slo_p99_us, 8000.0, [](auto v) { return v > 0.0; });
+  CONFIG_HOT_UPDATED_ITEM(agent_epoch_interval_ms, 250u, [](auto v) { return v > 0; });
+  CONFIG_HOT_UPDATED_ITEM(agent_enable_adaptive_selector, true);
+  CONFIG_HOT_UPDATED_ITEM(agent_enable_dynamic_hedging, true);
+
   /// Burst window for reconstruction writes, in seconds. The budget is bandwidth_limit * burst_seconds
   /// bytes. At 100 MB/s, a 0.5 s window allows 50 MB immediately, then 100 MB/s. Shorter windows
   /// smooth traffic but may defer large reconstructions. Longer windows allow larger bursts.
@@ -1529,6 +1538,10 @@ class KvCacheClient {
                                        const KvBlobKey &key,
                                        bool started = false,
                                        bool deleteMetaChunk = false);
+
+  /// Access autonomous repair agent for telemetry, policy inspection, and JSONL audit export.
+  KvRepairAgent &repairAgent() { return repairAgent_; }
+  const KvRepairAgent &repairAgent() const { return repairAgent_; }
 
   /// Get all configured table names.
   std::vector<std::string> getConfiguredTableNames() const;
@@ -2330,6 +2343,9 @@ class KvCacheClient {
 
   // Reconstruct-on-read write bandwidth limiter (shared across all tables).
   TokenBucketRateLimiter reconstructWriteLimiter_;
+
+  // Component C: zero-probe passive monitor + autonomous SLO/bandit control agent.
+  KvRepairAgent repairAgent_;
 };
 
 }  // namespace hf3fs::kvcache
