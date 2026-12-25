@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -22,6 +23,7 @@
 #include "client/kvcache/KvCacheBlobMeta.h"
 #include "client/kvcache/KvCacheChainMapping.h"
 #include "client/kvcache/KvCacheKey.h"
+#include "client/kvcache/KvRepairScheduler.h"
 #include "client/kvcache/Metrics.h"
 #include "client/storage/StorageClient.h"
 #include "client/storage/StorageClientTxn.h"
@@ -1146,6 +1148,15 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// Reconstruct write bandwidth limit (bytes/sec). 0 = unlimited.
   CONFIG_HOT_UPDATED_ITEM(reconstruct_write_bandwidth_limit, 500_MB);
 
+  /// Enable KV-cache prefix-tree & quadratic Prefill recomputation-aware repair scheduling.
+  /// Default false preserves upstream uniform/FIFO reconstruct-on-read behavior.
+  CONFIG_HOT_UPDATED_ITEM(enable_kv_repair_scheduler, false);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_gate_enabled, true);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_max_access_count, 1u);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_min_depth, 2u);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_bypass_queue_util, 0.15, [](auto v) { return v >= 0.0 && v <= 1.0; });
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_enable_ancestor_cascade, false);
+
   /// Burst window for reconstruction writes, in seconds. The budget is bandwidth_limit * burst_seconds
   /// bytes. At 100 MB/s, a 0.5 s window allows 50 MB immediately, then 100 MB/s. Shorter windows
   /// smooth traffic but may defer large reconstructions. Longer windows allow larger bursts.
@@ -1529,6 +1540,18 @@ class KvCacheClient {
                                        const KvBlobKey &key,
                                        bool started = false,
                                        bool deleteMetaChunk = false);
+
+  /// Access KV prefix-tree repair scheduler telemetry and active weights.
+  KvSchedulerStats getKvSchedulerStats() const { return prefixHealthIndex_.getStats(); }
+  void setKvRepairWeights(const KvRepairWeights &weights) {
+    std::lock_guard<std::mutex> lk(kvRepairWeightsMu_);
+    kvRepairWeights_ = weights;
+  }
+  KvRepairWeights getKvRepairWeights() const {
+    std::lock_guard<std::mutex> lk(kvRepairWeightsMu_);
+    return kvRepairWeights_;
+  }
+  PrefixHealthIndex &prefixHealthIndex() { return prefixHealthIndex_; }
 
   /// Get all configured table names.
   std::vector<std::string> getConfiguredTableNames() const;
@@ -2330,6 +2353,11 @@ class KvCacheClient {
 
   // Reconstruct-on-read write bandwidth limiter (shared across all tables).
   TokenBucketRateLimiter reconstructWriteLimiter_;
+
+  // Component B: passive 16-shard KV PrefixHealthIndex + dynamic weight configuration.
+  PrefixHealthIndex prefixHealthIndex_;
+  mutable std::mutex kvRepairWeightsMu_;
+  KvRepairWeights kvRepairWeights_;
 };
 
 }  // namespace hf3fs::kvcache

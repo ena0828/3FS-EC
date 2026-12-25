@@ -340,6 +340,10 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   }
 
   auto &meta = *crResult->meta;
+  if (kvConfig_.enable_kv_repair_scheduler()) {
+    prefixHealthIndex_
+        .recordAccess(table, req.key, meta, crChainId, PrefixHealthIndex::nowSteadyMs(), /*isWrite=*/false);
+  }
 
   // Reads and slow-path checks both treat per-blob EC data as missing during rollback.
   if (config.per_blob_ec_rollback && meta.isPerBlobEc()) {
@@ -1026,6 +1030,29 @@ CoTask<void> KvCacheClient::maybeReconstructOnRead(KvExecutionContextWrapper &co
     if (fs.status == ECFragmentReadStatus::kDefinitiveFailure) ++numDefinitiveFailures;
   }
   uint64_t reconstructBytes = (uint64_t)meta.fragmentLength(ecGroup.group.ecDataFragments) * numDefinitiveFailures;
+
+  if (kvConfig_.enable_kv_repair_scheduler()) {
+    auto w = getKvRepairWeights();
+    w.enableColdGate = kvConfig_.kv_repair_cold_gate_enabled();
+    w.coldBlockMaxAccessCount = kvConfig_.kv_repair_cold_max_access_count();
+    w.coldBlockMinDepth = kvConfig_.kv_repair_cold_min_depth();
+    w.coldGateBypassQueueUtil = kvConfig_.kv_repair_cold_bypass_queue_util();
+    // In synchronous mode (no queue), treat queue utilization as 1.0 so cold gate is strictly active.
+    double qUtil = 1.0;
+    auto dec = prefixHealthIndex_.evaluate(context.config.table_name,
+                                           blobKey,
+                                           meta,
+                                           numDefinitiveFailures,
+                                           ecGroup.group.ecParityFragments,
+                                           reconstructBytes,
+                                           PrefixHealthIndex::nowSteadyMs(),
+                                           qUtil,
+                                           w);
+    if (!dec.admit) {
+      num_reconstruct_skipped_disabled.addSample(1, context.ioTagCache.opTagSet);
+      co_return;
+    }
+  }
   auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
   if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(reconstructBytes,
                                                          bwLimit,
