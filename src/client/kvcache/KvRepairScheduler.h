@@ -179,6 +179,9 @@ class PrefixHealthIndex {
 
   KvSchedulerStats getStats() const;
 
+  /// Reset all tracked prefix-tree entries and statistics (used for clean online replay epochs).
+  void clear();
+
   void recordEviction() { evictedLowPriority_.fetch_add(1, std::memory_order_relaxed); }
   void recordPriorityUpgrade() { priorityUpgraded_.fetch_add(1, std::memory_order_relaxed); }
 

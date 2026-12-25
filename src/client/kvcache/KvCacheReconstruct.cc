@@ -1,5 +1,6 @@
 #include <cstring>
 #include <folly/container/Enumerate.h>
+#include <folly/experimental/coro/Sleep.h>
 #include <folly/experimental/coro/Task.h>
 #include <folly/lang/Bits.h>
 #include <folly/logging/xlog.h>
@@ -270,6 +271,18 @@ bool KvCacheClient::flushAsyncRepairs(Duration timeout) {
   });
 }
 
+void KvCacheClient::cancelQueuedAsyncRepairs() {
+  std::lock_guard<std::mutex> lk(asyncRepairMu_);
+  for (const auto &q : asyncRepairQueue_) {
+    asyncRepairPendingKeys_.erase(q.dedupKey);
+  }
+  asyncRepairQueue_.clear();
+  asyncRepairQueuedBytes_ = 0;
+  if (asyncRepairInFlight_ == 0) {
+    asyncRepairCv_.notify_all();
+  }
+}
+
 KvRepairWeights KvCacheClient::weightsForAgentArm(AgentWeightArm arm) {
   switch (arm) {
     case AgentWeightArm::kPrefixHeavy:
@@ -465,7 +478,62 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
 }
 
 CoTask<void> KvCacheClient::runAsyncRepairWorker() {
+  auto selectCandidateIt = [&]() {
+    if (!kvConfig_.enable_kv_repair_scheduler()) {
+      return asyncRepairQueue_.begin();
+    }
+    auto bestIt = asyncRepairQueue_.begin();
+    for (auto it = asyncRepairQueue_.begin(); it != asyncRepairQueue_.end(); ++it) {
+      if ((it->isEmergency != bestIt->isEmergency) ? it->isEmergency : (it->priorityScore > bestIt->priorityScore)) {
+        bestIt = it;
+      }
+    }
+    return bestIt;
+  };
+
   while (true) {
+    // Symmetric peek-and-pace backpressure for BOTH FIFO and priority-ordered queues:
+    // the ONLY difference between scheduler=off and scheduler=on is queue ordering/admission.
+    uint64_t peekBytes = 0;
+    bool peekEmergency = false;
+    {
+      std::lock_guard<std::mutex> lk(asyncRepairMu_);
+      if (asyncRepairStopping_ || asyncRepairQueue_.empty()) {
+        asyncRepairBwSaturated_.store(false, std::memory_order_relaxed);
+        asyncRepairInFlight_--;
+        if (asyncRepairInFlight_ == 0 && asyncRepairQueue_.empty()) {
+          asyncRepairCv_.notify_all();
+        }
+        co_return;
+      }
+      auto candIt = selectCandidateIt();
+      peekBytes = candIt->payloadBytes;
+      peekEmergency = candIt->isEmergency;
+    }
+
+    auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
+    bool blockedByCb = false;
+    if (kvConfig_.enable_repair_agent()) {
+      auto act = repairAgent_.currentAction();
+      if (act.circuitBreakerActive && !peekEmergency) {
+        blockedByCb = true;
+      }
+      bwLimit = peekEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
+                              : act.effectiveBwBytesPerSec;
+    }
+    if (blockedByCb ||
+        (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(peekBytes,
+                                                            bwLimit,
+                                                            kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==
+                            TokenBucketRateLimiter::Outcome::kExhausted)) {
+      if (!asyncRepairBwSaturated_.exchange(true, std::memory_order_relaxed)) {
+        asyncRepairSkippedBandwidth_.fetch_add(1, std::memory_order_relaxed);
+      }
+      co_await folly::coro::sleep(std::chrono::milliseconds(5));
+      continue;
+    }
+    asyncRepairBwSaturated_.store(false, std::memory_order_relaxed);
+
     AsyncRepairTask task;
     {
       std::lock_guard<std::mutex> lk(asyncRepairMu_);
@@ -476,26 +544,14 @@ CoTask<void> KvCacheClient::runAsyncRepairWorker() {
         }
         co_return;
       }
-      if (kvConfig_.enable_kv_repair_scheduler()) {
-        // Priority-ordered pop: highest (isEmergency, priorityScore) first!
-        auto bestIt = asyncRepairQueue_.begin();
-        for (auto it = asyncRepairQueue_.begin(); it != asyncRepairQueue_.end(); ++it) {
-          if ((it->isEmergency != bestIt->isEmergency) ? it->isEmergency
-                                                       : (it->priorityScore > bestIt->priorityScore)) {
-            bestIt = it;
-          }
-        }
-        task = std::move(*bestIt);
-        asyncRepairQueue_.erase(bestIt);
-      } else {
-        task = std::move(asyncRepairQueue_.front());
-        asyncRepairQueue_.pop_front();
-      }
+      auto candIt = selectCandidateIt();
+      task = std::move(*candIt);
+      asyncRepairQueue_.erase(candIt);
       asyncRepairQueuedBytes_ =
           (asyncRepairQueuedBytes_ >= task.payloadBytes) ? (asyncRepairQueuedBytes_ - task.payloadBytes) : 0;
     }
 
-    auto res = co_await executeAsyncRepairTask(task);
+    auto res = co_await executeAsyncRepairTask(task, /*tokenAlreadyConsumed=*/true);
     if (!res) {
       asyncRepairFailed_.fetch_add(1, std::memory_order_relaxed);
       XLOGF(WARN, "asyncRepairWorker: failed for blob key={} chain={}: {}", task.blobKey, task.crChainId, res.error());
@@ -508,7 +564,7 @@ CoTask<void> KvCacheClient::runAsyncRepairWorker() {
   }
 }
 
-CoTryTask<void> KvCacheClient::executeAsyncRepairTask(AsyncRepairTask &task) {
+CoTryTask<void> KvCacheClient::executeAsyncRepairTask(AsyncRepairTask &task, bool tokenAlreadyConsumed) {
   auto configResult = validateAndGetConfig(task.table);
   if (!configResult) {
     co_return makeError(configResult.error());
@@ -516,25 +572,28 @@ CoTryTask<void> KvCacheClient::executeAsyncRepairTask(AsyncRepairTask &task) {
   auto &config = **configResult;
 
   // Enforce bandwidth limit once at background dispatch time (with Agent SLO control & f=m emergency reserve).
-  auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
-  if (kvConfig_.enable_repair_agent()) {
-    auto act = repairAgent_.currentAction();
-    if (act.circuitBreakerActive && !task.isEmergency) {
+  if (!tokenAlreadyConsumed) {
+    auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
+    if (kvConfig_.enable_repair_agent()) {
+      auto act = repairAgent_.currentAction();
+      if (act.circuitBreakerActive && !task.isEmergency) {
+        asyncRepairSkippedBandwidth_.fetch_add(1, std::memory_order_relaxed);
+        num_reconstruct_skipped_bandwidth.addSample(1,
+                                                    config.ioTagCaches[static_cast<size_t>(KvApiType::kRead)].opTagSet);
+        co_return Void{};
+      }
+      bwLimit = task.isEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
+                                 : act.effectiveBwBytesPerSec;
+    }
+    if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(task.payloadBytes,
+                                                           bwLimit,
+                                                           kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==
+                           TokenBucketRateLimiter::Outcome::kExhausted) {
       asyncRepairSkippedBandwidth_.fetch_add(1, std::memory_order_relaxed);
       num_reconstruct_skipped_bandwidth.addSample(1,
                                                   config.ioTagCaches[static_cast<size_t>(KvApiType::kRead)].opTagSet);
       co_return Void{};
     }
-    bwLimit = task.isEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
-                               : act.effectiveBwBytesPerSec;
-  }
-  if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(task.payloadBytes,
-                                                         bwLimit,
-                                                         kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==
-                         TokenBucketRateLimiter::Outcome::kExhausted) {
-    asyncRepairSkippedBandwidth_.fetch_add(1, std::memory_order_relaxed);
-    num_reconstruct_skipped_bandwidth.addSample(1, config.ioTagCaches[static_cast<size_t>(KvApiType::kRead)].opTagSet);
-    co_return Void{};
   }
 
   struct DummyOp {};
@@ -625,7 +684,8 @@ CoTryTask<storage::client::blob::EcRepairMetrics> KvCacheClient::repairBlobPipel
     const KvBlobKey &key,
     storage::client::blob::EcRepairTopology topology,
     uint32_t subChunkBytes,
-    uint32_t treeFanout) {
+    uint32_t treeFanout,
+    bool respectRateLimiter) {
   auto configResult = validateAndGetConfig(table);
   CO_RETURN_ON_ERROR(configResult);
   auto &config = **configResult;
@@ -665,6 +725,26 @@ CoTryTask<storage::client::blob::EcRepairMetrics> KvCacheClient::repairBlobPipel
   const auto blobId = blobKeyToChunkId(makePhysicalKey(table, key.key));
   const auto fragChunkId = getKvChunkId(blobId, KvECFragmentChunk);
   const uint32_t fragLen = meta.fragmentLength(effK);
+
+  if (respectRateLimiter) {
+    const uint64_t needBytes = static_cast<uint64_t>(targetIndices.size()) * fragLen;
+    const bool isEmergency = (targetIndices.size() >= effM);
+    auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
+    if (kvConfig_.enable_repair_agent()) {
+      auto act = repairAgent_.currentAction();
+      if (act.circuitBreakerActive && !isEmergency) {
+        co_return makeError(StorageClientCode::kResourceBusy, "repairBlobPipelined: circuit breaker active");
+      }
+      bwLimit = isEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
+                            : act.effectiveBwBytesPerSec;
+    }
+    if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(needBytes,
+                                                           bwLimit,
+                                                           kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==
+                           TokenBucketRateLimiter::Outcome::kExhausted) {
+      co_return makeError(StorageClientCode::kResourceBusy, "repairBlobPipelined: bandwidth limiter exhausted");
+    }
+  }
 
   storage::client::blob::EcRepairPlanConfig planCfg;
   planCfg.topology = topology;

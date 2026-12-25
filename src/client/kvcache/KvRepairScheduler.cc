@@ -358,7 +358,8 @@ std::vector<AncestorCandidate> PrefixHealthIndex::collectTopPriorityBlocks(const
     std::lock_guard<std::mutex> lk(shard.mu);
     for (const auto &[scopedKey, e] : shard.map) {
       if (!scopedKey.starts_with(prefix)) continue;
-      if (e.observedAccesses == 0 && e.observedFanOut == 0 && e.depth >= w.coldBlockMinDepth) continue;
+      if (e.observedAccesses == 0) continue;
+      if (e.observedAccesses <= 1 && e.depth >= w.coldBlockMinDepth && e.observedFanOut < 2) continue;
       const std::string scopedRoot = makeScopedKey(table, e.root);
       auto rit = rootDepthMap.find(scopedRoot);
       const uint32_t maxRootDepth = (rit != rootDepthMap.end()) ? std::max(e.depth, rit->second) : e.depth;
@@ -427,6 +428,33 @@ PrefixHealthIndex::WorkloadProfile PrefixHealthIndex::snapshotWorkloadProfile() 
   wp.deepReuseRatio = (totalReused > 0) ? (static_cast<double>(deepReused) / static_cast<double>(totalReused)) : 0.0;
   wp.meanMaxDepth = (totalRoots > 0) ? (static_cast<double>(sumMaxDepth) / static_cast<double>(totalRoots)) : 0.0;
   return wp;
+}
+
+void PrefixHealthIndex::clear() {
+  for (auto &shard : blockShards_) {
+    std::lock_guard<std::mutex> lk(shard.mu);
+    shard.map.clear();
+    shard.lru.clear();
+  }
+  for (auto &rShard : rootShards_) {
+    std::lock_guard<std::mutex> lk(rShard.mu);
+    rShard.map.clear();
+    rShard.lru.clear();
+  }
+  accessesRecorded_.store(0, std::memory_order_relaxed);
+  decisionsEvaluated_.store(0, std::memory_order_relaxed);
+  admitted_.store(0, std::memory_order_relaxed);
+  gatedColdSingleUse_.store(0, std::memory_order_relaxed);
+  emergencyAdmitted_.store(0, std::memory_order_relaxed);
+  opportunisticColdAdmitted_.store(0, std::memory_order_relaxed);
+  evictedLowPriority_.store(0, std::memory_order_relaxed);
+  priorityUpgraded_.store(0, std::memory_order_relaxed);
+  cascadeCandidatesFound_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(scoreMu_);
+    totalAdmittedRecompScore_ = 0.0;
+    totalGatedRecompScore_ = 0.0;
+  }
 }
 
 KvSchedulerStats PrefixHealthIndex::getStats() const {

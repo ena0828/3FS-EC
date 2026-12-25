@@ -1139,7 +1139,7 @@ CoTask<void> KvCacheClient::maybeReconstructOnRead(KvExecutionContextWrapper &co
       double byteU = (maxB > 0) ? (static_cast<double>(st.queuedBytes) / static_cast<double>(maxB)) : 0.0;
       // Treat downstream token-bucket bandwidth saturation as full utilization so single-use cold
       // leaves never bypass the cold gate and steal scarce repair bandwidth from hot prefix roots.
-      double bwU = (st.skippedBandwidth > 0) ? 1.0 : 0.0;
+      double bwU = asyncRepairBwSaturated_.load(std::memory_order_relaxed) ? 1.0 : 0.0;
       qUtil = std::max({itemU, byteU, bwU});
     }
     auto dec = prefixHealthIndex_.evaluate(context.config.table_name,

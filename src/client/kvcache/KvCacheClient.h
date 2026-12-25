@@ -1586,6 +1586,9 @@ class KvCacheClient {
   /// Block until all currently queued and in-flight async repairs finish or timeout expires.
   bool flushAsyncRepairs(Duration timeout = 30_s);
 
+  /// Drop queued-but-unstarted async repairs while allowing already-in-flight RPCs to finish cleanly.
+  void cancelQueuedAsyncRepairs();
+
   /// Access underlying StorageClientTxn for advanced EC pipeline recovery.
   txn::StorageClientTxn *rawTxnClient() const { return txnClient_.get(); }
 
@@ -1612,7 +1615,8 @@ class KvCacheClient {
       const KvBlobKey &key,
       storage::client::blob::EcRepairTopology topology = storage::client::blob::EcRepairTopology::kAdaptiveLatencyTree,
       uint32_t subChunkBytes = 64u << 10,
-      uint32_t treeFanout = 2);
+      uint32_t treeFanout = 2,
+      bool respectRateLimiter = false);
 
   static KvRepairWeights weightsForAgentArm(AgentWeightArm arm);
   static storage::client::blob::EcRepairTopology topologyForAgentArm(AgentTopologyArm arm);
@@ -2451,7 +2455,7 @@ class KvCacheClient {
                           bool isEmergency = false);
 
   CoTask<void> runAsyncRepairWorker();
-  CoTryTask<void> executeAsyncRepairTask(AsyncRepairTask &task);
+  CoTryTask<void> executeAsyncRepairTask(AsyncRepairTask &task, bool tokenAlreadyConsumed = false);
 
   // Reconstruct-on-read write bandwidth limiter (shared across all tables).
   TokenBucketRateLimiter reconstructWriteLimiter_;
@@ -2471,6 +2475,7 @@ class KvCacheClient {
   std::atomic<uint64_t> asyncRepairDroppedFull_{0};
   std::atomic<uint64_t> asyncRepairSkippedStaleMeta_{0};
   std::atomic<uint64_t> asyncRepairSkippedBandwidth_{0};
+  std::atomic<bool> asyncRepairBwSaturated_{false};
   std::atomic<uint64_t> asyncRepairFailed_{0};
   std::atomic<uint64_t> parityEncodeSkippedCount_{0};
 

@@ -326,8 +326,10 @@ std::vector<uint32_t> AdaptiveFragmentSelector::select(const std::vector<uint32_
 KvRepairAgent::KvRepairAgent(AgentPolicyConfig cfg)
     : cfg_(cfg) {
   initWarmPriors();
-  currentAction_.effectiveBwBytesPerSec = cfg_.maxRepairBwBytesPerSec;
-  currentAction_.emergencyReserveBwBytesPerSec = cfg_.emergencyReserveBwBytesPerSec;
+  const uint64_t capBw = cfg_.maxRepairBwBytesPerSec;
+  currentAction_.effectiveBwBytesPerSec = capBw;
+  currentAction_.emergencyReserveBwBytesPerSec =
+      (capBw > 0) ? std::min(cfg_.emergencyReserveBwBytesPerSec, capBw) : cfg_.emergencyReserveBwBytesPerSec;
   currentAction_.effectiveConcurrency = cfg_.maxRepairConcurrency;
 }
 
@@ -437,11 +439,19 @@ AgentControlAction KvRepairAgent::maybeStepEpoch(uint64_t nowMs,
   const bool circuitBreaker = (snap.fgSamples > 0 && snap.fgP99Us > cfg_.circuitBreakerMult * cfg_.targetSloP99Us) ||
                               (snap.throttleRate > 0.05);
 
+  const uint64_t capBw = cfg_.maxRepairBwBytesPerSec;
+  const uint64_t effMinBw =
+      (capBw > 0) ? std::min(cfg_.minRepairBwBytesPerSec, std::max<uint64_t>(64ull << 10, capBw / 4)) : 0;
+  const uint64_t effEmgBw =
+      (capBw > 0) ? std::min(cfg_.emergencyReserveBwBytesPerSec, capBw) : cfg_.emergencyReserveBwBytesPerSec;
+
   const double bwScale = std::exp(-cfg_.dualDecayKappa * dualMu_);
-  uint64_t effBw = static_cast<uint64_t>(static_cast<double>(cfg_.maxRepairBwBytesPerSec) * bwScale);
-  effBw = std::clamp(effBw, cfg_.minRepairBwBytesPerSec, cfg_.maxRepairBwBytesPerSec);
-  if (circuitBreaker) {
-    effBw = cfg_.minRepairBwBytesPerSec;
+  uint64_t effBw = (capBw > 0) ? static_cast<uint64_t>(static_cast<double>(capBw) * bwScale) : 0;
+  if (capBw > 0) {
+    effBw = std::clamp(effBw, effMinBw, capBw);
+    if (circuitBreaker) {
+      effBw = effMinBw;
+    }
   }
 
   const double concScale = std::exp(-0.5 * cfg_.dualDecayKappa * dualMu_);
@@ -487,7 +497,7 @@ AgentControlAction KvRepairAgent::maybeStepEpoch(uint64_t nowMs,
   next.weightArm = static_cast<AgentWeightArm>(pickBestArm(weightBandit_[cIdx], kNumWeightArms));
   next.topologyArm = static_cast<AgentTopologyArm>(pickBestArm(topoBandit_[cIdx], kNumTopoArms));
   next.effectiveBwBytesPerSec = effBw;
-  next.emergencyReserveBwBytesPerSec = cfg_.emergencyReserveBwBytesPerSec;
+  next.emergencyReserveBwBytesPerSec = effEmgBw;
   next.effectiveConcurrency = effConc;
   next.dynamicExtraFragments = dynExtra;
   next.circuitBreakerActive = circuitBreaker;
