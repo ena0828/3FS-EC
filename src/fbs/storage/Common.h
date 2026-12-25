@@ -1548,6 +1548,43 @@ struct ChunkEngineUsageReq {
 };
 static_assert(serde::Serializable<ChunkEngineUsageReq>);
 
+/* ecRepairCombine — storage-side pipelined GF(2^8) partial-sum repair tree (method 24) */
+
+struct EcRepairTreeNode {
+  SERDE_STRUCT_FIELD(vChainId, VersionedChainId{});
+  SERDE_STRUCT_FIELD(chunkId, ChunkId{});
+  SERDE_STRUCT_FIELD(expectedEtag, ETag{});
+  // GF(2^8) recovery coefficients for this node's local fragment, one per target (size == numTargets).
+  SERDE_STRUCT_FIELD(coeffs, std::vector<uint8_t>{});
+  // Indices into EcRepairCombineReq::nodes for direct children in the combine tree (non-recursive DAG).
+  SERDE_STRUCT_FIELD(childIndices, std::vector<uint32_t>{});
+};
+static_assert(serde::Serializable<EcRepairTreeNode>);
+
+struct EcRepairCombineReq {
+  SERDE_STRUCT_FIELD(nodes, std::vector<EcRepairTreeNode>{});
+  SERDE_STRUCT_FIELD(rootIndex, uint32_t{0});
+  SERDE_STRUCT_FIELD(offset, uint32_t{0});
+  SERDE_STRUCT_FIELD(length, uint32_t{0});
+  SERDE_STRUCT_FIELD(numTargets, uint32_t{1});
+  SERDE_STRUCT_FIELD(tag, MessageTag{});
+  SERDE_STRUCT_FIELD(retryCount, uint32_t{0});
+  SERDE_STRUCT_FIELD(userInfo, flat::UserInfo{});
+  SERDE_STRUCT_FIELD(featureFlags, uint32_t{0});
+  SERDE_STRUCT_FIELD(debugFlags, DebugFlags{});
+};
+static_assert(serde::Serializable<EcRepairCombineReq>);
+
+struct EcRepairCombineRsp {
+  // Combined GF(2^8) partial sums for [offset, offset + length), one UInt8Vector per target.
+  SERDE_STRUCT_FIELD(combinedSlices, std::vector<UInt8Vector>{});
+  SERDE_STRUCT_FIELD(subtreeWireBytes, uint64_t{0});
+  SERDE_STRUCT_FIELD(subtreeDiskBytes, uint64_t{0});
+  SERDE_STRUCT_FIELD(maxHopDepth, uint32_t{0});
+  SERDE_STRUCT_FIELD(computeTimeUs, uint64_t{0});
+};
+static_assert(serde::Serializable<EcRepairCombineRsp>);
+
 struct ChunkEngineUsageRsp {
   SERDE_STRUCT_FIELD(disks, std::vector<ChunkEngineUsagePerDisk>{});
 };

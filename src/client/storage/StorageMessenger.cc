@@ -68,7 +68,7 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
                        std::same_as<Req, EnableTargetReq> || std::same_as<Req, QueryChunkReq> ||
                        std::same_as<Req, QueryTargetsReq> || std::same_as<Req, GetAllChunkMetadataReq> ||
                        std::same_as<Req, ListChunksReq> || std::same_as<Req, MergeQueryChunksReq> ||
-                       std::same_as<Req, BatchCopyReq>) {
+                       std::same_as<Req, BatchCopyReq> || std::same_as<Req, EcRepairCombineReq>) {
     // Adding RDMA fields (including nested fields) requires removing the request
     // from this unconditional exemption or implementing a reviewed value-level
     // policy. Never weaken the static check just to keep an RPC exempt.
@@ -394,6 +394,20 @@ CoTryTask<BatchCopyRsp> StorageMessenger::batchCopy(const hf3fs::net::AddressLis
                                                                                              request,
                                                                                              options,
                                                                                              timestamp);
+}
+
+CoTryTask<EcRepairCombineRsp> StorageMessenger::ecRepairCombine(const hf3fs::net::AddressList &addresses,
+                                                                const EcRepairCombineReq &request,
+                                                                const net::UserRequestOptions *options,
+                                                                serde::Timestamp *timestamp) {
+  return callSerdeRpcMethod<EcRepairCombineReq,
+                            EcRepairCombineRsp,
+                            hf3fs::storage::StorageSerde<>::ecRepairCombine<serde::ClientContext>>(client_,
+                                                                                                   keepTransport_(),
+                                                                                                   addresses,
+                                                                                                   request,
+                                                                                                   options,
+                                                                                                   timestamp);
 }
 
 net::AddressList StorageMessenger::selectAddresses(const hf3fs::flat::NodeInfo &nodeInfo) const {

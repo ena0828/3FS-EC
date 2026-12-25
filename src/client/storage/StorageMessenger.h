@@ -129,6 +129,11 @@ class StorageMessenger {
                                     const net::UserRequestOptions *options = nullptr,
                                     serde::Timestamp *timestamp = nullptr);
 
+  CoTryTask<EcRepairCombineRsp> ecRepairCombine(const hf3fs::net::AddressList &addresses,
+                                                const EcRepairCombineReq &request,
+                                                const net::UserRequestOptions *options = nullptr,
+                                                serde::Timestamp *timestamp = nullptr);
+
   // All RDMA addresses of the node (may be empty); the net layer handles
   // per-address health tracking and failover.
   net::AddressList selectAddresses(const hf3fs::flat::NodeInfo &nodeInfo) const;

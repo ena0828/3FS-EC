@@ -186,6 +186,8 @@ class StorageOperator {
                                     const BatchCopyReq &req,
                                     const net::TransportPtr &tr);
 
+  CoTryTask<EcRepairCombineRsp> ecRepairCombine(const EcRepairCombineReq &req, serde::CallContext &ctx);
+
   // Used by StorageService to decide whether to break down read metrics by priority.
   bool readUserQosEnabled() const {
     return UserQosLimiter::rateEnabled(UserQosLimiter::Op::kRead, userQosLimiter_.diskRatesSnapshot());

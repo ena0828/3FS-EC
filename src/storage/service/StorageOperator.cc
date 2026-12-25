@@ -28,6 +28,7 @@
 #include "common/utils/Result.h"
 #include "common/utils/SemaphoreGuard.h"
 #include "common/utils/ZSTD.h"
+#include "erasure_coding/IsalErasureCodeHelper.h"
 #include "fbs/storage/ChunkIdPrefix.h"
 #include "fbs/storage/Common.h"
 #include "storage/aio/BatchReadJob.h"
@@ -3245,6 +3246,292 @@ CoTask<IOResult> StorageOperator::doCopy(ServiceRequestContext &requestCtx,
         copyIO.key.vChainId,
         result);
   co_return result;
+}
+
+namespace {
+
+inline void xorAccumulateBytes(uint8_t *dst, const uint8_t *src, size_t len) {
+  size_t i = 0;
+  for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+    uint64_t a, b;
+    std::memcpy(&a, dst + i, sizeof(uint64_t));
+    std::memcpy(&b, src + i, sizeof(uint64_t));
+    a ^= b;
+    std::memcpy(dst + i, &a, sizeof(uint64_t));
+  }
+  for (; i < len; ++i) {
+    dst[i] ^= src[i];
+  }
+}
+
+Result<Void> validateEcRepairTree(const EcRepairCombineReq &req) {
+  if (req.nodes.empty() || req.nodes.size() > 64) {
+    return makeError(StatusCode::kInvalidArg, "ecRepairCombine: invalid node count");
+  }
+  if (req.rootIndex >= req.nodes.size()) {
+    return makeError(StatusCode::kInvalidArg, "ecRepairCombine: rootIndex out of bounds");
+  }
+  if (req.numTargets == 0 || req.numTargets > 16) {
+    return makeError(StatusCode::kInvalidArg, "ecRepairCombine: invalid numTargets");
+  }
+  if (req.length == 0 || req.length > (16u << 20)) {
+    return makeError(StatusCode::kInvalidArg, "ecRepairCombine: invalid slice length");
+  }
+  const auto &root = req.nodes[req.rootIndex];
+  if (root.coeffs.size() != req.numTargets) {
+    return makeError(StatusCode::kInvalidArg, "ecRepairCombine: root coeffs size mismatch");
+  }
+  // Cycle / duplicate child check via DFS from rootIndex.
+  std::vector<uint8_t> state(req.nodes.size(), 0);
+  auto dfs = [&](auto &&self, uint32_t idx) -> Result<Void> {
+    if (idx >= req.nodes.size()) {
+      return makeError(StatusCode::kInvalidArg, "ecRepairCombine: child index out of bounds");
+    }
+    if (state[idx] == 1) {
+      return makeError(StatusCode::kInvalidArg, "ecRepairCombine: cycle detected in repair tree");
+    }
+    if (state[idx] == 2) {
+      return makeError(StatusCode::kInvalidArg, "ecRepairCombine: duplicate node in repair tree");
+    }
+    if (req.nodes[idx].coeffs.size() != req.numTargets) {
+      return makeError(StatusCode::kInvalidArg, "ecRepairCombine: node coeffs size mismatch");
+    }
+    state[idx] = 1;
+    for (uint32_t c : req.nodes[idx].childIndices) {
+      RETURN_ON_ERROR(self(self, c));
+    }
+    state[idx] = 2;
+    return Void{};
+  };
+  return dfs(dfs, req.rootIndex);
+}
+
+}  // namespace
+
+CoTryTask<EcRepairCombineRsp> StorageOperator::ecRepairCombine(const EcRepairCombineReq &req, serde::CallContext &ctx) {
+  CO_RETURN_ON_ERROR(validateEcRepairTree(req));
+
+  const auto &node = req.nodes[req.rootIndex];
+  const bool ignoreChainVer = config_.batch_read_ignore_chain_version();
+
+  // Task 1: Zero-copy local fragment slice read via StorageTarget + HotChunkCache + io_uring AIO.
+  struct LocalSliceHolder {
+    BufferPool::Allocation allocation{};
+    IOResult ioResult{};
+    std::unique_ptr<BatchReadJob> batch;
+    std::string_view view{};
+    uint64_t diskBytes = 0;
+  };
+
+  auto readLocalSlice = [&]() -> CoTryTask<LocalSliceHolder> {
+    LocalSliceHolder holder;
+    auto snapshot = components_.targetMap.snapshot();
+    auto targetRes = components_.targetMap.getByChainId(snapshot, node.vChainId, ignoreChainVer);
+    if (UNLIKELY(!targetRes)) {
+      co_return makeError(std::move(targetRes.error()));
+    }
+    const auto *target = *targetRes;
+    if (!target->upToDate() && !BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::IGNORE_TARGET_STATE)) {
+      co_return makeError(StorageCode::kTargetStateInvalid,
+                          fmt::format("ecRepairCombine target not upToDate for {}", node.vChainId));
+    }
+
+    ReadIO readIO;
+    readIO.offset = req.offset;
+    readIO.length = req.length;
+    readIO.key = GlobalKey{node.vChainId, node.chunkId};
+
+    holder.batch =
+        std::make_unique<BatchReadJob>(readIO, target->storageTarget.get(), holder.ioResult, ChecksumType::CRC32C);
+    holder.batch->setCheckFragmentChecksums(config_.check_fragment_checksums());
+    if (BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::FORCE_VERIFY_CHECKSUM)) {
+      holder.batch->setRecalculateChecksum();
+    }
+
+    std::array<AioReadJob *, 1> prepJobs{&holder.batch->front()};
+    target->storageTarget->aioPrepareBatchRead(prepJobs,
+                                               /*readUncommitted=*/false,
+                                               /*updateAccessTsPrimary=*/false,
+                                               /*updateAccessTsSecondary=*/false);
+
+    auto &job = holder.batch->front();
+    auto &state = job.state();
+    if (state.preparedResult.hasError()) {
+      co_return makeError(state.preparedResult.error());
+    }
+    if (!node.expectedEtag.empty() && holder.ioResult.etag != node.expectedEtag) {
+      co_return makeError(StorageCode::kChunkETagMismatch,
+                          fmt::format("ecRepairCombine etag mismatch on {}: got {}, want {}",
+                                      node.vChainId,
+                                      holder.ioResult.etag,
+                                      node.expectedEtag));
+    }
+    if (state.dataLength < req.length) {
+      co_return makeError(StorageCode::kChunkMetadataNotFound,
+                          fmt::format("ecRepairCombine short chunk on {}: dataLength={} < req.length={}",
+                                      node.vChainId,
+                                      state.dataLength,
+                                      req.length));
+    }
+
+    // Check HotChunkCache before touching disk.
+    bool cacheHit = false;
+    auto &hotChunkCache = components_.hotChunkCache;
+    if (hotChunkCache.enabled() && !job.inlineData()) {
+      if (const auto *chunk = state.chunkHolder.ownedReadChunk()) {
+        auto cacheKey = HotChunkCache::makeKey(node.vChainId.chainId, node.chunkId);
+        if (auto entry = hotChunkCache.lookup(cacheKey, *chunk); entry && entry->data.size() == state.chunkLen) {
+          state.cacheEntry = std::move(entry);
+          job.setCachedResult();
+          cacheHit = true;
+        }
+      }
+    }
+
+    if (!cacheHit) {
+      if (auto inl = job.inlineData(); inl.has_value()) {
+        job.setInlineResult(*inl);
+      } else {
+        auto diskRates = userQosLimiter_.diskRatesSnapshot();
+        if (UserQosLimiter::rateEnabled(UserQosLimiter::Op::kRead, diskRates)) {
+          CO_RETURN_ON_ERROR(
+              co_await admitReadBatch(*holder.batch, req.userInfo, /*pending=*/nullptr, std::move(diskRates), &ctx));
+        }
+        BufferPool::PreAllocation preAlloc{};
+        const uint32_t bufSize = job.alignedLength();
+        preAlloc.add(bufSize);
+        if (preAlloc.bufCount16MiB || preAlloc.bufCount64MiB) {
+          auto allocRes = co_await components_.rdmabufPool.allocate(preAlloc.bufCount16MiB,
+                                                                    preAlloc.bufCount64MiB,
+                                                                    BufferPool::AllocationType::Normal);
+          CO_RETURN_ON_ERROR(allocRes);
+          holder.allocation = std::move(*allocRes);
+          auto subRes = holder.allocation.allocate(bufSize);
+          if (UNLIKELY(!subRes)) {
+            co_return makeError(RPCCode::kRDMANoBuf, "ecRepairCombine buffer pool exhausted");
+          }
+          state.localbuf = std::move(*subRes);
+        }
+        AioReadJobIterator it(holder.batch.get());
+        co_await components_.aioReadWorker.enqueue(it);
+        co_await holder.batch->complete();
+        holder.diskBytes = req.length;
+      }
+    }
+
+    if (!holder.ioResult.lengthInfo) {
+      co_return makeError(holder.ioResult.lengthInfo.error());
+    }
+    if (*holder.ioResult.lengthInfo != req.length) {
+      co_return makeError(StorageCode::kChunkReadFailed,
+                          fmt::format("ecRepairCombine read {} != {}", *holder.ioResult.lengthInfo, req.length));
+    }
+    holder.view = job.buffer();
+    co_return holder;
+  };
+
+  // Task 2: Concurrently dispatch recursive ecRepairCombine RPCs to direct child helpers.
+  std::vector<CoTryTask<EcRepairCombineRsp>> childTasks;
+  childTasks.reserve(node.childIndices.size());
+  if (!node.childIndices.empty()) {
+    auto mgmtd = components_.mgmtdClient.load();
+    auto routing = mgmtd ? mgmtd->getRoutingInfo() : nullptr;
+    if (!routing || !routing->raw()) {
+      co_return makeError(StorageClientCode::kRoutingError, "ecRepairCombine: routing info unavailable");
+    }
+    for (uint32_t childIdx : node.childIndices) {
+      const auto &childNode = req.nodes[childIdx];
+      const auto *chainInfo = routing->raw()->getChain(childNode.vChainId.chainId);
+      if (!chainInfo) {
+        co_return makeError(StorageClientCode::kRoutingError,
+                            fmt::format("ecRepairCombine: child chain {} not found", childNode.vChainId.chainId));
+      }
+      net::AddressList childAddrs;
+      for (const auto &t : chainInfo->targets) {
+        if (t.publicState != flat::PublicTargetState::SERVING) continue;
+        const auto *tInfo = routing->raw()->getTarget(t.targetId);
+        if (!tInfo || !tInfo->nodeId) continue;
+        const auto *nInfo = routing->raw()->getNode(*tInfo->nodeId);
+        if (!nInfo) continue;
+        childAddrs = components_.syncMessenger.selectAddresses(*nInfo);
+        if (!childAddrs.empty()) break;
+      }
+      if (childAddrs.empty()) {
+        co_return makeError(
+            StorageClientCode::kChainUnavailable,
+            fmt::format("ecRepairCombine: no serving node for child chain {}", childNode.vChainId.chainId));
+      }
+
+      EcRepairCombineReq childReq = req;
+      childReq.rootIndex = childIdx;
+      auto remaining = ctx.remainingTime();
+      auto dispatchChild = [](Components *comps,
+                              net::AddressList addrs,
+                              EcRepairCombineReq cReq,
+                              std::optional<Duration> rem) -> CoTryTask<EcRepairCombineRsp> {
+        net::UserRequestOptions opts;
+        if (rem && *rem > Duration::zero()) {
+          opts.timeout = *rem;
+        }
+        co_return co_await comps->syncMessenger.ecRepairCombine(addrs, cReq, &opts, nullptr);
+      };
+      childTasks.push_back(dispatchChild(&components_, std::move(childAddrs), std::move(childReq), remaining));
+    }
+  }
+
+  auto [localRes, childResults] =
+      co_await folly::coro::collectAll(readLocalSlice(), folly::coro::collectAllRange(std::move(childTasks)));
+
+  SCOPE_EXIT {
+    if (localRes && localRes->batch) {
+      localRes->batch->releaseCacheEntries();
+    }
+  };
+
+  CO_RETURN_ON_ERROR(localRes);
+  for (auto &cr : childResults) {
+    CO_RETURN_ON_ERROR(cr);
+  }
+
+  // GF(2^8) multiply local slice by node.coeffs using ISA-L AVX2, then XOR child partial sums.
+  const auto computeStart = RelativeTime::now();
+  EcRepairCombineRsp rsp;
+  rsp.combinedSlices.resize(req.numTargets);
+  std::vector<uint8_t *> outPtrs(req.numTargets);
+  for (uint32_t t = 0; t < req.numTargets; t++) {
+    rsp.combinedSlices[t].data.resize(req.length);
+    outPtrs[t] = rsp.combinedSlices[t].data.data();
+  }
+
+  CO_RETURN_ON_ERROR(
+      erasure_coding::IsalErasureCodeHelper::gfMulAddSlice(reinterpret_cast<const uint8_t *>(localRes->view.data()),
+                                                           req.length,
+                                                           node.coeffs.data(),
+                                                           req.numTargets,
+                                                           outPtrs.data(),
+                                                           /*overwrite=*/true));
+
+  rsp.subtreeDiskBytes = localRes->diskBytes;
+  rsp.subtreeWireBytes = 0;
+  rsp.maxHopDepth = 1;
+  for (const auto &cr : childResults) {
+    if (cr->combinedSlices.size() != req.numTargets) {
+      co_return makeError(StatusCode::kDataCorruption, "ecRepairCombine: child slice count mismatch");
+    }
+    for (uint32_t t = 0; t < req.numTargets; t++) {
+      if (cr->combinedSlices[t].data.size() != req.length) {
+        co_return makeError(StatusCode::kDataCorruption, "ecRepairCombine: child slice length mismatch");
+      }
+      xorAccumulateBytes(outPtrs[t], cr->combinedSlices[t].data.data(), req.length);
+      rsp.subtreeWireBytes += cr->combinedSlices[t].data.size();
+    }
+    rsp.subtreeWireBytes += cr->subtreeWireBytes;
+    rsp.subtreeDiskBytes += cr->subtreeDiskBytes;
+    rsp.maxHopDepth = std::max(rsp.maxHopDepth, 1u + cr->maxHopDepth);
+  }
+  rsp.computeTimeUs = static_cast<uint64_t>((RelativeTime::now() - computeStart).asUs().count());
+
+  co_return rsp;
 }
 
 }  // namespace hf3fs::storage

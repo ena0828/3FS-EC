@@ -81,6 +81,9 @@ monitor::OperationRecorder storageReqMergeQueryChunksRecorder{"storage.req_merge
 monitor::OperationRecorder storageReqBatchCopyRecorder{"storage.req_batch_copy",
                                                        std::nullopt,
                                                        /*recordErrorCode=*/true};
+monitor::OperationRecorder storageReqEcRepairCombineRecorder{"storage.req_ec_repair_combine",
+                                                             std::nullopt,
+                                                             /*recordErrorCode=*/true};
 
 template <typename T>
 status_code_t resultCode(const Result<T> &result) {
@@ -435,6 +438,14 @@ CoTryTask<BatchCopyRsp> StorageService::batchCopy(serde::CallContext &ctx, const
                                    req.debugFlags,
                                    &ctx};
   auto result = co_await storageOperator_.batchCopy(requestCtx, req, ctx.transport());
+  recordGuard.reportWithCode(resultCode(result));
+  co_return result;
+}
+
+CoTryTask<EcRepairCombineRsp> StorageService::ecRepairCombine(serde::CallContext &ctx, const EcRepairCombineReq &req) {
+  reportDefaultQueueLatency(ctx);
+  auto recordGuard = storageReqEcRepairCombineRecorder.record();
+  auto result = co_await storageOperator_.ecRepairCombine(req, ctx);
   recordGuard.reportWithCode(resultCode(result));
   co_return result;
 }

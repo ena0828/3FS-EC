@@ -1,6 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <folly/Random.h>
 #include <folly/concurrency/AtomicSharedPtr.h>
 #include <folly/container/Enumerate.h>
@@ -10,12 +13,14 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1146,6 +1151,17 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// Reconstruct write bandwidth limit (bytes/sec). 0 = unlimited.
   CONFIG_HOT_UPDATED_ITEM(reconstruct_write_bandwidth_limit, 500_MB);
 
+  /// Skip full parity re-encode during reconstruct-on-read when only data fragments are missing,
+  /// and compute CRC32C only for missing fragments. Default false preserves upstream behavior.
+  CONFIG_HOT_UPDATED_ITEM(enable_selective_parity_skip, false);
+
+  /// Offload reconstruct-on-read fragment CAS writes to a bounded, deduplicated background queue
+  /// without re-reading fragments (zero foreground blocking). Default false preserves upstream behavior.
+  CONFIG_HOT_UPDATED_ITEM(enable_async_reconstruct_on_read, false);
+  CONFIG_HOT_UPDATED_ITEM(async_reconstruct_max_queue_bytes, 128_MB);
+  CONFIG_HOT_UPDATED_ITEM(async_reconstruct_max_queue_items, 4096u, [](auto v) { return v > 0; });
+  CONFIG_HOT_UPDATED_ITEM(async_reconstruct_concurrency, 8u, [](auto v) { return v > 0; });
+
   /// Burst window for reconstruction writes, in seconds. The budget is bandwidth_limit * burst_seconds
   /// bytes. At 100 MB/s, a 0.5 s window allows 50 MB immediately, then 100 MB/s. Shorter windows
   /// smooth traffic but may defer large reconstructions. Longer windows allow larger bursts.
@@ -1529,6 +1545,30 @@ class KvCacheClient {
                                        const KvBlobKey &key,
                                        bool started = false,
                                        bool deleteMetaChunk = false);
+
+  /// Snapshot of asynchronous reconstruct-on-read queue telemetry.
+  struct AsyncRepairStats {
+    uint64_t enqueued = 0;
+    uint64_t completed = 0;
+    uint64_t deduplicated = 0;
+    uint64_t droppedQueueFull = 0;
+    uint64_t skippedStaleMeta = 0;
+    uint64_t skippedBandwidth = 0;
+    uint64_t failed = 0;
+    uint64_t parityEncodeSkipped = 0;
+    uint64_t queuedItems = 0;
+    uint64_t queuedBytes = 0;
+    uint64_t inFlight = 0;
+  };
+
+  /// Return current telemetry for asynchronous reconstruct-on-read and selective parity-skip.
+  AsyncRepairStats getAsyncRepairStats() const;
+
+  /// Block until all currently queued and in-flight async repairs finish or timeout expires.
+  bool flushAsyncRepairs(Duration timeout = 30_s);
+
+  /// Access underlying StorageClientTxn for advanced EC pipeline recovery.
+  txn::StorageClientTxn *rawTxnClient() const { return txnClient_.get(); }
 
   /// Get all configured table names.
   std::vector<std::string> getConfiguredTableNames() const;
@@ -2328,8 +2368,60 @@ class KvCacheClient {
   std::unique_ptr<config::ConfigCallbackGuard> onConfigUpdated_;
   const StorageClient::Config &storageConfig_;
 
+  struct AsyncRepairFragmentMeta {
+    uint32_t fragmentIdx = 0;
+    flat::ChainId chainId;
+    ETag expectedTag;
+    ChecksumInfo checksum;
+    size_t bufferOffset = 0;
+  };
+
+  struct AsyncRepairTask {
+    std::string dedupKey;
+    std::string table;
+    flat::ChainId crChainId;
+    ChunkId blobId;
+    KvBlobKey blobKey;
+    KvCacheBlobMeta meta;
+    ETag fragEtag;
+    uint32_t fragmentLen = 0;
+    uint64_t payloadBytes = 0;
+    std::vector<AsyncRepairFragmentMeta> fragments;
+    std::vector<uint8_t> combinedPayload;  // Single contiguous allocation for 1 MR registration
+  };
+
+  void enqueueAsyncRepair(const std::string &table,
+                          flat::ChainId crChainId,
+                          const ChunkId &blobId,
+                          const KvBlobKey &blobKey,
+                          const KvCacheBlobMeta &meta,
+                          net::RDMABuf buffer,
+                          const ResolvedEcGroup &ecGroup,
+                          const std::vector<ECFragmentState> &fragmentStates);
+
+  CoTask<void> runAsyncRepairWorker();
+  CoTryTask<void> executeAsyncRepairTask(AsyncRepairTask &task);
+
   // Reconstruct-on-read write bandwidth limiter (shared across all tables).
   TokenBucketRateLimiter reconstructWriteLimiter_;
+
+  // Bounded zero-re-read asynchronous repair queue state.
+  folly::Executor::KeepAlive<> executor_;
+  mutable std::mutex asyncRepairMu_;
+  std::condition_variable asyncRepairCv_;
+  std::deque<AsyncRepairTask> asyncRepairQueue_;
+  std::unordered_set<std::string> asyncRepairPendingKeys_;
+  uint64_t asyncRepairQueuedBytes_ = 0;
+  uint64_t asyncRepairInFlight_ = 0;
+  bool asyncRepairStopping_ = false;
+  std::atomic<uint64_t> asyncRepairEnqueued_{0};
+  std::atomic<uint64_t> asyncRepairCompleted_{0};
+  std::atomic<uint64_t> asyncRepairDeduplicated_{0};
+  std::atomic<uint64_t> asyncRepairDroppedFull_{0};
+  std::atomic<uint64_t> asyncRepairSkippedStaleMeta_{0};
+  std::atomic<uint64_t> asyncRepairSkippedBandwidth_{0};
+  std::atomic<uint64_t> asyncRepairFailed_{0};
+  std::atomic<uint64_t> parityEncodeSkippedCount_{0};
 };
 
 }  // namespace hf3fs::kvcache

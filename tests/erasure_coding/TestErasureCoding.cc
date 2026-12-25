@@ -592,4 +592,116 @@ TEST(TestIsalHelper, ReconstructAllCombinations) {
   }
 }
 
+TEST(TestIsalHelper, ReconstructBatchAllCombinations) {
+  std::vector<EncodingType> types{EncodingType::ISA_L_RS_VAND, EncodingType::ISA_L_RS_CAUCHY};
+  struct Params {
+    uint32_t k, m;
+    uint64_t dataLength;
+  };
+  std::vector<Params> paramSets{
+      {4, 2, 4_KB + 3},
+      {6, 3, 6 * 512 + 7},
+      {10, 2, 10 * 4096 + 13},
+  };
+
+  for (auto type : types) {
+    for (auto &params : paramSets) {
+      const uint32_t k = params.k, m = params.m, total = k + m;
+      const uint32_t fragmentLen = (params.dataLength + k - 1) / k;
+      auto helperRes = IsalErasureCodeHelper::getOrCreate(type, k, m);
+      ASSERT_OK(helperRes);
+      auto &helper = *helperRes;
+
+      auto data = generateRandomData(params.dataLength);
+      std::vector<uint8_t> buffer(static_cast<size_t>(fragmentLen) * total, 0);
+      std::memcpy(buffer.data(), data.data(), params.dataLength);
+      ASSERT_OK(helper->encode(buffer.data(), params.dataLength, buffer.data() + static_cast<size_t>(fragmentLen) * k));
+
+      // Test reconstructing ALL m missing fragments simultaneously for multiple erasure patterns.
+      std::vector<std::vector<uint32_t>> missingPatterns;
+      if (m >= 2) {
+        missingPatterns.push_back({0, 1});
+        missingPatterns.push_back({0, k});
+        missingPatterns.push_back({k - 1, k + m - 1});
+      }
+      if (m >= 3) {
+        missingPatterns.push_back({0, 2, k + 1});
+      }
+      for (const auto &targets : missingPatterns) {
+        std::set<uint32_t> missSet(targets.begin(), targets.end());
+        std::vector<const uint8_t *> availPtrs;
+        std::vector<uint32_t> availIdx;
+        for (uint32_t i = 0; i < total; i++) {
+          if (!missSet.contains(i)) {
+            availPtrs.push_back(buffer.data() + static_cast<size_t>(i) * fragmentLen);
+            availIdx.push_back(i);
+          }
+        }
+        std::vector<std::vector<uint8_t>> outs(targets.size(), std::vector<uint8_t>(fragmentLen, 0xCC));
+        std::vector<uint8_t *> outPtrs;
+        for (auto &v : outs) outPtrs.push_back(v.data());
+
+        ASSERT_OK(helper->reconstructBatch(targets.data(),
+                                           static_cast<uint32_t>(targets.size()),
+                                           availPtrs.data(),
+                                           availIdx.data(),
+                                           static_cast<uint32_t>(availPtrs.size()),
+                                           fragmentLen,
+                                           outPtrs.data()));
+        for (size_t t = 0; t < targets.size(); t++) {
+          const uint8_t *expected = buffer.data() + static_cast<size_t>(targets[t]) * fragmentLen;
+          ASSERT_EQ(std::memcmp(outs[t].data(), expected, fragmentLen), 0)
+              << "Batch mismatch type=" << (int)type << " k=" << k << " m=" << m << " target=" << targets[t];
+        }
+      }
+    }
+  }
+}
+
+TEST(TestIsalHelper, GfMulAddSliceAndCoefficientsMatchReconstruct) {
+  const uint32_t k = 10, m = 2, total = k + m;
+  auto helperRes = IsalErasureCodeHelper::getOrCreate(EncodingType::ISA_L_RS_CAUCHY, k, m);
+  ASSERT_OK(helperRes);
+  auto &helper = *helperRes;
+
+  // Verify gfMulAddSlice across edge lengths (odd, unaligned, AVX2 boundary, large) and multi-target!
+  const std::vector<uint32_t> testLengths{0, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 4096, 65536};
+  const std::vector<uint32_t> targets{0, 11};  // 1 data + 1 parity simultaneously
+  const std::vector<uint32_t> sources{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+
+  std::vector<uint8_t> coeffs(targets.size() * k, 0);
+  ASSERT_OK(helper->computeRecoveryCoefficients(targets.data(),
+                                                static_cast<uint32_t>(targets.size()),
+                                                sources.data(),
+                                                k,
+                                                coeffs.data()));
+
+  for (uint32_t fragLen : testLengths) {
+    if (fragLen == 0) {
+      std::vector<uint8_t> dummy(1, 0);
+      uint8_t *outs[2] = {dummy.data(), dummy.data()};
+      uint8_t c[2] = {3, 7};
+      ASSERT_OK(IsalErasureCodeHelper::gfMulAddSlice(dummy.data(), 0, c, 2, outs, true));
+      continue;
+    }
+    auto data = generateRandomData(static_cast<uint64_t>(fragLen) * k);
+    std::vector<uint8_t> buf(static_cast<size_t>(fragLen) * total, 0);
+    std::memcpy(buf.data(), data.data(), data.size());
+    ASSERT_OK(helper->encode(buf.data(), data.size(), buf.data() + static_cast<size_t>(fragLen) * k));
+
+    // Accumulate target[0] and target[1] sequentially via gfMulAddSlice (simulating an ECPipe/PPR combine tree).
+    std::vector<uint8_t> acc0(fragLen, 0x55), acc1(fragLen, 0xAA);
+    uint8_t *accPtrs[2] = {acc0.data(), acc1.data()};
+    for (uint32_t i = 0; i < k; i++) {
+      uint8_t nodeCoeffs[2] = {coeffs[0 * k + i], coeffs[1 * k + i]};
+      const uint8_t *srcPtr = buf.data() + static_cast<size_t>(sources[i]) * fragLen;
+      ASSERT_OK(IsalErasureCodeHelper::gfMulAddSlice(srcPtr, fragLen, nodeCoeffs, 2, accPtrs, /*overwrite=*/(i == 0)));
+    }
+    ASSERT_EQ(std::memcmp(acc0.data(), buf.data() + static_cast<size_t>(targets[0]) * fragLen, fragLen), 0)
+        << "gfMulAddSlice mismatch on target 0, len=" << fragLen;
+    ASSERT_EQ(std::memcmp(acc1.data(), buf.data() + static_cast<size_t>(targets[1]) * fragLen, fragLen), 0)
+        << "gfMulAddSlice mismatch on target 1, len=" << fragLen;
+  }
+}
+
 }  // namespace hf3fs::tests

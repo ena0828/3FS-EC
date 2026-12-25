@@ -125,29 +125,38 @@ Result<Void> selectAndDecodeFragments(const std::vector<uint32_t> &matchedIndice
     fragmentIndices[i] = selected[i];
   }
 
-  uint64_t decodedBytes = 0;
+  uint32_t missingDataIndices[256];
+  uint8_t *missingDataPtrs[256];
+  uint32_t numMissingData = 0;
   for (uint32_t dataIdx = 0; dataIdx < k; dataIdx++) {
     bool isSelected = std::any_of(selected.begin(), selected.end(), [dataIdx](auto idx) { return idx == dataIdx; });
     if (isSelected) {
       continue;
     }
+    missingDataIndices[numMissingData] = dataIdx;
+    missingDataPtrs[numMissingData] = buffer.ptr() + static_cast<size_t>(dataIdx) * fragmentLen;
+    numMissingData++;
+  }
 
-    auto reconstructResult = ecHelper.reconstruct(dataIdx,
-                                                  fragmentPtrs,
-                                                  fragmentIndices,
-                                                  selected.size(),
-                                                  fragmentLen,
-                                                  buffer.ptr() + dataIdx * fragmentLen);
+  uint64_t decodedBytes = 0;
+  if (numMissingData > 0) {
+    auto reconstructResult = ecHelper.reconstructBatch(missingDataIndices,
+                                                       numMissingData,
+                                                       fragmentPtrs,
+                                                       fragmentIndices,
+                                                       static_cast<uint32_t>(selected.size()),
+                                                       fragmentLen,
+                                                       missingDataPtrs);
     if (!reconstructResult) {
       XLOGF(ERR,
-            "EC blob {}@{} reconstruct data fragment {} failed: {}",
+            "EC blob {}@{} batch reconstruct {} data fragments failed: {}",
             blobId,
             chainId,
-            dataIdx,
+            numMissingData,
             reconstructResult.error());
       return makeError(StorageClientCode::kServerError, "EC reconstruct failed");
     }
-    decodedBytes += fragmentLen;
+    decodedBytes = static_cast<uint64_t>(numMissingData) * fragmentLen;
   }
 
   num_ec_decoded.addSample(1);
@@ -1026,6 +1035,14 @@ CoTask<void> KvCacheClient::maybeReconstructOnRead(KvExecutionContextWrapper &co
     if (fs.status == ECFragmentReadStatus::kDefinitiveFailure) ++numDefinitiveFailures;
   }
   uint64_t reconstructBytes = (uint64_t)meta.fragmentLength(ecGroup.group.ecDataFragments) * numDefinitiveFailures;
+
+  if (kvConfig_.enable_async_reconstruct_on_read()) {
+    num_ec_reconstruct.addSample(1, context.ioTagCache.opTagSet);
+    num_ec_reconstruct_bytes.addSample(reconstructBytes, context.ioTagCache.opTagSet);
+    enqueueAsyncRepair(context.config.table_name, crChainId, blobId, blobKey, meta, buffer, ecGroup, fragmentStates);
+    co_return;
+  }
+
   auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
   if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(reconstructBytes,
                                                          bwLimit,

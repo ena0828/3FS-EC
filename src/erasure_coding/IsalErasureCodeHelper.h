@@ -81,6 +81,43 @@ class IsalErasureCodeHelper {
                            uint32_t blockSize,
                            uint8_t *outputBuffer);
 
+  /**
+   * Reconstruct multiple missing fragments simultaneously in one GF(2^8) matrix inversion
+   * and one multi-output ISA-L AVX2 pass (zero heap allocations for k <= 32, f <= 16).
+   */
+  Result<Void> reconstructBatch(const uint32_t *targetIndices,
+                                uint32_t numTargets,
+                                const uint8_t *const *fragmentPtrs,
+                                const uint32_t *fragmentIndices,
+                                uint32_t numFragments,
+                                uint32_t blockSize,
+                                uint8_t *const *outputBuffers);
+
+  /**
+   * Compute row-major GF(2^8) recovery coefficient matrix of size (numTargets * numSources)
+   * such that target[t] = XOR_{i=0..k-1} coeffsOut[t * k + i] * source[i].
+   * numSources must equal k(), and sourceIndices must be k unique valid indices in [0, k+m).
+   */
+  Result<Void> computeRecoveryCoefficients(const uint32_t *targetIndices,
+                                           uint32_t numTargets,
+                                           const uint32_t *sourceIndices,
+                                           uint32_t numSources,
+                                           uint8_t *coeffsOut) const;
+
+  /**
+   * GF(2^8) scalar-vector multiply-accumulate for storage-side pipelined repair combining.
+   * For each target t in [0, numTargets):
+   *   if overwrite: accOuts[t][j] = gf_mul(coeffs[t], src[j])
+   *   else:         accOuts[t][j] ^= gf_mul(coeffs[t], src[j])
+   * Uses ISA-L SIMD ec_encode_data_update.
+   */
+  static Result<Void> gfMulAddSlice(const uint8_t *src,
+                                    uint32_t len,
+                                    const uint8_t *coeffs,
+                                    uint32_t numTargets,
+                                    uint8_t *const *accOuts,
+                                    bool overwrite);
+
   uint32_t k() const { return k_; }
   uint32_t m() const { return m_; }
 

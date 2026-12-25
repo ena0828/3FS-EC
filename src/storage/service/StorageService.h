@@ -57,6 +57,8 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
 
   CoTryTask<BatchCopyRsp> batchCopy(serde::CallContext &ctx, const BatchCopyReq &req);
 
+  CoTryTask<EcRepairCombineRsp> ecRepairCombine(serde::CallContext &ctx, const EcRepairCombineReq &req);
+
  private:
   void reportReadQueueLatency(serde::CallContext &ctx);
   void reportUpdateQueueLatency(serde::CallContext &ctx);

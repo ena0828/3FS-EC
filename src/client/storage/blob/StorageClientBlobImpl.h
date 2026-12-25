@@ -977,6 +977,12 @@ class StorageClientBlobImpl final : public StorageClient {
 
   CoTryTask<EnableTargetRsp> enableTarget(NodeId nodeId, const EnableTargetReq &req) override;
 
+  CoTryTask<EcRepairCombineRsp> ecRepairCombine(NodeId nodeId,
+                                                const EcRepairCombineReq &req,
+                                                const ReadOptions &options = ReadOptions()) override {
+    co_return co_await txnClient_->ecRepairCombine(nodeId, req, options);
+  }
+
   CoTryTask<std::vector<Result<QueryChunkRsp>>> queryChunk(const QueryChunkReq &req) override;
 
   CoTryTask<ChunkMetaVector> getAllChunkMetadata(const ChainId &chainId,

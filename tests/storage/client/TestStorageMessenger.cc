@@ -131,6 +131,7 @@ TEST(StorageRpcRdmaSafety, StorageRequestsNeedExplicitPolicies) {
   static_assert(definitelyNoRdmaRemoteBuffer<RemoveChunksReq>());
   static_assert(definitelyNoRdmaRemoteBuffer<SyncStartReq>());
   static_assert(definitelyNoRdmaRemoteBuffer<MergeQueryChunksReq>());
+  static_assert(definitelyNoRdmaRemoteBuffer<EcRepairCombineReq>());
   static_assert(!definitelyNoRdmaRemoteBuffer<BatchReadReq>());
   static_assert(!definitelyNoRdmaRemoteBuffer<WriteReq>());
   static_assert(!definitelyNoRdmaRemoteBuffer<UpdateReq>());
@@ -153,7 +154,8 @@ TEST(StorageRpcRdmaSafety, StorageRequestsNeedExplicitPolicies) {
   X(queryTargets, 18, QueryTargetsReq, QueryTargetsRsp)                      \
   X(enableTarget, 20, EnableTargetReq, EnableTargetRsp)                      \
   X(syncScan, 22, SyncScanReq, SyncChunkPage)                                \
-  X(mergeQueryChunks, 23, MergeQueryChunksReq, MergeQueryChunksRsp)
+  X(mergeQueryChunks, 23, MergeQueryChunksReq, MergeQueryChunksRsp)          \
+  X(ecRepairCombine, 24, EcRepairCombineReq, EcRepairCombineRsp)
 
 // Match storage wire IDs without requiring the chunk engine.
 SERDE_SERVICE(DelayedStorageSerde, 3) {
@@ -347,6 +349,7 @@ TEST_F(TestStorageMessenger, MessageTimeoutKeepsConnection) {
   checkTimeout<&StorageMessenger::enableTarget>(EnableTargetReq{}, false);
   checkTimeout<&StorageMessenger::syncScan>(SyncScanReq{}, false);
   checkTimeout<&StorageMessenger::mergeQueryChunks>(MergeQueryChunksReq{}, false);
+  checkTimeout<&StorageMessenger::ecRepairCombine>(EcRepairCombineReq{}, false);
 }
 #undef MESSAGE_METHODS
 

@@ -4,6 +4,7 @@
 #include <folly/Synchronized.h>
 #include <folly/container/F14Map.h>
 #include <isa-l/erasure_code.h>
+#include <vector>
 
 namespace hf3fs::erasure_coding {
 
@@ -182,34 +183,138 @@ Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
                                                 uint32_t numFragments,
                                                 uint32_t blockSize,
                                                 uint8_t *outputBuffer) {
-  uint32_t total = k_ + m_;
+  return reconstructBatch(&targetIdx, 1, fragmentPtrs, fragmentIndices, numFragments, blockSize, &outputBuffer);
+}
 
-  if (targetIdx >= total) {
-    return makeError(StatusCode::kInvalidArg, fmt::format("targetIdx {} >= total {}", targetIdx, total));
+Result<Void> IsalErasureCodeHelper::computeRecoveryCoefficients(const uint32_t *targetIndices,
+                                                                uint32_t numTargets,
+                                                                const uint32_t *sourceIndices,
+                                                                uint32_t numSources,
+                                                                uint8_t *coeffsOut) const {
+  const uint32_t total = k_ + m_;
+  if (numTargets == 0) {
+    return Void{};
+  }
+  if (!targetIndices || !sourceIndices || !coeffsOut) {
+    return makeError(StatusCode::kInvalidArg, "null pointer in computeRecoveryCoefficients");
+  }
+  if (numSources != k_) {
+    return makeError(StatusCode::kInvalidArg, fmt::format("need exactly {} source indices, got {}", k_, numSources));
+  }
+
+  bool seen[256] = {};
+  for (uint32_t i = 0; i < k_; i++) {
+    if (sourceIndices[i] >= total) {
+      return makeError(StatusCode::kInvalidArg, fmt::format("sourceIdx {} >= total {}", sourceIndices[i], total));
+    }
+    if (seen[sourceIndices[i]]) {
+      return makeError(StatusCode::kInvalidArg, fmt::format("duplicate sourceIdx {}", sourceIndices[i]));
+    }
+    seen[sourceIndices[i]] = true;
+  }
+  for (uint32_t t = 0; t < numTargets; t++) {
+    if (targetIndices[t] >= total) {
+      return makeError(StatusCode::kInvalidArg, fmt::format("targetIdx {} >= total {}", targetIndices[t], total));
+    }
+  }
+
+  constexpr uint32_t kStackMaxK = 32;
+  unsigned char decodeStack[kStackMaxK * kStackMaxK];
+  unsigned char invertStack[kStackMaxK * kStackMaxK];
+  std::vector<unsigned char> decodeHeap;
+  std::vector<unsigned char> invertHeap;
+  unsigned char *decodeMatrix = decodeStack;
+  unsigned char *invertMatrix = invertStack;
+  if (k_ > kStackMaxK) {
+    decodeHeap.resize(static_cast<size_t>(k_) * k_);
+    invertHeap.resize(static_cast<size_t>(k_) * k_);
+    decodeMatrix = decodeHeap.data();
+    invertMatrix = invertHeap.data();
+  }
+
+  for (uint32_t i = 0; i < k_; i++) {
+    const uint32_t srcIdx = sourceIndices[i];
+    std::memcpy(&decodeMatrix[i * k_], &encodeMatrix_[srcIdx * k_], k_);
+  }
+
+  if (gf_invert_matrix(decodeMatrix, invertMatrix, static_cast<int>(k_)) < 0) {
+    return makeError(StatusCode::kInvalidArg, "failed to invert decode matrix");
+  }
+
+  for (uint32_t t = 0; t < numTargets; t++) {
+    const uint32_t targetIdx = targetIndices[t];
+    unsigned char *row = &coeffsOut[static_cast<size_t>(t) * k_];
+    if (targetIdx < k_) {
+      std::memcpy(row, &invertMatrix[targetIdx * k_], k_);
+    } else {
+      for (uint32_t j = 0; j < k_; j++) {
+        unsigned char acc = 0;
+        for (uint32_t l = 0; l < k_; l++) {
+          acc ^= gf_mul(encodeMatrix_[targetIdx * k_ + l], invertMatrix[l * k_ + j]);
+        }
+        row[j] = acc;
+      }
+    }
+  }
+
+  return Void{};
+}
+
+Result<Void> IsalErasureCodeHelper::reconstructBatch(const uint32_t *targetIndices,
+                                                     uint32_t numTargets,
+                                                     const uint8_t *const *fragmentPtrs,
+                                                     const uint32_t *fragmentIndices,
+                                                     uint32_t numFragments,
+                                                     uint32_t blockSize,
+                                                     uint8_t *const *outputBuffers) {
+  const uint32_t total = k_ + m_;
+  if (numTargets == 0) {
+    return Void{};
+  }
+  if (!targetIndices || !fragmentPtrs || !fragmentIndices || !outputBuffers) {
+    return makeError(StatusCode::kInvalidArg, "null pointer in reconstructBatch");
   }
   if (numFragments < k_) {
     return makeError(StatusCode::kInvalidArg, fmt::format("need at least {} fragments, got {}", k_, numFragments));
   }
-  if (!outputBuffer) {
-    return makeError(StatusCode::kInvalidArg, "outputBuffer is nullptr");
+  for (uint32_t t = 0; t < numTargets; t++) {
+    if (targetIndices[t] >= total) {
+      return makeError(StatusCode::kInvalidArg, fmt::format("targetIdx {} >= total {}", targetIndices[t], total));
+    }
+    if (!outputBuffers[t] && blockSize > 0) {
+      return makeError(StatusCode::kInvalidArg, "outputBuffer is nullptr");
+    }
+  }
+  if (blockSize == 0) {
+    return Void{};
   }
 
-  // Select the first k fragments, sorted by index for consistency.
-  // Build a mapping: which indices are available and their data pointers.
   const uint8_t *available[256] = {};
   for (uint32_t i = 0; i < numFragments; i++) {
-    if (fragmentIndices[i] < total) {
+    if (fragmentIndices[i] < total && fragmentPtrs[i] != nullptr) {
       available[fragmentIndices[i]] = fragmentPtrs[i];
     }
   }
 
-  // If the target is already available, just copy it.
-  if (available[targetIdx]) {
-    std::memcpy(outputBuffer, available[targetIdx], blockSize);
+  uint32_t missingTargets[256];
+  unsigned char *missingOuts[256];
+  uint32_t numMissing = 0;
+  for (uint32_t t = 0; t < numTargets; t++) {
+    const uint32_t idx = targetIndices[t];
+    if (available[idx]) {
+      if (outputBuffers[t] != available[idx]) {
+        std::memcpy(outputBuffers[t], available[idx], blockSize);
+      }
+    } else {
+      missingTargets[numMissing] = idx;
+      missingOuts[numMissing] = outputBuffers[t];
+      numMissing++;
+    }
+  }
+  if (numMissing == 0) {
     return Void{};
   }
 
-  // Select first k available fragments (in index order).
   uint32_t selectedIndices[256];
   const unsigned char *selectedPtrs[256];
   uint32_t numSelected = 0;
@@ -220,47 +325,89 @@ Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
       numSelected++;
     }
   }
-
   if (numSelected < k_) {
     return makeError(StatusCode::kInvalidArg,
                      fmt::format("not enough unique fragments: {} available, need {}", numSelected, k_));
   }
 
-  // Build decode matrix from selected fragments.
-  auto decodeMatrix = std::make_unique<unsigned char[]>(k_ * k_);
-  for (uint32_t i = 0; i < k_; i++) {
-    uint32_t srcIdx = selectedIndices[i];
-    std::memcpy(&decodeMatrix[i * k_], &encodeMatrix_[srcIdx * k_], k_);
+  constexpr uint32_t kStackMaxK = 32;
+  constexpr uint32_t kStackMaxF = 16;
+  unsigned char recoverStack[kStackMaxF * kStackMaxK];
+  unsigned char gTblsStack[kStackMaxK * kStackMaxF * 32];
+  std::vector<unsigned char> recoverHeap;
+  std::vector<unsigned char> gTblsHeap;
+
+  unsigned char *recoverMatrix = recoverStack;
+  unsigned char *gTbls = gTblsStack;
+  if (k_ > kStackMaxK || numMissing > kStackMaxF) {
+    recoverHeap.resize(static_cast<size_t>(numMissing) * k_);
+    gTblsHeap.resize(static_cast<size_t>(k_) * numMissing * 32);
+    recoverMatrix = recoverHeap.data();
+    gTbls = gTblsHeap.data();
   }
 
-  // Invert the decode matrix.
-  auto invertMatrix = std::make_unique<unsigned char[]>(k_ * k_);
-  if (gf_invert_matrix(decodeMatrix.get(), invertMatrix.get(), k_) < 0) {
-    return makeError(StatusCode::kInvalidArg, "failed to invert decode matrix");
-  }
+  RETURN_ON_ERROR(computeRecoveryCoefficients(missingTargets, numMissing, selectedIndices, k_, recoverMatrix));
 
-  // Compute the recovery row for the target fragment.
-  unsigned char recoverRow[256];
-  if (targetIdx < k_) {
-    // Reconstructing a data fragment — use the corresponding row of the inverse.
-    std::memcpy(recoverRow, &invertMatrix[targetIdx * k_], k_);
-  } else {
-    // Reconstructing a parity fragment — multiply encode matrix row by inverse.
-    for (uint32_t j = 0; j < k_; j++) {
-      recoverRow[j] = 0;
-      for (uint32_t l = 0; l < k_; l++) {
-        recoverRow[j] ^= gf_mul(encodeMatrix_[targetIdx * k_ + l], invertMatrix[l * k_ + j]);
-      }
+  ec_init_tables(static_cast<int>(k_), static_cast<int>(numMissing), recoverMatrix, gTbls);
+  ec_encode_data(static_cast<int>(blockSize),
+                 static_cast<int>(k_),
+                 static_cast<int>(numMissing),
+                 gTbls,
+                 const_cast<unsigned char **>(selectedPtrs),
+                 missingOuts);
+
+  return Void{};
+}
+
+Result<Void> IsalErasureCodeHelper::gfMulAddSlice(const uint8_t *src,
+                                                  uint32_t len,
+                                                  const uint8_t *coeffs,
+                                                  uint32_t numTargets,
+                                                  uint8_t *const *accOuts,
+                                                  bool overwrite) {
+  if (len == 0 || numTargets == 0) {
+    return Void{};
+  }
+  if (!src || !coeffs || !accOuts) {
+    return makeError(StatusCode::kInvalidArg, "null pointer in gfMulAddSlice");
+  }
+  for (uint32_t t = 0; t < numTargets; t++) {
+    if (!accOuts[t]) {
+      return makeError(StatusCode::kInvalidArg, "null output slice in gfMulAddSlice");
     }
   }
 
-  // Init tables and reconstruct directly into outputBuffer.
-  unsigned char gTbls[256 * 32];
-  ec_init_tables(k_, 1, recoverRow, gTbls);
+  // Build k=1 SIMD multiply lookup tables (32 bytes per target row).
+  // ISA-L's ec_encode_data overwrites outputs directly (no memset needed), while
+  // ec_encode_data_update always XOR-accumulates into outputs across all lengths.
+  constexpr uint32_t kStackMaxTargets = 16;
+  unsigned char gTblsStack[kStackMaxTargets * 32];
+  std::vector<unsigned char> gTblsHeap;
 
-  unsigned char *outPtr = outputBuffer;
-  ec_encode_data(blockSize, k_, 1, gTbls, const_cast<unsigned char **>(selectedPtrs), &outPtr);
+  unsigned char *gTbls = gTblsStack;
+  if (numTargets > kStackMaxTargets) {
+    gTblsHeap.resize(static_cast<size_t>(numTargets) * 32);
+    gTbls = gTblsHeap.data();
+  }
 
+  ec_init_tables(1, static_cast<int>(numTargets), const_cast<unsigned char *>(coeffs), gTbls);
+  if (overwrite) {
+    unsigned char *srcPtr = const_cast<unsigned char *>(src);
+    ec_encode_data(static_cast<int>(len),
+                   1,
+                   static_cast<int>(numTargets),
+                   gTbls,
+                   &srcPtr,
+                   const_cast<unsigned char **>(accOuts));
+  } else {
+    ec_encode_data_update(static_cast<int>(len),
+                          1,
+                          static_cast<int>(numTargets),
+                          0,
+                          gTbls,
+                          const_cast<unsigned char *>(src),
+                          const_cast<unsigned char **>(accOuts));
+  }
   return Void{};
 }
 

@@ -578,6 +578,10 @@ class StorageClientImpl : public StorageClient {
                                                   const flat::UserInfo &userInfo,
                                                   const ReadOptions &options = ReadOptions()) override;
 
+  CoTryTask<EcRepairCombineRsp> ecRepairCombine(NodeId nodeId,
+                                                const EcRepairCombineReq &req,
+                                                const ReadOptions &options = ReadOptions()) override;
+
   CoTryTask<void> batchCopy(std::span<CopyIO> copyIOs,
                             const flat::UserInfo &userInfo,
                             const WriteOptions &options = WriteOptions(),

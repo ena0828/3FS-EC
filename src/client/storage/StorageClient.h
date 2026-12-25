@@ -851,6 +851,7 @@ class StorageClient : public folly::MoveOnly {
     batchCheckBlobs,
     enableTarget,
     mergeQueryChunks,
+    ecRepairCombine,
     /* enum sentinel */
     METHOD_COUNT,
   };
@@ -1243,6 +1244,10 @@ class StorageClient : public folly::MoveOnly {
                                                           const ChunkIdRange &range,
                                                           const flat::UserInfo &userInfo,
                                                           const ReadOptions &options = ReadOptions());
+
+  virtual CoTryTask<EcRepairCombineRsp> ecRepairCombine(NodeId nodeId,
+                                                        const EcRepairCombineReq &req,
+                                                        const ReadOptions &options = ReadOptions());
 
   virtual CoTryTask<void> batchCopy(std::span<CopyIO> copyIOs,
                                     const flat::UserInfo &userInfo,

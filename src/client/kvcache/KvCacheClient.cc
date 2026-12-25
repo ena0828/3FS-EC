@@ -117,6 +117,11 @@ KvCacheClient::KvCacheClient(const KvCacheClientConfig &config,
 KvCacheClient::~KvCacheClient() = default;
 
 Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
+  executor_ = executor;
+  {
+    std::lock_guard<std::mutex> lk(asyncRepairMu_);
+    asyncRepairStopping_ = false;
+  }
   txnClient_ = std::make_unique<txn::StorageClientTxn>(clientId_, storageConfig_, mgmtdClient_);
   RETURN_ON_ERROR(txnClient_->start(executor));
 
@@ -150,6 +155,14 @@ Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
 }
 
 void KvCacheClient::stop() {
+  {
+    std::unique_lock<std::mutex> lk(asyncRepairMu_);
+    asyncRepairStopping_ = true;
+    asyncRepairQueue_.clear();
+    asyncRepairPendingKeys_.clear();
+    asyncRepairQueuedBytes_ = 0;
+    asyncRepairCv_.wait_for(lk, std::chrono::seconds(30), [&] { return asyncRepairInFlight_ == 0; });
+  }
   onConfigUpdated_.reset();
   effectiveConfig_.store(nullptr);
   if (txnClient_) {
@@ -157,6 +170,7 @@ void KvCacheClient::stop() {
     txnClient_->stop();
     txnClient_.reset();
   }
+  executor_.reset();
 }
 
 // ============================================================================

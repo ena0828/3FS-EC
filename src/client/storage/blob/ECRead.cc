@@ -21,6 +21,7 @@
 #include "common/utils/Coroutine.h"
 #include "common/utils/Result.h"
 #include "common/utils/StatusCode.h"
+#include "erasure_coding/IsalErasureCodeHelper.h"
 #include "fbs/mgmtd/MgmtdTypes.h"
 #include "fbs/mgmtd/RoutingInfo.h"
 #include "fbs/storage/Common.h"
@@ -186,8 +187,65 @@ static Result<ChecksumInfo> finishRead(const ECRead &ecRead,
   }
 
   auto reconstructRange = range.align(ec.alignSize);
+  const auto encArgs = ecRead.blobMeta.encodingArgs();
+  if (erasure_coding::IsalErasureCodeHelper::supports(encArgs.encodingType)) {
+    auto helperRes = erasure_coding::IsalErasureCodeHelper::getOrCreate(encArgs);
+    if (helperRes) {
+      const uint8_t *availPtrs[256];
+      uint32_t availIndices[256];
+      uint32_t numAvail = 0;
+      for (const auto &[srcFragIdx, readFragment] : reads) {
+        for (const auto &read : readFragment) {
+          auto readRange = IORange(read.offset, read.length);
+          if (readRange.contains(reconstructRange) && numAvail < 256) {
+            uint8_t *src = nullptr;
+            if (read.data) {
+              src = read.data + reconstructRange.offset - readRange.offset;
+            } else {
+              XLOGF_IF(FATAL, read.result.allocatedBuf.data.size() != read.length, "BUG");
+              src = (uint8_t *)read.result.allocatedBuf.data.data() + reconstructRange.offset - readRange.offset;
+            }
+            availPtrs[numAvail] = src;
+            availIndices[numAvail] = srcFragIdx;
+            numAvail++;
+          }
+        }
+      }
+      if (reconstructRange == range) {
+        auto recRes =
+            (*helperRes)->reconstruct(fragmentIdx, availPtrs, availIndices, numAvail, range.length, buffer.ptr());
+        if (!recRes) {
+          XLOGF(FATAL,
+                "Failed to reconstruct fragment {} of blob {}@{} via ISA-L helper: {}",
+                fragmentIdx,
+                ecRead.blobId,
+                ecRead.chainId,
+                recRes.error());
+          return makeError(StorageClientCode::kFoundBug, "Failed to reconstruct fragment");
+        }
+        return ChecksumInfo::create(checksumType, buffer.ptr(), range.length);
+      }
+      std::vector<uint8_t> tmp(reconstructRange.length);
+      auto recRes =
+          (*helperRes)
+              ->reconstruct(fragmentIdx, availPtrs, availIndices, numAvail, reconstructRange.length, tmp.data());
+      if (!recRes) {
+        XLOGF(FATAL,
+              "Failed to reconstruct fragment {} of blob {}@{} via ISA-L helper: {}",
+              fragmentIdx,
+              ecRead.blobId,
+              ecRead.chainId,
+              recRes.error());
+        return makeError(StorageClientCode::kFoundBug, "Failed to reconstruct fragment");
+      }
+      auto *src = tmp.data() + (range.offset - reconstructRange.offset);
+      std::memcpy(buffer.ptr(), src, range.length);
+      return ChecksumInfo::create(checksumType, src, range.length);
+    }
+  }
+
   std::vector<erasure_coding::FragmentRef> availableFragments;
-  for (const auto &[fragmentIdx, readFragment] : reads) {
+  for (const auto &[srcFragIdx, readFragment] : reads) {
     for (const auto &read : readFragment) {
       auto readRange = IORange(read.offset, read.length);
       if (readRange.contains(reconstructRange)) {
@@ -198,8 +256,8 @@ static Result<ChecksumInfo> finishRead(const ECRead &ecRead,
           XLOGF_IF(FATAL, read.result.allocatedBuf.data.size() != read.length, "BUG");
           src = (uint8_t *)read.result.allocatedBuf.data.data() + reconstructRange.offset - readRange.offset;
         }
-        availableFragments.push_back({{fragmentIdx, reconstructRange.length, ecRead.blobMeta.encodingArgs()},
-                                      {src, src + reconstructRange.length}});
+        availableFragments.push_back(
+            {{srcFragIdx, reconstructRange.length, encArgs}, {src, src + reconstructRange.length}});
       }
     }
   }
@@ -270,10 +328,61 @@ static Result<Void> verifyBlobChecksumForReconstruct(const ECRead &ecRead,
     return Void{};
   }
 
+  std::vector<uint32_t> missingDataIndices;
+  for (uint32_t fragmentIdx = 0; fragmentIdx < blobMeta.dataFragments; fragmentIdx++) {
+    if (!fragments.contains(fragmentIdx)) {
+      missingDataIndices.push_back(fragmentIdx);
+    }
+  }
+
+  std::vector<uint8_t> batchScratch;
+  std::map<uint32_t, const uint8_t *> recomputedData;
+  const auto encArgs = blobMeta.encodingArgs();
+  if (!missingDataIndices.empty() && erasure_coding::IsalErasureCodeHelper::supports(encArgs.encodingType)) {
+    auto helperRes = erasure_coding::IsalErasureCodeHelper::getOrCreate(encArgs);
+    if (helperRes) {
+      const uint8_t *availPtrs[256];
+      uint32_t availIndices[256];
+      uint32_t numAvail = 0;
+      for (auto &[fragIdx, data] : fragments) {
+        if (numAvail < 256) {
+          availPtrs[numAvail] = data;
+          availIndices[numAvail] = fragIdx;
+          numAvail++;
+        }
+      }
+      batchScratch.resize(static_cast<size_t>(missingDataIndices.size()) * fragmentLength);
+      std::vector<uint8_t *> outPtrs(missingDataIndices.size());
+      for (size_t i = 0; i < missingDataIndices.size(); i++) {
+        outPtrs[i] = batchScratch.data() + i * fragmentLength;
+      }
+      auto batchRes = (*helperRes)
+                          ->reconstructBatch(missingDataIndices.data(),
+                                             static_cast<uint32_t>(missingDataIndices.size()),
+                                             availPtrs,
+                                             availIndices,
+                                             numAvail,
+                                             fragmentLength,
+                                             outPtrs.data());
+      if (!batchRes) {
+        XLOGF(DFATAL,
+              "Failed to batch-recompute missing data fragments of blob {}@{} via ISA-L helper: {}",
+              ecRead.blobId,
+              ecRead.chainId,
+              batchRes.error());
+        return makeError(StorageClientCode::kFoundBug, "failed to recompute data fragments");
+      }
+      for (size_t i = 0; i < missingDataIndices.size(); i++) {
+        recomputedData[missingDataIndices[i]] = outPtrs[i];
+      }
+    }
+  }
+
   std::vector<erasure_coding::FragmentRef> availableFragments;
-  for (auto &[fragmentIdx, data] : fragments) {
-    availableFragments.push_back(
-        {{fragmentIdx, fragmentLength, blobMeta.encodingArgs()}, {data, data + fragmentLength}});
+  if (!missingDataIndices.empty() && recomputedData.empty()) {
+    for (auto &[fragmentIdx, data] : fragments) {
+      availableFragments.push_back({{fragmentIdx, fragmentLength, encArgs}, {data, data + fragmentLength}});
+    }
   }
 
   auto combined = ChecksumInfo::create(checksumType, (uint8_t *)nullptr, 0);
@@ -281,6 +390,8 @@ static Result<Void> verifyBlobChecksumForReconstruct(const ECRead &ecRead,
     ChecksumInfo crc;
     if (auto iter = fragments.find(fragmentIdx); iter != fragments.end()) {
       crc = ChecksumInfo::create(checksumType, iter->second, fragmentLength);
+    } else if (auto rIter = recomputedData.find(fragmentIdx); rIter != recomputedData.end()) {
+      crc = ChecksumInfo::create(checksumType, rIter->second, fragmentLength);
     } else {
       auto result = ec.instance->reconstruct(fragmentIdx, {availableFragments.begin(), availableFragments.end()});
       if (!result) {

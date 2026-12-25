@@ -48,6 +48,10 @@ CoTryTask<MergeQueryChunksRsp> StorageClient::mergeQueryChunks(std::span<const C
   co_return makeError(StatusCode::kNotSupported, "merged range queries require the RPC, Txn or InMem client");
 }
 
+CoTryTask<EcRepairCombineRsp> StorageClient::ecRepairCombine(NodeId, const EcRepairCombineReq &, const ReadOptions &) {
+  co_return makeError(StatusCode::kNotSupported, "ecRepairCombine requires an RPC-backed storage client");
+}
+
 ReadIO StorageClient::createReadIO(ChainId chainId,
                                    const ChunkId &chunkId,
                                    uint32_t offset,

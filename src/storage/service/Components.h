@@ -105,6 +105,7 @@ struct Components {
       case StorageSerde<>::syncStartMethodId:
       case StorageSerde<>::syncScanMethodId:
       case StorageSerde<>::getAllChunkMetadataMethodId:
+      case StorageSerde<>::ecRepairCombineMethodId:
         return syncPool;
       default:
         return defaultPool;

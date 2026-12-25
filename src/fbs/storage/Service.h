@@ -12,7 +12,7 @@ namespace hf3fs::storage {
 SERDE_SERVICE(StorageSerde, 3) {
   // Read-only methods (callable under the read-only whitelist); other methods not
   // listed default to write (rejected under the read-only whitelist).
-  static constexpr auto kReadonlyMethodIds = std::array<uint16_t, 8>{1, 5, 10, 12, 13, 14, 21, 23};
+  static constexpr auto kReadonlyMethodIds = std::array<uint16_t, 9>{1, 5, 10, 12, 13, 14, 21, 23, 24};
   // Admin methods (only callable from the admin whitelist): createTarget(11),
   // offlineTarget(16), removeTarget(17), enableTarget(20), plus the server/ops-only replication and
   // migration paths — syncStart(8) / syncDone(9) / syncScan(22) are only sent storage-to-storage
@@ -46,6 +46,7 @@ SERDE_SERVICE(StorageSerde, 3) {
   SERDE_SERVICE_METHOD(chunkEngineUsage, 21, ChunkEngineUsageReq, ChunkEngineUsageRsp);
   SERDE_SERVICE_METHOD(syncScan, 22, SyncScanReq, SyncChunkPage);
   SERDE_SERVICE_METHOD(mergeQueryChunks, 23, MergeQueryChunksReq, MergeQueryChunksRsp);
+  SERDE_SERVICE_METHOD(ecRepairCombine, 24, EcRepairCombineReq, EcRepairCombineRsp);
 };
 
 }  // namespace hf3fs::storage

@@ -3441,6 +3441,31 @@ CoTryTask<EnableTargetRsp> StorageClientImpl::enableTarget(NodeId nodeId, const 
                                                                                                             req);
 }
 
+CoTryTask<EcRepairCombineRsp> StorageClientImpl::ecRepairCombine(NodeId nodeId,
+                                                                 const EcRepairCombineReq &req,
+                                                                 const ReadOptions &options) {
+  auto timeout = options.retry().max_wait_time() != Duration::zero() ? options.retry().max_wait_time()
+                                                                     : config_.retry().max_wait_time();
+  ClientRequestContext requestCtx(MethodType::ecRepairCombine,
+                                  effectiveUserInfo(req.userInfo),
+                                  &options.debug(),
+                                  config_,
+                                  1 /*numOps*/,
+                                  0 /*retryCount*/,
+                                  timeout);
+  auto routingInfo = getCurrentRoutingInfo();
+  auto nodeInfo = getNodeInfo(routingInfo, hf3fs::flat::NodeId(nodeId));
+  if (!nodeInfo) {
+    XLOGF(ERR, "ecRepairCombine: cannot get node info for {}", nodeId);
+    co_return makeError(StorageClientCode::kRoutingError);
+  }
+  co_return co_await callMessengerMethod<EcRepairCombineReq, EcRepairCombineRsp, &StorageMessenger::ecRepairCombine>(
+      messenger_,
+      requestCtx,
+      *nodeInfo,
+      req);
+}
+
 CoTryTask<std::vector<Result<QueryChunkRsp>>> StorageClientImpl::queryChunk(const QueryChunkReq &req) {
   ClientRequestContext requestCtx(MethodType::queryChunk,
                                   flat::UserInfo(),
