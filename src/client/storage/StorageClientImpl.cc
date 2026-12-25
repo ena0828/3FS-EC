@@ -1628,8 +1628,14 @@ CoTask<void> StorageClientImpl::processReadBatches(ClientRequestContext &request
   const auto batchesReady = SteadyClock::now();
   batching_latency.addSample(batchesReady - batchingStart, requestCtx.requestTagSet);
   auto send = [&](size_t, const NodeId &node, const std::vector<Op *> &batch) -> CoTask<bool> {
-    batch_queue_latency.addSample(SteadyClock::now() - batchesReady, requestCtx.requestTagSet);
-    co_return co_await submitReadBatch(requestCtx, routingInfo, node, batch, userInfo, options, maxOps, maxBytes);
+    const auto rpcStart = SteadyClock::now();
+    batch_queue_latency.addSample(rpcStart - batchesReady, requestCtx.requestTagSet);
+    auto ok = co_await submitReadBatch(requestCtx, routingInfo, node, batch, userInfo, options, maxOps, maxBytes);
+    const double rpcUs = std::chrono::duration<double, std::micro>(SteadyClock::now() - rpcStart).count();
+    for (auto *op : batch) {
+      op->lastRpcLatencyUs = rpcUs;
+    }
+    co_return ok;
   };
   // Every original batch occupies one slot, including batches sent by another caller.
   co_await processBatches<Op>(requestCtx, batches, send, config);

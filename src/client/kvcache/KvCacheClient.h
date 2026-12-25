@@ -27,10 +27,13 @@
 #include "client/kvcache/KvCacheBlobMeta.h"
 #include "client/kvcache/KvCacheChainMapping.h"
 #include "client/kvcache/KvCacheKey.h"
+#include "client/kvcache/KvRepairAgent.h"
+#include "client/kvcache/KvRepairScheduler.h"
 #include "client/kvcache/Metrics.h"
 #include "client/storage/StorageClient.h"
 #include "client/storage/StorageClientTxn.h"
 #include "client/storage/blob/ErasureCode.h"
+#include "client/storage/blob/PipelinedReconstruct.h"
 #include "common/app/ClientId.h"
 #include "common/net/ib/RDMABuf.h"
 #include "common/serde/Serde.h"
@@ -1162,6 +1165,22 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   CONFIG_HOT_UPDATED_ITEM(async_reconstruct_max_queue_items, 4096u, [](auto v) { return v > 0; });
   CONFIG_HOT_UPDATED_ITEM(async_reconstruct_concurrency, 8u, [](auto v) { return v > 0; });
 
+  /// Component B: KV-cache prefix-tree & quadratic Prefill recomputation-aware repair scheduler.
+  CONFIG_HOT_UPDATED_ITEM(enable_kv_repair_scheduler, false);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_gate_enabled, true);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_max_access_count, 1u);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_min_depth, 2u);
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_cold_bypass_queue_util, 0.15, [](auto v) { return v >= 0.0 && v <= 1.0; });
+  CONFIG_HOT_UPDATED_ITEM(kv_repair_enable_ancestor_cascade, false);
+
+  /// Component C: Zero-probe passive sensing, straggler-avoiding selector, and autonomous SLO/bandit control agent.
+  CONFIG_HOT_UPDATED_ITEM(enable_repair_agent, false);
+  CONFIG_HOT_UPDATED_ITEM(agent_target_slo_p99_us, 8000.0, [](auto v) { return v > 0.0; });
+  CONFIG_HOT_UPDATED_ITEM(agent_epoch_interval_ms, 250u, [](auto v) { return v > 0; });
+  CONFIG_HOT_UPDATED_ITEM(agent_enable_adaptive_selector, true);
+  CONFIG_HOT_UPDATED_ITEM(agent_enable_dynamic_hedging, true);
+  CONFIG_HOT_UPDATED_ITEM(agent_auto_tune_weights, true);
+
   /// Burst window for reconstruction writes, in seconds. The budget is bandwidth_limit * burst_seconds
   /// bytes. At 100 MB/s, a 0.5 s window allows 50 MB immediately, then 100 MB/s. Shorter windows
   /// smooth traffic but may defer large reconstructions. Longer windows allow larger bursts.
@@ -1569,6 +1588,34 @@ class KvCacheClient {
 
   /// Access underlying StorageClientTxn for advanced EC pipeline recovery.
   txn::StorageClientTxn *rawTxnClient() const { return txnClient_.get(); }
+
+  /// Component B: prefix-tree health index & weight management.
+  KvSchedulerStats getKvSchedulerStats() const { return prefixHealthIndex_.getStats(); }
+  void setKvRepairWeights(const KvRepairWeights &weights) {
+    std::lock_guard<std::mutex> lk(kvRepairWeightsMu_);
+    kvRepairWeights_ = weights;
+  }
+  KvRepairWeights getKvRepairWeights() const {
+    std::lock_guard<std::mutex> lk(kvRepairWeightsMu_);
+    return kvRepairWeights_;
+  }
+  PrefixHealthIndex &prefixHealthIndex() { return prefixHealthIndex_; }
+
+  /// Component C: passive monitor + autonomous SLO/bandit control agent.
+  KvRepairAgent &repairAgent() { return repairAgent_; }
+  const KvRepairAgent &repairAgent() const { return repairAgent_; }
+
+  /// Integrated A+B+C proactive blob repair via native storage-side ecRepairCombine pipelining
+  /// using passive chain latencies (for Chameleon latency-ranked tree) and CAS write-back.
+  CoTryTask<storage::client::blob::EcRepairMetrics> repairBlobPipelined(
+      const std::string &table,
+      const KvBlobKey &key,
+      storage::client::blob::EcRepairTopology topology = storage::client::blob::EcRepairTopology::kAdaptiveLatencyTree,
+      uint32_t subChunkBytes = 64u << 10,
+      uint32_t treeFanout = 2);
+
+  static KvRepairWeights weightsForAgentArm(AgentWeightArm arm);
+  static storage::client::blob::EcRepairTopology topologyForAgentArm(AgentTopologyArm arm);
 
   /// Get all configured table names.
   std::vector<std::string> getConfiguredTableNames() const;
@@ -2386,6 +2433,8 @@ class KvCacheClient {
     ETag fragEtag;
     uint32_t fragmentLen = 0;
     uint64_t payloadBytes = 0;
+    double priorityScore = 1.0;
+    bool isEmergency = false;
     std::vector<AsyncRepairFragmentMeta> fragments;
     std::vector<uint8_t> combinedPayload;  // Single contiguous allocation for 1 MR registration
   };
@@ -2397,7 +2446,9 @@ class KvCacheClient {
                           const KvCacheBlobMeta &meta,
                           net::RDMABuf buffer,
                           const ResolvedEcGroup &ecGroup,
-                          const std::vector<ECFragmentState> &fragmentStates);
+                          const std::vector<ECFragmentState> &fragmentStates,
+                          double priorityScore = 1.0,
+                          bool isEmergency = false);
 
   CoTask<void> runAsyncRepairWorker();
   CoTryTask<void> executeAsyncRepairTask(AsyncRepairTask &task);
@@ -2422,6 +2473,14 @@ class KvCacheClient {
   std::atomic<uint64_t> asyncRepairSkippedBandwidth_{0};
   std::atomic<uint64_t> asyncRepairFailed_{0};
   std::atomic<uint64_t> parityEncodeSkippedCount_{0};
+
+  // Component B: passive 16-shard PrefixHealthIndex + dynamic weights.
+  PrefixHealthIndex prefixHealthIndex_;
+  mutable std::mutex kvRepairWeightsMu_;
+  KvRepairWeights kvRepairWeights_;
+
+  // Component C: zero-probe passive monitor + autonomous SLO/bandit control agent.
+  KvRepairAgent repairAgent_;
 };
 
 }  // namespace hf3fs::kvcache

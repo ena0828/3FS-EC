@@ -349,6 +349,10 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   }
 
   auto &meta = *crResult->meta;
+  if (kvConfig_.enable_kv_repair_scheduler()) {
+    prefixHealthIndex_
+        .recordAccess(table, req.key, meta, crChainId, PrefixHealthIndex::nowSteadyMs(), /*isWrite=*/false);
+  }
 
   // Reads and slow-path checks both treat per-blob EC data as missing during rollback.
   if (config.per_blob_ec_rollback && meta.isPerBlobEc()) {
@@ -754,15 +758,53 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
 
   // Check chain availability and select k+extra fragments to read.
   auto routing = txnClient_->getCurrentRoutingInfo();
-  auto selectedResult = selectFragmentsToRead(*routing->raw(),
-                                              ecChains,
-                                              k,
-                                              m,
-                                              config.ec_read_extra_fragments,
-                                              folly::Random::randBool(config.ec_read_prefer_data_fragments),
-                                              context.randomSeed);
-  CO_RETURN_ON_ERROR(selectedResult);
-  auto &selectedIndices = *selectedResult;
+  const auto ecReadStartTs = std::chrono::steady_clock::now();
+  const bool agentActive = kvConfig_.enable_repair_agent();
+  uint32_t effectiveExtraFrags = config.ec_read_extra_fragments;
+  std::vector<uint32_t> selectedIndices;
+  if (agentActive && kvConfig_.agent_enable_adaptive_selector()) {
+    auto act = repairAgent_.currentAction();
+    if (kvConfig_.agent_enable_dynamic_hedging()) {
+      effectiveExtraFrags = std::max(effectiveExtraFrags, act.dynamicExtraFragments);
+    }
+    std::vector<uint32_t> availIdx;
+    std::vector<flat::ChainId> chainVec(k + m);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(k + m); i++) {
+      chainVec[i] = ecChains[i];
+      if (hf3fs::storage::client::blob::chainAvailable(*routing->raw(), ecChains[i])) {
+        availIdx.push_back(i);
+      }
+    }
+    if (availIdx.size() < k) {
+      co_return MAKE_ERROR_F(StorageClientCode::kChainUnavailable,
+                             "only {} available EC chains, need {}",
+                             availIdx.size(),
+                             k);
+    }
+    auto agCfg = repairAgent_.getConfig();
+    selectedIndices = AdaptiveFragmentSelector::select(availIdx,
+                                                       chainVec,
+                                                       k,
+                                                       m,
+                                                       effectiveExtraFrags,
+                                                       config.ec_read_prefer_data_fragments,
+                                                       repairAgent_.monitor(),
+                                                       PassiveResourceMonitor::nowSteadyMs(),
+                                                       static_cast<uint32_t>(context.randomSeed),
+                                                       agCfg.decodeAvoidanceBiasUs,
+                                                       agCfg.explorationEpsilon,
+                                                       agCfg.latencyDecayTauMs);
+  } else {
+    auto selectedResult = selectFragmentsToRead(*routing->raw(),
+                                                ecChains,
+                                                k,
+                                                m,
+                                                effectiveExtraFrags,
+                                                folly::Random::randBool(config.ec_read_prefer_data_fragments),
+                                                context.randomSeed);
+    CO_RETURN_ON_ERROR(selectedResult);
+    selectedIndices = std::move(*selectedResult);
+  }
 
   // Read selected fragments in parallel.
   // Use a single shared IOBuffer wrapping the original buffer instead of per-fragment
@@ -782,10 +824,24 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
     reads.back().quorum = &readQuorum;
   }
 
+  const auto batchReadT0 = std::chrono::steady_clock::now();
   co_await context.batchRead({reads.begin(), reads.end()},
                              true /*failFastIfChainUnavailable*/,
                              context.ioTagCache.readEC,
                              /*failFastIfBandwidthThrottled=*/true);
+  if (agentActive) {
+    const double batchUs =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - batchReadT0).count();
+    const uint64_t nowMs = PassiveResourceMonitor::nowSteadyMs();
+    for (size_t i = 0; i < reads.size(); i++) {
+      auto code = reads[i].statusCode();
+      bool ok = (code == StatusCode::kOK);
+      bool throttled = (code == StorageClientCode::kBandwidthThrottled);
+      const double opLatUs = (reads[i].lastRpcLatencyUs > 0.0) ? reads[i].lastRpcLatencyUs : batchUs;
+      repairAgent_.monitor()
+          .recordChainOutcome(ecChains[selectedIndices[i]], opLatUs, ok, throttled, ok ? fragmentLen : 0, nowMs);
+    }
+  }
 
   // Classify read results and build fragment states for potential reconstruct-on-read.
   auto total = (uint32_t)(k + m);
@@ -834,6 +890,35 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
     }
     CO_RETURN_ON_ERROR(
         verifyECDataChecksum(fragmentLen, meta.length, meta.checksum, buffer, dataFragIOCrcs, blobId, chainId));
+  }
+
+  if (agentActive) {
+    const double fgUs =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ecReadStartTs).count();
+    const uint64_t nowMs = PassiveResourceMonitor::nowSteadyMs();
+    repairAgent_.monitor().recordForegroundRead(fgUs, needsReconstruct, true, nowMs);
+    AgentPolicyConfig pc = repairAgent_.getConfig();
+    pc.targetSloP99Us = kvConfig_.agent_target_slo_p99_us();
+    pc.epochIntervalMs = kvConfig_.agent_epoch_interval_ms();
+    pc.maxRepairBwBytesPerSec = kvConfig_.reconstruct_write_bandwidth_limit();
+    pc.maxRepairConcurrency = kvConfig_.async_reconstruct_concurrency();
+    pc.enableDynamicHedging = kvConfig_.agent_enable_dynamic_hedging();
+    repairAgent_.updateConfig(pc);
+
+    double singleUseRatio = 0.5;
+    double deepReuseRatio = 0.2;
+    if (kvConfig_.enable_kv_repair_scheduler()) {
+      auto wp = prefixHealthIndex_.snapshotWorkloadProfile();
+      if (wp.trackedBlocks > 0) {
+        singleUseRatio = wp.singleUseRatio;
+        deepReuseRatio = wp.deepReuseRatio;
+      }
+    }
+    auto prevEpoch = repairAgent_.currentAction().epoch;
+    auto act = repairAgent_.maybeStepEpoch(nowMs, singleUseRatio, deepReuseRatio);
+    if (act.epoch != prevEpoch && kvConfig_.enable_kv_repair_scheduler() && kvConfig_.agent_auto_tune_weights()) {
+      setKvRepairWeights(weightsForAgentArm(act.weightArm));
+    }
   }
 
   // Best-effort reconstruct-on-read for definitively inconsistent fragments.
@@ -1036,14 +1121,70 @@ CoTask<void> KvCacheClient::maybeReconstructOnRead(KvExecutionContextWrapper &co
   }
   uint64_t reconstructBytes = (uint64_t)meta.fragmentLength(ecGroup.group.ecDataFragments) * numDefinitiveFailures;
 
+  double priorityScore = 1.0;
+  bool isEmergency = (ecGroup.group.ecParityFragments > 0 && numDefinitiveFailures >= ecGroup.group.ecParityFragments);
+
+  if (kvConfig_.enable_kv_repair_scheduler()) {
+    auto w = getKvRepairWeights();
+    w.enableColdGate = kvConfig_.kv_repair_cold_gate_enabled();
+    w.coldBlockMaxAccessCount = kvConfig_.kv_repair_cold_max_access_count();
+    w.coldBlockMinDepth = kvConfig_.kv_repair_cold_min_depth();
+    w.coldGateBypassQueueUtil = kvConfig_.kv_repair_cold_bypass_queue_util();
+    double qUtil = 1.0;
+    if (kvConfig_.enable_async_reconstruct_on_read()) {
+      auto st = getAsyncRepairStats();
+      const uint32_t maxQ = std::max(1u, kvConfig_.async_reconstruct_max_queue_items());
+      const uint64_t maxB = kvConfig_.async_reconstruct_max_queue_bytes();
+      double itemU = static_cast<double>(st.queuedItems) / static_cast<double>(maxQ);
+      double byteU = (maxB > 0) ? (static_cast<double>(st.queuedBytes) / static_cast<double>(maxB)) : 0.0;
+      // Treat downstream token-bucket bandwidth saturation as full utilization so single-use cold
+      // leaves never bypass the cold gate and steal scarce repair bandwidth from hot prefix roots.
+      double bwU = (st.skippedBandwidth > 0) ? 1.0 : 0.0;
+      qUtil = std::max({itemU, byteU, bwU});
+    }
+    auto dec = prefixHealthIndex_.evaluate(context.config.table_name,
+                                           blobKey,
+                                           meta,
+                                           numDefinitiveFailures,
+                                           ecGroup.group.ecParityFragments,
+                                           reconstructBytes,
+                                           PrefixHealthIndex::nowSteadyMs(),
+                                           qUtil,
+                                           w);
+    if (!dec.admit) {
+      num_reconstruct_skipped_disabled.addSample(1, context.ioTagCache.opTagSet);
+      co_return;
+    }
+    priorityScore = dec.score;
+    isEmergency = dec.isEmergency;
+  }
+
   if (kvConfig_.enable_async_reconstruct_on_read()) {
     num_ec_reconstruct.addSample(1, context.ioTagCache.opTagSet);
     num_ec_reconstruct_bytes.addSample(reconstructBytes, context.ioTagCache.opTagSet);
-    enqueueAsyncRepair(context.config.table_name, crChainId, blobId, blobKey, meta, buffer, ecGroup, fragmentStates);
+    enqueueAsyncRepair(context.config.table_name,
+                       crChainId,
+                       blobId,
+                       blobKey,
+                       meta,
+                       buffer,
+                       ecGroup,
+                       fragmentStates,
+                       priorityScore,
+                       isEmergency);
     co_return;
   }
 
   auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
+  if (kvConfig_.enable_repair_agent()) {
+    auto act = repairAgent_.currentAction();
+    if (act.circuitBreakerActive && !isEmergency) {
+      num_reconstruct_skipped_bandwidth.addSample(1, context.ioTagCache.opTagSet);
+      co_return;
+    }
+    bwLimit = isEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
+                          : act.effectiveBwBytesPerSec;
+  }
   if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(reconstructBytes,
                                                          bwLimit,
                                                          kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==

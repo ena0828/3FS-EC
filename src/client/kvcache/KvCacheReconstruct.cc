@@ -270,6 +270,35 @@ bool KvCacheClient::flushAsyncRepairs(Duration timeout) {
   });
 }
 
+KvRepairWeights KvCacheClient::weightsForAgentArm(AgentWeightArm arm) {
+  switch (arm) {
+    case AgentWeightArm::kPrefixHeavy:
+      return KvRepairWeights::prefixHeavy();
+    case AgentWeightArm::kHotnessDeep:
+      return KvRepairWeights::hotnessDeep();
+    case AgentWeightArm::kDurabilityFirst:
+      return KvRepairWeights::durabilityFirst();
+    case AgentWeightArm::kBalanced:
+    default:
+      return KvRepairWeights::balanced();
+  }
+}
+
+storage::client::blob::EcRepairTopology KvCacheClient::topologyForAgentArm(AgentTopologyArm arm) {
+  using T = storage::client::blob::EcRepairTopology;
+  switch (arm) {
+    case AgentTopologyArm::kCentralizedBatched:
+      return T::kCreditBatchedPipeline;
+    case AgentTopologyArm::kHelperChainG1:
+      return T::kHelperChain;
+    case AgentTopologyArm::kHelperTreeG2:
+      return T::kHelperTree;
+    case AgentTopologyArm::kChameleonLatencyTree:
+    default:
+      return T::kAdaptiveLatencyTree;
+  }
+}
+
 void KvCacheClient::enqueueAsyncRepair(const std::string &table,
                                        flat::ChainId crChainId,
                                        const ChunkId &blobId,
@@ -277,7 +306,9 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
                                        const KvCacheBlobMeta &meta,
                                        net::RDMABuf buffer,
                                        const ResolvedEcGroup &ecGroup,
-                                       const std::vector<ECFragmentState> &fragmentStates) {
+                                       const std::vector<ECFragmentState> &fragmentStates,
+                                       double priorityScore,
+                                       bool isEmergency) {
   if (!executor_) {
     return;
   }
@@ -302,17 +333,37 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
   const uint64_t maxQueueBytes = kvConfig_.async_reconstruct_max_queue_bytes();
   const uint32_t maxQueueItems = kvConfig_.async_reconstruct_max_queue_items();
 
+  const bool prioOrdered = kvConfig_.enable_kv_repair_scheduler();
+  auto higherPriority = [](bool emA, double scA, bool emB, double scB) {
+    if (emA != emB) return emA;
+    return scA > scB;
+  };
+
   {
     std::lock_guard<std::mutex> lk(asyncRepairMu_);
     if (asyncRepairStopping_) {
       return;
     }
     if (asyncRepairPendingKeys_.contains(dedupKey)) {
+      if (prioOrdered) {
+        // In-place priority upgrade if the same blob is re-accessed while still queued!
+        for (auto &q : asyncRepairQueue_) {
+          if (q.dedupKey == dedupKey) {
+            if (higherPriority(isEmergency, priorityScore, q.isEmergency, q.priorityScore)) {
+              q.isEmergency = q.isEmergency || isEmergency;
+              q.priorityScore = std::max(q.priorityScore, priorityScore);
+              prefixHealthIndex_.recordPriorityUpgrade();
+            }
+            break;
+          }
+        }
+      }
       asyncRepairDeduplicated_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    if (asyncRepairQueue_.size() >= maxQueueItems ||
-        (maxQueueBytes > 0 && asyncRepairQueuedBytes_ + payloadBytes > maxQueueBytes && !asyncRepairQueue_.empty())) {
+    if (!prioOrdered &&
+        (asyncRepairQueue_.size() >= maxQueueItems ||
+         (maxQueueBytes > 0 && asyncRepairQueuedBytes_ + payloadBytes > maxQueueBytes && !asyncRepairQueue_.empty()))) {
       asyncRepairDroppedFull_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
@@ -339,6 +390,8 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
   task.fragEtag = ecGroup.group.etag;
   task.fragmentLen = fragmentLen;
   task.payloadBytes = payloadBytes;
+  task.priorityScore = priorityScore;
+  task.isEmergency = isEmergency;
   task.fragments.reserve(prepared->size());
   task.combinedPayload.resize(static_cast<size_t>(payloadBytes));
   size_t offset = 0;
@@ -364,9 +417,31 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
       asyncRepairDeduplicated_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    if (asyncRepairQueue_.size() >= maxQueueItems ||
-        (maxQueueBytes > 0 && asyncRepairQueuedBytes_ + task.payloadBytes > maxQueueBytes &&
-         !asyncRepairQueue_.empty())) {
+    if (prioOrdered) {
+      // Evict lowest-priority queued item(s) if the incoming task has strictly higher priority!
+      while (!asyncRepairQueue_.empty() &&
+             (asyncRepairQueue_.size() >= maxQueueItems ||
+              (maxQueueBytes > 0 && asyncRepairQueuedBytes_ + task.payloadBytes > maxQueueBytes))) {
+        auto worstIt = asyncRepairQueue_.begin();
+        for (auto it = asyncRepairQueue_.begin(); it != asyncRepairQueue_.end(); ++it) {
+          if (higherPriority(worstIt->isEmergency, worstIt->priorityScore, it->isEmergency, it->priorityScore)) {
+            worstIt = it;
+          }
+        }
+        if (!higherPriority(task.isEmergency, task.priorityScore, worstIt->isEmergency, worstIt->priorityScore)) {
+          asyncRepairPendingKeys_.erase(task.dedupKey);
+          asyncRepairDroppedFull_.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        asyncRepairPendingKeys_.erase(worstIt->dedupKey);
+        asyncRepairQueuedBytes_ =
+            (asyncRepairQueuedBytes_ >= worstIt->payloadBytes) ? (asyncRepairQueuedBytes_ - worstIt->payloadBytes) : 0;
+        asyncRepairQueue_.erase(worstIt);
+        prefixHealthIndex_.recordEviction();
+      }
+    } else if (asyncRepairQueue_.size() >= maxQueueItems ||
+               (maxQueueBytes > 0 && asyncRepairQueuedBytes_ + task.payloadBytes > maxQueueBytes &&
+                !asyncRepairQueue_.empty())) {
       asyncRepairPendingKeys_.erase(task.dedupKey);
       asyncRepairDroppedFull_.fetch_add(1, std::memory_order_relaxed);
       return;
@@ -374,7 +449,10 @@ void KvCacheClient::enqueueAsyncRepair(const std::string &table,
     asyncRepairQueuedBytes_ += task.payloadBytes;
     asyncRepairQueue_.push_back(std::move(task));
     asyncRepairEnqueued_.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t maxConc = kvConfig_.async_reconstruct_concurrency();
+    uint32_t maxConc = kvConfig_.async_reconstruct_concurrency();
+    if (kvConfig_.enable_repair_agent()) {
+      maxConc = std::max(1u, std::min(maxConc, repairAgent_.currentAction().effectiveConcurrency));
+    }
     if (asyncRepairInFlight_ < maxConc) {
       asyncRepairInFlight_++;
       spawnWorker = true;
@@ -398,8 +476,21 @@ CoTask<void> KvCacheClient::runAsyncRepairWorker() {
         }
         co_return;
       }
-      task = std::move(asyncRepairQueue_.front());
-      asyncRepairQueue_.pop_front();
+      if (kvConfig_.enable_kv_repair_scheduler()) {
+        // Priority-ordered pop: highest (isEmergency, priorityScore) first!
+        auto bestIt = asyncRepairQueue_.begin();
+        for (auto it = asyncRepairQueue_.begin(); it != asyncRepairQueue_.end(); ++it) {
+          if ((it->isEmergency != bestIt->isEmergency) ? it->isEmergency
+                                                       : (it->priorityScore > bestIt->priorityScore)) {
+            bestIt = it;
+          }
+        }
+        task = std::move(*bestIt);
+        asyncRepairQueue_.erase(bestIt);
+      } else {
+        task = std::move(asyncRepairQueue_.front());
+        asyncRepairQueue_.pop_front();
+      }
       asyncRepairQueuedBytes_ =
           (asyncRepairQueuedBytes_ >= task.payloadBytes) ? (asyncRepairQueuedBytes_ - task.payloadBytes) : 0;
     }
@@ -424,8 +515,19 @@ CoTryTask<void> KvCacheClient::executeAsyncRepairTask(AsyncRepairTask &task) {
   }
   auto &config = **configResult;
 
-  // Enforce bandwidth limit once at background dispatch time.
+  // Enforce bandwidth limit once at background dispatch time (with Agent SLO control & f=m emergency reserve).
   auto bwLimit = kvConfig_.reconstruct_write_bandwidth_limit();
+  if (kvConfig_.enable_repair_agent()) {
+    auto act = repairAgent_.currentAction();
+    if (act.circuitBreakerActive && !task.isEmergency) {
+      asyncRepairSkippedBandwidth_.fetch_add(1, std::memory_order_relaxed);
+      num_reconstruct_skipped_bandwidth.addSample(1,
+                                                  config.ioTagCaches[static_cast<size_t>(KvApiType::kRead)].opTagSet);
+      co_return Void{};
+    }
+    bwLimit = task.isEmergency ? std::max(act.effectiveBwBytesPerSec, act.emergencyReserveBwBytesPerSec)
+                               : act.effectiveBwBytesPerSec;
+  }
   if (bwLimit > 0 && reconstructWriteLimiter_.tryConsume(task.payloadBytes,
                                                          bwLimit,
                                                          kvConfig_.reconstruct_write_bandwidth_burst_seconds()) ==
@@ -509,8 +611,140 @@ CoTryTask<void> KvCacheClient::executeAsyncRepairTask(AsyncRepairTask &task) {
     asyncRepairFailed_.fetch_add(1, std::memory_order_relaxed);
   } else {
     asyncRepairCompleted_.fetch_add(1, std::memory_order_relaxed);
+    if (kvConfig_.enable_repair_agent()) {
+      repairAgent_.monitor().recordRepairOutcome(task.priorityScore,
+                                                 task.payloadBytes,
+                                                 PassiveResourceMonitor::nowSteadyMs());
+    }
   }
   co_return Void{};
+}
+
+CoTryTask<storage::client::blob::EcRepairMetrics> KvCacheClient::repairBlobPipelined(
+    const std::string &table,
+    const KvBlobKey &key,
+    storage::client::blob::EcRepairTopology topology,
+    uint32_t subChunkBytes,
+    uint32_t treeFanout) {
+  auto configResult = validateAndGetConfig(table);
+  CO_RETURN_ON_ERROR(configResult);
+  auto &config = **configResult;
+
+  auto inspRes = co_await inspect(table, key, /*includeECFragments=*/true);
+  CO_RETURN_ON_ERROR(inspRes);
+  if (!inspRes->meta || inspRes->meta->storageType != StorageType::EC) {
+    co_return makeError(StorageClientCode::kInvalidArg, "repairBlobPipelined: blob is missing or not EC");
+  }
+  const auto &meta = *inspRes->meta;
+  auto resolved = resolveReadEcGroup(inspRes->crChainId, meta);
+  CO_RETURN_ON_ERROR(resolved);
+  const uint32_t effK = resolved->group.ecDataFragments;
+  const uint32_t effM = resolved->group.ecParityFragments;
+  const erasure_coding::EncodingArgs encArgs = resolved->encodingArgs();
+  const uint32_t total = effK + effM;
+  if (inspRes->ecFragments.size() != total) {
+    co_return makeError(StorageClientCode::kInvalidArg, "repairBlobPipelined: EC fragment count mismatch");
+  }
+
+  std::vector<flat::ChainId> ecChains;
+  ecChains.reserve(total);
+  std::vector<uint32_t> targetIndices;
+  for (uint32_t i = 0; i < total; i++) {
+    ecChains.push_back(inspRes->ecFragments[i].chainId);
+    if (!inspRes->ecFragments[i].exists || !inspRes->ecFragments[i].etagMatches) {
+      targetIndices.push_back(i);
+    }
+  }
+  if (targetIndices.empty()) {
+    co_return storage::client::blob::EcRepairMetrics{};
+  }
+  if (targetIndices.size() > effM) {
+    co_return makeError(StorageClientCode::kChainUnavailable, "repairBlobPipelined: too many missing fragments");
+  }
+
+  const auto blobId = blobKeyToChunkId(makePhysicalKey(table, key.key));
+  const auto fragChunkId = getKvChunkId(blobId, KvECFragmentChunk);
+  const uint32_t fragLen = meta.fragmentLength(effK);
+
+  storage::client::blob::EcRepairPlanConfig planCfg;
+  planCfg.topology = topology;
+  planCfg.subChunkBytes = subChunkBytes;
+  planCfg.treeFanout = treeFanout;
+  planCfg.maxCreditSlots = 32;
+  planCfg.enableFallbackToCentralized = true;
+  if (topology == storage::client::blob::EcRepairTopology::kAdaptiveLatencyTree) {
+    planCfg.chainLatencyUs = repairAgent_.monitor().snapshotChainLatenciesUs(PassiveResourceMonitor::nowSteadyMs());
+  }
+
+  const ETag fragEtag = resolved->group.etag;
+  const auto effUser = effectiveUserInfo(config);
+  auto repRes = co_await storage::client::blob::reconstructFragmentsPipelined(*txnClient_,
+                                                                              ecChains,
+                                                                              fragChunkId,
+                                                                              fragEtag,
+                                                                              encArgs,
+                                                                              fragLen,
+                                                                              targetIndices,
+                                                                              effUser,
+                                                                              planCfg);
+  CO_RETURN_ON_ERROR(repRes);
+
+  // Write reconstructed target fragments back with CAS ETag safety!
+  const size_t totalWriteBytes = targetIndices.size() * fragLen;
+  std::vector<uint8_t> writeBuf(totalWriteBytes);
+  for (size_t t = 0; t < targetIndices.size(); t++) {
+    std::memcpy(writeBuf.data() + t * fragLen, repRes->reconstructedFragments[t].data(), fragLen);
+  }
+
+  struct DummyOp {};
+  DummyOp op{};
+  auto writeResults = co_await startTransactions<DummyOp, Void>(
+      std::span<DummyOp>{&op, 1},
+      [&](KvExecutionContextWrapper &context, DummyOp &) -> CoTask<Result<Void>> {
+        auto rdma = net::RDMABuf::createFromUserBuffer(writeBuf.data(), writeBuf.size());
+        IOBuffer iob(rdma);
+        std::vector<UpdateOp> writes;
+        writes.reserve(targetIndices.size());
+        for (size_t t = 0; t < targetIndices.size(); t++) {
+          const uint32_t idx = targetIndices[t];
+          const auto &ef = inspRes->ecFragments[idx];
+          ETag expected = ef.exists ? ef.etag : ETag{};
+          auto flags = expected.empty() ? UpdateFlags::FailIfExists : UpdateFlags{};
+          writes.push_back(context.createPut(ecChains[idx],
+                                             fragChunkId,
+                                             fragLen,
+                                             std::max(512u << 10, folly::nextPowTwo(fragLen)),
+                                             writeBuf.data() + t * fragLen,
+                                             &iob,
+                                             flags,
+                                             expected,
+                                             fragEtag,
+                                             repRes->checksums[t]));
+        }
+        co_await context.batchUpdate({writes.begin(), writes.end()}, true, context.ioTagCache.reconstruct_writeFrags);
+        for (auto &w : writes) {
+          if (!w.status()) {
+            auto code = w.statusCode();
+            if ((code == StorageClientCode::kChunkAlreadyExists || code == StorageClientCode::kChunkETagMismatch) &&
+                w.result.etag == fragEtag) {
+              continue;
+            }
+            co_return makeError(w.status());
+          }
+        }
+        co_return Void{};
+      },
+      [&key](const DummyOp &) { return fmt::format("repairBlobPipelined {}", key); },
+      config,
+      KvApiType::kRead,
+      std::nullopt,
+      false);
+  CO_RETURN_ON_ERROR(writeResults[0]);
+
+  if (kvConfig_.enable_repair_agent()) {
+    repairAgent_.monitor().recordRepairOutcome(1.0, totalWriteBytes, PassiveResourceMonitor::nowSteadyMs());
+  }
+  co_return repRes->metrics;
 }
 
 }  // namespace hf3fs::kvcache

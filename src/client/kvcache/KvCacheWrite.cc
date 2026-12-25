@@ -123,6 +123,14 @@ CoTask<std::vector<Result<KvWriteRsp>>> KvCacheClient::write(const std::string &
       num_failed_blobs.addSample(1, errorTagSet(tableTagSet, results[i].error().code()));
     } else {
       totalDataBytes += blobs[i].dataLength;
+      if (kvConfig_.enable_kv_repair_scheduler()) {
+        prefixHealthIndex_.recordAccess(table,
+                                        blobs[i].key,
+                                        results[i]->meta,
+                                        flat::ChainId(0),
+                                        PrefixHealthIndex::nowSteadyMs(),
+                                        /*isWrite=*/true);
+      }
     }
   }
   if (totalDataBytes > 0) {
